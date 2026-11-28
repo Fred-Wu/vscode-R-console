@@ -1357,9 +1357,15 @@ excluded from reconciliation
 during sibling publication. Changes made outside the console's active evaluation
 use a 250 ms scan deadline; subsequent events preserve the earliest deadline.
 Lock presence
-is logged once per library until the lock clears. Initial library discovery logs
-its scan; confirmed package changes report their outcomes and updated counts.
-The search-order listing is emitted when library order changes.
+is logged once per library until the lock clears. Initial discovery establishes
+each library's baseline silently at the package level, including workers that
+finish after another library has published. Only subsequent package additions,
+removals and updates produce package-level change logs. An unfinished inventory
+is labelled as not yet available; retained counts identify unavailable or
+suspended monitoring. The search-order listing updates when paths change or
+initial discovery completes for a library. Partial totals identify an incomplete
+inventory; completed discovery and subsequent package changes report installation
+and unique-package counts.
 
 Each library makes at most five automatic recovery retries at one, two, four,
 eight and sixteen seconds. Exhaustion is logged once, retains the verified pin

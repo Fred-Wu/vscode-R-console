@@ -245,3 +245,65 @@ test("stopping monitoring prevents a timed-out approval from reactivating the lo
   assert.equal(f.inventory.packages.has("replacement"), false);
   assert.ok(f.inventory.libraries[0].suspended);
 });
+
+for (const layout of ["ordinary", "linked"]) {
+  test(`late initial discovery reports ${layout} package counts without logging existing packages as additions`, async t => {
+    const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
+    t.after(() => { Atomics.store(flags, 0, 1); Atomics.notify(flags, 0); });
+    const f = fixture(t, { createWorker(file, options) {
+      return new Worker(`
+        const {workerData} = require('node:worker_threads');
+        if (workerData.library.endsWith('first')) {
+          const gate = new Int32Array(workerData.gate);
+          while (!Atomics.load(gate, 0)) Atomics.wait(gate, 0, 0);
+        }
+        require(workerData.file);
+      `, { eval: true, workerData: { ...options.workerData, file, gate } });
+    } });
+    const [renv, sandbox] = f.libraries;
+    const cache = path.join(f.root, "cache"); fs.mkdirSync(cache);
+    const install = name => {
+      if (layout === "ordinary") return f.install(renv, name);
+      const target = f.install(cache, name);
+      fs.symlinkSync(target, path.join(renv, name), process.platform === "win32" ? "junction" : "dir");
+    };
+    install("existingOne"); install("existingTwo"); f.install(sandbox, "basePackage");
+    f.inventory.setLibraryPaths([renv, sandbox]);
+    await until(() => f.inventory.initialized && f.inventory.libraries[1]?.packages.size === 1);
+    const initialLogs = [...f.logs];
+    Atomics.store(flags, 0, 1); Atomics.notify(flags, 0);
+    await until(() => f.inventory.packages.has("existingOne") && f.inventory.packages.has("basePackage"));
+    assert.ok(initialLogs.some(line => line.includes(renv) && line.includes("inventory not yet available")),
+      "an unfinished inventory is not an empty library");
+    assert.ok(!initialLogs.some(line => line.includes(renv + " - 0 packages")));
+    assert.ok(initialLogs.some(line => line.includes("1 observed installations; inventory incomplete")));
+    assert.ok(f.logs.some(line => line.includes(renv + " - 2 packages")), "the final counts replace the preliminary listing");
+    assert.ok(f.logs.some(line => line.includes("3 installations; 3 unique package names")));
+    assert.equal(f.logs.filter(line => line.includes("[Packages] Added:")).length, 0,
+      "initial discovery remains a per-library baseline even after another worker has published");
+    if (layout === "linked") assert.equal(f.inventory.packages.get("existingOne").linked, true);
+    const listings = f.logs.filter(line => line.includes("[Libraries] Search order:")).length;
+    install("newPackage");
+    await until(() => f.inventory.packages.has("newPackage"));
+    assert.equal(f.logs.filter(line => line.includes("[Packages] Added: newPackage -")).length, 1);
+    assert.ok(f.logs.some(line => line.includes("4 installations; 4 unique package names")));
+    const original = f.inventory.packages.get("existingOne").identity;
+    if (layout === "ordinary") fs.appendFileSync(path.join(renv, "existingOne", "DESCRIPTION"), "Title: updated\n");
+    else {
+      const nextCache = path.join(f.root, "next-cache"); fs.mkdirSync(nextCache);
+      const target = f.install(nextCache, "existingOne", "2");
+      fs.unlinkSync(path.join(renv, "existingOne"));
+      fs.symlinkSync(target, path.join(renv, "existingOne"), process.platform === "win32" ? "junction" : "dir");
+    }
+    await until(() => f.inventory.packages.get("existingOne")?.identity !== original);
+    assert.equal(f.logs.filter(line => line.includes("[Packages] Updated: existingOne -")).length, 1);
+    fs.rmSync(path.join(renv, "newPackage"), { recursive: true, force: true });
+    await until(() => !f.inventory.packages.has("newPackage"));
+    assert.ok(f.logs.some(line => line.includes("[Packages] Removed copy: newPackage -")));
+    assert.equal(f.logs.filter(line => line.includes("[Packages] Added:")).length, 1);
+    assert.ok(!f.logs.some(line => line.startsWith("[Packages]") && line.includes("existingTwo")),
+      "unchanged existing packages never appear in package-level delta logs");
+    assert.equal(f.logs.filter(line => line.includes("[Libraries] Search order:")).length, listings,
+      "ordinary package changes preserve the existing concise delta logging");
+  });
+}

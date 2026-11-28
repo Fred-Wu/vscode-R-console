@@ -1288,7 +1288,11 @@ export function reportPackageInventory(change: PackageInventoryChange, previousL
         }
       }
       for (const library of libraries) {
-        const previous = previousLibraries.find(item => item.path === library.path)?.packages;
+        const baseline = previousLibraries.find(item => item.path === library.path);
+        // Independent workers establish their initial inventories at different
+        // times. Discovery establishes a baseline for this library only.
+        if (!baseline || baseline.initializing) continue;
+        const previous = baseline.packages;
         for (const [name, item] of library.packages) {
           const old = previous?.get(name);
           if (!old) log(`[Packages] Added: ${name} - ${item.path}`);
@@ -1308,14 +1312,25 @@ export function reportPackageInventory(change: PackageInventoryChange, previousL
       }
       if (!changed.length && changedInstallationPaths.size) log("[Libraries] First library copies unchanged");
     }
-    const orderChanged = !initialized || JSON.stringify(libraries.map(library => library.path)) !==
-      JSON.stringify(previousLibraries.map(library => library.path));
-    if (orderChanged) {
+    const describe = (library: LibraryInventory): string => {
+      if (library.initializing) return library.suspended
+        ? "inventory not yet available (monitoring suspended)" : "inventory not yet available";
+      const count = `${library.packages.size} ${library.packages.size === 1 ? "package" : "packages"}`;
+      if (library.suspended) return `${count} (last verified; monitoring suspended)`;
+      if (library.unavailable) return `${count} (last verified; monitoring unavailable)`;
+      return count;
+    };
+    const rows = (items: LibraryInventory[]) => items.map(library => [library.path, !!library.initializing]);
+    const listingChanged = !initialized || JSON.stringify(rows(libraries)) !== JSON.stringify(rows(previousLibraries));
+    if (listingChanged) {
       log("[Libraries] Search order:");
       libraries.forEach((library, index) => log(
-        `  ${index + 1}. ${library.path} - ${library.packages.size} ${library.packages.size === 1 ? "package" : "packages"}`));
+        `  ${index + 1}. ${library.path} - ${describe(library)}`));
     }
-    if (orderChanged || changedInstallationPaths.size) {
-      log(`[Libraries] ${libraries.reduce((sum, library) => sum + library.packages.size, 0)} installations; ${packages.size} unique package names`);
+    if (listingChanged || changedInstallationPaths.size) {
+      const total = libraries.reduce((sum, library) => sum + library.packages.size, 0);
+      log(libraries.some(library => library.initializing)
+        ? `[Libraries] ${total} observed installations; inventory incomplete`
+        : `[Libraries] ${total} installations; ${packages.size} unique package names`);
     }
 }
