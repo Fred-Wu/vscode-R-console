@@ -1356,16 +1356,23 @@ filesystem events invalidate it immediately. Unsettled roots are temporarily
 excluded from reconciliation
 during sibling publication. Changes made outside the console's active evaluation
 use a 250 ms scan deadline; subsequent events preserve the earliest deadline.
+The coordinator coalesces ready worker observations for 50 ms and advances a
+later startup deadline when an observation arrives. Subsequent offers preserve
+the earliest scheduled publication.
 Lock presence
 is logged once per library until the lock clears. Initial discovery establishes
 each library's baseline silently at the package level, including workers that
 finish after another library has published. Only subsequent package additions,
-removals and updates produce package-level change logs. An unfinished inventory
-is labelled as not yet available; retained counts identify unavailable or
-suspended monitoring. The search-order listing updates when paths change or
-initial discovery completes for a library. Partial totals identify an incomplete
-inventory; completed discovery and subsequent package changes report installation
-and unique-package counts.
+removals and updates produce package-level change logs. The initial search-order
+listing and totals wait for every library's verified baseline. Routine startup
+and revalidation progress stay internal. Retained snapshots awaiting verification
+remain excluded from reconciliation. Genuine package deltas in healthy libraries
+continue to be logged while totals wait for verification to finish. The listing
+updates when the verified library paths change. Actual failures and suspensions
+retain their monitoring status in the listing and qualify retained totals.
+Superseded worker publications and event-invalidated observations use normal
+rescheduling. Failure recovery messages identify the affected library; successful
+recovery is reported only after its published inventory and monitoring are healthy.
 
 Each library makes at most five automatic recovery retries at one, two, four,
 eight and sixteen seconds. Exhaustion is logged once, retains the verified pin

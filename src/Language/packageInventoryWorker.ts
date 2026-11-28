@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "worker_threads";
-import { PackageInventory, type PackageInventoryChange } from "./packageInventory";
+import { InventoryPublicationDeferred, PackageInventory, type PackageInventoryChange } from "./packageInventory";
 import type { LibraryMonitoringReview } from "./libraryMonitoringNotice";
 
 const port = parentPort!;
@@ -26,7 +26,8 @@ port.on("message", async message => {
       case "ack":
         if (offer && offer.id === message.id) {
           if (message.accepted && offer.change.isCurrent()) offer.resolve();
-          else offer.reject(new Error("Inventory publication deferred"));
+          else offer.reject(message.failed ? new Error("Inventory reconciliation failed")
+            : new InventoryPublicationDeferred("Inventory publication deferred"));
         }
         return;
       case "validate": {

@@ -503,7 +503,7 @@ test("a failed refresh retries only dirty libraries and publishes the latest ins
   assert.equal(changes.at(-1).libraries[1], original.libraries[1], "reuse the unaffected library");
   assert.equal(inventory.retryDelay, 1000);
   assert.equal(inventory.retryTimer, undefined);
-  assert.ok(logs.includes("[Libraries] Recovery retry scheduled in 1s"));
+  assert.ok(logs.includes(`[Libraries] Recovery retry scheduled in 1s: ${first} | ${second}`));
   // A fresh filesystem event can now recover before the delayed retry fires.
   // Both paths must settle the inventory and cancel the backoff timer.
   assert.equal(logs.filter(line => line.includes("Recovery complete; retries stopped")).length, 1);
@@ -582,7 +582,7 @@ test("a library scan failure keeps its changes pending for retry", async t => {
   assert.ok(failed, "the first scan must exercise the injected read failure");
   assert.ok(logs.some(line => line.includes("Monitoring temporarily unavailable:") &&
     line.includes("Temporary read failure")), "read errors retain the last verified inventory");
-  assert.ok(logs.includes("[Libraries] Recovery retry scheduled in 1s"),
+  assert.ok(logs.includes(`[Libraries] Recovery retry scheduled in 1s: ${library}`),
     "a failed scan must schedule recovery without losing the changed library");
   await settle();
   assert.ok(changes.at(-1).packages.has("example"),
@@ -624,7 +624,7 @@ test("repeated failures back off and disposal cancels recovery", async t => {
   await failedTwice;
   await inventory.pending;
   assert.equal(inventory.retryDelay, 4000, "the next delay doubles after each failure");
-  assert.ok(logs.includes("[Libraries] Recovery retry scheduled in 2s"));
+  assert.ok(logs.includes(`[Libraries] Recovery retry scheduled in 2s: ${library}`));
   assert.ok(inventory.retryTimer);
   inventory.watchers.get(library).emit("error", new Error("Watch unavailable"));
   inventory.dispose();
@@ -2367,6 +2367,8 @@ for (const phase of ["preparation", "request"]) {
           assert.equal(current.packages.get("changing"), verified);
           assert.ok(current.unmonitoredRoots.includes(changing));
           assert.ok(!current.changedInstallationPaths.includes(first));
+          assert.equal(current.libraries.find(row => row.path === changing).revalidating, true);
+          assert.equal(f.inventory.retryTimer, undefined, "superseded observations use normal scans");
           f.changes.push(current);
         } else {
           inject = false;
@@ -2381,6 +2383,7 @@ for (const phase of ["preparation", "request"]) {
     if (phase === "preparation") assert.equal(f.inventory.packages.get("changing"), verified);
     inject = false;
     await f.settle(() => matchesDescription(f.inventory.packages.get("changing"), first));
+    assert.ok(!f.logs.some(line => /Recovery|monitoring unavailable/.test(line)), f.logs.join("\n"));
   });
 }
 
@@ -2606,6 +2609,8 @@ for (const recovery of ["same directory", "replaced directory"]) {
     assert.equal(reads, exhaustedReads, "no periodic filesystem polling after exhaustion");
     assert.equal(f.logs.filter(line => line.includes("Automatic recovery stopped")).length, 1);
     assert.ok(f.logs.some(line => line.includes("Monitoring temporarily unavailable") && line.includes(root)));
+    assert.ok(f.logs.filter(line => /Recovery retry/.test(line)).every(line => line.includes(root)),
+      "failure recovery identifies its library");
     offline = false;
     if (recovery === "replaced directory") {
       fs.renameSync(root, root + "-old"); fs.mkdirSync(root);
@@ -2615,6 +2620,7 @@ for (const recovery of ["same directory", "replaced directory"]) {
       await f.settle(() => matchesDescription(f.inventory.packages.get("example"), installed));
       assert.equal(f.inventory.retryAttempts, 0);
       assert.ok(f.logs.some(line => line.includes("Monitoring restored") && line.includes(root)));
+      assert.ok(f.logs.some(line => line.includes("Recovery complete; retries stopped:") && line.includes(root)));
     } else {
       await f.settle(() => f.inventory.suspended.has(root));
       assert.equal(f.reviews.length, 1, "retry exhaustion never authorizes a replacement root");

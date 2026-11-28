@@ -203,6 +203,8 @@ test("unchanged failed reconciliation exhausts its retry budget and logs once", 
   for (let attempt = 0; attempt < 4; attempt++) await f.inventory.refresh(false);
   assert.equal(calls, 5, "unchanged worker offers cannot reopen the exhausted retry budget");
   assert.equal(f.logs.filter(line => line.includes("Automatic reconciliation retries stopped")).length, 1);
+  await until(() => f.logs.some(line => line.includes("Recovery retry scheduled") && line.includes(first)),
+    "a rejected LSP reconciliation retains bounded failure recovery in its worker");
   f.inventory.onChange = async change => { await change.revalidate(); };
   await f.inventory.refresh(); // Explicit rescan permits recovery.
   await until(() => f.inventory.packages.has("added"));
@@ -272,12 +274,13 @@ for (const layout of ["ordinary", "linked"]) {
     await until(() => f.inventory.initialized && f.inventory.libraries[1]?.packages.size === 1);
     const initialLogs = [...f.logs];
     Atomics.store(flags, 0, 1); Atomics.notify(flags, 0);
-    await until(() => f.inventory.packages.has("existingOne") && f.inventory.packages.has("basePackage"));
-    assert.ok(initialLogs.some(line => line.includes(renv) && line.includes("inventory not yet available")),
-      "an unfinished inventory is not an empty library");
+    await until(() => f.inventory.packages.has("existingOne") && f.inventory.packages.has("basePackage") &&
+      f.inventory.libraries.every(row => !row.initializing && !row.unavailable));
+    assert.ok(!initialLogs.some(line => /Search order:|inventory incomplete|observed installations/.test(line)),
+      "ordinary startup waits for both baselines before reporting inventory");
     assert.ok(!initialLogs.some(line => line.includes(renv + " - 0 packages")));
-    assert.ok(initialLogs.some(line => line.includes("1 observed installations; inventory incomplete")));
-    assert.ok(f.logs.some(line => line.includes(renv + " - 2 packages")), "the final counts replace the preliminary listing");
+    assert.ok(f.logs.some(line => line.includes(renv + " - 2 packages")), "the first listing contains the completed counts");
+    assert.equal(f.logs.filter(line => line.includes("[Libraries] Search order:")).length, 1);
     assert.ok(f.logs.some(line => line.includes("3 installations; 3 unique package names")));
     assert.equal(f.logs.filter(line => line.includes("[Packages] Added:")).length, 0,
       "initial discovery remains a per-library baseline even after another worker has published");
@@ -307,3 +310,92 @@ for (const layout of ["ordinary", "linked"]) {
       "ordinary package changes preserve the existing concise delta logging");
   });
 }
+
+test("ready worker observations advance the startup deadline without later offers postponing it", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { EventEmitter } = require("node:events");
+  const worker = new EventEmitter();
+  worker.unref = () => {};
+  worker.postMessage = () => {};
+  worker.terminate = async () => 0;
+  let publications = 0;
+  const inventory = new PackageInventoryCoordinator(async () => { publications++; }, () => {}, () => {},
+    { createWorker: () => worker });
+  t.after(() => inventory.dispose());
+  const library = path.resolve("ready-library");
+  inventory.setLibraryPaths([library]);
+  t.mock.timers.tick(10);
+  const offer = id => worker.emit("message", { type: "offer", id, epoch: 0,
+    library: { path: library, packages: new Map() } });
+  offer(1);
+  t.mock.timers.tick(20); offer(2);
+  t.mock.timers.tick(29);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(publications, 0);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(publications, 1, "ready inventories publish at the first offer's 50ms deadline, before the 250ms startup fallback");
+  assert.equal(inventory.initialized, true);
+});
+
+test("a superseded worker publication resumes normally without claiming failure recovery", async t => {
+  const f = fixture(t, { waitMs: 5000 });
+  const [library] = f.libraries;
+  f.install(library, "existing");
+  let entered = false, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const original = f.inventory.onChange;
+  f.inventory.onChange = async change => {
+    if (!entered) { entered = true; await gate; }
+    await original(change);
+  };
+  f.inventory.setLibraryPaths([library]);
+  await until(() => entered);
+  f.inventory.setRuntimeBusy(true);
+  release();
+  await until(() => !f.inventory.pending);
+  f.inventory.setRuntimeBusy(false);
+  await until(() => f.inventory.packages.has("existing") && !f.inventory.libraries[0].unavailable);
+  assert.ok(!f.logs.some(line => /Recovery|Could not refresh package inventory/.test(line)), f.logs.join("\n"));
+  assert.ok(!f.logs.some(line => line.includes("[Packages] Added:")));
+});
+
+test("combined reports keep routine verification silent and retain genuine package deltas", () => {
+  const { packageInventoryPublication, reportPackageInventory } = loadSource("src/Language/packageInventory.ts");
+  const library = path.resolve("sandbox"), renv = path.resolve("renv");
+  const pkg = { name: "existing", path: path.join(library, "existing"), target: path.join(library, "existing"), identity: "one" };
+  const pending = { path: library, packages: new Map([[pkg.name, pkg]]), unavailable: true, revalidating: true };
+  const healthy = { path: renv, packages: new Map() };
+  const logs = [];
+  let state = {};
+  const publish = (libraries, previous, initialized) => {
+    const selected = new Map([[pkg.name, pkg]]);
+    const change = packageInventoryPublication(libraries, previous, selected, initialized, () => true, async () => {});
+    reportPackageInventory(change, previous, selected, initialized, line => logs.push(line), state);
+  };
+  publish([healthy, pending], [], false);
+  assert.deepEqual(logs, [], "routine partial inventories remain internal");
+  const verified = { ...pending, unavailable: false, revalidating: false };
+  publish([healthy, verified], [healthy, pending], true);
+  assert.ok(logs.includes(`  2. ${library} - 1 package`));
+  assert.ok(logs.includes("[Libraries] 1 installations; 1 unique package names"));
+  assert.ok(!logs.some(line => /\[Packages\]|Recovery|verification|incomplete/.test(line)));
+  logs.length = 0;
+  publish([healthy, pending], [healthy, verified], true);
+  publish([healthy, verified], [healthy, pending], true);
+  assert.deepEqual(logs, [], "routine revalidation does not repeat unchanged inventories");
+  const added = { ...pkg, name: "added", path: path.join(renv, "added"), target: path.join(renv, "added"), identity: "two" };
+  const updated = { ...healthy, packages: new Map([[added.name, added]]) };
+  publish([updated, pending], [healthy, verified], true);
+  assert.deepEqual(logs, [`[Packages] Added: added - ${added.path}`]);
+  logs.length = 0;
+  publish([updated, verified], [updated, pending], true);
+  assert.deepEqual(logs, ["[Libraries] 2 installations; 2 unique package names"],
+    "deferred totals follow verification without repeating the package delta");
+  logs.length = 0;
+  state = {};
+  publish([healthy, { ...pending, revalidating: false }], [], false);
+  assert.ok(logs.some(line => line.includes(library) && line.includes("monitoring unavailable")));
+  assert.ok(logs.some(line => line.includes("some libraries are not currently monitored")));
+});

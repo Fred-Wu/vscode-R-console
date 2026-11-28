@@ -1,6 +1,6 @@
 import * as path from "path";
 import { Worker, type WorkerOptions } from "worker_threads";
-import { librarySignature, reportPackageInventory, packageInventoryPublication, type LibraryInventory, type PackageInstallation, type PackageInventoryChange } from "./packageInventory";
+import { librarySignature, reportPackageInventory, packageInventoryPublication, type LibraryInventory, type PackageInstallation, type PackageInventoryChange, type PackageInventoryReportState } from "./packageInventory";
 import type { LibraryPin } from "./libraryLocationPin";
 import type { LibraryMonitoringReview } from "./libraryMonitoringNotice";
 
@@ -21,6 +21,7 @@ type Options = {
 /** Filesystem calls and watcher registration are isolated per configured library.
  * A blocked worker retains its slot until exit; retries never spawn replacements. */
 export class PackageInventoryCoordinator {
+  private readonly reportState: PackageInventoryReportState = {};
   private readonly slots = new Map<string, Slot>();
   private paths: string[] = [];
   private libraries: LibraryInventory[] = [];
@@ -31,6 +32,7 @@ export class PackageInventoryCoordinator {
   private disposed = false;
   private busy = false;
   private timer?: NodeJS.Timeout;
+  private timerDue = 0;
   private pending?: Promise<void>;
   private again = false;
   private retryDelay = 1000;
@@ -208,7 +210,10 @@ export class PackageInventoryCoordinator {
   private schedule(delay: number): void {
     if (this.disposed || this.busy) return;
     if (this.pending) { this.again = true; return; }
-    if (this.timer) return;
+    const due = Date.now() + delay;
+    if (this.timer && this.timerDue <= due) return;
+    clearTimeout(this.timer);
+    this.timerDue = due;
     this.timer = setTimeout(() => { this.timer = undefined; void this.refresh(false); }, delay);
     this.timer.unref();
   }
@@ -238,8 +243,11 @@ export class PackageInventoryCoordinator {
 
   private retained(library: string): LibraryInventory {
     const previous = this.libraries.find(item => item.path === library);
+    const slot = this.slots.get(library);
+    const revalidating = !!slot?.active && !slot.exited && !slot.stopped && !slot.unresponsive &&
+      (!previous?.unavailable || !!previous.revalidating);
     return { ...previous, path: library, packages: previous?.packages ?? new Map(), unavailable: true,
-      initializing: previous?.initializing ?? !previous };
+      initializing: previous?.initializing ?? !previous, revalidating };
   }
 
   private async publish(): Promise<void> {
@@ -285,7 +293,7 @@ export class PackageInventoryCoordinator {
           this.slots.get(library.path)?.epoch === validated.get(library.path)), revalidate);
       return publication;
     };
-    let accepted = false;
+    let accepted = false, failed = false;
     try {
       // Do not publish an empty initial inventory just because workers are starting.
       if (!this.initialized && this.paths.length && ![...offered.values()].some(Boolean)) return;
@@ -297,9 +305,10 @@ export class PackageInventoryCoordinator {
       if (this.initialized && !orderChanged && !changed) { accepted = true; return; }
       const key = JSON.stringify(candidate.libraries.map(librarySignature));
       if (this.failure?.key !== key) this.failure = { key, attempts: 0 };
-      if (this.failure.attempts >= 5) return;
+      if (this.failure.attempts >= 5) { failed = true; return; }
       try { await this.onChange(candidate); }
       catch (error) {
+        failed = true;
         if (++this.failure.attempts === 5) {
           this.log("[Libraries] Automatic reconciliation retries stopped after five failed attempts; waiting for changed library observations or explicit reconfiguration");
         }
@@ -308,7 +317,7 @@ export class PackageInventoryCoordinator {
       accepted = publication!.isCurrent();
       if (!accepted) { this.again = true; return; }
       this.failure = undefined;
-      reportPackageInventory(publication!, this.libraries, this.packages, this.initialized, this.log);
+      reportPackageInventory(publication!, this.libraries, this.packages, this.initialized, this.log, this.reportState);
       this.libraries = publication!.libraries;
       this.packages = publication!.packages;
       this.initialized = true;
@@ -318,7 +327,7 @@ export class PackageInventoryCoordinator {
         if (!offer || !slot?.active || slot.exited) continue;
         const commit = accepted && validated.has(library) && slot.offer === offer;
         if (commit) slot.committedOffer = offer.id;
-        this.control(slot, "ack", { type: "ack", id: offer.id, accepted: commit });
+        this.control(slot, "ack", { type: "ack", id: offer.id, accepted: commit, failed });
       }
     }
   }
