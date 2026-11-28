@@ -38,6 +38,7 @@ export class LibraryPathEntryMonitor {
     private readonly log: (message: string) => void,
     private readonly filesystem: Pick<typeof fs, "lstatSync" | "watch"> = fs,
     private readonly clock: EntryRetryClock = systemClock,
+    private readonly onValidEvent: (library: string) => void = () => {},
   ) {}
 
   add(library: string, pin: LibraryPin): void {
@@ -244,7 +245,10 @@ export class LibraryPathEntryMonitor {
     const affected = new Set([...entries.values()].filter(entry => !name || (process.platform === "win32"
       ? name.toLowerCase() === entry.name.toLowerCase() : name === entry.name)).map(entry => entry.library));
     for (const library of affected) {
-      if (this.validate(library)) this.onLibraryEvent(library);
+      if (this.validate(library)) {
+        this.onValidEvent(library);
+        this.onLibraryEvent(library);
+      }
     }
   }
 }

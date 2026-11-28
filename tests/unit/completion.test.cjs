@@ -888,7 +888,8 @@ test("background package replacement shares startup and preserves the newer libr
       Uri: { parse: value => ({ toString: () => value }) },
       window: { createOutputChannel: () => ({ appendLine: line => logs.push(line), dispose() {} }) },
     },
-    "vscode-languageclient/node": { LanguageClient: class {} },
+    "vscode-languageclient/node": { LanguageClient: class {},
+      CancellationTokenSource: require("vscode-languageserver-protocol").CancellationTokenSource },
   });
   const lsp = new ConsoleLspClient({ consoleId: "background-replacement", env: {} });
   t.after(() => lsp.dispose());

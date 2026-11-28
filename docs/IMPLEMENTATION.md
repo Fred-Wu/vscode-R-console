@@ -1285,6 +1285,35 @@ only after the final validation succeeds. Cancellation is checked before and aft
 each entry read and each ancestor lookup. Completion, cancellation and failures
 close the directory handle. A full 4,096-entry listing needs 131 path validations.
 
+Each configured library has a dedicated Node worker thread. Pin capture,
+validation, metadata inspection and watcher registration run in that worker;
+the extension-host thread combines inventories in configured search order and
+owns language-server requests and location-approval prompts. A synchronous
+filesystem call blocked inside one worker leaves the host and other library
+workers responsive. Workers exchange structured snapshots with offer identifiers
+and invalidation epochs. A publication acknowledges only current snapshots;
+failed or superseded publications retain changes for retry. Quiet-library
+observations renew their epochs without sending redundant LSP requests.
+
+A worker validation or location-review request has a five-second waiting deadline.
+Startup and request deadlines log an unavailable library once per episode.
+A pending request retains its slot until the worker replies or exits. Subsequent
+requests do not accumulate behind a blocked call. Busy state, publication
+acknowledgements and explicit rescans use a bounded,
+coalescing control queue. Stopping a location review marks the worker stopped
+locally before requesting termination; late approval results cannot reactivate
+that location. Unresponsive libraries retain their verified inventory and are
+excluded from automatic reconciliation while healthy changes publish. Worker
+replies after a deadline trigger a fresh validation attempt. Crashed workers
+remain unavailable until their paths are removed and reconfigured.
+
+Removing a library or disposing the console requests worker termination.
+Uninterruptible OS calls can delay thread exit, so a retired worker retains its
+slot until it actually exits. New worker allocation stops when the retained
+worker count reaches the current
+configured library count plus four. Further paths remain unavailable until slots
+are released. Each worker has its own V8 isolate and adds baseline memory overhead in addition to its inventory and watcher data.
+
 Each library watcher serializes its asynchronous reconciliations. Notifications
 received during enumeration queue one follow-up reconciliation. Pausing evaluation
 invalidates in-flight results and retains that work for the next main prompt.
@@ -1313,8 +1342,8 @@ replacement-verification requests, the adapter asynchronously revalidates physic
 library pins. A changed root or ancestor suspends only that library. Each library
 has at most one pending publication pin check; completed background checks are
 consumed once while their pin, configuration and event revisions remain current.
-Reuse also checks the physical pin synchronously to detect silent replacement
-after the background check finished. An event during the request prevents
+Reuse also checks the physical pin synchronously inside the library worker to
+detect silent replacement after the background check finished. An event during the request prevents
 committing that snapshot and requeues all uncommitted observations.
 Libraries scan independently, with at most one outstanding inventory scan per
 configured path. Each publication waits up to one second for newly started scans;
@@ -1331,6 +1360,29 @@ Lock presence
 is logged once per library until the lock clears. Initial library discovery logs
 its scan; confirmed package changes report their outcomes and updated counts.
 The search-order listing is emitted when library order changes.
+
+Each library makes at most five automatic recovery retries at one, two, four,
+eight and sixteen seconds. Exhaustion is logged once, retains the verified pin
+and inventory, and stops periodic recovery. A relevant filesystem event can
+trigger another check without renewing the automatic budget; a successful
+recovery resets that budget. An explicit rescan or reconfiguration can also
+request recovery. Root-entry events can restore a failed root watcher after its
+scheduled retries have stopped. Replacement identities always retain the explicit
+location-approval requirement.
+
+Package reconciliation has a twenty-second deadline covering client preparation,
+physical-pin validation, refresh requests, replacement verification and completion
+warmup. Expiry cancels supported LSP requests, rejects the publication, releases
+waiting callers and ignores late results. Completion remains unavailable from a
+client whose reconciliation timed out. One automatic replacement is permitted
+after a timeout, and the old R language-server process must exit before replacement
+starts. A successful reconciliation resets this recovery budget. If the
+replacement fails or also times out, automatic replacements stop and the lifecycle
+log asks the user to reopen the console. The coordinator stops after five failed
+reconciliation attempts for an unchanged inventory; new observations or an
+explicit rescan/reconfiguration permit another attempt. Disposal cancels an
+active reconciliation immediately. Windows process termination uses an
+asynchronous command with its own five-second timeout.
 
 Configured paths define the monitoring roots, including network paths and explicitly
 configured directory aliases. When a path enters the effective library list,

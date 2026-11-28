@@ -11,6 +11,7 @@ import { DirectoryEntryLimitError, MAX_DIRECTORY_ENTRIES, readBoundedDirectory }
 // A library may be on a slow network drive; bound watcher fanout per root.
 const MAX_PACKAGE_WATCHES_PER_LIBRARY = 128;
 const MAX_PACKAGE_READ_RETRIES = 5;
+const MAX_RECOVERY_RETRIES = 5;
 const LIBRARY_SCAN_WAIT_MS = 1000;
 
 class PackageRecordLimitError extends Error {
@@ -19,7 +20,7 @@ class PackageRecordLimitError extends Error {
   }
 }
 
-function librarySignature(library: LibraryInventory): string {
+export function librarySignature(library: LibraryInventory): string {
   return JSON.stringify([library.path, library.root,
     [...library.packages.values()].map(item => [item.name, item.identity]), [...(library.deferred ?? [])],
     [...(library.unmonitored ?? [])].sort(), [...(library.unavailablePackages?.keys() ?? [])].sort(),
@@ -86,6 +87,8 @@ export class PackageInventory {
   private timer: NodeJS.Timeout | undefined;
   private retryTimer: NodeJS.Timeout | undefined;
   private retryDelay = 1000;
+  private retryAttempts = 0;
+  private retryExhausted = false;
   private pending: Promise<void> | undefined;
   private readonly libraryRevisions = new Map<string, number>();
   // Keep one operation per configured path, including operations that outlive
@@ -108,14 +111,26 @@ export class PackageInventory {
   private runtimeBusy = false;
   private scanAfterEvaluation = false;
   private readonly lockedLibraries = new Set<string>();
+  private readonly eventRecoveries = new Set<string>();
 
   constructor(
     private readonly onChange: (change: PackageInventoryChange) => Promise<void>,
     private readonly log: (message: string) => void,
     private readonly onLocationChange: (review: LibraryMonitoringReview) => void = () => {},
+    private readonly options: { onInvalidated?: () => void; reportInventory?: boolean; publishUnchanged?: boolean } = {},
   ) {
     this.entryMonitor = new LibraryPathEntryMonitor(
-      library => this.validateForEvent(library), message => this.log(message), fs);
+      library => this.validateForEvent(library), message => this.log(message), fs, undefined, library => {
+        if (this.eventRecoveries.has(library) || (this.watchers.has(library) && !this.unavailable.has(library))) return;
+        this.eventRecoveries.add(library);
+        queueMicrotask(() => {
+          this.eventRecoveries.delete(library);
+          if (this.disposed || !this.paths.includes(library) || this.suspended.has(library)) return;
+          if (!this.watchers.has(library)) this.watchLibrary(library, true);
+          this.dirtyLibraries.add(library);
+          this.schedule(250);
+        });
+      });
   }
 
   /** Accumulate one console evaluation's filesystem changes until its main prompt. */
@@ -124,6 +139,7 @@ export class PackageInventory {
     this.runtimeBusy = busy;
     if (busy && (this.timer || this.retryTimer || this.pending || this.candidates.size)) this.scanAfterEvaluation = true;
     this.revision++;
+    this.options.onInvalidated?.();
     this.candidates.clear();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
@@ -159,6 +175,7 @@ export class PackageInventory {
     const previous = new Set(this.paths);
     this.paths = [...paths];
     this.revision++;
+    this.options.onInvalidated?.();
     this.candidates.clear();
     for (const library of previous) {
       if (active.has(library)) continue;
@@ -206,6 +223,7 @@ export class PackageInventory {
     this.packageReadRetries.delete(library);
     this.reviews.delete(library);
     this.revision++;
+    this.options.onInvalidated?.();
     this.candidates.clear();
     this.dirtyLibraries.add(library);
     this.log(pin.configured.length
@@ -221,6 +239,7 @@ export class PackageInventory {
     this.unavailable.delete(library);
     this.packageReadRetries.delete(library);
     this.libraryRevisions.set(library, (this.libraryRevisions.get(library) ?? 0) + 1);
+    this.options.onInvalidated?.();
     this.candidates.delete(library);
     this.watchers.get(library)?.close();
     this.watchers.delete(library);
@@ -285,6 +304,7 @@ export class PackageInventory {
         async current => await this.libraryTargetAsync(library, current) === pin, (event, filename) => {
         if (this.disposed || this.watchers.get(library) !== watcher) return;
         this.libraryRevisions.set(library, (this.libraryRevisions.get(library) ?? 0) + 1);
+        this.options.onInvalidated?.();
         this.candidates.delete(library);
         if (!this.validateForEvent(library)) return;
         this.entryMonitor.onLibraryEvent(library);
@@ -395,6 +415,7 @@ export class PackageInventory {
   private runRecoveryRetry(): void {
     this.retryTimer = undefined;
     if (this.disposed || this.runtimeBusy) return;
+    this.retryAttempts++;
     this.log("[Libraries] Recovery retry started");
     for (const library of this.paths) {
       if (!this.watchers.has(library)) this.watchLibrary(library, true);
@@ -414,6 +435,8 @@ export class PackageInventory {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
     this.retryDelay = 1000;
+    this.retryAttempts = 0;
+    this.retryExhausted = false;
   }
 
   private scheduleRetry(cancelScheduledScan = false): void {
@@ -427,6 +450,13 @@ export class PackageInventory {
       this.timer = undefined;
     }
     if (this.retryTimer) return;
+    if (this.retryAttempts >= MAX_RECOVERY_RETRIES) {
+      if (!this.retryExhausted) {
+        this.retryExhausted = true;
+        this.log(`[Libraries] Automatic recovery stopped after ${MAX_RECOVERY_RETRIES} retries: ${this.paths.join(" | ")}; waiting for a filesystem event or explicit reconfiguration`);
+      }
+      return;
+    }
     this.log(`[Libraries] Recovery retry scheduled in ${this.retryDelay / 1000}s`);
     this.retryTimer = setTimeout(() => this.runRecoveryRetry(), this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, 30000);
@@ -436,6 +466,7 @@ export class PackageInventory {
   dispose(): void {
     this.disposed = true;
     this.revision++;
+    this.options.onInvalidated?.();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.clearRetry();
@@ -453,6 +484,15 @@ export class PackageInventory {
     this.libraryRevisions.clear();
     this.scans.clear();
     this.publicationChecks.clear();
+  }
+
+  rescan(): Promise<void> {
+    this.clearRetry();
+    for (const library of this.paths) {
+      if (!this.watchers.has(library) && !this.suspended.has(library)) this.watchLibrary(library, true);
+      this.dirtyLibraries.add(library);
+    }
+    return this.refresh();
   }
 
   refresh(): Promise<void> {
@@ -796,7 +836,7 @@ export class PackageInventory {
     if (!this.initialized && libraries.length && !verified) return;
 
     // Lock transitions also need publication even when no package was observed.
-    if (this.initialized && JSON.stringify(libraries.map(librarySignature)) ===
+    if (this.initialized && (!this.options.publishUnchanged || unsettled.size > 0) && JSON.stringify(libraries.map(librarySignature)) ===
         JSON.stringify(this.libraries.map(librarySignature))) return;
     // A sibling's publication must not reconcile a changing/locked root using
     // its older observations. Keep its verified entries and defer its namespaces.
@@ -836,74 +876,9 @@ export class PackageInventory {
       return;
     }
     libraries = publication!.libraries;
-    const { packages, changed } = publication!;
-    const unmonitored = new Set(publication!.unmonitored);
-    const changedInstallationPaths = new Set(publication!.changedInstallationPaths);
-
-    for (const library of libraries) {
-      if (library.suspended || library.unavailable) continue;
-      const previous = this.libraries.find(item => item.path === library.path);
-      for (const [name, reason] of library.unavailablePackages ?? []) {
-        if (!previous?.unavailablePackages?.has(name)) {
-          this.log(`[Packages] Metadata temporarily unavailable: ${name} - ${library.path} (${reason}); keeping last verified state`);
-        }
-      }
-      for (const name of previous?.unavailablePackages?.keys() ?? []) {
-        if (!library.unavailablePackages?.has(name) && library.packages.has(name)) {
-          this.log(`[Packages] Metadata restored: ${name} - ${library.path}`);
-        }
-      }
-    }
+    const { packages } = publication!;
     this.updatePackageReadRetries(libraries);
-
-    if (this.initialized) {
-      for (const library of this.libraries) {
-        const next = libraries.find(item => item.path === library.path);
-        for (const [name, item] of library.packages) {
-          if (!next?.packages.has(name)) {
-            if (next?.unmonitored?.has(name)) {
-              this.log(`[Packages] Monitoring skipped: ${name} - installation contains links`);
-              continue;
-            }
-            this.log(`[Packages] Removed copy: ${name} - ${item.path}`);
-            const active = packages.get(name);
-            if (active && active.identity === this.packages.get(name)?.identity) {
-              this.log(`[Packages] Earlier library copy unchanged: ${name} - ${active.path}`);
-            }
-          }
-        }
-      }
-      for (const library of libraries) {
-        const previous = this.libraries.find(item => item.path === library.path)?.packages;
-        for (const [name, item] of library.packages) {
-          const old = previous?.get(name);
-          if (!old) this.log(`[Packages] Added: ${name} - ${item.path}`);
-          else if (old.identity !== item.identity) {
-            this.log(`[Packages] Updated: ${name} - ${item.path}`);
-          }
-        }
-      }
-      for (const [name, old] of this.packages) {
-        if (unmonitored.has(name)) continue;
-        const next = packages.get(name);
-        if (!next) this.log(`[Packages] Removed: ${name} - no copies remain in active libraries`);
-        else if (next.path !== old.path) {
-          const retained = libraries.some(library => library.packages.get(name)?.path === old.path);
-          this.log(`[Packages] ${retained ? "First library copy changed" : "Remaining library copy"}: ${name} - ${next.path}`);
-        }
-      }
-      if (!changed.length && changedInstallationPaths.size) this.log("[Libraries] First library copies unchanged");
-    }
-    const orderChanged = !this.initialized || JSON.stringify(libraries.map(library => library.path)) !==
-      JSON.stringify(this.libraries.map(library => library.path));
-    if (orderChanged) {
-      this.log("[Libraries] Search order:");
-      libraries.forEach((library, index) => this.log(
-        `  ${index + 1}. ${library.path} - ${library.packages.size} ${library.packages.size === 1 ? "package" : "packages"}`));
-    }
-    if (orderChanged || changedInstallationPaths.size) {
-      this.log(`[Libraries] ${libraries.reduce((sum, library) => sum + library.packages.size, 0)} installations; ${packages.size} unique package names`);
-    }
+    if (this.options.reportInventory !== false) reportPackageInventory(publication!, this.libraries, this.packages, this.initialized, this.log);
     this.libraries = libraries;
     this.packages = packages;
     this.initialized = true;
@@ -954,59 +929,7 @@ export class PackageInventory {
 
   private publication(libraries: LibraryInventory[], isCurrent: () => boolean,
     revalidate: (validatePins?: boolean) => Promise<PackageInventoryChange>): PackageInventoryChange {
-    const packages = new Map<string, PackageInstallation>();
-    const unmonitored = new Set<string>();
-    let unknown = false;
-    for (const library of libraries) {
-      if ((library.suspended || library.unavailable) && library.initializing) unknown = true;
-      // An unreadable higher-priority entry still occupies its search-order
-      // position, even if it has never been successfully inventoried.
-      for (const name of library.unavailablePackages?.keys() ?? []) {
-        if (packages.has(name) || unmonitored.has(name)) continue;
-        const old = library.packages.get(name);
-        if (old) packages.set(name, old);
-        unmonitored.add(name);
-      }
-      for (const name of library.unmonitored ?? []) if (!packages.has(name)) unmonitored.add(name);
-      for (const [name, item] of library.packages) {
-        if (!packages.has(name) && !unmonitored.has(name)) {
-          if (unknown) unmonitored.add(name);
-          else packages.set(name, item);
-        }
-      }
-    }
-    for (const name of unmonitored) {
-      const previous = this.packages.get(name);
-      if (!packages.has(name) && previous) packages.set(name, previous);
-    }
-    // Retain the selected copy for display/precedence, but never ask the LSP
-    // to compare or reload a namespace based on a suspended physical root.
-    for (const library of libraries) {
-      if (!library.suspended && !library.unavailable) continue;
-      for (const [name, item] of library.packages) {
-        if (packages.get(name) === item) unmonitored.add(name);
-      }
-    }
-    const changed = [...new Set([...this.packages.keys(), ...packages.keys()])].filter(name =>
-      !unmonitored.has(name) && this.packages.get(name)?.identity !== packages.get(name)?.identity);
-    const changedInstallationPaths = new Set<string>();
-    for (const library of libraries) {
-      if (library.suspended || library.unavailable) continue;
-      const previous = this.libraries.find(item => item.path === library.path);
-      if (!previous || previous.initializing) continue;
-      for (const name of new Set([...previous.packages.keys(), ...library.packages.keys()])) {
-        if (library.deferred?.has(name) || library.unmonitored?.has(name)) continue;
-        const before = previous.packages.get(name), after = library.packages.get(name);
-        if (before?.identity === after?.identity) continue;
-        if (before) changedInstallationPaths.add(before.target);
-        if (after) changedInstallationPaths.add(after.target);
-      }
-    }
-    const unmonitoredRoots = libraries.filter(library => library.suspended || library.unavailable)
-      .flatMap(library => [library.path, library.root ?? library.path]);
-    return { libraries, packages, unmonitored: [...unmonitored], unmonitoredRoots,
-      changed: this.initialized ? changed : [],
-      changedInstallationPaths: this.initialized ? [...changedInstallationPaths] : [], isCurrent, revalidate };
+    return packageInventoryPublication(libraries, this.libraries, this.packages, this.initialized, isCurrent, revalidate);
   }
 
   private async inspectPackage(library: string, name: string, isCurrent: () => boolean): Promise<InstallationIdentity | null | undefined> {
@@ -1264,4 +1187,135 @@ class PackageDirectoryWatcher extends EventEmitter {
     // can retry it. No periodic polling when healthy or after exhaustion.
     this.schedulePackageRetry();
   }
+}
+
+/** Combine independently verified libraries in the configured search order. */
+export function packageInventoryPublication(libraries: LibraryInventory[], previousLibraries: LibraryInventory[],
+  previousPackages: Map<string, PackageInstallation>, initialized: boolean, isCurrent: () => boolean,
+  revalidate: (validatePins?: boolean) => Promise<PackageInventoryChange>): PackageInventoryChange {
+    const packages = new Map<string, PackageInstallation>();
+    const unmonitored = new Set<string>();
+    let unknown = false;
+    for (const library of libraries) {
+      if ((library.suspended || library.unavailable) && library.initializing) unknown = true;
+      // An unreadable higher-priority entry still occupies its search-order
+      // position, even if it has never been successfully inventoried.
+      for (const name of library.unavailablePackages?.keys() ?? []) {
+        if (packages.has(name) || unmonitored.has(name)) continue;
+        const old = library.packages.get(name);
+        if (old) packages.set(name, old);
+        unmonitored.add(name);
+      }
+      for (const name of library.unmonitored ?? []) if (!packages.has(name)) unmonitored.add(name);
+      for (const [name, item] of library.packages) {
+        if (!packages.has(name) && !unmonitored.has(name)) {
+          if (unknown) unmonitored.add(name);
+          else packages.set(name, item);
+        }
+      }
+    }
+    for (const name of unmonitored) {
+      const previous = previousPackages.get(name);
+      if (!packages.has(name) && previous) packages.set(name, previous);
+    }
+    // Retain the selected copy for display/precedence, but never ask the LSP
+    // to compare or reload a namespace based on a suspended physical root.
+    for (const library of libraries) {
+      if (!library.suspended && !library.unavailable) continue;
+      for (const [name, item] of library.packages) {
+        if (packages.get(name) === item) unmonitored.add(name);
+      }
+    }
+    const changed = [...new Set([...previousPackages.keys(), ...packages.keys()])].filter(name =>
+      !unmonitored.has(name) && previousPackages.get(name)?.identity !== packages.get(name)?.identity);
+    const changedInstallationPaths = new Set<string>();
+    for (const library of libraries) {
+      if (library.suspended || library.unavailable) continue;
+      const previous = previousLibraries.find(item => item.path === library.path);
+      if (!previous || previous.initializing) continue;
+      for (const name of new Set([...previous.packages.keys(), ...library.packages.keys()])) {
+        if (library.deferred?.has(name) || library.unmonitored?.has(name)) continue;
+        const before = previous.packages.get(name), after = library.packages.get(name);
+        if (before?.identity === after?.identity) continue;
+        if (before) changedInstallationPaths.add(before.target);
+        if (after) changedInstallationPaths.add(after.target);
+      }
+    }
+    const unmonitoredRoots = libraries.filter(library => library.suspended || library.unavailable)
+      .flatMap(library => [library.path, library.root ?? library.path]);
+    return { libraries, packages, unmonitored: [...unmonitored], unmonitoredRoots,
+      changed: initialized ? changed : [],
+      changedInstallationPaths: initialized ? [...changedInstallationPaths] : [], isCurrent, revalidate };
+}
+
+/** Report the combined search order and selected copies after publication. */
+export function reportPackageInventory(change: PackageInventoryChange, previousLibraries: LibraryInventory[],
+  previousPackages: Map<string, PackageInstallation>, initialized: boolean, log: (message: string) => void): void {
+    const { libraries, packages, changed } = change;
+    const unmonitored = new Set(change.unmonitored);
+    const changedInstallationPaths = new Set(change.changedInstallationPaths);
+
+    for (const library of libraries) {
+      if (library.suspended || library.unavailable) continue;
+      const previous = previousLibraries.find(item => item.path === library.path);
+      for (const [name, reason] of library.unavailablePackages ?? []) {
+        if (!previous?.unavailablePackages?.has(name)) {
+          log(`[Packages] Metadata temporarily unavailable: ${name} - ${library.path} (${reason}); keeping last verified state`);
+        }
+      }
+      for (const name of previous?.unavailablePackages?.keys() ?? []) {
+        if (!library.unavailablePackages?.has(name) && library.packages.has(name)) {
+          log(`[Packages] Metadata restored: ${name} - ${library.path}`);
+        }
+      }
+    }
+
+    if (initialized) {
+      for (const library of previousLibraries) {
+        const next = libraries.find(item => item.path === library.path);
+        for (const [name, item] of library.packages) {
+          if (!next?.packages.has(name)) {
+            if (next?.unmonitored?.has(name)) {
+              log(`[Packages] Monitoring skipped: ${name} - installation contains links`);
+              continue;
+            }
+            log(`[Packages] Removed copy: ${name} - ${item.path}`);
+            const active = packages.get(name);
+            if (active && active.identity === previousPackages.get(name)?.identity) {
+              log(`[Packages] Earlier library copy unchanged: ${name} - ${active.path}`);
+            }
+          }
+        }
+      }
+      for (const library of libraries) {
+        const previous = previousLibraries.find(item => item.path === library.path)?.packages;
+        for (const [name, item] of library.packages) {
+          const old = previous?.get(name);
+          if (!old) log(`[Packages] Added: ${name} - ${item.path}`);
+          else if (old.identity !== item.identity) {
+            log(`[Packages] Updated: ${name} - ${item.path}`);
+          }
+        }
+      }
+      for (const [name, old] of previousPackages) {
+        if (unmonitored.has(name)) continue;
+        const next = packages.get(name);
+        if (!next) log(`[Packages] Removed: ${name} - no copies remain in active libraries`);
+        else if (next.path !== old.path) {
+          const retained = libraries.some(library => library.packages.get(name)?.path === old.path);
+          log(`[Packages] ${retained ? "First library copy changed" : "Remaining library copy"}: ${name} - ${next.path}`);
+        }
+      }
+      if (!changed.length && changedInstallationPaths.size) log("[Libraries] First library copies unchanged");
+    }
+    const orderChanged = !initialized || JSON.stringify(libraries.map(library => library.path)) !==
+      JSON.stringify(previousLibraries.map(library => library.path));
+    if (orderChanged) {
+      log("[Libraries] Search order:");
+      libraries.forEach((library, index) => log(
+        `  ${index + 1}. ${library.path} - ${library.packages.size} ${library.packages.size === 1 ? "package" : "packages"}`));
+    }
+    if (orderChanged || changedInstallationPaths.size) {
+      log(`[Libraries] ${libraries.reduce((sum, library) => sum + library.packages.size, 0)} installations; ${packages.size} unique package names`);
+    }
 }

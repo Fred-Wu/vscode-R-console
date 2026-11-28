@@ -1,4 +1,4 @@
-import { ChildProcess, spawn, spawnSync } from "child_process";
+import { ChildProcess, spawn, execFile } from "child_process";
 import * as fs from "fs";
 import * as net from "net";
 import { randomBytes } from "crypto";
@@ -33,7 +33,8 @@ import { getEnclosingCall } from "./completion/contextParser";
 import { createCompletionParams } from "./completion/protocol";
 import { backtickRName } from "./completion/rText";
 import { parseRuntimeMemberQuery } from "./completion/runtimeMembers";
-import { PackageInventory, type PackageInventoryChange } from "./packageInventory";
+import type { PackageInventoryChange } from "./packageInventory";
+import { PackageInventoryCoordinator } from "./packageInventoryCoordinator";
 import { LibraryMonitoringNotices } from "./libraryMonitoringNotice";
 import type { WorkspaceData } from "../Runtime/VSCR/types";
 import { workspaceStrings } from "../Runtime/VSCR/workspaceMetadata";
@@ -129,7 +130,7 @@ export class ConsoleLspClient implements CompletionProvider {
     startupPackages: string[];
     pending: Promise<void>;
   } | undefined;
-  private readonly packageInventory: PackageInventory;
+  private readonly packageInventory: PackageInventoryCoordinator;
   private runtimeLibraryPaths: string[] | undefined;
   private serverLibraryPaths: string[] | undefined;
   private syncedLibraryPaths: { client: ConsoleLanguageClient; key: string } | undefined;
@@ -138,6 +139,10 @@ export class ConsoleLspClient implements CompletionProvider {
   private libraryPathsRetryDelay = 1000;
   private packageRefreshPromise: Promise<void> | undefined;
   private failedPackageRefresh: { client: ConsoleLanguageClient; key: string; error: Error } | undefined;
+  private packageRefreshDeadlineMs = 20_000;
+  private packageRefreshTimeout?: Error;
+  private packageTimeoutRestarts = 0;
+  private cancelPackageRefresh?: () => void;
   private packageRevision = 0;
   private runtimeRevision = 0;
   private restartPromise: Promise<void> | undefined;
@@ -155,10 +160,11 @@ export class ConsoleLspClient implements CompletionProvider {
       detail === undefined
         ? vscode.window.showWarningMessage(message, ...actions)
         : vscode.window.showWarningMessage(message, { modal: true, detail }, ...actions));
-    this.packageInventory = new PackageInventory(
+    this.packageInventory = new PackageInventoryCoordinator(
       change => this.refreshPackages(change),
       message => lifecycleOutputChannel.appendLine(`[${formatLogTimestamp()}] ${message}`),
       review => libraryNotices.enqueue(review),
+      { workerPath: path.resolve(options.extensionPath ?? ".", "dist", "packageInventoryWorker.js") },
     );
   }
 
@@ -292,6 +298,7 @@ export class ConsoleLspClient implements CompletionProvider {
     }
 
     this.disposed = true;
+    this.cancelPackageRefresh?.();
     this.failedPackageRefresh = undefined;
     clearTimeout(this.libraryPathsRetry);
     this.packageInventory.dispose();
@@ -785,18 +792,60 @@ export class ConsoleLspClient implements CompletionProvider {
   }
 
   private async refreshPackages(change: PackageInventoryChange): Promise<void> {
-    const refresh = (async () => {
-      change = await change.revalidate?.(false) ?? change;
+    if (this.packageRefreshTimeout && this.packageTimeoutRestarts >= 1) throw this.packageRefreshTimeout;
+    const cancellation = new CancellationTokenSource();
+    let expired: Error | undefined;
+    let rejectDeadline!: (error: Error) => void;
+    const deadline = new Promise<never>((_, reject) => { rejectDeadline = reject; });
+    const cancel = () => {
+      expired = new Error("Package reconciliation cancelled");
+      cancellation.cancel();
+      rejectDeadline(expired);
+    };
+    this.cancelPackageRefresh = cancel;
+    const timer = setTimeout(() => {
+      expired = new Error("Package reconciliation exceeded its 20-second deadline. " +
+        (this.packageTimeoutRestarts ? "Automatic recovery exhausted; reopen the console to retry." : "Retrying with a replacement language server."));
+      this.packageRefreshTimeout = expired;
+      if (this.client) this.failedPackageRefresh = { client: this.client, key: "deadline", error: expired };
+      cancellation.cancel();
+      lifecycleOutputChannel.appendLine(`[${formatLogTimestamp()}] [Completion] ${expired.message}`);
+      rejectDeadline(expired);
+    }, this.packageRefreshDeadlineMs);
+    const step = async <T>(promise: PromiseLike<T> | T): Promise<T> => {
+      const result = await promise;
+      if (expired || this.disposed) throw expired ?? new Error("Console disposed during reconciliation");
+      return result;
+    };
+    const work = (async () => {
+      if (this.packageRefreshTimeout) {
+        this.packageTimeoutRestarts++;
+        const stale = this.client;
+        if (this.spawnedServer) this.plannedRestarts.set(this.spawnedServer, "package reconciliation deadline");
+        // The unresponsive process must exit before any replacement is started.
+        try {
+          if (!await step(this.terminateSpawnedServer())) throw new Error("Timed-out language server could not be terminated");
+          if (stale) await step(this.restartClient(stale, "package reconciliation deadline"));
+          this.packageRefreshTimeout = undefined;
+        } catch (error) {
+          if (!expired) {
+            this.packageRefreshTimeout = new Error(`Automatic package reconciliation recovery failed: ${String(error)}. Reopen the console to retry.`);
+            if (this.client) this.failedPackageRefresh = { client: this.client, key: "deadline", error: this.packageRefreshTimeout };
+          }
+          throw expired ?? this.packageRefreshTimeout;
+        }
+      }
+      change = await step(change.revalidate?.(false)) ?? change;
       if (!change.isCurrent()) return;
       const previousClient = this.client;
-      let client = await this.ensureClient();
+      let client = await step(this.ensureClient());
       if (!client?.isRunning() || this.disposed) throw new Error("Language server is not running");
-      change = await change.revalidate?.(false) ?? change;
+      change = await step(change.revalidate?.(false)) ?? change;
       if (!change.isCurrent()) return;
-      await this.applySessionState(client);
+      await step(this.applySessionState(client));
       client = this.client;
       if (!client?.isRunning() || this.disposed) throw new Error("Language server changed during package refresh");
-      change = await change.revalidate?.() ?? change;
+      change = await step(change.revalidate?.()) ?? change;
       if (!change.isCurrent()) return;
       const hasChanges = change.changed.length > 0;
       if (hasChanges) {
@@ -851,7 +900,7 @@ export class ConsoleLspClient implements CompletionProvider {
         params.changed = [];
         params.changedInstallationPaths = [];
       }
-      const result = await client.sendRequest<{ restart: string[]; changed?: string[] }>("rConsole/refreshPackages", params);
+      const result = await step(client.sendRequest<{ restart: string[]; changed?: string[] }>("rConsole/refreshPackages", params, cancellation.token));
       if (this.disposed || this.client !== client) throw new Error("Language server changed during package refresh");
       if (!change.isCurrent()) return;
       if (!hasChanges && (result.restart.length || result.changed?.length)) {
@@ -863,17 +912,17 @@ export class ConsoleLspClient implements CompletionProvider {
         const reason = result.restart.map(name =>
           `${name} (${change.packages.has(name) ? "installation changed" : "removed"})`).join(", ");
         lifecycleOutputChannel.appendLine(`[${formatLogTimestamp()}] [Completion] Restarting language server: ${reason}; clearing packages loaded in the server.`);
-        await this.restartClient(client, reason);
+        await step(this.restartClient(client, reason));
         client = this.client;
         if (this.disposed) return;
         if (!client?.isRunning()) throw new Error("Replacement language server is not running");
-        await this.applySessionState(client);
-        change = await change.revalidate?.() ?? change;
+        await step(this.applySessionState(client));
+        change = await step(change.revalidate?.()) ?? change;
         if (!change.isCurrent()) return;
         params = parameters();
         refreshKey = key();
-        const verified = await client.sendRequest<{ restart: string[] }>("rConsole/refreshPackages",
-          { ...params, changed: [], changedInstallationPaths: [] });
+        const verified = await step(client.sendRequest<{ restart: string[] }>("rConsole/refreshPackages",
+          { ...params, changed: [], changedInstallationPaths: [] }, cancellation.token));
         if (this.disposed || this.client !== client) throw new Error("Language server changed during package refresh");
         if (!change.isCurrent()) return;
         if (verified.restart.length) {
@@ -891,19 +940,26 @@ export class ConsoleLspClient implements CompletionProvider {
         try {
           const projection = this.inputDocument.project(this.inputDocument.getText(),
             this.options.getStaticAnalysisEnabled?.() === true);
-          await this.syncDocument(client, projection.document);
+          await step(this.syncDocument(client, projection.document));
           const position = projection.document.positionAt(projection.document.getText().length);
-          await client.sendRequest(CompletionRequest.type, createCompletionParams(client, projection,
-            position, position, { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined }));
+          await step(client.sendRequest(CompletionRequest.type, createCompletionParams(client, projection,
+            position, position, { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined }), cancellation.token));
         } catch {
           // Incomplete console input must not turn a successful refresh into a restart loop.
         }
       }
+      if (expired) throw expired;
+      this.packageRefreshTimeout = undefined;
+      this.packageTimeoutRestarts = 0;
     })();
+    const refresh = Promise.race([work, deadline]);
     this.packageRefreshPromise = refresh;
     try {
       await refresh;
     } finally {
+      clearTimeout(timer);
+      cancellation.dispose();
+      if (this.cancelPackageRefresh === cancel) this.cancelPackageRefresh = undefined;
       if (this.packageRefreshPromise === refresh) this.packageRefreshPromise = undefined;
     }
   }
@@ -1358,12 +1414,11 @@ export class ConsoleLspClient implements CompletionProvider {
       });
       try {
         if (process.platform === "win32") {
-          const result = spawnSync("taskkill", ["/pid", pid.toString(), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-            shell: false,
+          const killed = await new Promise<boolean>(resolve => {
+            execFile("taskkill", ["/pid", pid.toString(), "/T", "/F"],
+              { windowsHide: true, shell: false, timeout: 5000 }, error => resolve(!error));
           });
-          if (result.status !== 0 && child.exitCode === null && child.signalCode === null) {
+          if (!killed && child.exitCode === null && child.signalCode === null) {
             let processHasExited = false;
             try {
               process.kill(pid, 0);

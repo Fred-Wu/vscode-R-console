@@ -6,8 +6,8 @@ export type LibraryMonitoringReview = {
   entry: string;
   reason: string;
   isCurrent(): boolean;
-  review(): LibraryPin | undefined;
-  approve(proposal: LibraryPin): boolean;
+  review(): LibraryPin | undefined | Promise<LibraryPin | undefined>;
+  approve(proposal: LibraryPin): boolean | Promise<boolean>;
   reject(): void;
 };
 
@@ -60,7 +60,7 @@ export class LibraryMonitoringNotices {
   private async review(item: LibraryMonitoringReview): Promise<void> {
     while (item.isCurrent()) {
       let proposal: LibraryPin | undefined;
-      try { proposal = item.review(); }
+      try { proposal = await item.review(); }
       catch {
         if (!item.isCurrent()) return;
         const retry = await this.show(`R Console: Library location unavailable: ${item.library}`,
@@ -75,7 +75,7 @@ export class LibraryMonitoringNotices {
         [REJECT, TRUST]);
       if (answer !== TRUST) { item.reject(); return; }
       if (!item.isCurrent()) return;
-      if (item.approve(proposal)) return;
+      if (await item.approve(proposal)) return;
       if (!item.isCurrent()) return;
       const retry = await this.show("R Console: Reviewed library location changed or is unavailable.",
         "Monitoring remains suspended. Review the current location before trusting it.", [REVIEW, STOP]);

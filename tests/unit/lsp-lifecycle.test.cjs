@@ -1204,3 +1204,97 @@ test("replacement verification revalidates pins and rebuilds exclusions", async 
   assert.ok(validations >= 4);
   assert.deepEqual(verification.params.unmonitoredRoots, ["/base/library"]);
 });
+
+test("an unanswered package refresh expires, cancels, and recovers once", async t => {
+  let release, token;
+  const { client, instances } = createClient(t);
+  await client.start();
+  client.packageRefreshDeadlineMs = 35;
+  const server = instances[0], send = server.sendRequest.bind(server);
+  server.sendRequest = (method, params, cancellation) => {
+    if (method !== "rConsole/refreshPackages") return send(method, params, cancellation);
+    token = cancellation;
+    return new Promise(resolve => { release = resolve; });
+  };
+  await assert.rejects(client.refreshPackages(change()), /deadline/);
+  assert.equal(token.isCancellationRequested, true);
+  assert.equal(client.packageRefreshPromise, undefined);
+  client.packageRefreshDeadlineMs = 1000;
+  await client.refreshPackages(change());
+  assert.equal(instances.length, 2);
+  assert.equal(client.packageRefreshTimeout, undefined);
+  release({ restart: ["stats"] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instances.length, 2, "late replies cannot restart or mutate the replacement");
+});
+
+test("repeated package refresh timeouts stop automatic restarts", async t => {
+  const { client, instances } = createClient(t, { packageChanges: () => new Promise(() => {}) });
+  await client.start(); client.packageRefreshDeadlineMs = 35;
+  await assert.rejects(client.refreshPackages(change()), /deadline/);
+  await assert.rejects(client.refreshPackages(change()), /deadline/);
+  assert.equal(instances.length, 2);
+  for (let attempt = 0; attempt < 3; attempt++) await assert.rejects(client.refreshPackages(change()), /deadline/);
+  assert.equal(instances.length, 2, "the failing replacement is not relaunched repeatedly");
+  assert.equal(client.packageRefreshPromise, undefined);
+});
+
+for (const phase of ["preparation", "verification", "warmup"]) {
+  test(`the package deadline also bounds ${phase}`, async t => {
+    const { client, instances } = createClient(t);
+    await client.start(); client.packageRefreshDeadlineMs = 35;
+    if (phase === "preparation") client.applySessionState = () => new Promise(() => {});
+    else {
+      const original = client.restartClient.bind(client);
+      client.restartClient = async (...args) => {
+        await original(...args);
+        const server = instances[1], send = server.sendRequest.bind(server);
+        server.sendRequest = (method, ...rest) => method === (phase === "verification" ? "rConsole/refreshPackages" : "completion")
+          ? new Promise(() => {}) : send(method, ...rest);
+      };
+      const server = instances[0], send = server.sendRequest.bind(server);
+      server.sendRequest = (method, ...rest) => method === "rConsole/refreshPackages"
+        ? Promise.resolve({ restart: ["stats"] }) : send(method, ...rest);
+    }
+    await assert.rejects(client.refreshPackages(change()), /deadline/);
+    assert.equal(client.packageRefreshPromise, undefined);
+  });
+}
+
+test("disposing cancels a pending package refresh without waiting for its deadline", async t => {
+  const { client } = createClient(t, { packageChanges: () => new Promise(() => {}) });
+  await client.start();
+  const refresh = client.refreshPackages(change());
+  const rejected = assert.rejects(refresh, /cancelled/);
+  await new Promise(resolve => setImmediate(resolve));
+  await client.dispose(); await rejected;
+  assert.equal(client.packageRefreshPromise, undefined);
+});
+
+test("a failed timeout recovery does not keep launching replacement servers", async t => {
+  const { client, instances } = createClient(t, {
+    packageChanges: () => new Promise(() => {}),
+    start: () => { if (instances.length > 1) throw new Error("startup failed"); },
+  });
+  await client.start(); client.packageRefreshDeadlineMs = 35;
+  await assert.rejects(client.refreshPackages(change()), /deadline/);
+  client.packageRefreshDeadlineMs = 1000;
+  await assert.rejects(client.refreshPackages(change()), /recovery failed/);
+  await assert.rejects(client.refreshPackages(change()), /recovery failed/);
+  assert.equal(instances.length, 2);
+});
+
+test("a superseded publication after timeout recovery leaves the replacement available", async t => {
+  let first = true;
+  const { client, instances } = createClient(t, { packageChanges: () => {
+    if (first) { first = false; return new Promise(() => {}); }
+    return [];
+  } });
+  await client.start(); client.packageRefreshDeadlineMs = 35;
+  await assert.rejects(client.refreshPackages(change()), /deadline/);
+  client.packageRefreshDeadlineMs = 1000;
+  await client.refreshPackages({ ...change(), isCurrent: () => false });
+  await client.refreshPackages(change());
+  assert.equal(instances.length, 2);
+  assert.equal(client.packageRefreshTimeout, undefined);
+});

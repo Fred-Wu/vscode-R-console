@@ -25,7 +25,7 @@ test("VSIX contains the extension, R scripts, and exactly the staged runtime", a
       zip.readEntry();
     });
   });
-  for (const name of ["dist/extension.js", "dist/historyWorker.js", "package.json", "package.nls.json", "changelog.md",
+  for (const name of ["dist/extension.js", "dist/historyWorker.js", "dist/packageInventoryWorker.js", "package.json", "package.nls.json", "changelog.md",
     "resources/r/console-profile.R", "resources/r/console-language-server.R",
     "resources/r/completion-runtime.R", "resources/r/completion-static.R",
     "resources/r/completion-arguments.R", "resources/r/completion-provider.R",

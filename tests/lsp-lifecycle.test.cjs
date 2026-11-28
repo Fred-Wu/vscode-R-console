@@ -775,7 +775,6 @@ for (const lockName of ["00LOCK-rconsolelifecycleprobe", "00LOCK"]) {
     assert.ok(!client.packageInventory.packages.has(pkg));
     fs.rmSync(path.join(first, pkg), { recursive: true });
     // Observe a scan while the package is absent and the lock is still held.
-    client.packageInventory.dirtyLibraries.add(first);
     await client.packageInventory.refresh();
     assert.equal(instances.length, 1, "the active lock keeps the startup namespace deferred");
     fs.rmdirSync(lock);
@@ -1023,4 +1022,25 @@ test("whole-library lock covers initially absent loaded packages", { timeout: 90
   assert.equal(instances.length, 1, "an unobserved loaded package stays deferred under a whole-library lock");
   fs.rmdirSync(lock);
   await waitFor(() => instances.length === 2 && !client.packageRefreshPromise, "lock release reconciles the absent package");
+});
+
+test("an unanswered refresh retires the real R server before recovering", { timeout: 60000 }, async t => {
+  let drop = true;
+  const { client, instances } = createConsoleLsp(t, { afterResponse: method => {
+    if (method === "rConsole/refreshPackages" && drop) { drop = false; return new Promise(() => {}); }
+  } });
+  client.packageInventory.setLibraryPaths = () => {};
+  await client.start();
+  const child = client.spawnedServer;
+  const roots = client.serverLibraryPaths;
+  const snapshot = { libraries: roots.map(root => ({ path: root, packages: new Map(), unavailable: true })),
+    packages: new Map(), changed: [], unmonitoredRoots: roots, isCurrent: () => true };
+  client.packageRefreshDeadlineMs = 2500;
+  await assert.rejects(client.refreshPackages(snapshot), /deadline/);
+  assert.equal(client.packageRefreshPromise, undefined);
+  client.packageRefreshDeadlineMs = 20000;
+  await client.refreshPackages(snapshot);
+  assert.ok(child.exitCode !== null || child.signalCode !== null, "the original R process has exited");
+  assert.equal(instances.length, 2);
+  assert.equal(client.packageRefreshTimeout, undefined);
 });

@@ -2576,3 +2576,75 @@ test("a completed background pin check detects silent replacement before reuse",
   assert.equal(await f.inventory.checkPublicationPin(library, () => true), false);
   assert.ok(f.inventory.suspended.has(library));
 });
+
+for (const recovery of ["same directory", "replaced directory"]) {
+  test(`unavailable library retries stop and preserve pin checks for a ${recovery}`, async t => {
+    let offline = false, root, reads = 0;
+    const f = fixture(t, 0, { watch: controlledWatches().watch, promises: { ...fs.promises,
+      opendir: async (directory, ...args) => {
+        if (directory === root && offline) { reads++; throw Object.assign(new Error("network unavailable"), { code: "EIO" }); }
+        return fs.promises.opendir(directory, ...args);
+      },
+    } });
+    [root] = f.libraries;
+    const installed = f.install(root);
+    f.inventory.setLibraryPaths([root]); await f.settle();
+    offline = true;
+    fs.appendFileSync(path.join(installed, "DESCRIPTION"), "Title: changed\n");
+    f.inventory.watchers.get(root).emit("change", "package");
+    await waitForPublication(() => f.inventory.libraries[0].unavailable && !f.inventory.pending && !f.inventory.timer);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      assert.ok(f.inventory.retryTimer, "recovery uses its finite backoff budget");
+      clearTimeout(f.inventory.retryTimer);
+      f.inventory.runRecoveryRetry();
+      await f.inventory.pending;
+    }
+    assert.equal(f.inventory.retryTimer, undefined);
+    const exhaustedReads = reads;
+    f.inventory.scheduleRetry();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(reads, exhaustedReads, "no periodic filesystem polling after exhaustion");
+    assert.equal(f.logs.filter(line => line.includes("Automatic recovery stopped")).length, 1);
+    assert.ok(f.logs.some(line => line.includes("Monitoring temporarily unavailable") && line.includes(root)));
+    offline = false;
+    if (recovery === "replaced directory") {
+      fs.renameSync(root, root + "-old"); fs.mkdirSync(root);
+    }
+    f.inventory.watchers.get(root).emit("change", "package");
+    if (recovery === "same directory") {
+      await f.settle(() => matchesDescription(f.inventory.packages.get("example"), installed));
+      assert.equal(f.inventory.retryAttempts, 0);
+      assert.ok(f.logs.some(line => line.includes("Monitoring restored") && line.includes(root)));
+    } else {
+      await f.settle(() => f.inventory.suspended.has(root));
+      assert.equal(f.reviews.length, 1, "retry exhaustion never authorizes a replacement root");
+      assert.match(f.reviews[0].reason, /replaced/);
+    }
+  });
+}
+
+test("a root-entry event can restore a watcher after automatic recovery is exhausted", async t => {
+  const control = controlledWatches();
+  let root, offline = false;
+  const f = fixture(t, 0, { watch: (file, options, callback) => {
+    if (offline && file === root && options.encoding !== "utf8") throw new Error("watch service unavailable");
+    return control.watch(file, options, callback);
+  } });
+  [root] = f.libraries; f.install(root);
+  f.inventory.setLibraryPaths([root]); await f.settle();
+  offline = true;
+  f.inventory.watchers.get(root).emit("error", new Error("watch service unavailable"));
+  for (let attempt = 0; attempt < 5; attempt++) {
+    assert.ok(f.inventory.retryTimer);
+    clearTimeout(f.inventory.retryTimer);
+    f.inventory.runRecoveryRetry();
+    await f.inventory.pending;
+  }
+  assert.equal(f.inventory.retryTimer, undefined);
+  assert.equal(f.inventory.watchers.has(root), false);
+  offline = false;
+  f.entryWatches.find(watch => watch.file === path.dirname(root)).trigger("rename", path.basename(root));
+  await f.settle(() => f.inventory.watchers.has(root));
+  assert.equal(f.inventory.retryAttempts, 0);
+  assert.ok(f.logs.some(line => line.includes("Watcher restored") && line.includes(root)));
+});
