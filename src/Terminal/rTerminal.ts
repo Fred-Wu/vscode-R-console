@@ -3145,6 +3145,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     if (!this.rProcess || !this.runtimeBackend) throw new Error("Runtime connection unavailable.");
     await this.runtimeBackend.closeAndWait(this.rProcess);
     this.attachment.cancel();
+    closeRuntimeVscodeRIntegration(this.runtimeHost());
     this.rProcess = null;
   }
 

@@ -123,14 +123,14 @@ function integrationFixture(t, info, overrides = {}) {
     ...overrides,
   };
   const extension = { isActive: false, activate: async () => ({ session }) };
-  const { SessVscodeRIntegration } = loadSource("src/Runtime/VSCR/sess/integration.ts", {
+  const { SessVscodeRIntegration, proxiesByRuntimeSession, preparationsByRuntimeSession } = loadSource("src/Runtime/VSCR/sess/integration.ts", {
     vscode: {
       extensions: { getExtension: () => extension },
       workspace: { getConfiguration: () => ({ get: (key) =>
         key === "session.emulateRStudioAPI" ? settings.emulateRStudioAPI : false }) },
       window: { showWarningMessage: (message) => warnings.push(message) },
     },
-  });
+  }, {}, ['proxiesByRuntimeSession', 'preparationsByRuntimeSession']);
   const host = {
     extensionPath: path.resolve(__dirname, "../.."),
     onSessionDataChanged: () => {},
@@ -151,9 +151,82 @@ function integrationFixture(t, info, overrides = {}) {
   };
   t.after(() => integrations.forEach((integration) => integration.handleRuntimeExit()));
   return { create, host, extension, settings, activations, activationOptions, warnings, commands, preparations,
-    terminalIntegrations,
+    terminalIntegrations, proxiesByRuntimeSession, preparationsByRuntimeSession,
     emitConnection: (change) => { for (const listener of connectionListeners) listener(change); },
     discoveries: () => discoveries };
+}
+
+for (const restored of [false, true]) {
+test(`verified permanent closure disposes the ${restored ? 'reattached' : 'original'} sess proxy only after shutdown succeeds`, async t => {
+  const { createTerminal, deferred } = require('../helpers/submission-terminal.cjs');
+  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { terminal } = createTerminal();
+  const upstreamServer = await upstream(t);
+  const fixture = integrationFixture(t, { endpoint: upstreamServer.endpoint });
+  terminal.extensionPath = path.resolve(__dirname, '../..');
+  const handle = { sessionId: randomUUID() };
+  terminal.rProcess = handle;
+  terminal.attachment = new SessionAttachment(false);
+  terminal.attachment.runtimeReady = true;
+  terminal.attachment.ready();
+  let integration = fixture.create(terminal.runtimeHostAdapter);
+  await integration.prepareStart({});
+  integration.afterRuntimeStarted();
+  const proxy = integration.proxy;
+  const server = proxy.server;
+  const endpoint = proxy.getPipePath();
+  const client = await connectR(t, endpoint, false);
+  send(client.socket, attach);
+  await waitFor(() => proxy.isConnected() && upstreamServer.messages.length > 0);
+  if (restored) {
+    integration.disposeUi();
+    integration = fixture.create(terminal.runtimeHostAdapter);
+    integration.primeAttach();
+    integration.attachRuntime();
+    integration.setActive(true);
+    await waitFor(() => integration.proxy === proxy);
+  }
+  const runtime = loadSource('src/Terminal/rTerminal/runtime.ts', {
+    vscode: {}, '../../Runtime/VSCR': { getVscodeRIntegration: () => integration },
+  });
+  const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+    vscode: { EventEmitter: class {} }, './rTerminal/lang': {}, './rTerminal/runtime': runtime,
+  });
+  Object.setPrototypeOf(terminal, RTerminal.prototype);
+  terminal.rHistory.dispose = () => {};
+  terminal.syntax.dispose = () => {};
+  terminal.lang.dispose = async () => {};
+  terminal.terminalState = { dispose() {} };
+
+  terminal.runtimeBackend.closeAndWait = async session => {
+    assert.equal(session, handle);
+    throw new Error('shutdown failed');
+  };
+  await assert.rejects(terminal.closePersistentRuntime(), /shutdown failed/);
+  assert.equal(terminal.rProcess, handle);
+  assert.equal(terminal.attachment.state, 'ready');
+  assert.equal(fixture.proxiesByRuntimeSession.get(handle.sessionId), proxy);
+  assert.equal(server.listening, true);
+  assert.equal(client.socket.destroyed, false);
+  assert.equal(fixture.preparations[0].disposed, false);
+
+  const shutdown = deferred();
+  terminal.runtimeBackend.closeAndWait = () => shutdown.promise;
+  const closing = terminal.closePersistentRuntime();
+  assert.equal(server.listening, true, 'retain the proxy until shutdown is verified');
+  shutdown.resolve(); // Explicit shutdown does not invoke the runtime exit callback.
+  await closing;
+  assert.equal(server.listening, false, 'close the actual listening socket');
+  await waitFor(() => client.socket.destroyed);
+  assert.equal(proxy.getPipePath(), undefined);
+  assert.equal(fixture.proxiesByRuntimeSession.has(handle.sessionId), false);
+  assert.equal(fixture.preparationsByRuntimeSession.has(handle.sessionId), false);
+  assert.equal(fixture.preparations[0].disposed, true);
+  assert.equal(terminal.rProcess, null);
+  assert.equal(terminal.attachment.state, 'cancelled');
+  await terminal.forceClose();
+  assert.equal(server.listening, false, 'subsequent UI cleanup is safe');
+});
 }
 
 test("Unix sess proxy is placed in a private directory before listening", { skip: process.platform === "win32" }, async (t) => {
