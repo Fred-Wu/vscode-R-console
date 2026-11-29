@@ -1210,3 +1210,33 @@ for (const stop of ['UI detach', 'runtime exit', 'manual cancellation']) {
     assert.deepEqual(fixture.warnings, []);
   });
 }
+
+test('managed background reattachment waits for live runtime state and retries without focus', async t => {
+  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const fixture = integrationFixture(t, { endpoint: 'unavailable-upstream' });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  fixture.host.attachment = new SessionAttachment(true);
+  const integration = fixture.create();
+  integration.handleMainPrompt(); // Replayed historical prompt is insufficient.
+  integration.setActive(true);
+  await delay(20);
+  assert.equal(fixture.commands.length, 0);
+  integration.setActive(false);
+  fixture.host.attachment.runtimeReady = true;
+  integration.handleRuntimeState();
+  integration.handleMainPrompt();
+  await waitFor(() => fixture.commands.length === 1);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await waitFor(() => fixture.commands.length === attempt);
+    t.mock.timers.tick(5000);
+    assert.equal(fixture.commands.length, attempt, 'no second command while R is executing');
+    fixture.host.mode = 'ready'; integration.handleMainPrompt();
+    t.mock.timers.tick(1500);
+  }
+  const result = await fixture.host.attachment.result;
+  assert.equal(result.status, 'failed'); assert.equal(result.stage, 'vscode-r');
+  assert.equal(fixture.commands.length, 3);
+  assert.deepEqual(fixture.warnings, [], 'manager owns the batch notification');
+  assert.equal(fixture.host.mode, 'ready');
+});

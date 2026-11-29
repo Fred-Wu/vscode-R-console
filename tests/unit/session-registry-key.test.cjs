@@ -331,3 +331,19 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
     } else await assert.rejects(readSessionConnection(identity.sessionId));
   });
 }
+
+for (const method of ['readSessionCredential', 'readSessionConnection']) {
+  for (const reason of ['session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out']) {
+    test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
+      const output = Buffer.alloc(32, 42), diagnostics = Buffer.from(reason);
+      const api = loadSource('src/Runtime/sessionRegistryKey.ts', {
+        child_process: { execFile: (_file, _args, _options, callback) => callback(new Error('helper failed'), output, diagnostics) },
+      }, { 'process.platform': '"win32"' });
+      const identity = { sessionId: randomUUID(), pid: process.pid };
+      const pending = method === 'readSessionCredential' ? api[method](identity, '/helper') : api[method](identity.sessionId, '/helper', identity.pid);
+      await assert.rejects(pending, error => error.name === 'BackendAuthenticationError' && error.retryable === reason.includes('timed out'));
+      assert.ok(output.every(byte => byte === 0));
+      assert.ok(diagnostics.every(byte => byte === 0));
+    });
+  }
+}

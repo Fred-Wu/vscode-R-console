@@ -248,3 +248,26 @@ test("losing parser availability uses the local fallback, not a fabricated nativ
   assert.deepEqual(a.commands, []);
   assert.equal(a.terminal.inputState.text, "if\n");
 });
+
+test('failed runtime reattachment preserves the process and settles its managed failure', async () => {
+  const { SessionAttachment } = require('../helpers/load-source.cjs')('src/Runtime/sessionAttachment.ts');
+  const fixture = consoleSession();
+  fixture.terminal.attachment = new SessionAttachment(true);
+  const session = fixture.terminal.rProcess;
+  fixture.connect();
+  fixture.handlers.onError(new Error('runtime IPC unavailable after three attempts'));
+  const result = await fixture.terminal.attachment.result;
+  assert.equal(result.status, 'failed'); assert.equal(result.stage, 'runtime');
+  assert.deepEqual(fixture.detached, [session]);
+  assert.deepEqual(fixture.closed, [], 'reattachment failure must not terminate surviving R');
+  assert.equal(fixture.terminal.rProcess, null);
+});
+
+test('closing a console settles the manager while a connection attempt is pending', async () => {
+  const { SessionAttachment } = require('../helpers/load-source.cjs')('src/Runtime/sessionAttachment.ts');
+  const fixture = consoleSession();
+  fixture.terminal.attachment = new SessionAttachment(true);
+  const result = fixture.terminal.attachment.result;
+  await fixture.terminal.forceClose();
+  assert.deepEqual(await result, { status: 'cancelled' });
+});

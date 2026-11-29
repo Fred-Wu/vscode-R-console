@@ -194,6 +194,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private activationInFlight = false;
   private activationTriggeredWhileInFlight = false;
   private disposed = false;
+  private managedRequest = false;
 
   constructor(host: RuntimeHost) {
     super(host);
@@ -212,6 +213,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
   override resetForStart(): void {
     this.disposed = false;
+    this.managedRequest = false;
     this.cancelAttachmentWait();
     this.finishManualAttach(false);
     this.clearConnection();
@@ -310,6 +312,22 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     }
   }
 
+  override handleRuntimeState(): void {
+    if (this.host.attachment?.managed && this.host.attachment.state === "pending") this.managedRequest = true;
+    if (this.currentReference()) this.host.attachment?.ready();
+    else if (this.reconnectRetryBlocked && this.host.attachment?.state === "pending") {
+      this.host.attachment.fail("vscode-r", "vscode-R session preparation was unavailable. The R console remains usable.");
+    }
+  }
+
+  override requestAttachment(): void {
+    this.managedRequest = true;
+    this.reconnectPending = true;
+    this.reconnectRetryBlocked = false;
+    this.reconnectAttempts = 0;
+    void this.reconnectRestoredRuntime();
+  }
+
   override handleMainPrompt(): void {
     this.mainPromptObserved = true;
     if (this.initialBootstrapPending) {
@@ -319,6 +337,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       if (!this.proxy?.getSessionId()) {
         this.reconnectPending = true;
         this.reconnectRetryBlocked = true;
+        this.host.attachment?.fail("vscode-r", "vscode-R session attachment was not accepted. The R console remains usable.");
       }
     }
     if (this.reconnectCommandRunning) {
@@ -333,7 +352,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       return;
     }
     if (this.reconnectPending) {
-      if (this.active && !this.reconnectRetryBlocked) {
+      if ((this.active || this.managedRequest) && !this.reconnectRetryBlocked) {
         void this.reconnectRestoredRuntime();
       }
       return;
@@ -381,6 +400,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
   override handleRuntimeExit(): void {
     this.disposed = true;
+    this.managedRequest = false;
     this.cancelAttachmentWait();
     this.finishManualAttach(false);
     this.clearConnection();
@@ -396,6 +416,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override disposeUi(): void {
+    this.managedRequest = false;
     this.cancelAttachmentWait();
     this.setActive(false);
     this.setTerminal(undefined);
@@ -459,6 +480,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       this.reconnectRetryBlocked = false;
       this.reconnectAttempts = 0;
       this.completeAttachmentWait(true);
+      this.host.attachment?.ready();
+      this.managedRequest = false;
       this.activationPending = true;
       this.flushActivation();
     });
@@ -541,7 +564,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
   private canSubmitHiddenCommand(): boolean {
     return Boolean(
-      this.host.mode === "ready" &&
+      (!this.host.attachment || this.host.attachment.runtimeReady) &&
+        this.host.mode === "ready" &&
         this.host.promptReady &&
         this.host.promptKind === "main" &&
         this.host.activeSubmission === null &&
@@ -661,7 +685,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private flushActivation(): void {
-    if (!this.activationPending) { return; }
+    if (!this.activationPending || (this.host.attachment && !this.host.attachment.runtimeReady)) { return; }
     if (this.activationInFlight) {
       this.activationTriggeredWhileInFlight = true;
       return;
@@ -683,6 +707,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         this.reconnectRetryBlocked = false;
         this.reconnectAttempts = 0;
         this.completeAttachmentWait(true);
+        this.host.attachment?.ready();
+        this.managedRequest = false;
         if (this.manualWaiter?.terminal === terminal) { this.finishManualAttach(true); }
       } else {
         this.activationPending = true;
@@ -719,13 +745,17 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
   private async reconnectRestoredRuntime(force = false): Promise<void> {
     if (this.disposed || !this.reconnectPending || this.reconnectInFlight ||
-        this.reconnectCommandRunning || (!force && (this.reconnectRetryBlocked || !this.active)) ||
+        this.reconnectCommandRunning || (!force && (this.reconnectRetryBlocked || (!this.active && !this.managedRequest))) ||
         !this.mainPromptObserved || !this.canSubmitHiddenCommand()) return;
 
+    if (this.host.attachment && this.host.attachment.state !== "pending") {
+      this.host.attachment.begin("vscode-r", false);
+    }
     const generation = this.reconnectGeneration;
     const manual = this.manualWaiter;
+    const managed = this.managedRequest;
     const current = () => !this.disposed && generation === this.reconnectGeneration &&
-      (force ? manual !== undefined && this.manualWaiter === manual && this.registeredTerminal === manual.terminal : this.active);
+      (managed ? this.managedRequest : force ? manual !== undefined && this.manualWaiter === manual && this.registeredTerminal === manual.terminal : this.active);
     const operation = {};
     this.reconnectOperation = operation;
     this.reconnectInFlight = true;
@@ -741,6 +771,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
           if (this.currentReference()) {
             this.reconnectAttempts = 0;
             this.reconnectPending = false;
+            this.host.attachment?.ready();
+            this.managedRequest = false;
             this.activationPending = true;
             this.flushActivation();
             return;
@@ -780,9 +812,10 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       }
       if (current() && this.reconnectPending) {
         this.reconnectRetryBlocked = true;
-        void vscode.window.showWarningMessage(
-          "R Console could not attach to vscode-R after 3 attempts. The R console remains usable; vscode-R session features are unavailable. Use Attach R Session to try again."
-        );
+        const message = "Could not attach to vscode-R after 3 attempts. The R console remains usable without vscode-R session features.";
+        this.host.attachment?.fail("vscode-r", message);
+        this.managedRequest = false;
+        if (!this.host.attachment?.managed && !this.host.attachment?.onFailure) void vscode.window.showWarningMessage(`${message} Retry through Manage Persistent Sessions later.`);
         this.finishManualAttach(false);
       }
     } finally {

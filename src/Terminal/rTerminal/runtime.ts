@@ -1,3 +1,4 @@
+import type { SessionAttachment } from "../../Runtime/sessionAttachment";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
@@ -112,6 +113,7 @@ export async function requestRuntimeParseStatus(host: RuntimeHost, code: string)
 }
 
 export type RuntimeHost = {
+  readonly attachment?: SessionAttachment;
   options: RTerminalOptions;
   extensionPath: string;
   runtimeBackend: RuntimeBackend | undefined;
@@ -236,6 +238,7 @@ export function closeRuntimeVscodeRIntegration(host: RuntimeHost): void {
 }
 
 export async function startRuntime(host: RuntimeHost): Promise<void> {
+  if (host.attachment && host.attachment.state !== "pending") host.attachment.begin("runtime", false);
   pendingRuntimeRewrites.delete(host);
   const integration = vscodeRIntegration(host);
   integration.resetForStart();
@@ -294,7 +297,7 @@ export async function startRuntime(host: RuntimeHost): Promise<void> {
     });
     integration.afterRuntimeStarted();
     primeRuntimeAttach(host);
-    attachRuntimeSession(host, true);
+    attachRuntimeSession(host, true, true);
 
     updateRuntimeTerminalName(host);
   } catch (err) {
@@ -307,13 +310,19 @@ export async function startRuntime(host: RuntimeHost): Promise<void> {
   }
 }
 
+export function requestRuntimeSessionAttachment(host: RuntimeHost): void {
+  vscodeRIntegration(host).requestAttachment();
+}
+
 export function primeRuntimeAttach(
   host: RuntimeHost
 ): void {
+  host.sessionHostConnected = false;
+  host.promptReady = false;
   vscodeRIntegration(host).primeAttach();
 }
 
-export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boolean = false): void {
+export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boolean = false, newRuntime = false): void {
   if (!host.runtimeBackend || !host.rProcess) {
     return;
   }
@@ -342,12 +351,15 @@ export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boole
       if (!isCurrent()) return;
       if (showStartupErrors) {
         host.writeEmitter.fire(
-          `${ANSI.red}Failed to start R: ${err.message}${ANSI.reset}\r\n`
+          `${ANSI.red}R runtime connection failed: ${err.message}${ANSI.reset}\r\n`
         );
       }
+      const managed = host.attachment?.managed;
+      host.attachment?.fail("runtime", err);
       backend.detach(session);
-      backend.close(session);
-      handleRuntimeExit(host, 1);
+      if (newRuntime && !host.sessionHostConnected) backend.close(session);
+      handleRuntimeExit(host, 1, "R runtime connection failed; this console is disconnected.");
+      if (!managed && !host.attachment?.onFailure) void vscode.window.showErrorMessage(`R runtime connection failed: ${err.message}. Retry through Manage Persistent Sessions later.`);
     },
   });
 }
@@ -457,6 +469,8 @@ function applyRuntimeSessionState(
   }
 
   host.sessionHostConnected = true;
+  if (host.attachment) host.attachment.runtimeReady = true;
+  vscodeRIntegration(host).handleRuntimeState();
   host.lang.updateRuntimeBusy(event.busy || event.wait.kind !== "top-level" || event.wait.prompt !== "main");
 
   if (event.busy || event.wait.kind === "none") {
@@ -1459,7 +1473,8 @@ export function interruptRuntime(host: RuntimeHost): void {
   host.cancelPendingSubmissions();
 }
 
-export function handleRuntimeExit(host: RuntimeHost, code: number): void {
+export function handleRuntimeExit(host: RuntimeHost, code: number, message = `R exited with code ${code}`): void {
+  if (host.attachment?.state === "pending") host.attachment.cancel();
   vscodeRIntegration(host).handleRuntimeExit();
   host.clearPendingInputFlushTimer();
   host.clearPromptRenderTimer();
@@ -1482,7 +1497,7 @@ export function handleRuntimeExit(host: RuntimeHost, code: number): void {
   host.activeSubmission = null;
 
   host.writeEmitter.fire(
-    `\r\n${ANSI.yellow}R exited with code ${code}${ANSI.reset}\r\n`
+    `\r\n${ANSI.yellow}${message}${ANSI.reset}\r\n`
   );
   host.closeEmitter.fire(code);
 }

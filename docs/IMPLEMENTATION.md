@@ -304,7 +304,7 @@ available, then closes. Persistent startup reads the connection record from the
 broker, verifies the original PID, requires protocol version 4 and connects to
 the loopback server. A non-persistent runtime uses the initial connection record
 from its inherited pipe. Connection information remains in process memory.
- Before exchanging session traffic, both peers prove
+Before exchanging session traffic, both peers prove
 possession of the session secret using HMAC-SHA256 and fresh nonces. The
 authentication implementation is in
 [`src/Runtime/backendAuthentication.ts`](../src/Runtime/backendAuthentication.ts).
@@ -330,11 +330,16 @@ credential from the protected runtime broker and clears that operation's buffer
 when authentication completes or fails. Backend session state retains only
 non-secret connection identity. The initial connection uses the generated startup
 credential for its bounded authentication operation and releases it on completion
-or cancellation. The runtime transport retries temporary socket failures at
-100 ms intervals while the runtime remains alive. Protocol incompatibility and
-invalid authentication proofs fail immediately. Broker requests have a
-three-second timeout (3.5 seconds for the Windows helper), and TCP authentication
-has a three-second timeout.
+or cancellation. Runtime reattachment permits three sequential attempts. Each
+attempt reads live connection metadata, validates its protocol and PID, retrieves
+the authentication credential, authenticates TCP, and waits for the ordered
+`backend-ready`, `host-connected`, and live `session-state` confirmation. Temporary
+failures wait 100 ms before the next attempt. Protocol incompatibility and invalid
+authentication fail immediately. Broker requests have a three-second timeout
+(3.5 seconds for the Windows helper); TCP authentication and live-state
+confirmation each have a three-second timeout. A failed socket is closed before
+the next attempt. Detach invalidates the operation generation so a late broker
+response or authenticated socket cannot reconnect a discarded console view.
 
 The runtime checks process liveness before reconnecting:
 
@@ -452,7 +457,8 @@ begins after a request is sent to a ready R session.
 | Optional session data requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace/completion data when the request expires. |
 | Legacy HTTP session data | 1.2 seconds of inactivity; 16 MiB response | Progressing responses may take longer. Response abort/error/close events settle the request directly. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
-| Backend startup and reconnect | 5 seconds for the startup pipe; 60-second initial connection grace; unlimited persistent reconnect grace | The 100 ms retry interval schedules runtime transport connection attempts. Detached shutdown uses a 2-second socket inactivity timeout. |
+| Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
+| Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
 | vscode-R session reattachment | 3 attempts; 1.5 seconds per attempt after R returns to its main prompt | Waits for vscode-R acceptance. Exhaustion shows a notification and keeps the console usable. |
 
 Terminal rendering and completion use debounces to schedule UI work. Native
@@ -588,10 +594,12 @@ prompt, the console waits up to 1.5 seconds for vscode-R to confirm the attachme
 A failed attempt retires its proxy before the next attempt, preventing delayed
 messages from confirming a newer attachment. An executing command finishes before
 another attachment command can be submitted. User input and busy R execution defer
-further attachment work. Exhaustion shows a VS Code warning and leaves R input and
-output usable. A later focus transition or manual Attach R Session action can
-start another recovery cycle. Cancellation, UI disposal and runtime exit stop
-further attempts.
+further attachment work. Managed reattachment continues for selected background
+consoles without requiring focus. Exhaustion leaves R input and output usable and
+records a vscode-R attachment failure for the persistent-session manager. A later
+focus transition, manual Attach R Session action, or persistent-manager Attach
+action can start another recovery cycle. Cancellation, UI disposal and runtime
+exit stop further attempts.
 
 The backend launch environment includes:
 
@@ -1913,15 +1921,32 @@ continuation boundaries, including literal newlines and cursor positions.
 
 Attaching a detached console follows this implementation path:
 
-1. the session manager reads the persisted record
-2. `buildPersistentTerminalOptions(...)` combines current resolved options with
-   persisted options
-3. `new RTerminal(options, extensionPath, persistedState)` rebuilds the frontend
-4. the persisted runtime reconnect info is passed to `runtimeBackend.reconnect`
-5. TypeScript connects to the existing backend socket
-6. the terminal replay state is used to rebuild the visible terminal
+1. The existing persistent-session manager loads the selected runtime records and
+   combines current settings with persisted launch options.
+2. `RTerminal` rebuilds the frontend and terminal replay, then starts runtime IPC
+   reattachment with three sequential attempts.
+3. Successful authentication, protocol negotiation, and live session state enable
+   console input and output. Historical replay prompts cannot enable sess setup.
+4. The sess integration attaches R to vscode-R with three sequential attempts,
+   submitting its command only at an empty main prompt.
 
-The frontend resumes the running embedded R session through that connection.
+A runtime IPC failure leaves the surviving R process available for later recovery
+and stops the dependent vscode-R stage. A vscode-R attachment failure leaves the
+connected R console usable. Concurrent requests for the same session share one
+attachment operation.
+
+Each reattachment request produces at most one standard VS Code failure
+notification. A request for one session identifies that session; a multi-selection
+or Attach All request combines only its failed sessions. The message identifies
+sessions as `R Console (<PID>)`, groups them by failed connection stage, and offers
+shared **Retry** and **Close** buttons with recovery guidance. The existing review
+picker presents the failed sessions as individual preselected rows.
+Both buttons invoke the existing manager command with only the failed sessions
+from that request. Its review picker preselects those rows. Successful and
+unrelated sessions remain excluded. The manager refreshes state after review;
+recovered sessions and attempts already in progress are excluded. Retry starts
+runtime IPC for disconnected sessions or only sess for consoles whose IPC works.
+The ordinary Attach Session action includes consoles awaiting vscode-R attachment.
 
 ### 4.6 Detaching Or Closing A Managed Console
 
@@ -1929,16 +1954,17 @@ Attached console detach persists the latest reconnect/UI state, disconnects the
 frontend socket, disposes the VS Code terminal UI, and leaves the backend session
 running for the next session-manager attach.
 
-Attached console close uses the active `RTerminal` and active runtime session.
+Close uses the manager's existing modal confirmation. Recovery-triggered Close
+rechecks failures after that confirmation to exclude sessions that recovered
+while the window was open.
 
-Detached console close uses the persisted reconnect info:
-
-1. create a runtime backend object
-2. call `reconnect(...)` with the persisted runtime info
-3. call `close(...)`
-4. remove the persistent registry record
-
-The close command sends a `shutdown` frame to the R Console backend socket.
+Attached close sends the shutdown frame through authenticated runtime IPC.
+Detached close retrieves live metadata and credentials from the protected broker,
+authenticates the runtime socket, and sends the same shutdown frame. Both paths
+wait for the known R process to exit before deleting its persistent record and
+cleaning up the console's sess proxy. Shutdown failure keeps the record and
+reports the failure. Process-exit verification runs programmatically within the
+existing confirmed action.
 
 ### 4.7 Persistence Updates
 

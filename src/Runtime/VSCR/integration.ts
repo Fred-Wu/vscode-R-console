@@ -11,6 +11,8 @@ export interface VscodeRSessionIntegration {
   primeAttach(): void;
   attachRuntime(): void;
   handleHostConnected(): void;
+  handleRuntimeState(): void;
+  requestAttachment(): void;
   handleMainPrompt(): void;
   handleRuntimePid(pid: number): void;
   handleRuntimeExit(): void;
@@ -34,6 +36,8 @@ export abstract class BaseVscodeRSessionIntegration
   primeAttach(): void {}
   attachRuntime(): void {}
   handleHostConnected(): void {}
+  handleRuntimeState(): void { this.host.attachment?.ready(); }
+  requestAttachment(): void { this.host.attachment?.ready(); }
   handleMainPrompt(): void {}
   handleRuntimePid(_pid: number): void {}
   handleRuntimeExit(): void {}

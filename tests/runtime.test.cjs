@@ -523,3 +523,60 @@ test('exhausted vscode-R attachment leaves real R evaluation available', { timeo
   await waitFor(() => output.includes('STILL_USABLE: 42'));
   assert.equal(backend.getPid(runtime), pid);
 });
+
+test('three failed runtime IPC attempts preserve R for a later reconnect and verified close', { timeout: 30000 }, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-ipc-retry-'));
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
+  const backendPath = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
+  const original = new RustSidecarRuntimeBackend(backendPath);
+  const runtime = original.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env: { ...process.env, R_HOME: rHome } });
+  let ready = false, output = '', failure, pid, retryBackend, retryHandle;
+  async function waitFor(check) {
+    const deadline = Date.now() + 10000;
+    while (!check()) {
+      if (failure) throw failure;
+      assert.ok(Date.now() < deadline, 'persistent runtime must make progress');
+      await delay(20, undefined, { signal: t.signal });
+    }
+  }
+  const handlers = {
+    onStdout: text => { output += text; }, onError: error => { failure = error; },
+    onControl: event => { if (event.type === 'session-state' && event.wait.kind === 'top-level' || event.type === 'prompt' && event.kind === 'main') ready = true; },
+  };
+  t.after(async () => {
+    original.detach(runtime);
+    if (retryHandle) retryBackend.detach(retryHandle);
+    if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  });
+  original.attach(runtime, handlers);
+  await waitFor(() => ready && original.canUseSessionCommands(runtime));
+  pid = original.getPid(runtime);
+  original.sendSessionCommand(runtime, { type: 'submit', code: 'survived_retry <- 42; cat("SAVED_RETRY_STATE\\n")' });
+  await waitFor(() => output.includes('SAVED_RETRY_STATE'));
+  const info = original.getReconnectInfo(runtime);
+  original.detach(runtime);
+  retryBackend = new RustSidecarRuntimeBackend(backendPath);
+  retryHandle = retryBackend.reconnect(info);
+  const connect = retryBackend.connectSocket.bind(retryBackend);
+  let attempts = 0;
+  retryBackend.connectSocket = async () => { attempts++; throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }); };
+  retryBackend.attach(retryHandle, { onControl: () => assert.fail('failed IPC must not expose session commands'), onError: error => { failure = error; } });
+  await waitFor(() => failure !== undefined);
+  assert.equal(attempts, 3);
+  assert.equal(retryBackend.canUseSessionCommands(retryHandle), false);
+  assert.doesNotThrow(() => process.kill(pid, 0));
+  retryBackend.detach(retryHandle);
+  retryBackend.connectSocket = connect;
+  failure = undefined; ready = false;
+  retryBackend.attach(retryHandle, handlers);
+  await waitFor(() => ready && retryBackend.canUseSessionCommands(retryHandle));
+  retryBackend.sendSessionCommand(retryHandle, { type: 'submit', code: 'cat("RECOVERED_VALUE:", survived_retry, "\\n")' });
+  await waitFor(() => output.includes('RECOVERED_VALUE: 42'));
+  // Detached close goes through the protected broker and authenticated IPC too.
+  retryBackend.detach(retryHandle);
+  await retryBackend.closeAndWait(retryHandle);
+  assert.throws(() => process.kill(pid, 0), error => error.code === 'ESRCH');
+});

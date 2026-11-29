@@ -1,3 +1,4 @@
+import { BackendAuthenticationError } from "./backendAuthentication";
 import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
@@ -15,7 +16,7 @@ export function isSessionRegistryIdentity(value: unknown): value is SessionRegis
 }
 
 export function sessionRegistryKeyEndpoints(identity: SessionRegistryIdentity): string[] {
-  if (!isSessionRegistryIdentity(identity)) throw new Error("Invalid session key identity");
+  if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session key identity");
   if (process.platform === "win32") return [`\\\\.\\pipe\\r-console-key-${identity.sessionId}`];
   if (!process.getuid) throw new Error("Private session keys are unavailable on this platform");
   const uid = process.getuid();
@@ -32,7 +33,7 @@ export function sessionRegistryKeyEndpoints(identity: SessionRegistryIdentity): 
         const owner = directory === home ? stat.uid === uid : stat.uid === uid || stat.uid === 0;
         const protectedEntry = (stat.mode & 0o022) === 0 ||
           (directory !== home && stat.uid === 0 && (stat.mode & 0o1000) !== 0);
-        if (!stat.isDirectory() || !owner || !protectedEntry) throw new Error("Session key home is not protected from other users");
+        if (!stat.isDirectory() || !owner || !protectedEntry) throw new BackendAuthenticationError("Session key home is not protected from other users");
         if (directory === path.dirname(directory)) break;
       }
       endpoints.push(path.join(home, ".r-console", identity.sessionId.replace(/-/g, "")));
@@ -61,7 +62,7 @@ export async function readSessionCredential(identity: SessionRegistryIdentity, n
 }
 
 async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper: string | undefined, credential: boolean): Promise<Buffer> {
-  if (!isSessionRegistryIdentity(identity)) throw new Error("Invalid session key identity");
+  if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session key identity");
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session key verification is unavailable");
     return new Promise((resolve, reject) => {
@@ -69,10 +70,11 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
       // Its anonymous stdout pipe carries only the key, with no shell involved.
       execFile(nativeHelper, [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)],
         { encoding: "buffer", timeout: 3500, maxBuffer: 4096, windowsHide: true }, (error, stdout, stderr) => {
+          const invalidIdentity = invalidBrokerIdentity(stderr);
           stderr.fill(0);
           if (error || stdout.length !== 32) {
             stdout.fill(0);
-            reject(new Error("Session key broker could not be authenticated or read"));
+            reject(new BackendAuthenticationError("Session key broker could not be authenticated or read", !!error && !invalidIdentity));
           } else resolve(stdout);
         });
     });
@@ -95,7 +97,7 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
         const uid = process.getuid!();
         if (!directory.isDirectory() || directory.uid !== uid || (directory.mode & 0o077) !== 0 ||
             !socket.isSocket() || socket.uid !== uid || (socket.mode & 0o077) !== 0) {
-          throw new Error("Session key endpoint is not private to this user");
+          throw new BackendAuthenticationError("Session key endpoint is not private to this user");
         }
         // Linux sockaddr_un has 108 bytes including its terminating NUL. Keep
         // the socket in the protected account directory and address long paths
@@ -109,7 +111,7 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
             const opened = fs.fstatSync(directoryFd);
             if (!opened.isDirectory() || opened.uid !== uid || (opened.mode & 0o077) !== 0 ||
                 opened.dev !== directory.dev || opened.ino !== directory.ino) {
-              throw new Error("Session key directory changed before connection");
+              throw new BackendAuthenticationError("Session key directory changed before connection");
             }
             connectPath = `/proc/self/fd/${directoryFd}/${path.basename(endpoint)}`;
           }
@@ -151,7 +153,7 @@ function receiveBrokerResponse(endpoint: string, pid: number | undefined, reques
     socket.on("data", chunk => {
       if (settled) { chunk.fill(0); return; }
       const isKey = ["RCK1", "RCA1"].includes(request.subarray(0, 4).toString("ascii"));
-      if (bytes.length + chunk.length > (isKey ? 41 : 13 + MAX_SESSION_RECORD_BYTES)) { chunk.fill(0); finish(new Error("Invalid session key response")); return; }
+      if (bytes.length + chunk.length > (isKey ? 41 : 13 + MAX_SESSION_RECORD_BYTES)) { chunk.fill(0); finish(new BackendAuthenticationError("Invalid session key response")); return; }
       const combined = Buffer.concat([bytes, chunk]);
       bytes.fill(0);
       chunk.fill(0);
@@ -159,21 +161,21 @@ function receiveBrokerResponse(endpoint: string, pid: number | undefined, reques
       if (bytes.length < (isKey ? 41 : 13)) return;
       const length = isKey ? 41 : 13 + bytes.readUInt32LE(9);
       if (length > 13 + MAX_SESSION_RECORD_BYTES || bytes.length > length) {
-        finish(new Error("Invalid session broker response length")); return;
+        finish(new BackendAuthenticationError("Invalid session broker response length")); return;
       }
       if (bytes.length < length) return;
       if (!bytes.subarray(0, 4).equals(request.subarray(0, 4)) || (pid !== undefined && bytes.readUInt32LE(4) !== pid)) {
-        finish(new Error("Session key belongs to a different runtime"));
+        finish(new BackendAuthenticationError("Session key belongs to a different runtime"));
         return;
       }
       if (bytes[8] !== 0) {
-        finish(new Error("Invalid session key response"));
+        finish(new BackendAuthenticationError("Invalid session key response"));
         return;
       }
       if (request.subarray(0, 4).toString("ascii") === "RCI1") {
         try {
           if (JSON.parse(bytes.subarray(13).toString("utf8")).pid !== bytes.readUInt32LE(4)) throw new Error();
-        } catch { finish(new Error("Session connection identity mismatch")); return; }
+        } catch { finish(new BackendAuthenticationError("Session connection identity mismatch")); return; }
       }
       const key = Buffer.from(bytes.subarray(isKey ? 9 : 13));
       finish(undefined, key);
@@ -223,15 +225,16 @@ export function isSessionConnectionInfo(value: unknown): value is SessionConnect
 
 /** Discover identity through the same protected broker used for credentials. */
 export async function readSessionConnection(sessionId: string, nativeHelper?: string, pid?: number): Promise<SessionConnectionInfo> {
-  if (!isSessionRegistryIdentity({ sessionId, pid: pid ?? 1 })) throw new Error("Invalid session connection identity");
+  if (!isSessionRegistryIdentity({ sessionId, pid: pid ?? 1 })) throw new BackendAuthenticationError("Invalid session connection identity");
   let response: Buffer;
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session verification is unavailable");
     response = await new Promise<Buffer>((resolve, reject) => {
       execFile(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)],
         { encoding: "buffer", timeout: 3500, maxBuffer: 4096, windowsHide: true }, (error, stdout, stderr) => {
+          const invalidIdentity = invalidBrokerIdentity(stderr);
           stderr.fill(0);
-          if (error) { stdout.fill(0); reject(new Error("Session connection broker unavailable")); }
+          if (error) { stdout.fill(0); reject(new BackendAuthenticationError("Session connection broker unavailable", !invalidIdentity)); }
           else resolve(stdout);
         });
     });
@@ -240,10 +243,17 @@ export async function readSessionConnection(sessionId: string, nativeHelper?: st
     response = await exchangeUnixBroker({ sessionId, pid }, request, false);
   }
   try {
-    const info: unknown = JSON.parse(response.toString("utf8"));
+    let info: unknown;
+    try { info = JSON.parse(response.toString("utf8")); }
+    catch { throw new BackendAuthenticationError("Invalid session connection response"); }
     if (!isSessionConnectionInfo(info) || info.sessionId !== sessionId || (pid !== undefined && info.pid !== pid)) {
-      throw new Error("Session connection identity mismatch");
+      throw new BackendAuthenticationError("Session connection identity mismatch");
     }
     return info;
   } finally { response.fill(0); }
+}
+
+/** Classify fixed native-helper identity errors without exposing its diagnostics or secrets. */
+function invalidBrokerIdentity(stderr: Buffer): boolean {
+  return /session key pipe belongs to a different (process|user)|invalid session (key identity|broker response)|session record too large/.test(stderr.toString("utf8"));
 }

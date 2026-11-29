@@ -1,0 +1,192 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const loadSource = require('../helpers/load-source.cjs');
+const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+
+function fixture() {
+  const errors = [], picks = [], confirmations = [], commands = [], starts = [], retries = [], closed = [];
+  const outcomes = new Map(), closeErrors = new Set();
+  let chooseError, choosePick, chooseConfirmation;
+  const context = { extensionPath: '/extension', globalStorageUri: { fsPath: '/storage' }, globalState: {} };
+  class Terminal {
+    constructor(options, _path, state, _name, _history, attachment) {
+      this.options = options; this.state = state; this.attachment = attachment; this.running = true;
+      starts.push(state.runtime.sessionId);
+      queueMicrotask(() => this.settle());
+    }
+    settle() {
+      const stage = outcomes.get(this.state.runtime.sessionId);
+      if (stage === 'pending') return;
+      this.attachment.runtimeReady = stage !== 'runtime';
+      this.running = stage !== 'runtime';
+      if (stage) this.attachment.fail(stage, `${stage} unavailable`); else this.attachment.ready();
+    }
+    retrySessionAttachment() {
+      retries.push(this.state.runtime.sessionId);
+      const result = this.attachment.begin('vscode-r');
+      queueMicrotask(() => this.settle());
+      return result;
+    }
+    isRunning() { return this.running; }
+    exportPersistentState() { return this.state; }
+    onDidChangePid() { return { dispose() {} }; }
+    getPid() { return this.state.runtime.pid; }
+    preserveTerminalName() {}
+    getTerminalName() { return 'R Console'; }
+    setVscodeRSessionTerminal() {}
+    async closePersistentRuntime() { await shutdown(this.state.runtime); }
+    async forceClose() { this.running = false; }
+  }
+  async function shutdown(runtime) {
+    closed.push(runtime.sessionId);
+    if (closeErrors.has(runtime.sessionId)) throw Error('broker unavailable');
+  }
+  const vscode = {
+    Disposable: class { dispose() {} }, ThemeIcon: class {},
+    workspace: { getConfiguration: () => ({ get: () => false }) },
+    window: { terminals: [], tabGroups: { all: [] },
+      createTerminal(options) { const terminal = { name: options.name, creationOptions: options, show() {}, dispose() {} }; this.terminals.push(terminal); return terminal; },
+      async showErrorMessage(message, ...buttons) { const options = typeof buttons[0] === 'object' ? buttons.shift() : {};
+        errors.push({ message, options, buttons }); return chooseError?.(message); },
+      async showWarningMessage(message, ...buttons) { confirmations.push({ message, buttons }); return chooseConfirmation ? chooseConfirmation(message) : 'Close'; },
+      async showQuickPick(items, options) { picks.push({ items, options }); return choosePick ? choosePick(items, options) : options.canPickMany ? items : undefined; },
+      showInformationMessage() {},
+    },
+    commands: { async executeCommand(command, args) { commands.push({ command, args }); if (command === 'r-console.managePersistentSessions') return api.managePersistentSessions(context, args); } },
+  };
+  const api = loadSource('src/extension.ts', {
+    vscode,
+    './Terminal/rTerminal': { RTerminal: Terminal, resolveRTerminalOptions: () => ({ rPath: '/R', rArgs: [] }) },
+    './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: shutdown }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
+    './Runtime/persistentSessionRegistry': { hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid },
+    './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/options': {},
+    './Terminal/legacySessionNotice': {}, './Runtime/sessionRegistryKey': {}, './Runtime/runtimeBackend': {},
+    './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
+  }, {}, ['managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
+  function add(id, outcome) {
+    outcomes.set(id, outcome);
+    const entry = { terminalName: id, location: { kind: 'panel' }, terminal: { options: { rPath: '/R', rArgs: [] }, runtime: { sessionId: id, pid: 100 + api.persistentSessionRecords.size } } };
+    api.persistentSessionRecords.set(id, entry);
+    return { sessionId: id, entry, attached: false, pid: entry.terminal.runtime.pid };
+  }
+  return { ...api, add, context, errors, picks, confirmations, commands, starts, retries, closed, outcomes, closeErrors,
+    chooseError: fn => { chooseError = fn; }, choosePick: fn => { choosePick = fn; }, chooseConfirmation: fn => { chooseConfirmation = fn; } };
+}
+
+for (const scenario of ['one', 'mixed', 'all']) test(`recovery review preselects only the requested failures (${scenario})`, async () => {
+  const f = fixture();
+  const a = f.add('runtime-failure', 'runtime'), b = f.add('sess-failure', 'vscode-r'), c = f.add('success');
+  f.add('unrelated', 'runtime');
+  const requested = scenario === 'one' ? [a] : scenario === 'all' ? [a, b] : [a, b, c];
+  f.chooseError(() => 'Retry');
+  f.choosePick(items => { assert.ok(items.every(item => item.picked)); return []; });
+  await f.attachPersistentSessions(requested, f.context);
+  assert.equal(f.errors.length, 1);
+  assert.deepEqual(f.errors[0].buttons, ['Retry', 'Close']);
+  assert.deepEqual(f.errors[0].options, {}, 'use a standard notification without a modal dialog');
+  const message = f.errors[0].message;
+  assert.match(message, /Retry through Manage Persistent Sessions later\.$/);
+  assert.doesNotMatch(message, /runtime unavailable|vscode-r unavailable|runtime-failure|sess-failure/, 'use PID labels and omit custom names and underlying errors');
+  assert.deepEqual(message.match(/R Console \(\d+\)/g),
+    scenario === 'one' ? ['R Console (100)'] : ['R Console (100)', 'R Console (101)']);
+  assert.equal(message.split('Retry through Manage Persistent Sessions later.').length, 2);
+  assert.deepEqual(f.picks[0].items.map(item => item.session.sessionId).sort(), scenario === 'one' ? ['runtime-failure'] : ['runtime-failure', 'sess-failure']);
+  assert.deepEqual(f.starts.sort(), requested.map(session => session.sessionId).sort());
+  assert.equal(f.closed.length, 0);
+  if (scenario === 'mixed') assert.equal(f.collectManagedPersistentSessions().find(s => s.sessionId === 'success').attached, true);
+});
+
+test('manager retries IPC for disconnected consoles and only sess for usable consoles', async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('ipc', 'runtime'), f.add('sess', 'vscode-r')], f.context);
+  f.outcomes.set('ipc', undefined); f.outcomes.set('sess', undefined);
+  await f.managePersistentSessions(f.context, { action: 'retry', sessionIds: ['ipc', 'sess'] });
+  assert.deepEqual(f.starts, ['ipc', 'sess', 'ipc']);
+  assert.deepEqual(f.retries, ['sess']);
+  assert.equal(f.errors.length, 1, 'successful retry adds no error notification');
+  assert.ok(f.collectManagedPersistentSessions().every(s => s.attachedRecord.rTerminal.attachment.state === 'ready'));
+});
+
+test('Close uses existing confirmation and retains entries when verified shutdown fails', async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('ipc', 'runtime'), f.add('sess', 'vscode-r')], f.context);
+  f.closeErrors.add('ipc');
+  await f.managePersistentSessions(f.context, { action: 'close', sessionIds: ['ipc', 'sess'] });
+  assert.equal(f.confirmations.length, 1);
+  assert.equal(f.confirmations[0].buttons[0].modal, true);
+  assert.deepEqual(f.closed.sort(), ['ipc', 'sess']);
+  assert.equal(f.persistentSessionRecords.has('ipc'), true);
+  assert.equal(f.persistentSessionRecords.has('sess'), false);
+  assert.match(f.errors.at(-1).message, /record has been kept/);
+});
+
+for (const phase of ['review', 'confirmation']) test(`recovery while ${phase} is open prevents stale Close`, async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('sess', 'vscode-r')], f.context);
+  const recover = () => f.collectManagedPersistentSessions()[0].attachedRecord.rTerminal.attachment.ready();
+  if (phase === 'review') f.choosePick(items => { recover(); return items; });
+  else f.chooseConfirmation(() => { recover(); return 'Close'; });
+  await f.managePersistentSessions(f.context, { action: 'close', sessionIds: ['sess'] });
+  assert.deepEqual(f.closed, []);
+  assert.equal(f.persistentSessionRecords.has('sess'), true);
+});
+
+test('overlapping manager requests share the pending attempt and report once', async () => {
+  const f = fixture(), session = f.add('pending', 'pending');
+  const first = f.attachPersistentSessions([session], f.context);
+  const second = f.attachPersistentSessions([session], f.context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.starts, ['pending']);
+  const terminal = [...f.rTerminalToRecord.keys()][0];
+  f.outcomes.set('pending', 'vscode-r'); terminal.settle();
+  await Promise.all([first, second]);
+  assert.equal(f.errors.length, 1);
+});
+
+test('attachment state requires live IPC before accepting vscode-R and retires cancelled operations', async () => {
+  const state = new SessionAttachment(true);
+  state.ready(); assert.equal(state.state, 'pending');
+  const first = state.result;
+  const next = state.begin('vscode-r');
+  assert.deepEqual(await first, { status: 'cancelled' });
+  state.ready(); assert.deepEqual(await next, { status: 'ready' });
+  state.cancel(); state.ready(); assert.equal(state.state, 'cancelled');
+});
+
+test('a selection made before IPC loss retries runtime rather than treating its old console as attached', async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('session', 'vscode-r')], f.context);
+  const selected = f.collectManagedPersistentSessions();
+  const terminal = selected[0].attachedRecord.rTerminal;
+  terminal.running = false; terminal.attachment.fail('runtime', 'transport lost');
+  f.outcomes.set('session', undefined);
+  await f.attachPersistentSessions(selected, f.context);
+  assert.deepEqual(f.starts, ['session', 'session']);
+  assert.deepEqual(f.retries, []);
+  const restored = f.collectManagedPersistentSessions()[0].attachedRecord.rTerminal;
+  assert.equal(restored.attachment.managed, false, 'subsequent connection failures need their own notification');
+  assert.equal(restored.attachment.state, 'ready');
+});
+
+test('successful automatic recovery clears stale failure even after the console is detached', async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('session', 'vscode-r')], f.context);
+  const terminal = f.collectManagedPersistentSessions()[0].attachedRecord.rTerminal;
+  terminal.attachment.ready();
+  terminal.running = false; f.rTerminalToRecord.delete(terminal);
+  await f.managePersistentSessions(f.context, { action: 'close', sessionIds: ['session'] });
+  assert.deepEqual(f.picks, []);
+  assert.deepEqual(f.closed, []);
+});
+
+
+test('multiple requested failures share one standard notification and one recovery action set', async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('first', 'runtime'), f.add('second', 'runtime'), f.add('third', 'runtime')], f.context);
+  assert.equal(f.errors.length, 1);
+  assert.deepEqual(f.errors[0].options, {});
+  assert.deepEqual(f.errors[0].buttons, ['Retry', 'Close']);
+  assert.equal(f.errors[0].message,
+    'R Console (100), R Console (101), R Console (102): runtime connection failed. ' +
+    'vscode-R attachment was not attempted. Retry through Manage Persistent Sessions later.');
+});

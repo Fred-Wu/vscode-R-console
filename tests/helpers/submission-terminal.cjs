@@ -1,6 +1,6 @@
 const loadSource = require("./load-source.cjs");
 const parser = loadSource("src/Language/parser.ts");
-const runtime = loadSource("src/Terminal/rTerminal/runtime.ts", { vscode: {}, "../../Language/parser": parser });
+const runtime = loadSource("src/Terminal/rTerminal/runtime.ts", { vscode: { window: { showErrorMessage() {} } }, "../../Language/parser": parser });
 const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
   "./rTerminal/lang": {},
   "./rTerminal/runtime": runtime,
