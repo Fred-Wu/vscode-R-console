@@ -1378,8 +1378,12 @@ test("an unpinnable configured root fails closed until explicitly reconfigured",
   assert.equal(resolutions, 2, "only explicit reconfiguration permits a new pin attempt");
 });
 
-test("oversized configured libraries stop enumeration and suspend without recurrent network scans", async t => {
+test("oversized configured libraries stop enumeration and suspend without recurrent network scans", { timeout: 15000 }, async t => {
   let library;
+  let release, started;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const begun = new Promise(resolve => { started = resolve; });
+  t.after(() => release());
   const listings = [];
   const promises = { ...fs.promises, opendir: async (file, ...args) => {
     if (file === library) {
@@ -1387,6 +1391,8 @@ test("oversized configured libraries stop enumeration and suspend without recurr
       listings.push(listing);
       return {
         read: async () => {
+          // Keep one concurrent enumeration in flight through suspension.
+          if (listings.indexOf(listing) === 0) { started(); await blocked; }
           assert.ok(++listing.reads <= 4097, "stop as soon as the entry budget is exceeded");
           return { name: "pkg" + listing.reads, isDirectory: () => true, isSymbolicLink: () => false };
         },
@@ -1398,13 +1404,23 @@ test("oversized configured libraries stop enumeration and suspend without recurr
   const f = fixture(t, 0, { promises });
   ({ libraries: [library] } = f);
   const { inventory, changes, logs, settle } = f;
+  inventory.setRuntimeBusy(true);
   inventory.setLibraryPaths([library]);
+  // Start the watcher listing before allowing inventory enumeration.
+  inventory.watchers.get(library).setPaused(false);
+  await begun;
+  inventory.setRuntimeBusy(false);
   await settle();
   assert.ok(changes.at(-1).libraries[0].suspended);
   assert.equal(inventory.watchers.size, 0, "all watchers close on a too-broad root");
   assert.equal(inventory.retryTimer, undefined, "do not repeatedly enumerate large network roots");
   assert.ok(logs.some(line => line.includes("exceeds 4096 entries")));
   assert.ok(listings.some(listing => listing.reads === 4097));
+  assert.equal(listings.length, 2, "inventory and watcher enumerations both started");
+  assert.ok(listings.some(listing => !listing.closed), "suspension does not await blocked filesystem work");
+  release();
+  // The removed watcher no longer participates in settle's idle check.
+  await settle(() => listings.every(listing => listing.closed), "cancelled directory handles close");
   assert.ok(listings.every(listing => listing.closed), "overflow and cancelled handles close");
   const count = listings.length;
   await inventory.refresh();

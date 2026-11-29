@@ -934,6 +934,7 @@ test("unrelated abandoned locks do not retain removed namespace metadata", { tim
 });
 
 test("linked startup packages remain tracked and usable without monitoring their external cache", { timeout: 90000 }, async t => {
+  const { release, delay } = holdLibraryWorker(t);
   const { first, second: cache, pkg, install, defaults, createClient } = lifecycleFixture(t);
   install(cache, "originalExport");
   const target = path.join(cache, pkg);
@@ -941,13 +942,17 @@ test("linked startup packages remain tracked and usable without monitoring their
   const env = { ...process.env, R_LIBS_USER: [first, ...defaults].join(path.delimiter),
     R_DEFAULT_PACKAGES: `datasets,utils,grDevices,graphics,stats,methods,${pkg}` };
   const { client, instances, complete, logs } = createClient({ env, libraries: [first] });
+  delay(client, first);
   await client.start();
+  await waitFor(() => instances[0].requests.some(request => request.method === "rConsole/refreshPackages"),
+    "partial discovery is sent before the linked library finishes");
+  release();
   await waitForVerifiedInventory(client);
   assert.equal(client.packageInventory.packages.get(pkg)?.linked, true,
     "linked package entries remain visible to lifecycle reconciliation");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
   assert.equal(instances.length, 1, "an unchanged loaded linked package must not restart the server");
-  const request = instances[0].requests.find(request => request.method === "rConsole/refreshPackages");
+  const request = instances[0].requests.filter(request => request.method === "rConsole/refreshPackages").at(-1);
   assert.deepEqual(request.params.installations[pkg], [path.join(fs.realpathSync.native(first), pkg)],
     "the linked entry is anchored to the configured library's pinned real path");
   assert.ok(!request.params.unmonitored.includes(pkg),
