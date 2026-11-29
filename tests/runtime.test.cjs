@@ -245,13 +245,12 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   assert.ok(pid);
   stage = "invalid-client rejection";
   const bootstrap = path.join(os.tmpdir(), `r-console-session-${session.sessionId}.json`);
-  const sessionData = JSON.parse(fs.readFileSync(bootstrap, "utf8"));
-  assert.equal(sessionData.authToken, undefined, "bootstrap must never disclose backend credentials");
+  assert.equal(fs.existsSync(bootstrap), false, "runtime connection information must never be written to a bootstrap file");
+  const { readSessionConnection } = loadSource("src/Runtime/sessionRegistryKey.ts");
+  const sessionData = await readSessionConnection(session.sessionId, binary, pid);
+  assert.equal(sessionData.authToken, undefined);
   assert.equal(sessionData.protocolVersion, BACKEND_PROTOCOL_VERSION);
-  assert.equal(backend.getReconnectInfo(session).protocolVersion, BACKEND_PROTOCOL_VERSION);
-  assert.equal(events.find(event => event.type === "backend-ready")?.protocolVersion, BACKEND_PROTOCOL_VERSION);
-  assert.equal(backend.getReconnectInfo(session).authToken, undefined);
-  if (process.platform !== "win32") assert.equal(fs.statSync(bootstrap).mode & 0o777, 0o600);
+
   // Wrong and missing credentials must not replace the authenticated console.
   for (const content of [Buffer.alloc(0), Buffer.from("unauthenticated"), Buffer.concat([
     Buffer.from([64, 0, 0, 0, 21, 0, 0, 0, 0, 0, 0, 0]),

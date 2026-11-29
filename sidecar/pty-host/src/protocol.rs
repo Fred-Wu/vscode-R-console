@@ -399,13 +399,13 @@ fn queue_backlog_frame(output_state: &mut OutputChannelState, frame: Vec<u8>) {
 
 fn session_transport_enabled() -> bool {
     matches!(
-        std::env::var("VSC_R_BACKEND_SESSION_FILE"),
+        std::env::var("VSC_R_BACKEND_SESSION_ID"),
         Ok(value) if !value.trim().is_empty()
     )
 }
 
 #[cfg(unix)]
-fn create_protocol_writer() -> Box<dyn Write + Send> {
+pub(crate) fn create_protocol_writer() -> Box<dyn Write + Send> {
     unsafe {
         let protocol_fd = libc::dup(libc::STDOUT_FILENO);
         if protocol_fd >= 0 {
@@ -494,7 +494,7 @@ fn capture_unix_fd_to_sink(
 }
 
 #[cfg(not(unix))]
-fn create_protocol_writer() -> Box<dyn Write + Send> {
+pub(crate) fn create_protocol_writer() -> Box<dyn Write + Send> {
     #[cfg(windows)]
     unsafe {
         let stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);

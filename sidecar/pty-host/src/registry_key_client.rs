@@ -32,12 +32,12 @@ fn token_user(process: HANDLE) -> io::Result<Vec<usize>> {
     Ok(buffer)
 }
 
-fn verify_server(pipe: HANDLE, expected_pid: u32) -> io::Result<OwnedHandle> {
+fn verify_server(pipe: HANDLE, expected_pid: u32) -> io::Result<(OwnedHandle, u32)> {
     let mut actual_pid = 0;
     if unsafe { GetNamedPipeServerProcessId(pipe, &mut actual_pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if actual_pid != expected_pid || actual_pid == 0 {
+    if (expected_pid != 0 && actual_pid != expected_pid) || actual_pid == 0 {
         return Err(io::Error::other("session key pipe belongs to a different process"));
     }
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, actual_pid) };
@@ -47,7 +47,7 @@ fn verify_server(pipe: HANDLE, expected_pid: u32) -> io::Result<OwnedHandle> {
     let client = token_user(unsafe { GetCurrentProcess() })?;
     verify_user(&server, &client)?;
     // Hold the process object while reading the key, preventing PID reuse.
-    Ok(process)
+    Ok((process, actual_pid))
 }
 
 fn verify_user(server: &[usize], client: &[usize]) -> io::Result<()> {
@@ -79,7 +79,7 @@ fn transfer(pipe: HANDLE, bytes: &mut [u8], read: bool, deadline: Instant) -> io
 }
 
 fn exchange(id: &str, pid: u32, request: &mut [u8], is_key: bool) -> io::Result<Vec<u8>> {
-    if !crate::registry_key::valid_session_id(id) || pid == 0 {
+    if !crate::registry_key::valid_session_id(id) || (pid == 0 && &request[..4] != b"RCI1") {
         return Err(io::Error::other("invalid session key identity"));
     }
     let name: Vec<u16> = format!(r"\\.\pipe\r-console-key-{id}").encode_utf16().chain(Some(0)).collect();
@@ -96,7 +96,7 @@ fn exchange(id: &str, pid: u32, request: &mut [u8], is_key: bool) -> io::Result<
         std::thread::sleep(Duration::from_millis(20));
     };
     let raw = pipe.as_raw_handle();
-    let _server = verify_server(raw, pid)?;
+    let (_server, pid) = verify_server(raw, pid)?;
     let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
     if unsafe { SetNamedPipeHandleState(raw, &mode, null(), null()) } == 0 {
         return Err(io::Error::last_os_error());
@@ -117,6 +117,14 @@ fn exchange(id: &str, pid: u32, request: &mut [u8], is_key: bool) -> io::Result<
     if let Err(error) = result { response.fill(0); return Err(error); }
     if header[8] != 0 { response.fill(0); return Err(io::Error::other("session record is unavailable in this scope")); }
     Ok(response)
+}
+
+pub(crate) fn connection(id: &str, pid: u32) -> io::Result<()> {
+    use std::io::Write;
+    let mut request = [0; 37];
+    request[..4].copy_from_slice(b"RCI1");
+    let response = exchange(id, pid, &mut request, false)?;
+    std::io::stdout().lock().write_all(&response)
 }
 
 pub(crate) fn read(id: &str, pid: u32) -> io::Result<crate::registry_key::Key> {

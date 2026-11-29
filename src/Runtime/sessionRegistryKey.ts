@@ -82,8 +82,8 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
   return exchangeUnixBroker(identity, request);
 }
 
-async function exchangeUnixBroker(identity: SessionRegistryIdentity, request: Buffer, retryUnavailable = true): Promise<Buffer> {
-  const endpoints = sessionRegistryKeyEndpoints(identity);
+async function exchangeUnixBroker(identity: { sessionId: string; pid?: number }, request: Buffer, retryUnavailable = true): Promise<Buffer> {
+  const endpoints = sessionRegistryKeyEndpoints({ ...identity, pid: identity.pid ?? 1 });
   const deadline = Date.now() + 3000;
   while (true) {
     let failure: unknown;
@@ -131,7 +131,7 @@ async function exchangeUnixBroker(identity: SessionRegistryIdentity, request: Bu
   }
 }
 
-function receiveBrokerResponse(endpoint: string, pid: number, request: Buffer, timeout: number): Promise<Buffer> {
+function receiveBrokerResponse(endpoint: string, pid: number | undefined, request: Buffer, timeout: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ path: endpoint });
     let bytes = Buffer.alloc(0);
@@ -162,13 +162,18 @@ function receiveBrokerResponse(endpoint: string, pid: number, request: Buffer, t
         finish(new Error("Invalid session broker response length")); return;
       }
       if (bytes.length < length) return;
-      if (!bytes.subarray(0, 4).equals(request.subarray(0, 4)) || bytes.readUInt32LE(4) !== pid) {
+      if (!bytes.subarray(0, 4).equals(request.subarray(0, 4)) || (pid !== undefined && bytes.readUInt32LE(4) !== pid)) {
         finish(new Error("Session key belongs to a different runtime"));
         return;
       }
       if (bytes[8] !== 0) {
         finish(new Error("Invalid session key response"));
         return;
+      }
+      if (request.subarray(0, 4).toString("ascii") === "RCI1") {
+        try {
+          if (JSON.parse(bytes.subarray(13).toString("utf8")).pid !== bytes.readUInt32LE(4)) throw new Error();
+        } catch { finish(new Error("Session connection identity mismatch")); return; }
       }
       const key = Buffer.from(bytes.subarray(isKey ? 9 : 13));
       finish(undefined, key);
@@ -206,4 +211,39 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
     } else response = await exchangeUnixBroker(identity, request, record !== undefined);
     return record === undefined ? JSON.parse(response.toString("utf8")) : undefined;
   } finally { request.fill(0); response?.fill(0); }
+}
+
+export type SessionConnectionInfo = SessionRegistryIdentity & { port: number; protocolVersion: number };
+
+export function isSessionConnectionInfo(value: unknown): value is SessionConnectionInfo {
+  const item = value as SessionConnectionInfo;
+  return isSessionRegistryIdentity(item) && Number.isInteger(item.port) && item.port > 0 && item.port <= 65535 &&
+    Number.isInteger(item.protocolVersion) && item.protocolVersion > 0;
+}
+
+/** Discover identity through the same protected broker used for credentials. */
+export async function readSessionConnection(sessionId: string, nativeHelper?: string, pid?: number): Promise<SessionConnectionInfo> {
+  if (!isSessionRegistryIdentity({ sessionId, pid: pid ?? 1 })) throw new Error("Invalid session connection identity");
+  let response: Buffer;
+  if (process.platform === "win32") {
+    if (!nativeHelper) throw new Error("Native session verification is unavailable");
+    response = await new Promise<Buffer>((resolve, reject) => {
+      execFile(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)],
+        { encoding: "buffer", timeout: 3500, maxBuffer: 4096, windowsHide: true }, (error, stdout, stderr) => {
+          stderr.fill(0);
+          if (error) { stdout.fill(0); reject(new Error("Session connection broker unavailable")); }
+          else resolve(stdout);
+        });
+    });
+  } else {
+    const request = Buffer.alloc(37); request.write("RCI1");
+    response = await exchangeUnixBroker({ sessionId, pid }, request, false);
+  }
+  try {
+    const info: unknown = JSON.parse(response.toString("utf8"));
+    if (!isSessionConnectionInfo(info) || info.sessionId !== sessionId || (pid !== undefined && info.pid !== pid)) {
+      throw new Error("Session connection identity mismatch");
+    }
+    return info;
+  } finally { response.fill(0); }
 }

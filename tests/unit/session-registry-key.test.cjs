@@ -310,3 +310,24 @@ test("Linux key discovery retries missing endpoints until a broker appears", { s
   await broker(t, socket => socket.end(response()), { api, index: 1, identity });
   assert.deepEqual(await reading, Buffer.alloc(32, 42));
 });
+
+for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) {
+  test(`connection metadata uses the protected broker: ${scenario}`, { skip: process.platform === 'win32' }, async t => {
+    const { readSessionConnection } = loadSource('src/Runtime/sessionRegistryKey.ts');
+    const identity = { sessionId: randomUUID(), pid: process.pid };
+    await broker(t, (socket, request) => {
+      assert.equal(request.subarray(0, 4).toString(), 'RCI1');
+      const body = Buffer.from(JSON.stringify({ ...identity, port: scenario === 'invalid port' ? 65536 : 12345,
+        protocolVersion: 4, ...(scenario === 'wrong session' ? { sessionId: randomUUID() } : {}),
+        ...(scenario === 'wrong pid' ? { pid: process.pid + 1 } : {}) }));
+      const header = Buffer.alloc(13); header.write('RCI1'); header.writeUInt32LE(process.pid, 4); header.writeUInt32LE(body.length, 9);
+      socket.end(Buffer.concat([header, body]));
+    }, { identity });
+    if (scenario === 'valid') {
+      assert.deepEqual(await readSessionConnection(identity.sessionId, undefined, identity.pid),
+        { ...identity, port: 12345, protocolVersion: 4 });
+      assert.equal((await readSessionConnection(identity.sessionId)).pid, identity.pid);
+      await assert.rejects(readSessionConnection(identity.sessionId, undefined, identity.pid + 1));
+    } else await assert.rejects(readSessionConnection(identity.sessionId));
+  });
+}

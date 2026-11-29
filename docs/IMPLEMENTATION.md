@@ -287,23 +287,24 @@ Rust transport implementation:
 
 When a console starts, `RustSidecarRuntimeBackend.start(...)`:
 
-1. creates a UUID session id
-2. creates a per-session bootstrap file path
-3. spawns `R_CONSOLE_HOST`
-4. passes `VSC_R_BACKEND_SESSION_FILE` to the backend
-5. generates a session secret and passes it through `VSC_R_BACKEND_AUTH_TOKEN`
-6. passes initial connect and reconnect grace values
-7. detaches/unrefs the process from the VS Code extension host
+1. creates a UUID session id and a random session secret
+2. spawns `R_CONSOLE_HOST` with an anonymous startup pipe
+3. passes the session id, secret and connection grace values in the launch environment
+4. detaches/unrefs the process from the VS Code extension host
 
-The Rust host reads `VSC_R_BACKEND_SESSION_FILE`, binds a TCP listener on
-`127.0.0.1:0`, then writes JSON to the bootstrap file:
+The Rust host binds a TCP listener on `127.0.0.1:0` and publishes its connection
+information in the protected runtime broker. The `RCI1` request returns:
 
 ```json
-{"port":12345,"pid":67890,"protocolVersion":4}
+{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","port":12345,"pid":67890,"protocolVersion":4}
 ```
 
-The TypeScript side polls that file, requires protocol version 4, reads the port and pid, then connects to
-the loopback server. Before exchanging session traffic, both peers prove
+A bounded anonymous pipe reports startup identity and whether persistence is
+available, then closes. Persistent startup reads the connection record from the
+broker, verifies the original PID, requires protocol version 4 and connects to
+the loopback server. A non-persistent runtime uses the initial connection record
+from its inherited pipe. Connection information remains in process memory.
+ Before exchanging session traffic, both peers prove
 possession of the session secret using HMAC-SHA256 and fresh nonces. The
 authentication implementation is in
 [`src/Runtime/backendAuthentication.ts`](../src/Runtime/backendAuthentication.ts).
@@ -328,7 +329,11 @@ to the existing backend's loopback TCP server. Each connection obtains its
 credential from the protected runtime broker and clears that operation's buffer
 when authentication completes or fails. Backend session state retains only
 non-secret connection identity. The initial connection uses the generated startup
-credential and releases it after the handshake.
+credential for its bounded authentication operation and releases it on completion
+or cancellation. Reattachment retries broker and transport failures within a
+five-second scheduling budget; protocol mismatch and invalid authentication proofs
+fail immediately. Exhausted retries leave the original runtime alive for another
+attachment attempt.
 
 The runtime checks process liveness before reconnecting:
 
@@ -446,7 +451,7 @@ begins after a request is sent to a ready R session.
 | Optional session data requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace/completion data when the request expires. |
 | Legacy HTTP session data | 1.2 seconds of inactivity; 16 MiB response | Progressing responses may take longer. Response abort/error/close events settle the request directly. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
-| Backend startup and reconnect | 5 seconds for the bootstrap file; 60-second initial connection grace; unlimited persistent reconnect grace | The 40/100 ms poll/retry intervals schedule connection checks. Detached shutdown uses a 2-second socket inactivity timeout. |
+| Backend startup and reconnect | 5 seconds for the startup pipe; 60-second initial connection grace; unlimited persistent reconnect grace | The 100 ms retry interval schedules connection attempts. Detached shutdown uses a 2-second socket inactivity timeout. |
 | Manual session recovery | 1.5 seconds after R returns to its main prompt | Waits for attachment confirmation after the recovery command finishes. |
 
 Terminal rendering and completion use debounces to schedule UI work. Native
@@ -1668,9 +1673,11 @@ Each record contains:
   cursor position, backend pid
 - terminal location: panel or editor column
 
-`PersistentSessionStorage` discovers live runtimes using the existing temporary
-bootstrap files as non-secret hints. Each candidate is verified through its protected
-runtime broker. The broker retains the original terminal options and session identity,
+`PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
+socket directories or the Windows named-pipe namespace. Each candidate supplies
+its connection record through the same protected broker used for credentials.
+Discovery queries at most 256 candidates with four concurrent requests and a
+five-second scheduling budget; subsequent refreshes continue from the next candidate. The broker retains the original terminal options and session identity,
 bound to the SHA-256 digest of the absolute registry path. A live runtime can restore
 an empty console view when replay is missing, malformed or cannot be decrypted.
 Valid replay restores its saved UI state after matching a runtime in the same scope.
@@ -1819,7 +1826,9 @@ page or second confirmation. Cancel leaves the old R processes and any preserved
 close action after reload. Manually closing an identifiable surviving old
 console view offers confirmed shutdown; it cannot reattach the old session.
 
-`Runtime/legacySession.ts` implements this explicit cleanup path. It matches the
+`Runtime/legacySession.ts` implements this explicit cleanup path. Broker-enabled
+runtimes verify their connection identity through protected IPC. Historical runtimes
+use the saved connection-file verification path, which matches the
 saved PID and port to the session bootstrap file and checks the running backend:
 Windows checks its process name and start time against bootstrap creation;
 Linux/macOS check its executable and session bootstrap environment. These checks
@@ -1841,7 +1850,7 @@ Creating a console follows this implementation path:
 3. `attachTerminal(...)` creates a VS Code pseudoterminal
 4. `RTerminal` calls the runtime backend to start a session
 5. `runtimeBackend.ts` starts `R_CONSOLE_HOST`
-6. the backend writes the bootstrap file
+6. the backend publishes connection details in memory and reports startup through its anonymous pipe
 7. TypeScript connects to the loopback server
 8. backend events update terminal state
 9. the extension schedules persistence of the session record

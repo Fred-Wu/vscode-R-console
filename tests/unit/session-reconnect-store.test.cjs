@@ -1,104 +1,72 @@
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const { randomUUID } = require("node:crypto");
-const { test } = require("node:test");
-const loadSource = require("../helpers/load-source.cjs");
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { randomUUID } = require('node:crypto');
+globalThis.memoryDiscoveryUid = () => 123;
+const loadSource = require('../helpers/load-source.cjs');
 
-function fixture(t, exchangeSessionRecord, filesystem = fs, define = {}) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-discovery-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const keys = loadSource("src/Runtime/sessionRegistryKey.ts");
-  const { RuntimeSessionReconnectStore } = loadSource("src/Runtime/sessionReconnectStore.ts", {
-    os: { tmpdir: () => directory },
-    fs: filesystem,
-    "./sessionRegistryKey": { ...keys, exchangeSessionRecord },
-  }, define);
-  const add = (pid = process.pid, extra = {}) => {
-    const sessionId = randomUUID();
-    const file = path.join(directory, `r-console-session-${sessionId}.json`);
-    fs.writeFileSync(file, JSON.stringify({ pid, port: 1234, protocolVersion: 4, ...extra }));
-    return { sessionId, pid, file };
-  };
-  return { directory, add, store: new RuntimeSessionReconnectStore("native-helper") };
+function fixture(ids, exchange, { windows = false, privateDirectory = true, readConnection } = {}) {
+  const connection = id => ({ sessionId: id, pid: process.pid, port: 12345, protocolVersion: 4 });
+  const calls = [];
+  const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessionReconnectStore.ts', {
+    fs: { promises: {
+      lstat: async () => ({ isDirectory: () => true, uid: 123, mode: privateDirectory ? 0o700 : 0o755 }),
+      readdir: async (directory) => {
+        calls.push(directory);
+        return windows ? ids.map(id => `r-console-key-${id}`) : ids.map(id => ({ name: id.replaceAll('-', ''), isSocket: () => true }));
+      },
+    } },
+    './sessionRegistryKey': {
+      sessionRegistryKeyEndpoints: () => ['/private/brokers/endpoint'],
+      readSessionConnection: readConnection || (async id => connection(id)),
+      exchangeSessionRecord: exchange || (async identity => ({ terminal: { runtime: identity, options: {} } })),
+    },
+  }, { 'process.platform': JSON.stringify(windows ? 'win32' : 'darwin'), 'process.getuid': 'globalThis.memoryDiscoveryUid' });
+  // Mocks use an undefined owner on Windows-hosted Unix simulations.
+  return { store: new RuntimeSessionReconnectStore('helper'), calls, connection };
 }
 
-test("discovery treats bootstrap fields as hints and accepts only matching broker identities", async t => {
-  const calls = [];
-  const { add, store } = fixture(t, async (identity, scope, value, helper) => {
-    calls.push({ identity, scope, value, helper });
-    return { terminal: { runtime: { ...identity, authToken: "memory-only" } } };
+for (const windows of [false, true]) test(`discovers ${windows ? 'named pipes' : 'Unix sockets'} without reading bootstrap files`, async () => {
+  const id = randomUUID();
+  const f = fixture([id], undefined, { windows });
+  const records = await f.store.load('a'.repeat(64));
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0].terminal.runtime, f.connection(id));
+  assert.equal(f.calls.length, 1);
+});
+
+test('unavailable and mismatched brokers do not hide another healthy runtime', async () => {
+  const ids = [randomUUID(), randomUUID(), randomUUID()];
+  const f = fixture(ids, async identity => {
+    if (identity.sessionId === ids[0]) throw new Error('foreign scope');
+    return { terminal: { runtime: { ...identity, pid: identity.sessionId === ids[1] ? process.pid + 1 : process.pid } } };
   });
-  const { file, ...identity } = add(process.pid, { authToken: "forged", endpoint: "\\\\remote\\pipe" });
-  const records = await store.load("a".repeat(64));
-  assert.deepEqual(records, [{ terminal: { runtime: { ...identity, authToken: "memory-only" } } }]);
-  assert.deepEqual(calls, [{ identity, scope: "a".repeat(64), value: undefined, helper: "native-helper" }]);
+  assert.deepEqual((await f.store.load('a'.repeat(64))).map(row => row.terminal.runtime.sessionId), [ids[2]]);
 });
 
-test("failed and mismatched brokers cannot hide a healthy runtime", async t => {
-  let rejected, mismatch;
-  const { add, store } = fixture(t, async identity => {
-    if (identity.sessionId === rejected) throw new Error("Other window or unavailable");
-    return { terminal: { runtime: { ...identity, pid: identity.sessionId === mismatch ? process.pid + 1 : process.pid } } };
-  });
-  rejected = add().sessionId; mismatch = add().sessionId;
-  const healthy = add();
-  assert.deepEqual((await store.load("a".repeat(64))).map(record => record.terminal.runtime),
-    [{ sessionId: healthy.sessionId, pid: process.pid }]);
-});
-
-test("malformed, oversized and invalid-identity discovery files never reach the broker", async t => {
-  const { directory, add, store } = fixture(t, () => assert.fail("untrusted discovery candidate"));
-  add(-1); add("1");
-  fs.writeFileSync(add().file, "{bad");
-  fs.writeFileSync(add().file, "x".repeat(4097));
-  fs.mkdirSync(path.join(directory, `r-console-session-${randomUUID()}.json`));
-  assert.deepEqual(await store.load("a".repeat(64)), []);
-});
-
-test("discovery limits broker concurrency and candidate count", async t => {
-  let active = 0, peak = 0, calls = 0;
-  const { add, store } = fixture(t, async identity => {
-    calls++; peak = Math.max(peak, ++active);
+test('discovery continues past the candidate limit on the next refresh', async () => {
+  const ids = Array.from({ length: 260 }, () => randomUUID()).sort();
+  const seen = new Set(); let active = 0, peak = 0;
+  const f = fixture(ids, async identity => {
+    seen.add(identity.sessionId); peak = Math.max(peak, ++active);
     await new Promise(resolve => setTimeout(resolve, 1)); active--;
     return { terminal: { runtime: identity } };
   });
-  for (let index = 0; index < 260; index++) add();
-  assert.equal((await store.load("a".repeat(64))).length, 256);
-  assert.equal(calls, 256); assert.equal(peak, 4);
+  assert.equal((await f.store.load('a'.repeat(64))).length, 256);
+  assert.equal(seen.size, 256);
+  await f.store.load('a'.repeat(64));
+  assert.equal(seen.size, 260); assert.equal(peak, 4);
 });
 
-
-test("unrelated temporary files do not consume the session candidate budget", async t => {
-  const filesystem = { ...fs, promises: { ...fs.promises, opendir: async (...args) => {
-    const directory = await fs.promises.opendir(...args);
-    return (async function* () {
-      for (let index = 0; index < 20000; index++) yield { name: `unrelated-${index}`, isFile: () => true };
-      yield* directory;
-    })();
-  } } };
-  const { add, store } = fixture(t, async identity => ({ terminal: { runtime: identity } }), filesystem);
-  const { file, ...identity } = add();
-  assert.deepEqual(await store.load("a".repeat(64)), [{ terminal: { runtime: identity } }]);
+test('unsafe Unix broker directories are never enumerated', async () => {
+  const f = fixture([randomUUID()], undefined, { privateDirectory: false });
+  assert.deepEqual(await f.store.load('a'.repeat(64)), []);
+  assert.deepEqual(f.calls, []);
 });
 
-
-test("foreign-owned bootstrap hints cannot consume broker requests", async t => {
-  let checked = 0;
-  globalThis.sessionDiscoveryTestUid = () => 123;
-  t.after(() => { delete globalThis.sessionDiscoveryTestUid; });
-  const filesystem = { ...fs, promises: { ...fs.promises, open: async (...args) => {
-    const handle = await fs.promises.open(...args);
-    return {
-      stat: async () => { const stat = await handle.stat(); stat.uid = 124; checked++; return stat; },
-      read: () => assert.fail("foreign-owned bootstrap must not be read"),
-      close: () => handle.close(),
-    };
-  } } };
-  const { add, store } = fixture(t, () => assert.fail("foreign-owned bootstrap must not be queried"),
-    filesystem, { "process.getuid": "globalThis.sessionDiscoveryTestUid" });
-  add();
-  assert.deepEqual(await store.load("a".repeat(64)), []);
-  assert.equal(checked, 1);
+test('the live broker supplies the port even when the registered record has stale metadata', async () => {
+  const id = randomUUID();
+  const f = fixture([id], async identity => ({ terminal: { runtime: { ...identity, port: 1 }, options: { cwd: '/project' } } }));
+  const [record] = await f.store.load('a'.repeat(64));
+  assert.equal(record.terminal.runtime.port, 12345);
+  assert.equal(record.terminal.options.cwd, '/project');
 });

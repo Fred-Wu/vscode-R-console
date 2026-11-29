@@ -1,9 +1,29 @@
 //! A session-lifetime key, disclosed only through an OS-protected local endpoint.
 //! The endpoint name is public; no authentication credential or key is written to disk.
 use std::io;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU16, Ordering}};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+static CONNECTION_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub(crate) fn publish_connection(port: u16) { CONNECTION_PORT.store(port, Ordering::Release); }
+
+pub(crate) fn connection_json(id: &str, port: u16) -> String {
+    format!("{{\"sessionId\":\"{id}\",\"pid\":{},\"port\":{port},\"protocolVersion\":{}}}",
+        std::process::id(), crate::protocol::PROTOCOL_VERSION)
+}
+
+fn connection_reply(id: &str) -> Vec<u8> {
+    let port = CONNECTION_PORT.load(Ordering::Acquire);
+    let body = if port == 0 { String::new() } else { connection_json(id, port) };
+    let mut response = b"RCI1".to_vec();
+    response.extend_from_slice(&std::process::id().to_le_bytes());
+    response.push(if port == 0 { 1 } else { 0 });
+    response.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    response.extend_from_slice(body.as_bytes());
+    response
+}
 
 pub(crate) struct Key { pub(crate) bytes: [u8; 32] }
 impl Drop for Key {
@@ -39,7 +59,7 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
 pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024;
 
 fn valid_request(request: &[u8; 37]) -> bool {
-    ([b"RCK1".as_slice(), b"RCA1".as_slice()].contains(&&request[..4]) && request[4..].iter().all(|value| *value == 0)) ||
+    ([b"RCK1".as_slice(), b"RCA1".as_slice(), b"RCI1".as_slice()].contains(&&request[..4]) && request[4..].iter().all(|value| *value == 0)) ||
         ([b"RCG3".as_slice(), b"RCP3".as_slice()].contains(&&request[..4]) && request[36] == 0)
 }
 
@@ -251,6 +271,7 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
     let (endpoint, listener) = bind_session_listener(id, bases)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
+    let id = id.to_owned();
     let thread = thread::spawn(move || {
         let mut record = ReconnectRecord::default();
         while !stopped.load(Ordering::SeqCst) {
@@ -271,6 +292,7 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
                         if !read_bounded(&mut stream, &mut incoming, &stopped, deadline) { incoming.fill(0); continue; }
                     }
                     let mut response = if &request[..4] == b"RCK1" || &request[..4] == b"RCA1" { secret_reply(&request, &key, credential.as_ref()) }
+                        else if &request[..4] == b"RCI1" { connection_reply(&id) }
                         else { record.response(&request, incoming) };
                     let deadline = Instant::now() + Duration::from_secs(1);
                     let mut sent = 0;
@@ -350,6 +372,7 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
     let pipe = unsafe { OwnedHandle::from_raw_handle(raw) };
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
+    let id = id.to_owned();
     let thread = thread::spawn(move || {
         let raw = pipe.as_raw_handle();
         let mut record = ReconnectRecord::default();
@@ -391,6 +414,7 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
                 }
             }
             let mut bytes = if &request[..4] == b"RCK1" || &request[..4] == b"RCA1" { secret_reply(&request, &key, credential.as_ref()) }
+                else if &request[..4] == b"RCI1" { connection_reply(&id) }
                 else { record.response(&request, incoming) };
             let delivered = write_all_pipe(raw, &bytes, &stopped, Duration::from_secs(10));
             bytes.fill(0);

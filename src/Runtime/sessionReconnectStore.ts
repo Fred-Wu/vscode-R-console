@@ -1,15 +1,15 @@
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
-import { exchangeSessionRecord, isSessionRegistryIdentity, type SessionRegistryIdentity } from "./sessionRegistryKey";
+import { exchangeSessionRecord, readSessionConnection, sessionRegistryKeyEndpoints, type SessionRegistryIdentity } from "./sessionRegistryKey";
 
 export interface SessionReconnectStore {
   load(scope: string): Promise<unknown[]>;
   save(identity: SessionRegistryIdentity, scope: string, record: unknown): Promise<void>;
 }
 
-/** Bootstrap files are discovery hints only. The private broker authenticates every candidate. */
+/** OS endpoint names locate brokers; every connection record comes from runtime memory. */
 export class RuntimeSessionReconnectStore implements SessionReconnectStore {
+  private nextCandidate = 0;
   constructor(private readonly nativeHelper?: string) {}
 
   async save(identity: SessionRegistryIdentity, scope: string, record: unknown): Promise<void> {
@@ -17,44 +17,47 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
   }
 
   async load(scope: string): Promise<unknown[]> {
-    const candidates: SessionRegistryIdentity[] = [];
-    const scanDeadline = Date.now() + 2000;
-    const directory = await fs.promises.opendir(os.tmpdir(), { bufferSize: 256 });
-    for await (const entry of directory) {
-      if (Date.now() >= scanDeadline || candidates.length >= 256) break;
-      const match = /^r-console-session-([0-9a-f-]{36})\.json$/.exec(entry.name);
-      if (!match || !entry.isFile()) continue;
-      let handle: fs.promises.FileHandle | undefined;
-      try {
-        handle = await fs.promises.open(path.join(os.tmpdir(), entry.name), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK |
-          (process.platform === "win32" ? 0 : fs.constants.O_NOFOLLOW));
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.size > 4096 || (process.getuid && stat.uid !== process.getuid())) continue;
-        const buffer = Buffer.alloc(4097);
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        if (bytesRead > 4096) continue;
-        const value = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
-        const identity = { sessionId: match[1], pid: value.pid };
-        if (!isSessionRegistryIdentity(identity)) continue;
-        try { process.kill(identity.pid, 0); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EPERM") continue; }
-        candidates.push(identity);
-      } catch { /* Stale, replaced or malformed discovery hints are not credentials. */ }
-      finally { await handle?.close(); }
-    }
-    const records: unknown[] = [];
-    const deadline = Date.now() + 5000;
-    let next = 0;
-    await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, async () => {
-      while (next < candidates.length && Date.now() < deadline) {
-        const identity = candidates[next++];
+    const ids = new Set<string>();
+    if (process.platform === "win32") {
+      // readdir uses NtQueryDirectoryFile; opendir uses Win32 FindFirstFile,
+      // which cannot enumerate the named-pipe namespace.
+      for (const name of await fs.promises.readdir("\\\\.\\pipe\\")) {
+        const match = /^r-console-key-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(name);
+        if (match) ids.add(match[1]);
+      }
+    } else {
+      const endpoints = sessionRegistryKeyEndpoints({ sessionId: "00000000-0000-0000-0000-000000000000", pid: 1 });
+      for (const endpoint of endpoints) {
         try {
+          const directory = path.dirname(endpoint), stat = await fs.promises.lstat(directory);
+          if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0) continue;
+          for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+            if (!entry.isSocket() || !/^[0-9a-f]{32}$/.test(entry.name)) continue;
+            ids.add(entry.name.replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5"));
+          }
+        } catch { /* An absent or inaccessible broker location contributes no sessions. */ }
+      }
+    }
+    const candidates = [...ids].sort();
+    const start = this.nextCandidate % Math.max(1, candidates.length);
+    const count = Math.min(256, candidates.length), deadline = Date.now() + 5000;
+    const records: unknown[] = [];
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, count) }, async () => {
+      while (next < count && Date.now() < deadline) {
+        const sessionId = candidates[(start + next++) % candidates.length];
+        try {
+          const identity = await readSessionConnection(sessionId, this.nativeHelper);
           const record = await exchangeSessionRecord(identity, scope, undefined, this.nativeHelper);
-          const runtime = (record as { terminal?: { runtime?: SessionRegistryIdentity } })?.terminal?.runtime;
-          if (runtime?.pid === identity.pid && runtime.sessionId === identity.sessionId) records.push(record);
-        } catch { /* Foreign scopes, exited processes and older brokers are not recoverable candidates. */ }
+          const terminal = (record as { terminal?: { runtime?: SessionRegistryIdentity } })?.terminal;
+          const runtime = terminal?.runtime;
+          if (runtime?.pid === identity.pid && runtime.sessionId === identity.sessionId) {
+            records.push({ ...record as object, terminal: { ...terminal, runtime: identity } });
+          }
+        } catch { /* Exited runtimes, foreign scopes and incompatible brokers are skipped. */ }
       }
     }));
+    this.nextCandidate = (start + next) % Math.max(1, candidates.length);
     return records;
   }
 }

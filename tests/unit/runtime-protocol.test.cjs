@@ -1,7 +1,4 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { test } = require("node:test");
 const { RustSidecarRuntimeBackend } = require("../helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts");
@@ -14,15 +11,12 @@ for (const protocolVersion of [undefined, 1, 2, 3, 5]) {
     }), /protocol version .* incompatible/);
   });
 
-  test(`rejects incompatible bootstrap protocol ${protocolVersion} without waiting for timeout`, async (t) => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-protocol-test-"));
-    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const sessionFilePath = path.join(directory, "bootstrap.json");
-    fs.writeFileSync(sessionFilePath, JSON.stringify({ port: 12345, pid: process.pid, protocolVersion }));
-    const backend = new RustSidecarRuntimeBackend("unused");
-    await assert.rejects(backend.resolveReconnectInfo({
-      reconnectInfo: { sessionId: "old" }, sessionFilePath, authToken: "a".repeat(64),
-    }), /protocol version .* incompatible/);
+  test(`rejects incompatible broker protocol ${protocolVersion}`, async () => {
+    const { RustSidecarRuntimeBackend: Backend } = require("../helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts", {
+      "./sessionRegistryKey": { readSessionConnection: async () => ({ protocolVersion }) },
+    });
+    await assert.rejects(new Backend("unused").resolveReconnectInfo({ reconnectInfo: { sessionId: "test" } }),
+      /protocol version .* incompatible/);
   });
 }
 
@@ -41,6 +35,7 @@ test("ephemeral sessions accept commands but never export reconnect credentials"
   const socket = Object.assign(new EventEmitter(), {
     destroyed: false, resume() {}, destroy() { this.destroyed = true; },
   });
+  backend.resolveReconnectInfo = async state => state.reconnectInfo;
   backend.connectSocketWithRetry = async () => socket;
   backend.attach(session, {});
   assert.equal(backend.getReconnectInfo(session), undefined, "wait for capability negotiation");
@@ -62,7 +57,8 @@ for (const protocolVersion of [1, 2, 3, 4, 5]) {
     const socket = Object.assign(new EventEmitter(), {
       destroyed: false, resume() {}, destroy() { this.destroyed = true; },
     });
-    backend.connectSocketWithRetry = async () => socket;
+    backend.resolveReconnectInfo = async state => state.reconnectInfo;
+  backend.connectSocketWithRetry = async () => socket;
     const errors = [];
     const controls = [];
     backend.attach(session, { onError: error => errors.push(error), onControl: event => controls.push(event) });
