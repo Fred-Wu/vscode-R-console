@@ -946,6 +946,9 @@ test("linked startup packages remain tracked and usable without monitoring their
   await client.start();
   await waitFor(() => instances[0].requests.some(request => request.method === "rConsole/refreshPackages"),
     "partial discovery is sent before the linked library finishes");
+  const initialRequest = instances[0].requests.find(request => request.method === "rConsole/refreshPackages");
+  assert.ok(initialRequest.params.unmonitored.includes(pkg),
+    "the first refresh excludes the linked package until its library discovery completes");
   release();
   await waitForVerifiedInventory(client);
   assert.equal(client.packageInventory.packages.get(pkg)?.linked, true,

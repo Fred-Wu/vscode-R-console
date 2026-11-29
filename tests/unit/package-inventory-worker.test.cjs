@@ -533,7 +533,14 @@ test("an isolated library detects a post-discovery stall and recovers its retain
   const [slow] = f.libraries;
   const original = f.install(slow, "slow");
   f.inventory.setLibraryPaths([slow]);
-  await until(() => f.inventory.packages.has("slow") && !f.inventory.pending && !f.inventory.timer);
+  await until(() => {
+    const library = f.inventory.libraries.find(row => row.path === slow);
+    const slot = f.inventory.slots.get(slow);
+    return f.inventory.packages.has("slow") && library && !library.initializing && !library.unavailable &&
+      !library.suspended && slot?.active && !slot.exited && !slot.stopped && !slot.unresponsive &&
+      !slot.observationPending && !slot.workPending && !slot.request &&
+      !f.inventory.pending && !f.inventory.timer;
+  }, "worker is available with a verified baseline and no pending observation before the stall");
   const verified = f.inventory.packages.get("slow").identity;
   const slot = f.inventory.slots.get(slow);
   const verifiedEpoch = slot.epoch;
