@@ -1397,7 +1397,10 @@ test("oversized configured libraries stop enumeration and suspend without recurr
   ({ libraries: [library] } = f);
   const { inventory, changes, logs, settle } = f;
   inventory.setLibraryPaths([library]);
-  await settle();
+  // Suspension removes the watcher before its cancelled asynchronous listing
+  // reaches finally/close. Observe that cleanup as well as publication.
+  await settle(() => listings.some(listing => listing.reads === 4097) && listings.every(listing => listing.closed),
+    "overflow and cancelled directory handles close");
   assert.ok(changes.at(-1).libraries[0].suspended);
   assert.equal(inventory.watchers.size, 0, "all watchers close on a too-broad root");
   assert.equal(inventory.retryTimer, undefined, "do not repeatedly enumerate large network roots");
