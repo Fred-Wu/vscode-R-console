@@ -56,8 +56,8 @@ test("persistent R supplies live library paths to new LSP processes after crash 
     },
   });
   attach();
-  await wait(() => ready);
-  const runtime = backend.getReconnectInfo(session);
+  let runtime;
+  await wait(() => ready && (runtime = backend.getReconnectInfo(session)));
   runtimePid = runtime.pid;
   backend.sendSessionCommand(session, { type: "submit", code: 'persistent_probe <- 123L; cat(paste0("PROBE", "_READY"), "\\n")' });
   await wait(() => output.includes("PROBE_READY"));
@@ -115,7 +115,7 @@ test("persistent R supplies live library paths to new LSP processes after crash 
   session = backend.reconnect(runtime);
   ready = false;
   attach();
-  await wait(() => ready);
+  await wait(() => ready && backend.canUseSessionCommands(session));
   backend.sendSessionCommand(session, { type: "submit", code: 'stopifnot(persistent_probe == 123L); cat(paste0("PERSISTENCE", "_OK"), "\\n")' });
   await wait(() => output.includes("PERSISTENCE_OK"));
 });

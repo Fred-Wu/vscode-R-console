@@ -52,7 +52,7 @@ test("a denied key broker leaves R usable, disables persistence, and exits on di
       await delay(20, undefined, { signal: t.signal });
     }
   }
-  await waitFor(() => ready);
+  await waitFor(() => ready && backend.canUseSessionCommands(handle));
   pid = backend.getPid(handle);
   assert.ok(pid);
   assert.equal(backend.hasCapability(handle, "ephemeral-session"), true);
@@ -88,6 +88,14 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   });
   let ready = false;
   let failure;
+  // A prompt can be replayed before the authenticated host-connected event.
+  // Hold that event until the readiness wait encounters this ordering.
+  let releaseConnection, sawPromptBeforeConnection = false;
+  const control = backend.handleSessionControlEvent.bind(backend);
+  backend.handleSessionControlEvent = (state, event) => {
+    if (event.type === "host-connected") releaseConnection = () => control(state, event);
+    else control(state, event);
+  };
   backend.attach(handle, {
     onControl: event => {
       if (event.type === "prompt" || (event.type === "session-state" && event.wait.kind === "top-level")) ready = true;
@@ -95,12 +103,19 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
     onError: error => { failure = error; },
   });
   const deadline = Date.now() + 10000;
-  while (!ready) {
+  let runtime;
+  while (!ready || !(runtime = backend.getReconnectInfo(handle))) {
     if (failure) throw failure;
-    assert.ok(Date.now() < deadline, "R must become ready before upgrade cleanup");
+    assert.ok(Date.now() < deadline, "R and its authenticated reconnect information must be ready before upgrade cleanup");
+    if (ready && releaseConnection) {
+      assert.equal(backend.getReconnectInfo(handle), undefined);
+      sawPromptBeforeConnection = true;
+      releaseConnection();
+      releaseConnection = undefined;
+    }
     await delay(20, undefined, { signal: t.signal });
   }
-  const runtime = backend.getReconnectInfo(handle);
+  assert.ok(sawPromptBeforeConnection, "a prompt alone must not satisfy reconnect readiness");
   assert.equal(runtime.protocolVersion, BACKEND_PROTOCOL_VERSION);
   pid = runtime.pid;
   const entry = savedSession({ ...runtime, cwd: directory });

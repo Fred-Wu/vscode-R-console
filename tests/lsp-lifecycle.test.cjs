@@ -56,6 +56,35 @@ async function waitFor(predicate, label) {
   }
 }
 
+async function waitForVerifiedInventory(client, predicate = () => true, label = "verified inventory reconciled") {
+  // initialized also covers partial discovery. Absence is meaningful only
+  // after all configured libraries have been verified and published to R.
+  await waitFor(() => {
+    const inventory = client.packageInventory;
+    return inventory.initialized && inventory.libraries.length === inventory.paths.length &&
+      inventory.libraries.every((row, index) => row.path === inventory.paths[index] &&
+        !row.initializing && !row.unavailable && !row.suspended) &&
+      !inventory.pending && !client.packageRefreshPromise && predicate(inventory);
+  }, label);
+}
+
+function holdLibraryWorker(t) {
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  const release = () => { Atomics.store(gate, 0, 1); Atomics.notify(gate, 0); };
+  // Register before fixture cleanup so even a failed assertion releases the worker.
+  t.after(release);
+  return { release, delay(client, library) {
+    client.packageInventory.options.createWorker = (file, options) => new (require("node:worker_threads").Worker)(`
+      const {workerData} = require('node:worker_threads');
+      if (require('node:path').resolve(workerData.library) === require('node:path').resolve(workerData.delayed)) {
+        const gate = new Int32Array(workerData.gate);
+        while (!Atomics.load(gate, 0)) Atomics.wait(gate, 0, 0);
+      }
+      require(workerData.file);
+    `, { ...options, eval: true, workerData: { ...options.workerData, file, delayed: library, gate: gate.buffer } });
+  } };
+}
+
 for (const useStdio of [false, true]) {
   test(`startup and replacement preserve unusual library paths over ${useStdio ? "stdio" : "TCP"}`,
     { timeout: 60000 }, async t => {
@@ -594,7 +623,7 @@ test("one console evaluation updates multiple loaded packages with one LSP resta
   install(first, "removedExport", "", removed);
   const { client, complete, instances, logs } = createClient({ libraries: [first] });
   await client.start();
-  await waitFor(() => client.packageInventory.initialized, "initial package inventory");
+  await waitForVerifiedInventory(client);
   for (const [name, exported] of [[alpha, "originalAlpha"], [beta, "originalBeta"], [removed, "removedExport"]]) {
     assert.ok((await complete(name + "::")).some(item => item.label === exported));
   }
@@ -636,7 +665,7 @@ test("normal startup options and large application state survive a server replac
     env: { ...process.env, R_PROFILE_USER: profile } });
   client.updateRuntimeLibraryPaths([first, second, ...defaults]);
   await client.start();
-  await waitFor(() => client.packageInventory.initialized, "initial inventory");
+  await waitForVerifiedInventory(client);
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
   assert.equal((await complete("stats::")).length, 7);
   assert.equal(Object.hasOwn(client, "startupState"), false);
@@ -658,15 +687,15 @@ test("site libraries excluded by a live snapshot stay excluded on startup and re
   // A console can produce this snapshot with .libPaths(defaults, include.site=FALSE).
   client.updateRuntimeLibraryPaths(defaults);
   await client.start();
-  await waitFor(() => client.packageInventory.initialized, "initial inventory");
+  await waitForVerifiedInventory(client);
   const paths = await instances.at(-1).sendRequest("rConsole/libraryPaths", {});
   assert.ok(!paths.some(value => fs.realpathSync(value) === fs.realpathSync(first)));
   assert.ok(!(await complete(pkg + "::")).some(item => item.label === "siteExport"));
   client.updateRuntimeLibraryPaths([first, ...defaults]);
-  await waitFor(() => client.packageInventory.packages.has(pkg), "site library explicitly added");
+  await waitForVerifiedInventory(client, inventory => inventory.packages.has(pkg), "site library explicitly added");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "siteExport"));
   client.updateRuntimeLibraryPaths(defaults);
-  await waitFor(() => !client.packageInventory.packages.has(pkg), "site library removed again");
+  await waitForVerifiedInventory(client, inventory => !inventory.packages.has(pkg), "site library removed again");
   assert.ok(!(await complete(pkg + "::")).some(item => item.label === "siteExport"));
 });
 
@@ -705,7 +734,7 @@ test(`replacement uses normal profile and environment startup over ${useStdio ? 
   const { client, instances, complete, logs } = createClient({ cwd: root, args: [], env, useStdio });
   client.updateRuntimeLibraryPaths([first, second, ...defaults]);
   await client.start();
-  await waitFor(() => client.packageInventory.initialized, "initial inventory");
+  await waitForVerifiedInventory(client);
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
   assert.equal(fs.readFileSync(marker, "utf8").trim(), "profile",
     "the initial server must execute the complete profile");
@@ -830,7 +859,7 @@ for (const lockName of ["00LOCK-rconsolelifecycleprobe", "00LOCK"]) {
       R_DEFAULT_PACKAGES: `datasets,utils,grDevices,graphics,stats,methods,${pkg}` };
     const { client, instances, complete } = createClient({ env, libraries: [first] });
     await client.start();
-    await waitFor(() => client.packageInventory.initialized, "initial locked inventory");
+    await waitForVerifiedInventory(client);
     assert.ok((await complete(pkg + "::")).some(item => item.label === "startupExport"));
     assert.ok(!client.packageInventory.packages.has(pkg));
     fs.rmSync(path.join(first, pkg), { recursive: true });
@@ -847,7 +876,7 @@ test("a lower-priority package lock permits refreshing the healthy selected inst
   const { first, second, pkg, install, createClient } = lifecycleFixture(t);
   install(first, "originalExport"); install(second, "laterExport");
   const { client, instances, complete } = createClient({ libraries: [first, second] });
-  await client.start(); await waitFor(() => client.packageInventory.initialized, "initial inventory");
+  await client.start(); await waitForVerifiedInventory(client);
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
   fs.mkdirSync(path.join(second, "00LOCK-" + pkg));
   await waitFor(() => client.packageInventory.libraries[1]?.deferred?.has(pkg), "lower-priority lock observed");
@@ -859,21 +888,12 @@ test("a lower-priority package lock permits refreshing the healthy selected inst
 });
 
 test("a higher-priority lock without an installed entry still defers a later copy", { timeout: 90000 }, async t => {
-  const gate = new Int32Array(new SharedArrayBuffer(4));
-  const release = () => { Atomics.store(gate, 0, 1); Atomics.notify(gate, 0); };
-  t.after(release);
+  const { release, delay } = holdLibraryWorker(t);
   const { first, second, pkg, install, createClient } = lifecycleFixture(t);
   install(second, "originalExport");
   const lock = path.join(first, "00LOCK-" + pkg); fs.mkdirSync(lock);
   const { client, instances, complete } = createClient({ libraries: [first, second] });
-  client.packageInventory.options.createWorker = (file, options) => new (require('node:worker_threads').Worker)(`
-    const {workerData} = require('node:worker_threads');
-    if (require('node:path').resolve(workerData.library) === require('node:path').resolve(workerData.delayed)) {
-      const gate = new Int32Array(workerData.gate);
-      while (!Atomics.load(gate, 0)) Atomics.wait(gate, 0, 0);
-    }
-    require(workerData.file);
-  `, { ...options, eval: true, workerData: { ...options.workerData, file, delayed: second, gate: gate.buffer } });
+  delay(client, second);
   await client.start();
   await waitFor(() => client.packageInventory.libraries[0]?.deferred?.has(pkg), "earlier lock observed first");
   assert.ok(client.packageInventory.initialized);
@@ -895,15 +915,21 @@ test("a higher-priority lock without an installed entry still defers a later cop
 });
 
 test("unrelated abandoned locks do not retain removed namespace metadata", { timeout: 90000 }, async t => {
+  const { release, delay } = holdLibraryWorker(t);
   const { first, pkg, install, createClient } = lifecycleFixture(t);
   install(first, "installedExport");
   const { client, complete } = createClient({ libraries: [first] });
+  delay(client, first);
   await client.start();
-  await waitFor(() => client.packageInventory.initialized, "initial inventory");
+  await waitFor(() => client.packageInventory.initialized, "another library publishes first");
+  assert.ok(!client.packageInventory.packages.has(pkg), "partial discovery cannot prove package absence");
+  assert.ok((await complete(pkg + "::")).some(item => item.label === "installedExport"));
+  release();
+  await waitForVerifiedInventory(client, inventory => inventory.packages.has(pkg));
   assert.ok((await complete(pkg + "::")).some(item => item.label === "installedExport"));
   fs.mkdirSync(path.join(first, "00LOCK-unrelated"));
   execFileSync("Rscript", ["--vanilla", "-e", `remove.packages("${pkg}", lib=${JSON.stringify(first)})`], { stdio: "pipe" });
-  await waitFor(() => !client.packageInventory.packages.has(pkg), "removal with unrelated locks present");
+  await waitForVerifiedInventory(client, inventory => !inventory.packages.has(pkg), "removal with unrelated locks present");
   assert.ok(!(await complete(pkg + "::")).some(item => item.label === "installedExport"));
 });
 
@@ -916,7 +942,7 @@ test("linked startup packages remain tracked and usable without monitoring their
     R_DEFAULT_PACKAGES: `datasets,utils,grDevices,graphics,stats,methods,${pkg}` };
   const { client, instances, complete, logs } = createClient({ env, libraries: [first] });
   await client.start();
-  await waitFor(() => client.packageInventory.initialized, "initial inventory");
+  await waitForVerifiedInventory(client);
   assert.equal(client.packageInventory.packages.get(pkg)?.linked, true,
     "linked package entries remain visible to lifecycle reconciliation");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
@@ -935,11 +961,11 @@ test("linked startup packages remain tracked and usable without monitoring their
 
   const ordinary = "rconsoleordinaryprobe";
   install(first, "ordinaryExport", "", ordinary);
-  await waitFor(() => client.packageInventory.packages.has(ordinary), "ordinary installation");
+  await waitForVerifiedInventory(client, inventory => inventory.packages.has(ordinary), "ordinary installation");
   assert.ok((await complete(ordinary + "::")).some(item => item.label === "ordinaryExport"));
   assert.equal(instances.length, 1);
   fs.rmSync(path.join(first, ordinary), { recursive: true });
-  await waitFor(() => !client.packageInventory.packages.has(ordinary) && !client.packageRefreshPromise,
+  await waitForVerifiedInventory(client, inventory => !inventory.packages.has(ordinary),
     "ordinary removal");
   assert.ok(!(await complete(ordinary + "::")).some(item => item.label === "ordinaryExport"));
   assert.equal(instances.length, 2, "ordinary loaded-package removal still refreshes the server");
@@ -1001,7 +1027,7 @@ test("R selects valid later copies and tracks their updates behind an unusable p
   fs.mkdirSync(path.join(link, "Meta"), { recursive: true });
   fs.writeFileSync(path.join(link, "DESCRIPTION"), "invalid package metadata");
   fs.writeFileSync(path.join(link, "Meta", "package.rds"), "invalid R metadata");
-  await waitFor(() => client.packageInventory.packages.get(pkg)?.linked !== true && !client.packageRefreshPromise,
+  await waitForVerifiedInventory(client, inventory => inventory.packages.has(pkg) && !inventory.packages.get(pkg).linked,
     "invalid ordinary entry reconciled");
   assert.equal(instances.length, 2, "an unusable earlier copy cannot reload the unchanged selected copy");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "updatedExport"));
@@ -1026,11 +1052,11 @@ test("initial locked namespaces stay usable and conflicting startup libraries st
   fs.mkdirSync(lock);
   const { client, instances, complete } = createClient({ env, libraries: [first] });
   await client.start();
-  await waitFor(() => client.packageInventory.initialized, "initial locked inventory");
+  await waitForVerifiedInventory(client);
   assert.equal(instances.length, 1, "a locked startup namespace must not cause a restart loop");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "startupExport"));
   fs.rmdirSync(lock);
-  await waitFor(() => client.packageInventory.packages.has(pkg), "unlocked installation");
+  await waitForVerifiedInventory(client, inventory => inventory.packages.has(pkg), "unlocked installation");
   await client.dispose();
   // Normal R startup can explicitly preload a package excluded by the live console.
   const next = createClient({ env });
@@ -1043,7 +1069,7 @@ test("initial locked namespaces stay usable and conflicting startup libraries st
   assert.equal(next.instances.length, 2, "retrying inventory must not repeatedly execute the same startup");
   next.client.updateRuntimeLibraryPaths([first, ...defaults]);
   await next.client.start();
-  await waitFor(() => next.client.packageInventory.initialized && !next.client.failedPackageRefresh,
+  await waitForVerifiedInventory(next.client, () => !next.client.failedPackageRefresh,
     "a compatible library order restores completion");
   assert.ok((await next.complete(pkg + "::")).some(item => item.label === "startupExport"));
 });
@@ -1089,7 +1115,7 @@ test("unknown roots defer package selection beyond their position while verified
     R_DEFAULT_PACKAGES: `datasets,utils,grDevices,graphics,stats,methods,${pkg}` };
   const { client, instances, complete } = createClient({ env, libraries: [first, second] });
   await client.start();
-  await waitFor(() => client.packageInventory.initialized && !client.packageRefreshPromise, "initial inventory published");
+  await waitForVerifiedInventory(client);
   assert.ok((await complete(pkg + "::")).some(item => item.label === "selectedExport"));
   const server = instances[0];
   const firstRoot = fs.realpathSync.native(first), secondRoot = fs.realpathSync.native(second);
@@ -1129,7 +1155,7 @@ test("whole-library lock covers initially absent loaded packages", { timeout: 90
   fs.rmSync(path.join(first, pkg), { recursive: true });
   inventory.setLibraryPaths = setPaths;
   setPaths([first, ...defaults]);
-  await waitFor(() => inventory.initialized && !client.packageRefreshPromise, "initial publication");
+  await waitForVerifiedInventory(client);
   assert.equal(instances.length, 1, "an unobserved loaded package stays deferred under a whole-library lock");
   fs.rmdirSync(lock);
   await waitFor(() => instances.length === 2 && !client.packageRefreshPromise, "lock release reconciles the absent package");
