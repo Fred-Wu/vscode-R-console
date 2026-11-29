@@ -1,35 +1,35 @@
-import { SessionAttachment, type AttachmentResult } from "../Runtime/sessionAttachment";
+import { SessionAttachment, type AttachmentResult } from "../Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
 import { Terminal as HeadlessTerminal, type IBufferCell, type IBufferLine } from "@xterm/headless";
 import { spawnSync } from "child_process";
 import { CompletionPickItem, getCompletionContext, getStaticCompletionContext, parseRuntimeMemberQuery, type RuntimeFunctionSourceTarget } from "../Language/completion";
-import { logConsoleCompletionDecision, noteConsoleCompletionContext } from "../Language/completion/outputChannel";
-import { completionDecisionContext } from "../Language/completion/diagnostics";
-import { getCallOpenings, isCallableName } from "../Language/parser";
-import { InlineCompletion, resolveInlineCompletionColors } from "./inlineCompletion";
+import { logConsoleCompletionDecision, noteConsoleCompletionContext } from "../Language/completion/diagnostics/outputChannel";
+import { completionDecisionContext } from "../Language/completion/diagnostics/diagnostics";
+import { getCallOpenings, isCallableName } from "../Language/syntax/parser";
+import { InlineCompletion, resolveInlineCompletionColors } from "./completion/inlineCompletion";
 import {
   ANSI,
   stripBracketedPasteMarkers,
-} from "./ansi";
-import { ConsoleSyntax } from "./consoleSyntax";
+} from "./rendering/ansi";
+import { ConsoleSyntax } from "./rendering/consoleSyntax";
 import { HistoryManager, getHistoryPickerTogglePresentation,
   historyPickerText, type HistoryScope } from "./history";
-import { InputState } from "./inputState";
-import { KeyProcessor, KeyAction } from "./keyProcessor";
-import { Renderer } from "./renderer";
+import { InputState } from "./input/inputState";
+import { KeyProcessor, KeyAction } from "./input/keyProcessor";
+import { Renderer } from "./rendering/renderer";
 import {
   getContinuationPromptLength,
   getWrappedLineLayout,
-} from "./inputViewport";
+} from "./rendering/inputViewport";
 import {
   type RTerminalOptions,
-} from "./options";
+} from "./rTerminal/options";
 import {
   RuntimeBackend,
   type RuntimeSessionHandle,
   type RuntimeSessionReconnectInfo,
-} from "../Runtime/runtimeBackend";
-import type { MemberInspectionResult, MemberInspectionTarget } from "../Runtime/backendProtocol";
+} from "../Runtime/backend/runtimeBackend";
+import type { MemberInspectionResult, MemberInspectionTarget } from "../Runtime/backend/backendProtocol";
 import type { WorkspaceData } from "../Runtime/VSCR";
 import {
   InputSnapshot,
@@ -71,7 +71,7 @@ import {
   disposeRuntimeVscodeRIntegrationUi,
 } from "./rTerminal/runtime";
 
-export { resolveRTerminalOptions } from "./options";
+export { resolveRTerminalOptions } from "./rTerminal/options";
 
 class TrackingWriteEmitter extends vscode.EventEmitter<string> {
   constructor(private readonly onFireCallback: (data: string) => void) {

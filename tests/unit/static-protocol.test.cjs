@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { createCompletionParams } = loadSource('src/Language/completion/protocol.ts');
+const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts');
 
 test('static requests leave unfinished syntax recovery to languageserver', () => {
   for (const text of ['{ f <- function(alpha) NULL; f(', 'f <- function() { x |>',
@@ -21,7 +21,7 @@ test('static requests leave unfinished syntax recovery to languageserver', () =>
 });
 
 test('native array replies normalize member provenance before static filtering', () => {
-  const { adaptNativeCompletionResult } = loadSource('src/Language/completion/nativeMetadata.ts');
+  const { adaptNativeCompletionResult } = loadSource('src/Language/completion/sources/nativeMetadata.ts');
   const input = Object.freeze(Object.assign([
     Object.freeze({ label: 'alpha', data: { type: 'member' } }),
     Object.freeze({ label: 'ambient', data: { type: 'scope' } }),
@@ -37,9 +37,9 @@ test('native array replies normalize member provenance before static filtering',
 });
 
 test('terminal static contexts share one syntax snapshot across classification and prefix extraction', () => {
-  const parser = loadSource('src/Language/completion/contextParser.ts');
+  const parser = loadSource('src/Language/completion/context/contextParser.ts');
   const snapshots = [];
-  const { getStaticCompletionContext, getStaticFallbackContext } = loadSource('src/Language/completion/syntax.ts', {
+  const { getStaticCompletionContext, getStaticFallbackContext } = loadSource('src/Language/completion/context/syntax.ts', {
     './contextParser': { ...parser, getCompletionSyntax: (...args) => {
       snapshots.push(args);
       return parser.getCompletionSyntax(...args);
@@ -74,10 +74,10 @@ test('terminal static contexts share one syntax snapshot across classification a
 });
 
 test('protocol syntax shares tokenization and preserves the actual cursor on fuzzy requests', () => {
-  const lexer = loadSource('src/Language/lexer.ts');
+  const lexer = loadSource('src/Language/syntax/lexer.ts');
   let tokenizations = 0;
-  const { createCompletionParams } = loadSource('src/Language/completion/protocol.ts', {
-    '../lexer': { ...lexer, tokenize: (...args) => { tokenizations++; return lexer.tokenize(...args); } },
+  const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts', {
+    '../../syntax/lexer': { ...lexer, tokenize: (...args) => { tokenizations++; return lexer.tokenize(...args); } },
   });
   for (const [marked, expected] of [
     ['factory()[[1]] |> target(│)', { rConsoleCall: 'target', rConsoleArgumentTags: ['', null] }],
@@ -99,10 +99,10 @@ test('protocol syntax shares tokenization and preserves the actual cursor on fuz
 });
 
 test('native dependency discovery shares cursor tokens across contexts and keeps requests independent', async () => {
-  const lexer = loadSource('src/Language/lexer.ts');
+  const lexer = loadSource('src/Language/syntax/lexer.ts');
   const scans = [];
-  const { provideNativeStaticCompletion } = loadSource('src/Language/completion/nativeStaticProvider.ts', {
-    '../lexer': { ...lexer, tokenize: code => { scans.push(code); return lexer.tokenize(code); } },
+  const { provideNativeStaticCompletion } = loadSource('src/Language/completion/static/nativeStaticProvider.ts', {
+    '../../syntax/lexer': { ...lexer, tokenize: code => { scans.push(code); return lexer.tokenize(code); } },
   });
   for (const [marked, fragment, lookup] of [
     ['factory()$al│pha', 'al', 'function'],
@@ -132,10 +132,10 @@ test('native dependency discovery shares cursor tokens across contexts and keeps
 });
 
 test('opaque projected receivers share cursor tokens and retain their projected positions', () => {
-  const lexer = loadSource('src/Language/lexer.ts');
+  const lexer = loadSource('src/Language/syntax/lexer.ts');
   const scans = [];
-  const { createCompletionParams } = loadSource('src/Language/completion/protocol.ts', {
-    '../lexer': { ...lexer, tokenize: code => { scans.push(code); return lexer.tokenize(code); } },
+  const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts', {
+    '../../syntax/lexer': { ...lexer, tokenize: code => { scans.push(code); return lexer.tokenize(code); } },
   });
   for (const [marked, fragment] of [['factory()$al│pha', 'al'], ['factory()[["al│pha"]]', '"al']]) {
     // A preceding selected package function adds a qualifier to this projection.

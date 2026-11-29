@@ -6,15 +6,15 @@ const net = require("node:net");
 const { once } = require("node:events");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { authenticateLspSocket } = loadSource("src/Language/lspSocketAuth.ts");
-const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backendAuthentication.ts");
+const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspSocketAuth.ts");
+const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backend/backendAuthentication.ts");
 
 const token = "a".repeat(64);
 
 test("LSP handshake uses the backend authentication deadline, not the R startup deadline", () => {
   assert.equal(BACKEND_AUTH_TIMEOUT_MS, 3000);
-  const authSource = fs.readFileSync(path.join(__dirname, "../../src/Language/lspSocketAuth.ts"), "utf8");
-  const clientSource = fs.readFileSync(path.join(__dirname, "../../src/Language/consoleLspClient.ts"), "utf8");
+  const authSource = fs.readFileSync(path.join(__dirname, "../../src/Language/consoleLspClient/lspSocketAuth.ts"), "utf8");
+  const clientSource = fs.readFileSync(path.join(__dirname, "../../src/Language/consoleLspClient/client.ts"), "utf8");
   const script = fs.readFileSync(path.join(__dirname, "../../resources/r/console-language-server.R"), "utf8");
   assert.match(authSource, /timeoutMs = BACKEND_AUTH_TIMEOUT_MS/);
   assert.match(clientSource, /authenticateLspSocket\(socket, authToken, BACKEND_AUTH_TIMEOUT_MS, clientNonce\)/);

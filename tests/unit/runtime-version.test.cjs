@@ -6,14 +6,14 @@ const root = path.resolve(__dirname, "../..");
 
 test("Rust and TypeScript agree on authenticated protocol version 4", () => {
   const source = fs.readFileSync(path.join(root, "sidecar/pty-host/src/protocol.rs"), "utf8");
-  const { BACKEND_PROTOCOL_VERSION } = require("../helpers/load-source.cjs")("src/Runtime/backendProtocol.ts");
+  const { BACKEND_PROTOCOL_VERSION } = require("../helpers/load-source.cjs")("src/Runtime/backend/backendProtocol.ts");
   assert.equal(BACKEND_PROTOCOL_VERSION, 4);
   assert.equal(Number(/const PROTOCOL_VERSION: u32 = (\d+);/.exec(source)?.[1]), BACKEND_PROTOCOL_VERSION);
 });
 
 test("the implementation guide documents the active backend protocol", () => {
   const source = fs.readFileSync(path.join(root, "docs/IMPLEMENTATION.md"), "utf8");
-  const { BACKEND_PROTOCOL_VERSION } = require("../helpers/load-source.cjs")("src/Runtime/backendProtocol.ts");
+  const { BACKEND_PROTOCOL_VERSION } = require("../helpers/load-source.cjs")("src/Runtime/backend/backendProtocol.ts");
   const examples = [...source.matchAll(/"protocolVersion":(\d+)/g)].map(match => Number(match[1]));
   assert.ok(examples.length >= 1, "documentation must include a runtime connection example");
   assert.ok(examples.every(version => version === BACKEND_PROTOCOL_VERSION),

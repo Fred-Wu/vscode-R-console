@@ -15,18 +15,18 @@ function harness(t) {
     window: { createOutputChannel: () => ({ appendLine: line => logs.push(line), dispose() {} }) },
   };
   // Share the production diagnostics state across both separately bundled hosts.
-  const diagnostics = loadSource('src/Language/completion/outputChannel.ts', { vscode });
+  const diagnostics = loadSource('src/Language/completion/diagnostics/outputChannel.ts', { vscode });
   const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
     vscode,
-    '../../Language/completion/outputChannel': diagnostics,
+    '../../Language/completion/diagnostics/outputChannel': diagnostics,
     '../../Language/consoleLspClient': { ConsoleLspClient: class {} },
-    '../../Language/virtualRDocument': { VirtualRDocument: class {} },
+    '../../Language/consoleLspClient/virtualRDocument': { VirtualRDocument: class {} },
   });
   const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
     vscode, './rTerminal/lang': {}, './rTerminal/runtime': { getCachedRuntimeWorkspaceData: () => undefined },
-    '../Language/completion/outputChannel': diagnostics,
+    '../Language/completion/diagnostics/outputChannel': diagnostics,
   });
-  const { provideNativeStaticCompletion } = loadSource('src/Language/completion/nativeStaticProvider.ts');
+  const { provideNativeStaticCompletion } = loadSource('src/Language/completion/static/nativeStaticProvider.ts');
   const lang = new RTermLang({ extensionPath: '', rPath: 'R', env: {}, getStaticAnalysisEnabled: () => true });
   let nativeCalls = 0, requests = 0;
   const provider = { provideStaticCompletion: request => {

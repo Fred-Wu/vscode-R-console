@@ -14,9 +14,9 @@ const vscode = {
   SnippetString: class { constructor(value) { this.value = value; } },
 };
 const completion = loadSource("src/Language/completion.ts", { vscode });
-const { getStaticFallbackContext } = loadSource('src/Language/completion/syntax.ts');
-const { storedCompletionReceiver } = loadSource('src/Language/completion/sourceReceiver.ts');
-const { provideNativeStaticCompletion } = loadSource('src/Language/completion/nativeStaticProvider.ts');
+const { getStaticFallbackContext } = loadSource('src/Language/completion/context/syntax.ts');
+const { storedCompletionReceiver } = loadSource('src/Language/completion/static/sourceReceiver.ts');
+const { provideNativeStaticCompletion } = loadSource('src/Language/completion/static/nativeStaticProvider.ts');
 // Model the production native adapter explicitly; runtime-only providers have no static capability.
 const nativeProvider = provider => ({ ...provider, provideStaticCompletion: request =>
   provideNativeStaticCompletion(binding => provider.provideCompletionItems(request.document, request.position,
@@ -47,7 +47,7 @@ function harness({ staticAnalysis = true, inspected, lspItems, sessionData, stor
       appendLine: line => logs.push(line), dispose() {},
     }) } },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "", rPath: "R", env: {},
@@ -1191,7 +1191,7 @@ test('unknown signatures allow fuzzy expression retries while retaining paramete
 });
 
 test('multiline static edit mapping shares document reads across candidates', async () => {
-  const { getLanguageServerCompletions } = loadSource('src/Language/completion/languageServer.ts', { vscode });
+  const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', { vscode });
   const input = 'factory()[, co\nlumn]';
   const position = new Position(0, 14);
   const context = completion.getStaticCompletionContext(input.split('\n')[0], 14, input.slice(0, 14), input.slice(14));

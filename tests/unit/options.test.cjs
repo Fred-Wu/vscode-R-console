@@ -12,7 +12,7 @@ function resolver(platform) {
       ? path.relative(path.parse(folder).root, folder)
       : folder;
   let registry = "";
-  const api = loadSource("src/Terminal/options.ts", {
+  const api = loadSource("src/Terminal/rTerminal/options.ts", {
     vscode: {
       workspace: {
         getConfiguration: () => ({ get: (key) => settings[key] }),

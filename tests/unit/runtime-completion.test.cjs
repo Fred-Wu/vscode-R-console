@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { runtimeCompletionText } = loadSource("src/Language/completion/runtimeDocument.ts");
+const { runtimeCompletionText } = loadSource("src/Language/completion/sources/runtimeDocument.ts");
 const pkg = require("../../package.json");
 
 test("static completion is opt-in and disabled by default", () => {

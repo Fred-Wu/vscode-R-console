@@ -10,10 +10,10 @@ function fixture(t) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const library = path.join(base, "parent", "library");
   fs.mkdirSync(library, { recursive: true });
-  const { captureLibraryPin } = loadSource("src/Language/libraryLocationPin.ts");
+  const { captureLibraryPin } = loadSource("src/Language/packageInventory/filesystem/libraryLocationPin.ts");
   const calls = [];
   let before = async () => {};
-  const { checkLibraryPinAsync } = loadSource("src/Language/libraryLocationPin.ts", { fs: {
+  const { checkLibraryPinAsync } = loadSource("src/Language/packageInventory/filesystem/libraryLocationPin.ts", { fs: {
     ...fs, lstatSync: () => assert.fail("asynchronous validation must not use synchronous I/O"),
     promises: { ...fs.promises, lstat: async (...args) => {
       calls.push(args[0]); await before(args[0]); return fs.promises.lstat(...args);

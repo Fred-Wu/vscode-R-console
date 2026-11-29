@@ -1,6 +1,6 @@
 const loadSource = require("./load-source.cjs");
-const parser = loadSource("src/Language/parser.ts");
-const runtime = loadSource("src/Terminal/rTerminal/runtime.ts", { vscode: { window: { showErrorMessage() {} } }, "../../Language/parser": parser });
+const parser = loadSource("src/Language/syntax/parser.ts");
+const runtime = loadSource("src/Terminal/rTerminal/runtime.ts", { vscode: { window: { showErrorMessage() {} } }, "../../Language/syntax/parser": parser });
 const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
   "./rTerminal/lang": {},
   "./rTerminal/runtime": runtime,
@@ -9,9 +9,9 @@ const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
     workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }) },
   },
 });
-const { InputState } = loadSource("src/Terminal/inputState.ts", { "../Language/parser": parser });
-const { Renderer } = loadSource("src/Terminal/renderer.ts");
-const { KeyProcessor } = loadSource("src/Terminal/keyProcessor.ts");
+const { InputState } = loadSource("src/Terminal/input/inputState.ts", { "../../Language/syntax/parser": parser });
+const { Renderer } = loadSource("src/Terminal/rendering/renderer.ts");
+const { KeyProcessor } = loadSource("src/Terminal/input/keyProcessor.ts");
 
 function deferred() {
   let resolve;
@@ -67,7 +67,7 @@ function nextPrompt(terminal) {
 
 function createTerminalWithScreen(t) {
   const { Terminal } = require("@xterm/headless");
-  const { InlineCompletion } = loadSource("src/Terminal/inlineCompletion.ts");
+  const { InlineCompletion } = loadSource("src/Terminal/completion/inlineCompletion.ts");
   const fixture = createTerminal();
   const { terminal, output } = fixture;
   const screen = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });

@@ -7,7 +7,7 @@ const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } =
-  require("./helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts");
+  require("./helpers/load-source.cjs")("src/Runtime/backend/runtimeBackend.ts");
 
 test("persistent R supplies live library paths to new LSP processes after crash and reattachment", { timeout: 90000 }, async t => {
   const root = path.resolve(__dirname, "..");

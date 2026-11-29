@@ -1,5 +1,5 @@
-import { pickCompletion } from "./completionPicker";
-import { refineCompletionEntries } from "../../Language/completion/refinement";
+import { pickCompletion } from "../completion/completionPicker";
+import { refineCompletionEntries } from "../../Language/completion/presentation/refinement";
 import * as vscode from "vscode";
 import {
   type CompletionEntries,
@@ -20,12 +20,12 @@ import {
   toCompletionQuickPickItems,
 } from "../../Language/completion";
 import { ConsoleLspClient } from "../../Language/consoleLspClient";
-import { createGuardedBindingResolver } from "../../Language/completion/bindings";
-import { clearCompletionDiagnosticsScope, logConsoleCompletionDecision, noteConsoleCompletionContext } from "../../Language/completion/outputChannel";
-import { completionDecisionContext, type CompletionSuppressionReason } from "../../Language/completion/diagnostics";
-import { VirtualRDocument } from "../../Language/virtualRDocument";
+import { createGuardedBindingResolver } from "../../Language/completion/static/bindings";
+import { clearCompletionDiagnosticsScope, logConsoleCompletionDecision, noteConsoleCompletionContext } from "../../Language/completion/diagnostics/outputChannel";
+import { completionDecisionContext, type CompletionSuppressionReason } from "../../Language/completion/diagnostics/diagnostics";
+import { VirtualRDocument } from "../../Language/consoleLspClient/virtualRDocument";
 import type { WorkspaceData } from "../../Runtime/VSCR";
-import type { MemberInspectionResult } from "../../Runtime/backendProtocol";
+import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 
 export type InputSnapshot = {
   text: string;

@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const parser = loadSource("src/Language/parser.ts");
+const parser = loadSource("src/Language/syntax/parser.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Text: 0, Function: 2, Field: 4, Variable: 5, Value: 11 },
   Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
@@ -495,7 +495,7 @@ test("literal and comment contexts cannot request generic code completions", asy
 });
 
 test("empty-to-typed refinement refreshes newly eligible sources and then reuses typed results", async () => {
-  const { refineCompletionEntries } = loadSource('src/Language/completion/refinement.ts');
+  const { refineCompletionEntries } = loadSource('src/Language/completion/presentation/refinement.ts');
   const input = text => ({ text, textBeforeCursor: text, cursorRow: 0 });
   for (const text of ['lst[[', 'lst[', 'fun(', 'fun(arg = ', 'with(lst, ']) {
     const context = completion.getCompletionContext(text, text.length);

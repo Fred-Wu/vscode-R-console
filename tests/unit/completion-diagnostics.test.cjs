@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { formatCompletionDecision } = loadSource("src/Language/completion/diagnostics.ts");
+const { formatCompletionDecision } = loadSource("src/Language/completion/diagnostics/diagnostics.ts");
 
 test("runtime completion diagnostics use a plain-language reason followed by the same action for each decision", () => {
   const reasons = [
@@ -27,12 +27,12 @@ test("runtime completion diagnostics use a plain-language reason followed by the
 
 test("runtime completion logs deduplicate each reason and context across prefixes", t => {
   const lines = [];
-  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/outputChannel.ts", {
+  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/diagnostics/outputChannel.ts", {
     vscode: { window: { createOutputChannel: () => ({
       appendLine: text => lines.push(text), dispose() {},
     }) } },
   });
-  const { completionDecisionContext } = loadSource("src/Language/completion/diagnostics.ts");
+  const { completionDecisionContext } = loadSource("src/Language/completion/diagnostics/diagnostics.ts");
   let now = 10000;
   t.mock.method(Date, "now", () => now);
   const rejected = { kind: "Rejected", reason: "executable-receiver" };
@@ -89,12 +89,12 @@ test("static diagnostics reuse safety reasons with one consistent outcome and no
 
 test("static diagnostics deduplicate typed prefixes but report a changed cause", () => {
   const lines = [];
-  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/outputChannel.ts", {
+  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/diagnostics/outputChannel.ts", {
     vscode: { window: { createOutputChannel: () => ({
       appendLine: line => lines.push(line), dispose() {},
     }) } },
   });
-  const { completionDecisionContext } = loadSource("src/Language/completion/diagnostics.ts");
+  const { completionDecisionContext } = loadSource("src/Language/completion/diagnostics/diagnostics.ts");
   for (const reason of ["receiver-unresolved", "unresolved-dispatch"]) {
     for (const prefix of ["", "s", "se"]) {
       logConsoleCompletionDecision({ kind: "StaticUnavailable", reason },
@@ -107,12 +107,12 @@ test("static diagnostics deduplicate typed prefixes but report a changed cause",
 
 test("unsupported subscript diagnostics remain deduplicated while typing", () => {
   const lines = [];
-  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/outputChannel.ts", {
+  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/diagnostics/outputChannel.ts", {
     vscode: { window: { createOutputChannel: () => ({
       appendLine: text => lines.push(text), dispose() {},
     }) } },
   });
-  const { completionDecisionContext } = loadSource("src/Language/completion/diagnostics.ts");
+  const { completionDecisionContext } = loadSource("src/Language/completion/diagnostics/diagnostics.ts");
   const rejected = { kind: "Rejected", reason: "executable-receiver" };
   const scope = "subscript-regression";
   for (const input of ["make_object()[[", "make_object()[[a", "make_object()[[al", "make_object()[[alp"]) {
@@ -129,7 +129,7 @@ test("unsupported subscript diagnostics remain deduplicated while typing", () =>
 test("runtime completion decisions are deduplicated separately for each console", () => {
   const lines = [];
   const { logConsoleCompletionDecision, noteConsoleCompletionContext, clearCompletionDiagnosticsScope } =
-    loadSource("src/Language/completion/outputChannel.ts", {
+    loadSource("src/Language/completion/diagnostics/outputChannel.ts", {
       vscode: { window: { createOutputChannel: () => ({
         appendLine: text => lines.push(text), dispose() {},
       }) } },

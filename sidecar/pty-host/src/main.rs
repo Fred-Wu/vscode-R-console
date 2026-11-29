@@ -1,15 +1,11 @@
-#[cfg(any(unix, windows))]
-mod console_input;
-mod host;
-mod library_paths;
-mod member_inspection;
 mod protocol;
-mod registry_key;
-mod registry_lock;
+mod runtime;
+mod sessions;
+
+use runtime::host;
+use sessions::registry_lock;
 #[cfg(windows)]
-mod registry_key_client;
-#[cfg(windows)]
-mod windows_pipe_security;
+use sessions::{registry_key_client, windows_pipe_security};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

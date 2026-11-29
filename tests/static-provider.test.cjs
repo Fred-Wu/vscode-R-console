@@ -2,8 +2,8 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createConsoleLsp } = require('./helpers/console-lsp.cjs');
 const loadSource = require('./helpers/load-source.cjs');
-const { createGuardedBindingResolver } = loadSource('src/Language/completion/bindings.ts');
-const { requestStaticCompletion } = loadSource('src/Language/completion/staticProvider.ts');
+const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
+const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
 const { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider } = require('./helpers/static-completion.cjs');
 
 test('a delayed native reply eventually resolves without losing candidates', { timeout: 60000 }, async t => {
@@ -11,7 +11,7 @@ test('a delayed native reply eventually resolves without losing candidates', { t
   const { collectStaticFallbackEntries } = loadSource('src/Language/completion/service.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Snippet: 14 } },
   });
-  const { getCompletionContext } = loadSource('src/Language/completion/syntax.ts');
+  const { getCompletionContext } = loadSource('src/Language/completion/context/syntax.ts');
   let delayed = false;
   const { client } = createConsoleLsp(t, { afterResponse: async method => {
     if (method.method === 'textDocument/completion' && !delayed) {
@@ -43,7 +43,7 @@ test('ordinary static collections recover delayed replies and preserve literal-n
   const { collectCompletionEntries } = loadSource('src/Language/completion/service.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Snippet: 14 } },
   });
-  const { getCompletionContext } = loadSource('src/Language/completion/syntax.ts');
+  const { getCompletionContext } = loadSource('src/Language/completion/context/syntax.ts');
   let delayed = false;
   const { client } = createConsoleLsp(t, { afterResponse: async method => {
     if (method.method === 'textDocument/completion' && !delayed) {
@@ -148,10 +148,10 @@ test('source method arguments retain call-site provenance across statement layou
 
 test('fuzzy method completion reuses its snapshot after a slow native response', { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
-  const { getLanguageServerCompletions } = loadSource('src/Language/completion/languageServer.ts', {
+  const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Snippet: 14 } },
   });
-  const { getCompletionContext } = loadSource('src/Language/completion/syntax.ts');
+  const { getCompletionContext } = loadSource('src/Language/completion/context/syntax.ts');
   const { client } = createConsoleLsp(t);
   const complete = client.provideCompletionItems.bind(client);
   let requests = 0, reads = 0;
@@ -174,10 +174,10 @@ test('fuzzy method completion reuses its snapshot after a slow native response',
 
 test('real static provider broadens independent symbols with unknown callable parameters', { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
-  const { getLanguageServerCompletions } = loadSource('src/Language/completion/languageServer.ts', {
+  const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Snippet: 14 } },
   });
-  const { getCompletionContext } = loadSource('src/Language/completion/syntax.ts');
+  const { getCompletionContext } = loadSource('src/Language/completion/context/syntax.ts');
   const { client, instances } = createConsoleLsp(t);
   for (const input of ['g <- function(f) { f(qnrm', 'g <- function(f) { f(x = qnrm']) {
     const result = await getLanguageServerCompletions(getCompletionContext(input, input.length),

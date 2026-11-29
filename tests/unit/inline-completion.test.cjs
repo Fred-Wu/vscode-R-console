@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { test, after } = require("node:test");
 const { Terminal } = require("@xterm/headless");
 const loadSource = require("../helpers/load-source.cjs");
-const { InlineCompletion } = loadSource("src/Terminal/inlineCompletion.ts");
+const { InlineCompletion } = loadSource("src/Terminal/completion/inlineCompletion.ts");
 const widthTerminal = new Terminal({ cols: 20, rows: 2 });
 const unicode = widthTerminal._core.unicodeService;
 after(() => widthTerminal.dispose());
@@ -591,7 +591,7 @@ test("typing publishes an empty list when matches or the completion context disa
       QuickPickItemKind: { Separator: -1 }, SnippetString: class {},
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
   lang.getCompletionProvider = async () => undefined;
@@ -623,7 +623,7 @@ test("inline completion navigates, clamps and accepts selected item", () => {
 
 test("scrollbar dragging moves the viewport independently, clamps, and releases outside the box", t => {
   const { terminal } = createTerminal(t);
-  const { KeyProcessor } = loadSource("src/Terminal/keyProcessor.ts");
+  const { KeyProcessor } = loadSource("src/Terminal/input/keyProcessor.ts");
   const keys = new KeyProcessor();
   terminal.inputState.insertText("a");
   const choices = Array.from({ length: 100 }, (_, i) => ({
@@ -1451,7 +1451,7 @@ test("empty completion lists do not reserve terminal rows", () => {
 });
 
 test("unchanged inline suggestions are not repainted for a same-row input edit", () => {
-  const { Renderer } = loadSource("src/Terminal/renderer.ts");
+  const { Renderer } = loadSource("src/Terminal/rendering/renderer.ts");
   let writes = [];
   const renderer = new Renderer(text => writes.push(text));
   renderer.renderWithCursor(["a"], 0, 1, 80, [0], ["main"], ["╭───╮", "│ ● │", "╰───╯"]);
@@ -1472,7 +1472,7 @@ test("clearing the last typed character dismisses suggestions and blocks stale r
     vscode: { EventEmitter: class {}, workspace: { getConfiguration: () => ({ get: (key) =>
       key === "completionUI" ? "inline" : "typing" }) } },
   });
-  const { InputState } = loadSource("src/Terminal/inputState.ts");
+  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
   const terminal = Object.assign(Object.create(RTerminal.prototype), {
     inputState: new InputState(), mode: "ready", promptReady: true,
     inlineCompletion: new InlineCompletion(unicode),
@@ -1495,7 +1495,7 @@ test("whitespace-only input also dismisses pending inline suggestions", () => {
     "./rTerminal/lang": {},
     vscode: { EventEmitter: class {}, workspace: { getConfiguration: () => ({ get: () => "inline" }) } },
   });
-  const { InputState } = loadSource("src/Terminal/inputState.ts");
+  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
   const terminal = Object.assign(Object.create(RTerminal.prototype), {
     inputState: new InputState(), mode: "ready", promptReady: true,
     inlineCompletion: new InlineCompletion(unicode),
@@ -1604,7 +1604,7 @@ test("suggestion panel tracks typed column, clamps near right edge and hit-tests
 });
 
 test("typed matches use theme foreground, selected text has a continuous background, and group backgrounds remain plain", () => {
-  const { resolveInlineCompletionColors } = loadSource("src/Terminal/inlineCompletion.ts");
+  const { resolveInlineCompletionColors } = loadSource("src/Terminal/completion/inlineCompletion.ts");
   const colors = resolveInlineCompletionColors(true, {
     "editorSuggestWidget.highlightForeground": "#1379bd",
     "editorSuggestWidget.selectedBackground": "#ddeeff",
@@ -1839,7 +1839,7 @@ test("wide characters at wrap boundaries keep redraws, cursor and mouse targets 
 });
 
 test("windowed clipping preserves supplementary characters and mixed Unicode cell widths", () => {
-  const { buildWindowedRenderPlan } = loadSource("src/Terminal/inputViewport.ts");
+  const { buildWindowedRenderPlan } = loadSource("src/Terminal/rendering/inputViewport.ts");
   const width = text => [...text].reduce((sum, char) => sum + unicode.wcwidth(char.codePointAt(0)), 0);
   for (const text of ["𠀀".repeat(30), "漢".repeat(20) + "e\u0301".repeat(20)]) {
     assert.equal(width(text), text.length);
@@ -1887,8 +1887,8 @@ test("manually opened completion keeps the input tail and caret visible while ed
 
 test("splitting a highlighted token preserves its style below the completion panel", t => {
   const { terminal, screen } = createTerminal(t, 24, 16);
-  const { Renderer } = loadSource("src/Terminal/renderer.ts");
-  const { ConsoleSyntax } = loadSource("src/Terminal/consoleSyntax.ts", {
+  const { Renderer } = loadSource("src/Terminal/rendering/renderer.ts");
+  const { ConsoleSyntax } = loadSource("src/Terminal/rendering/consoleSyntax.ts", {
     "./syntaxTheme": { SyntaxTheme: class {
       resolveDefaultForegroundAnsi() { return "\x1b[37m"; }
       resolveSemanticTokenToAnsi() { return "\x1b[32m"; }

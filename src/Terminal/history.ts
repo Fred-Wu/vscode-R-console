@@ -1,8 +1,8 @@
 import * as path from "path";
 import { createHash, randomUUID } from "crypto";
-import type { HistoryWrite, HistoryDeletion } from "./historyStore";
+import type { HistoryWrite, HistoryDeletion } from "./history/historyStore";
 import { Worker } from "worker_threads";
-import { HistoryBuffer } from "./historyBuffer";
+import { HistoryBuffer } from "./history/historyBuffer";
 
 export type HistoryScope = "workspace" | "global";
 

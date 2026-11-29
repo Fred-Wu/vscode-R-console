@@ -3,11 +3,11 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 
 function adapter() {
-  const parser = loadSource('src/Language/completion/contextParser.ts');
-  const receivers = loadSource('src/Language/completion/sourceReceiver.ts');
+  const parser = loadSource('src/Language/completion/context/contextParser.ts');
+  const receivers = loadSource('src/Language/completion/static/sourceReceiver.ts');
   const scans = [], discoveries = [];
-  const { provideNativeStaticCompletion } = loadSource('src/Language/completion/nativeStaticProvider.ts', {
-    './contextParser': { ...parser, getCompletionSyntax: (...args) => {
+  const { provideNativeStaticCompletion } = loadSource('src/Language/completion/static/nativeStaticProvider.ts', {
+    '../context/contextParser': { ...parser, getCompletionSyntax: (...args) => {
       scans.push(args);
       return parser.getCompletionSyntax(...args);
     } },
@@ -23,9 +23,9 @@ test('native fuzzy retries reuse analysis while new collections read fresh store
   const h = adapter();
   const vscode = { Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
     CompletionItemKind: { Text: 0, Method: 1, Function: 2, Field: 4, Snippet: 14 } };
-  const { getLanguageServerCompletions } = loadSource('src/Language/completion/languageServer.ts', { vscode });
-  const { getCompletionContext } = loadSource('src/Language/completion/syntax.ts');
-  const { createGuardedBindingResolver } = loadSource('src/Language/completion/bindings.ts');
+  const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', { vscode });
+  const { getCompletionContext } = loadSource('src/Language/completion/context/syntax.ts');
+  const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
   const heading = 'heading <- "😀"\n', line = 'factory()$method(apa)';
   const input = heading + line, column = line.length - 1, cursor = heading.length + column;
   const context = getCompletionContext(line, column, input.slice(0, cursor), input.slice(cursor));

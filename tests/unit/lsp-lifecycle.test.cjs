@@ -388,7 +388,7 @@ test("stored method arguments are fetched afresh and never borrowed from global 
 });
 
 test("prefix retries share native argument snapshots only within the current request", async t => {
-  const { getLanguageServerCompletions } = loadSource('src/Language/completion/languageServer.ts', {
+  const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Field: 4 } },
   });
   const text = 'obj$fun(alpha_beta = "zzz';
@@ -1154,8 +1154,8 @@ test('static provider cancellation reaches the LSP and rejects late results', as
     token = currentToken; started();
     return new Promise(resolve => { release = resolve; });
   } });
-  const { requestStaticCompletion } = loadSource('src/Language/completion/staticProvider.ts');
-  const { createGuardedBindingResolver } = loadSource('src/Language/completion/bindings.ts');
+  const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
+  const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
   const controller = new AbortController();
   const input = 'stats::lm(';
   const position = new Position(0, input.length);

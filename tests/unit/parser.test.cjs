@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const parser = loadSource("src/Language/parser.ts");
+const parser = loadSource("src/Language/syntax/parser.ts");
 
 test("completion parsing closes unfinished delimiters without mistaking literal text for syntax", () => {
   const definition = 'g <- function(`a b`, normal) NULL\n';

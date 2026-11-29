@@ -7,11 +7,11 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { createTerminal } = require("../helpers/inline-terminal.cjs");
 function loadHistoryStore(mocks = {}) {
-  const { HistoryStore, ...storage } = loadSource("src/Terminal/historyStore.ts", mocks);
+  const { HistoryStore, ...storage } = loadSource("src/Terminal/history/historyStore.ts", mocks);
   return { ...loadSource("src/Terminal/history.ts"), ...storage, HistoryManager: HistoryStore };
 }
 
-const { KeyProcessor } = loadSource("src/Terminal/keyProcessor.ts");
+const { KeyProcessor } = loadSource("src/Terminal/input/keyProcessor.ts");
 
 test("mouse decoding preserves fragmented drag reports and releases outside the panel", () => {
   const keys = new KeyProcessor();
@@ -22,7 +22,7 @@ test("mouse decoding preserves fragmented drag reports and releases outside the 
   ]);
   assert.deepEqual(keys.parseInputChunk("\x1b[<35;1;1M"), [], "unheld mouse movement is ignored");
 });
-const { InputState } = loadSource("src/Terminal/inputState.ts");
+const { InputState } = loadSource("src/Terminal/input/inputState.ts");
 const { HistoryManager, getHistoryPickerTogglePresentation, historyPickerText } =
   loadHistoryStore();
 
@@ -328,7 +328,7 @@ test("separate node processes append to the same history without lost commands",
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, "history");
   const loader = path.resolve(__dirname, "../helpers/load-source.cjs");
-  const source = path.resolve(__dirname, "../../src/Terminal/historyStore.ts");
+  const source = path.resolve(__dirname, "../../src/Terminal/history/historyStore.ts");
   const code = `
     const HistoryManager = require(process.argv[1])(process.argv[2]).HistoryStore;
     const history = new HistoryManager(process.argv[3]);

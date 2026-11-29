@@ -5,8 +5,8 @@ const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { captureLibraryPin, checkLibraryPin } = loadSource("src/Language/libraryLocationPin.ts");
-const { LibraryPathEntryMonitor } = loadSource("src/Language/libraryPathEntryMonitor.ts");
+const { captureLibraryPin, checkLibraryPin } = loadSource("src/Language/packageInventory/filesystem/libraryLocationPin.ts");
+const { LibraryPathEntryMonitor } = loadSource("src/Language/packageInventory/monitoring/libraryPathEntryMonitor.ts");
 
 const linkKind = process.platform === "win32" ? "junction" : "dir";
 function fakeClock() {
@@ -124,7 +124,7 @@ test("routine validation never resolves aliases, including after a later link ch
   const alias = path.join(f.base, "alias"), middle = path.join(parent, "library");
   fs.symlinkSync(parent, alias, linkKind); fs.symlinkSync(first, middle, linkKind);
   let capturing = true;
-  const pinning = loadSource("src/Language/libraryLocationPin.ts", { fs: { ...fs,
+  const pinning = loadSource("src/Language/packageInventory/filesystem/libraryLocationPin.ts", { fs: { ...fs,
     readlinkSync: (...args) => { assert.ok(capturing); return fs.readlinkSync(...args); },
     realpathSync: { native: (...args) => { assert.ok(capturing); return fs.realpathSync.native(...args); } },
   } });

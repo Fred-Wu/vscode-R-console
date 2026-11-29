@@ -20,7 +20,7 @@ function fixture(t, banner = "") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-history-worker-"));
   const workerPath = path.join(dir, "historyWorker.js");
   buildSync({
-    entryPoints: [path.resolve(__dirname, "../../src/Terminal/historyWorker.ts")],
+    entryPoints: [path.resolve(__dirname, "../../src/Terminal/history/historyWorker.ts")],
     bundle: true, platform: "node", format: "cjs", outfile: workerPath,
     banner: { js: banner },
   });
@@ -98,7 +98,7 @@ test("console input and submission continue while history reads, compacts, and w
   }
   await waitFor(() => !history.sent && !history.pending.length);
   assert.equal(f.workers.length, 1);
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const stored = new HistoryStore(path.join(f.dir, "history"));
   stored.load();
   for (const code of sent) assert.equal(stored.getEntries().filter((entry) => entry === code).length, 1);
@@ -281,7 +281,7 @@ test("F8 does not block sequential history writes while the picker is open", asy
   history.push("second()");
   await waitFor(() => history.unconfirmed.length === 0);
   // Both requests have reached storage even though F8 still defers UI updates.
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const persisted = new HistoryStore(path.join(f.dir, "history"));
   persisted.load();
   assert.deepEqual(persisted.getEntries(), ["first()", "second()"]);
@@ -302,7 +302,7 @@ test("closing a console drains queued writes after a contended lock is released"
   await waitFor(() => f.messages.some((message) => message.id !== undefined));
   fs.unlinkSync(lock);
   await f.disposeHistoryWorker();
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const restored = new HistoryStore(file);
   restored.load();
   assert.deepEqual(restored.getEntries(), ["retained-on-close()"]);
@@ -324,7 +324,7 @@ test("worker restart replays unacknowledged commands without duplicates", async 
   await waitFor(() => f.workers.length === 2);
   fs.unlinkSync(lock);
   await waitFor(() => history.unconfirmed.length === 0);
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const restored = new HistoryStore(file);
   restored.load();
   assert.deepEqual(restored.getEntries(), ["before()", "during-lock()"]);
@@ -345,7 +345,7 @@ test("dead worker's lock token can be reclaimed by its replacement", (t) => {
   fs.writeFileSync(lock, token);
   // The token belongs to a previously crashed worker, not the live worker.
   // Here test the store directly using its explicit dead-worker ownership list.
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts", {
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts", {
     worker_threads: { workerData: {
       historyOwner: "replacement-worker-token",
       orphanOwners: [token],
@@ -374,7 +374,7 @@ test("worker failure retains history and resumes persistence", async (t) => {
   history.resetIndex();
   assert.equal(history.navigate(-1), "during-restart()");
   assert.equal(history.navigate(-1), "before()");
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const store = new HistoryStore(path.join(f.dir, "history"));
   store.load();
   assert.deepEqual(store.getEntries(), ["before()", "during-restart()"]);
@@ -393,7 +393,7 @@ test("delete one occurrence immediately updates picker and persisted history", a
   assert.deepEqual((await history.getPage("repeat()", false)).entries.map((item) => item.code), ["repeat()"]);
   assert.deepEqual(history.getEntries(), ["repeat()", "other()"]);
   resume();
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const stored = new HistoryStore(path.join(f.dir, "history"));
   stored.load();
   assert.deepEqual(stored.getEntries(), ["repeat()", "other()"]);
@@ -427,7 +427,7 @@ test("delete all clears worker storage, picker and navigation without clearing o
   current.resetIndex();
   assert.equal(current.navigate(-1), undefined);
   assert.deepEqual(independent.getEntries(), ["keep()"]);
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const restored = new HistoryStore(file);
   restored.load();
   assert.deepEqual(restored.getEntries(), []);
@@ -586,7 +586,7 @@ test("Up and Down load older history incrementally without replacing the entire 
 test("a stale pending write in another store cannot resurrect deleted history", (t) => {
   const f = fixture(t);
   const file = path.join(f.dir, "history");
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const first = new HistoryStore(file);
   const second = new HistoryStore(file);
   first.load(); second.load();
@@ -608,7 +608,7 @@ test("a stale pending write in another store cannot resurrect deleted history", 
 test("failed deletion keeps pending commands for a later successful append", (t) => {
   const f = fixture(t);
   const file = path.join(f.dir, "history");
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const store = new HistoryStore(file);
   store.load();
   const lock = file + ".lock";
@@ -652,7 +652,7 @@ test("collapsed duplicate deletion includes matches outside the loaded foregroun
   assert.equal(group.length, 1);
   await history.deleteEntries(group, true);
   assert.deepEqual((await history.getPage("duplicate()", false)).entries, []);
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const reopened = new HistoryStore(file);
   reopened.load();
   assert.equal(reopened.getEntries().filter((code) => code === "duplicate()").length, 0);
@@ -747,7 +747,7 @@ test("Up and Down preserve the unfinished input and cursor while browsing histor
     vscode: { EventEmitter: class {}, window: { createOutputChannel: () => ({}) } },
     "./rTerminal/lang": {},
   });
-  const { InputState } = loadSource("src/Terminal/inputState.ts");
+  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
   const inputState = new InputState();
   inputState.insertText("draft command");
   inputState.cursorPosition = 5;
@@ -775,7 +775,7 @@ test("worker restart replays an in-flight deletion and settles its request", asy
   await f.workers[0].terminate();
   await request;
   assert.deepEqual(history.getEntries(), []);
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const restored = new HistoryStore(file);
   restored.load();
   assert.deepEqual(restored.getEntries(), []);
@@ -814,7 +814,7 @@ test("Ctrl+R searches older pages and repeated presses advance to older matches"
     vscode: { EventEmitter: class {}, window: { createOutputChannel: () => ({}) } },
     "./rTerminal/lang": {},
   });
-  const { InputState } = loadSource("src/Terminal/inputState.ts");
+  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
   const inputState = new InputState();
   inputState.insertText("needle");
   const terminal = Object.assign(Object.create(RTerminal.prototype), {
@@ -897,7 +897,7 @@ test("rapid repeated Up presses at the older-page boundary are processed in orde
     vscode: { EventEmitter: class {}, window: { createOutputChannel: () => ({}) } },
     "./rTerminal/lang": {},
   });
-  const { InputState } = loadSource("src/Terminal/inputState.ts");
+  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
   const inputState = new InputState();
   const terminal = Object.assign(Object.create(RTerminal.prototype), {
     mode: "ready", promptReady: true, promptVisible: true,
@@ -914,7 +914,7 @@ test("rapid repeated Up presses at the older-page boundary are processed in orde
 
 test("new Delete All supersedes older deletion rules without admitting stale writes", (t) => {
   const f = fixture(t);
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const file = path.join(f.dir, "history");
   const history = new HistoryStore(file);
   history.load();
@@ -1050,7 +1050,7 @@ test("native Quick Pick checkbox clicks and Select All never replace picker item
 
 test("history load repairs interrupted tagged records with submitted-at timestamps", (t) => {
   const f = fixture(t);
-  const { HistoryStore } = loadSource("src/Terminal/historyStore.ts");
+  const { HistoryStore } = loadSource("src/Terminal/history/historyStore.ts");
   const file = path.join(f.dir, "history");
   const good = "11111111-1111-4111-8111-111111111111";
   const partial = "22222222-2222-4222-8222-222222222222";
@@ -1195,7 +1195,7 @@ test("F8 automatically loads more near last active entry without duplicate reque
 });
 
 test("complete CRLF tagged history is preserved during interrupted-write recovery", (t) => {
-  const f=fixture(t), { HistoryStore }=loadSource("src/Terminal/historyStore.ts");
+  const f=fixture(t), { HistoryStore }=loadSource("src/Terminal/history/historyStore.ts");
   const file=path.join(f.dir,"history");
   const id="11111111-1111-4111-8111-111111111111";
   const bad="22222222-2222-4222-8222-222222222222";
@@ -1245,7 +1245,7 @@ test("OK and Enter restore checked commands as one chronological editable draft"
       window:{createQuickPick:()=>picker,createOutputChannel:()=>({})}},
     "./rTerminal/lang":{},
   });
-  const {InputState}=loadSource("src/Terminal/inputState.ts");
+  const {InputState}=loadSource("src/Terminal/input/inputState.ts");
   const inputState=new InputState();
   let executed=0;
   const terminal=Object.assign(Object.create(RTerminal.prototype),{
@@ -1314,7 +1314,7 @@ test("F8 restores one checked occurrence at its original Up/Down history positio
       window: { createQuickPick: () => picker, createOutputChannel: () => ({}) },
     }, "./rTerminal/lang": {},
   });
-  const { InputState } = loadSource("src/Terminal/inputState.ts");
+  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
   const inputState = new InputState();
   const terminal = Object.assign(Object.create(RTerminal.prototype), {
     mode: "ready", promptReady: true, rHistory: history, inputState,

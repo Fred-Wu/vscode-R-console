@@ -7,7 +7,7 @@ const { once } = require("node:events");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { session } = require("../helpers/persistent-session.cjs");
-const { PersistentSessionRegistry } = loadSource("src/Runtime/persistentSessionRegistry.ts");
+const { PersistentSessionRegistry } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-registry-lock-"));

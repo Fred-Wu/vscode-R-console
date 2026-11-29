@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const protocol = loadSource("src/Runtime/backendProtocol.ts");
+const protocol = loadSource("src/Runtime/backend/backendProtocol.ts");
 
 function frame(kind, payload, id = 0) {
   const header = Buffer.alloc(12);

@@ -5,7 +5,7 @@ const { runRJson } = require('./helpers/run-r-json.cjs');
 // Exercise the real parser/recovery/inference engine without starting a socket
 // server. Console input is data: these fixtures are never sourced or evaluated.
 const setup = String.raw`
-  source('resources/r/completion-static.R')
+  source('resources/r/console-language-server/completion-static.R')
   fixture <- function(marked) {
     before <- strsplit(marked, '|CURSOR|', fixed = TRUE)[[1L]][[1L]]
     content <- strsplit(sub('|CURSOR|', '', marked, fixed = TRUE), '\n', fixed = TRUE)[[1L]]
@@ -162,7 +162,7 @@ test('static literal requests use native parse queue cancellation and current-ve
       native_calls <<- native_calls + 1L
       self$deliver(structure(list(id = id, result = list(items = list())), class = 'Response'))
     }))
-    source('resources/r/completion-provider.R')
+    source('resources/r/console-language-server/completion-provider.R')
     console_supplement_completion <- function(reply, self, params) reply
     handler <- server$request_handlers[['textDocument/completion']]
     params <- list(textDocument = list(uri = uri), position = list(line = 0L, character = 47L),

@@ -1,4 +1,4 @@
-import { SessionAttachment, type AttachmentResult } from "./Runtime/sessionAttachment";
+import { SessionAttachment, type AttachmentResult } from "./Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
@@ -15,7 +15,7 @@ import {
 import { disposeVscodeRIntegrationForRuntimeSession } from "./Runtime/VSCR";
 import {
   getPlatformRPathConfigEntry,
-} from "./Terminal/options";
+} from "./Terminal/rTerminal/options";
 import {
   PersistentSessionStorage,
   getPersistentSessionRegistryPath,
@@ -23,10 +23,10 @@ import {
   hasLivePersistedRuntime,
   type PersistedConsoleRecord,
   type TerminalContext,
-} from "./Runtime/persistentSessionRegistry";
-import { showLegacySessionNotice, manageLegacySessions, closeLegacyConsoleView } from "./Terminal/legacySessionNotice";
-import { readSessionRegistryKey } from "./Runtime/sessionRegistryKey";
-import { getBundledRustSidecarPath } from "./Runtime/runtimeBackend";
+} from "./Runtime/sessions/persistentSessionRegistry";
+import { showLegacySessionNotice, manageLegacySessions, closeLegacyConsoleView } from "./Terminal/rTerminal/legacySessionNotice";
+import { readSessionRegistryKey } from "./Runtime/sessions/sessionRegistryKey";
+import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
 
 type ConsoleRecord = {
   rTerminal: RTerminal;

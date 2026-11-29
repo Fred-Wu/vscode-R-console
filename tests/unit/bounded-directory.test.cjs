@@ -7,7 +7,7 @@ const loadSource = require("../helpers/load-source.cjs");
 
 function fixture({ count = 1, opening = async () => {}, reading = async () => {} } = {}) {
   let opens = 0, reads = 0, closes = 0;
-  const api = loadSource("src/Language/boundedDirectory.ts", {
+  const api = loadSource("src/Language/packageInventory/filesystem/boundedDirectory.ts", {
     fs: { promises: { opendir: async (_directory, options) => {
       opens++;
       assert.equal(options.bufferSize, 32, "native read-ahead stays bounded");
@@ -40,7 +40,7 @@ for (const count of [0, 4096, 4097, 1000000]) {
 
 test("worker enumeration yields to cancellation between batches and closes its synchronous handle", async () => {
   let reads = 0, closes = 0, current = true;
-  const { readBoundedDirectory } = loadSource("src/Language/boundedDirectory.ts", {
+  const { readBoundedDirectory } = loadSource("src/Language/packageInventory/filesystem/boundedDirectory.ts", {
     worker_threads: { isMainThread: false },
     fs: { opendirSync: () => ({
       readSync: () => {
@@ -151,7 +151,7 @@ test("real directory iteration lists immediate entries without descending", asyn
   fs.mkdirSync(path.join(root, "package"));
   fs.writeFileSync(path.join(root, "package", "DESCRIPTION"), "metadata");
   fs.writeFileSync(path.join(root, "file"), "");
-  const { readBoundedDirectory } = loadSource("src/Language/boundedDirectory.ts");
+  const { readBoundedDirectory } = loadSource("src/Language/packageInventory/filesystem/boundedDirectory.ts");
   const entries = await readBoundedDirectory(root, () => true);
   assert.deepEqual(entries.map(entry => entry.name).sort(), ["file", "package"]);
   assert.equal(entries.find(entry => entry.name === "package").isDirectory(), true);

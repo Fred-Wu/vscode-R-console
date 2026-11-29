@@ -7,7 +7,7 @@ const { once } = require("node:events");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { authenticateBackendSocket, BackendAuthenticationError, BACKEND_AUTH_TIMEOUT_MS } =
-  loadSource("src/Runtime/backendAuthentication.ts");
+  loadSource("src/Runtime/backend/backendAuthentication.ts");
 
 function connectFixture(backend, state, info) {
   state.reconnectInfo = info;
@@ -107,8 +107,8 @@ test("transport closure is retryable but forged server identity is fatal", () =>
 
 test("runtime backend retries a transient closed handshake without trusting an invalid proof", async (t) => {
   const credentials = [];
-  const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/runtimeBackend.ts", {
-    "./sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
+  const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts", {
+    "../sessions/sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
       const copy = Buffer.from(token, "ascii"); credentials.push(copy); return copy;
     } },
   });
@@ -138,8 +138,8 @@ test("runtime backend retries a transient closed handshake without trusting an i
 for (const outcome of ["success", "forged proof", "closed connection"]) {
   test(`runtime credential is reacquired and erased after ${outcome}`, async t => {
     const copies = [];
-    const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/runtimeBackend.ts", {
-      "./sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
+    const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts", {
+      "../sessions/sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
         const copy = Buffer.from(token, "ascii"); copies.push(copy); return copy;
       } },
     });
@@ -168,8 +168,8 @@ test("cancelling during credential retrieval clears the late copy without openin
   let release, started;
   const pending = new Promise(resolve => { started = resolve; });
   const copy = Buffer.from(token, "ascii");
-  const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/runtimeBackend.ts", {
-    "./sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: () => {
+  const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts", {
+    "../sessions/sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: () => {
       started(); return new Promise(resolve => { release = resolve; });
     } },
     net: { createConnection: () => assert.fail("cancelled authentication must not open a socket") },
@@ -186,8 +186,8 @@ test("cancelling during credential retrieval clears the late copy without openin
 
 test('reattachment retries unavailable credentials and eventually authenticates', async t => {
   let reads = 0;
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionRegistryKey': { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
       if (++reads < 3) throw new Error('temporary broker failure');
       return Buffer.from(token);
     } },
@@ -208,8 +208,8 @@ test('three attempts cover metadata, credential and authentication failures toge
   let credentialReads = 0;
   const port = await startServer(t, socket => { order.push('authenticate'); socket.destroy(); });
   const info = { sessionId: 'test', pid: process.pid, port, protocolVersion: 4 };
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': {
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionRegistryKey': {
       isSessionRegistryIdentity: () => true,
       readSessionConnection: async () => {
         order.push('metadata');
@@ -230,8 +230,8 @@ test('three attempts cover metadata, credential and authentication failures toge
 
 test('unavailable metadata stops after exactly three attempts without reading credentials', async () => {
   let reads = 0;
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': {
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionRegistryKey': {
       readSessionConnection: async () => { reads++; throw new Error('metadata unavailable'); },
       readSessionCredential: async () => assert.fail('metadata must precede credentials'),
     },
@@ -246,8 +246,8 @@ for (const outcome of ['response', 'failure']) {
   test(`cancellation during a delayed metadata ${outcome} prevents credentials and retries`, async () => {
     let resolveMetadata, rejectMetadata, reads = 0;
     const response = new Promise((resolve, reject) => { resolveMetadata = resolve; rejectMetadata = reject; });
-    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-      './sessionRegistryKey': {
+    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+      '../sessions/sessionRegistryKey': {
         readSessionConnection: () => { reads++; return response; },
         readSessionCredential: async () => assert.fail('cancelled attachment must not read credentials'),
       },
@@ -268,8 +268,8 @@ test('authentication timeouts close each socket before retrying the full sequenc
   const order = [], sockets = [], credentials = [];
   const port = await startServer(t, () => {});
   const info = { sessionId: 'test', pid: process.pid, port, protocolVersion: 4 };
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': {
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionRegistryKey': {
       isSessionRegistryIdentity: () => true,
       readSessionConnection: async () => {
         assert.ok(sockets.every(socket => socket.destroyed));
@@ -298,7 +298,7 @@ test('authentication timeouts close each socket before retrying the full sequenc
 
 test('startup awaits the detached runtime identity before checking the exited launcher', async () => {
   const info = { sessionId: 'test', pid: process.pid, port: 12345, protocolVersion: 4 };
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const backend = new RustSidecarRuntimeBackend('unused');
   const socket = { destroy() {} };
   backend.connectSocket = async () => socket;
@@ -314,8 +314,8 @@ test('startup awaits the detached runtime identity before checking the exited la
 for (const outcome of ['pending', 'failed', 'transient', 'ephemeral']) {
   test(`startup registration gates authentication (${outcome})`, async () => {
     const info = { sessionId: 'test', pid: process.pid, port: 12345, protocolVersion: 4 };
-    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-      './sessionRegistryKey': { readSessionConnection: async () => info },
+    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+      '../sessions/sessionRegistryKey': { readSessionConnection: async () => info },
     });
     const backend = new RustSidecarRuntimeBackend('unused');
     let registrations = 0, connections = 0, release;
@@ -351,8 +351,8 @@ for (const outcome of ['pending', 'failed', 'transient', 'ephemeral']) {
 }
 
 test('an ephemeral startup retains its operation credential across a transient handshake failure', async t => {
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': { isSessionRegistryIdentity: () => true,
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionRegistryKey': { isSessionRegistryIdentity: () => true,
       readSessionCredential: async () => assert.fail('ephemeral startup has no broker') },
   });
   let connections = 0;
@@ -372,8 +372,8 @@ test('an ephemeral startup retains its operation credential across a transient h
 
 test('an invalid authentication proof fails without another automatic connection', async t => {
   let reads = 0, connections = 0;
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': { isSessionRegistryIdentity: () => true,
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionRegistryKey': { isSessionRegistryIdentity: () => true,
       readSessionCredential: async () => { reads++; return Buffer.from(token); } },
   });
   const port = await startServer(t, socket => {
@@ -401,8 +401,8 @@ for (const fault of ['closed', 'protocol', 'identity']) test(`runtime state conf
     socket.write(Buffer.concat([backlog, greeting(fault === 'identity' ? process.pid + 1 : process.pid, fault === 'protocol' ? 999 : 4)]));
   });
   const info = { sessionId: 'test', pid: process.pid, port, protocolVersion: 4 };
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': { readSessionConnection: async () => info },
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionRegistryKey': { readSessionConnection: async () => info },
   });
   const backend = new RustSidecarRuntimeBackend('unused');
   backend.connectSocket = async () => net.createConnection({ host: '127.0.0.1', port });
@@ -423,7 +423,7 @@ test('authenticated IPC missing a live session state times out and closes the so
   const port = await startServer(t, () => {});
   const socket = net.createConnection({ host: '127.0.0.1', port });
   await once(socket, 'connect');
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const waiting = new RustSidecarRuntimeBackend('unused').waitForRuntimeState(socket, process.pid);
   t.mock.timers.tick(3000);
@@ -434,9 +434,9 @@ test('authenticated IPC missing a live session state times out and closes the so
 for (const stage of ['metadata', 'credential']) test(`broker identity rejection at ${stage} stops retries`, async () => {
   let reads = 0;
   const info = { sessionId: 'test', pid: process.pid, port: 1234, protocolVersion: 4 };
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
     './backendAuthentication': { BackendAuthenticationError },
-    './sessionRegistryKey': {
+    '../sessions/sessionRegistryKey': {
       isSessionRegistryIdentity: () => true,
       readSessionConnection: async () => { if (stage === 'metadata') { reads++; throw new BackendAuthenticationError('broker identity mismatch'); } return info; },
       readSessionCredential: async () => { reads++; throw new BackendAuthenticationError('broker identity mismatch'); },

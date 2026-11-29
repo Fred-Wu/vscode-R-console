@@ -9,8 +9,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
-const { authenticateLspSocket } = loadSource("src/Language/lspSocketAuth.ts");
-const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backendAuthentication.ts");
+const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspSocketAuth.ts");
+const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backend/backendAuthentication.ts");
 const entryPoint = path.resolve(__dirname, "../resources/r/console-language-server.R");
 
 test("TCP LSP discards stdout throughout startup and requests", { timeout: 60000 }, async () => {
@@ -139,7 +139,7 @@ test("R authenticates after initialization exceeding the handshake deadline", { 
   const source = fs.readFileSync(path.join(__dirname, "../resources/r/console-language-server.R"), "utf8");
   const ctor = "server <- languageserver:::LanguageServer$new(host, NULL)";
   const start = source.indexOf("if (!is.null(port)) {", source.indexOf(ctor));
-  const end = source.indexOf("\n# Source dedicated completion adapters", start);
+  const end = source.indexOf("\n# Source the completion adapters", start);
   assert.ok(start > source.indexOf(ctor) && end > start, "extract production R authentication block");
   const authentication = source.slice(start, end);
 

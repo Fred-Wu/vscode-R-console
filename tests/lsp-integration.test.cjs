@@ -9,12 +9,12 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
-const { createGuardedBindingResolver } = loadSource("src/Language/completion/bindings.ts");
+const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 const { runRJson } = require("./helpers/run-r-json.cjs");
 const { nativeStaticEvidence } = require("./helpers/native-static-evidence.cjs");
 const { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
-const { authenticateLspSocket } = loadSource("src/Language/lspSocketAuth.ts");
-const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backendAuthentication.ts");
+const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspSocketAuth.ts");
+const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backend/backendAuthentication.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Value: 11, Snippet: 14 },
   SnippetString: class {},
@@ -56,7 +56,7 @@ test("console supplements reuse native members, constructor signatures and packa
   const result = runRJson(String.raw`
     server <- list(request_handlers = list("textDocument/completion" = function(...) NULL))
     for (file in c("completion-runtime.R", "completion-arguments.R", "completion-static.R", "completion-provider.R"))
-        source(file.path("resources/r", file))
+        source(file.path("resources/r/console-language-server", file))
     uri <- "r-console://reuse/console.R"
     point <- list(row = 0L, col = 0L)
     # A successful native member reply needs no second receiver analysis.
@@ -129,7 +129,7 @@ test("completion supplement failures never deliver unvalidated native candidates
     server <- list(request_handlers = list("textDocument/completion" = function(self, id, params) {
         self$deliver(structure(list(id = id, result = native_result), class = "Response"))
     }))
-    source("resources/r/completion-provider.R")
+    source("resources/r/console-language-server/completion-provider.R")
     delivered <- NULL
     self <- list(get_workspace = function(uri) list(documents = list(get = function(uri) NULL)),
         deliver = function(reply) { delivered <<- reply })

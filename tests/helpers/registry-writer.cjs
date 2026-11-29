@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const loadSource = require("./load-source.cjs");
 const [file, gate] = process.argv.slice(2);
-const { PersistentSessionRegistry } = loadSource("src/Runtime/persistentSessionRegistry.ts", { fs: {
+const { PersistentSessionRegistry } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", { fs: {
   ...fs,
   renameSync(from, to) {
     if (gate && to === file) {

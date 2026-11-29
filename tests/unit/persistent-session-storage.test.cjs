@@ -6,7 +6,7 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { registryKeys } = require("../helpers/registry-keys.cjs");
 const { session } = require("../helpers/persistent-session.cjs");
-const { PersistentSessionStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts");
+const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-memory-session-"));
@@ -182,8 +182,8 @@ test("a protocol upgrade retains memory-only sessions for authenticated shutdown
   const entry = session(), original = create();
   await original.load(); await original.save([entry]); original.dispose();
   fs.unlinkSync(file);
-  const { PersistentSessionStorage: UpgradedStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts", {
-    "./backendProtocol": { BACKEND_PROTOCOL_VERSION: entry.terminal.runtime.protocolVersion + 1 },
+  const { PersistentSessionStorage: UpgradedStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
+    "../backend/backendProtocol": { BACKEND_PROTOCOL_VERSION: entry.terminal.runtime.protocolVersion + 1 },
   });
   const upgraded = new UpgradedStorage(file, keys.readKey, undefined, undefined, store);
   t.after(() => upgraded.dispose());

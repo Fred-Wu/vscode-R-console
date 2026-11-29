@@ -27,8 +27,8 @@ test("VSIX contains the extension, R scripts, and exactly the staged runtime", a
   });
   for (const name of ["dist/extension.js", "dist/historyWorker.js", "dist/packageInventoryWorker.js", "package.json", "package.nls.json", "changelog.md",
     "resources/r/console-profile.R", "resources/r/console-language-server.R",
-    "resources/r/completion-runtime.R", "resources/r/completion-static.R",
-    "resources/r/completion-arguments.R", "resources/r/completion-provider.R"]) {
+    "resources/r/console-language-server/completion-runtime.R", "resources/r/console-language-server/completion-static.R",
+    "resources/r/console-language-server/completion-arguments.R", "resources/r/console-language-server/completion-provider.R"]) {
     assert.ok(entries.get(`extension/${name}`)?.uncompressedSize > 0, name);
   }
   assert.equal(entries.has("extension/resources/r/VSCR/sess.R"), false,

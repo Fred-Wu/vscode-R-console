@@ -11,6 +11,54 @@ The architecture has four main parts:
 3. the `vscode-R` integration layer
 4. the self-managed console session layer
 
+## Source Organization
+
+TypeScript source is grouped by responsibility under `src/Language`,
+`src/Runtime`, and `src/Terminal`. Features with a public entry file keep their
+supporting modules in a same-named directory, as with `completion.ts` /
+`completion/`, `consoleLspClient.ts` / `consoleLspClient/`, `packageInventory.ts` /
+`packageInventory/`, `history.ts` / `history/`, and `rTerminal.ts` / `rTerminal/`.
+Supporting directories group files by the responsibility they implement.
+
+| Parent | Purpose-specific directories | Responsibility |
+| --- | --- | --- |
+| `src/Language/completion/` | `context/` | Cursor and call parsing, data scopes, stored-member query syntax, and R text encoding. |
+| | `sources/` | Recent-input, live-session, and language-server candidates; native metadata, request parameters, and document projection. |
+| | `static/` | Guarded binding access, bounded provider execution, native static adapters, and stored receiver selection. |
+| | `presentation/` | Candidate filtering, matching, ranking, completion edits, and refinement. |
+| | `diagnostics/` | Completion decisions, suppression reasons, and output-channel reporting. |
+| `src/Language/` | `syntax/` | Shared R lexing, parsing, and highlighting. |
+| | `consoleLspClient/` | Client lifecycle, session and package synchronization, authenticated transport, and virtual documents. |
+| `src/Language/packageInventory/` | `filesystem/` | Bounded directory reads, filesystem access, library pins, and installation identity checks. |
+| | `monitoring/` | Library-path entry watches and location-review notices. |
+| | `workers/` | Per-library worker entry point and shared worker limits. |
+| `src/Runtime/` | `backend/` | Embedded-runtime client, wire protocol, and socket authentication. |
+| | `sessions/` | Persistent storage, registry credentials, attachment, reconnection, and legacy-session cleanup. |
+| | `VSCR/` | vscode-R integration, with `sess/` and `disabled/` implementations. |
+| `src/Terminal/` | `completion/` | Inline completion UI and the Quick Pick lifecycle. |
+| | `history/` | History buffer, storage, and worker. |
+| | `input/` | Editable input state and key processing. |
+| | `rendering/` | ANSI output, viewport layout, rendering, console syntax, and theme colors. |
+| | `rTerminal/` | Terminal runtime and language-service wiring, view management, options, and session notices. |
+| `sidecar/pty-host/src/` | `runtime/` | Embedded-R host, console input, library paths, native inspection, and its C error boundary. |
+| | `sessions/` | Session key broker, native credential client, registry locks, and Windows pipe security. |
+| `resources/r/` | `console-language-server/` | R completion adapters loaded by `console-language-server.R`. |
+
+The completion root contains shared contracts (`types.ts`), orchestration
+(`service.ts`), and source eligibility (`policy.ts`). The inventory root contains
+`coordinator.ts` for worker orchestration and `inventory.ts` for scanning,
+watching, and publication. The language client consumes the monitoring API in
+`packageInventory.ts`. Internal modules import their implementations directly;
+focused unit tests use those implementation paths.
+
+Rust `main.rs` declares the `runtime` and `sessions` modules alongside the shared
+wire protocol. The C build and native safety fixture use
+`runtime/member_guard.c`. The R launcher resolves its adapter directory relative
+to its own script path. Build entry points produce `dist/historyWorker.js` and
+`dist/packageInventoryWorker.js`, and packaging includes the entire
+`resources/r/` tree. Tests retain the existing unit, integration, helper, and
+extension-host layout.
+
 ## Implementation References
 
 The following projects inform the extension's design. The table identifies
@@ -18,10 +66,10 @@ runtime dependencies and the local components associated with each reference.
 
 | Project | What is referenced or used | Where it appears here |
 | --- | --- | --- |
-| [`vscode-R`](https://github.com/REditorSupport/vscode-R) | Used for R executable settings and the vscode-R 3.x `sess` JSON-RPC 2.0 protocol. | `src/Terminal/options.ts`, `src/Runtime/VSCR/` |
-| [`arf`](https://github.com/eitsupi/arf) | Reference for Rust embedded-R host structure, dynamic R loading, platform-specific R initialization, callback wiring, generic event/input-handler pumping, and interrupt state handling. | `sidecar/pty-host/src/host.rs` |
-| [Ark](https://github.com/posit-dev/ark) | Reference for native R frontend concepts, `ReadConsole` recovery after interrupts/nested input, nested-input separation, and generic R event/finalizer pumping while waiting for input. | `sidecar/pty-host/src/host.rs` |
-| [`rchitect`](https://github.com/randy3k/rchitect) | Reference for embedding R from a non-R host process, R home/shared-library discovery, and callback/FFI boundary patterns. | `sidecar/pty-host/src/host.rs`, `src/Terminal/options.ts` |
+| [`vscode-R`](https://github.com/REditorSupport/vscode-R) | Used for R executable settings and the vscode-R 3.x `sess` JSON-RPC 2.0 protocol. | `src/Terminal/rTerminal/options.ts`, `src/Runtime/VSCR/` |
+| [`arf`](https://github.com/eitsupi/arf) | Reference for Rust embedded-R host structure, dynamic R loading, platform-specific R initialization, callback wiring, generic event/input-handler pumping, and interrupt state handling. | `sidecar/pty-host/src/runtime/host.rs` |
+| [Ark](https://github.com/posit-dev/ark) | Reference for native R frontend concepts, `ReadConsole` recovery after interrupts/nested input, nested-input separation, and generic R event/finalizer pumping while waiting for input. | `sidecar/pty-host/src/runtime/host.rs` |
+| [`rchitect`](https://github.com/randy3k/rchitect) | Reference for embedding R from a non-R host process, R home/shared-library discovery, and callback/FFI boundary patterns. | `sidecar/pty-host/src/runtime/host.rs`, `src/Terminal/rTerminal/options.ts` |
 | [`radian`](https://github.com/randy3k/radian) | Reference for terminal-first console interaction, prompt-centric editing, multiline editing, history, reverse search, and bracketed paste expectations. | `src/Terminal/rTerminal.ts` and supporting terminal modules |
 | [`languageserver`](https://github.com/REditorSupport/languageserver) | R package dependency for console completion. | `src/Language/consoleLspClient.ts`, `resources/r/console-language-server.R` |
 
@@ -38,7 +86,7 @@ The embedded backend is the Rust sidecar binary:
 Source files:
 
 - [`sidecar/pty-host/src/main.rs`](../sidecar/pty-host/src/main.rs)
-- [`sidecar/pty-host/src/host.rs`](../sidecar/pty-host/src/host.rs)
+- [`sidecar/pty-host/src/runtime/host.rs`](../sidecar/pty-host/src/runtime/host.rs)
 - [`sidecar/pty-host/src/protocol.rs`](../sidecar/pty-host/src/protocol.rs)
 
 `R_CONSOLE_HOST` loads the R runtime into its own process and connects R's
@@ -71,7 +119,7 @@ requests dialogs, or reports busy state.
 ### 1.2 Unix R Loading
 
 The Unix backend lives in the Unix module inside
-[`sidecar/pty-host/src/host.rs`](../sidecar/pty-host/src/host.rs).
+[`sidecar/pty-host/src/runtime/host.rs`](../sidecar/pty-host/src/runtime/host.rs).
 
 It resolves `R_HOME`, then dynamically loads:
 
@@ -125,7 +173,7 @@ interactive console.
 ### 1.4 Windows R DLL Loading
 
 The Windows backend lives in the Windows module inside
-[`sidecar/pty-host/src/host.rs`](../sidecar/pty-host/src/host.rs).
+[`sidecar/pty-host/src/runtime/host.rs`](../sidecar/pty-host/src/runtime/host.rs).
 
 It derives or uses `R_HOME`, then locates `R.dll` in this order:
 
@@ -275,13 +323,13 @@ through normal cleanup paths.
 
 TypeScript transport implementation:
 
-- [`src/Runtime/runtimeBackend.ts`](../src/Runtime/runtimeBackend.ts)
-- [`src/Runtime/backendProtocol.ts`](../src/Runtime/backendProtocol.ts)
+- [`src/Runtime/backend/runtimeBackend.ts`](../src/Runtime/backend/runtimeBackend.ts)
+- [`src/Runtime/backend/backendProtocol.ts`](../src/Runtime/backend/backendProtocol.ts)
 
 Rust transport implementation:
 
 - [`sidecar/pty-host/src/protocol.rs`](../sidecar/pty-host/src/protocol.rs)
-- the session command reader in [`sidecar/pty-host/src/host.rs`](../sidecar/pty-host/src/host.rs)
+- the session command reader in [`sidecar/pty-host/src/runtime/host.rs`](../sidecar/pty-host/src/runtime/host.rs)
 
 ### 2.1 Session Startup Transport
 
@@ -308,7 +356,7 @@ from its inherited pipe. Connection information remains in process memory.
 Before exchanging session traffic, both peers prove
 possession of the session secret using HMAC-SHA256 and fresh nonces. The
 authentication implementation is in
-[`src/Runtime/backendAuthentication.ts`](../src/Runtime/backendAuthentication.ts).
+[`src/Runtime/backend/backendAuthentication.ts`](../src/Runtime/backend/backendAuthentication.ts).
 
 The current backend uses protocol version 4, including library-path notifications and encrypted persistence.
 Protocol 2 introduced authentication; v0.5.4 used version 1 without
@@ -479,7 +527,7 @@ the shared session services, including plots, data viewers, help, and addins.
 
 Implementation files:
 
-- [`src/Terminal/options.ts`](../src/Terminal/options.ts)
+- [`src/Terminal/rTerminal/options.ts`](../src/Terminal/rTerminal/options.ts)
 - [`src/Terminal/rTerminal/runtime.ts`](../src/Terminal/rTerminal/runtime.ts)
 - [`src/Runtime/VSCR/index.ts`](../src/Runtime/VSCR/index.ts)
 - [`src/Runtime/VSCR/integration.ts`](../src/Runtime/VSCR/integration.ts)
@@ -677,16 +725,17 @@ vscode-R manages plot, data, help, browser, httpgd, and addin session lifecycles
 Implementation files:
 
 - [`src/Terminal/rTerminal/lang.ts`](../src/Terminal/rTerminal/lang.ts)
-- [`src/Language/completion/service.ts`](../src/Language/completion/service.ts) combines language-server, runtime and recent-input candidates. [`contextParser.ts`](../src/Language/completion/contextParser.ts) identifies the expression at the cursor.
-- [`src/Language/completion/bindings.ts`](../src/Language/completion/bindings.ts) supplies guarded binding snapshots.
-- [`src/Language/completion/staticProvider.ts`](../src/Language/completion/staticProvider.ts) bounds provider invocations and manages their capability lifetime.
-- [`src/Language/completion/nativeStaticProvider.ts`](../src/Language/completion/nativeStaticProvider.ts) adapts the provider contract to the installed language server.
-- [`src/Language/consoleLspClient.ts`](../src/Language/consoleLspClient.ts)
-- [`src/Language/virtualRDocument.ts`](../src/Language/virtualRDocument.ts)
+- [`src/Language/completion/service.ts`](../src/Language/completion/service.ts) combines language-server, runtime and recent-input candidates. [`contextParser.ts`](../src/Language/completion/context/contextParser.ts) identifies the expression at the cursor.
+- [`src/Language/completion/static/bindings.ts`](../src/Language/completion/static/bindings.ts) supplies guarded binding snapshots.
+- [`src/Language/completion/static/staticProvider.ts`](../src/Language/completion/static/staticProvider.ts) bounds provider invocations and manages their capability lifetime.
+- [`src/Language/completion/static/nativeStaticProvider.ts`](../src/Language/completion/static/nativeStaticProvider.ts) adapts the provider contract to the installed language server.
+- [`src/Language/consoleLspClient.ts`](../src/Language/consoleLspClient.ts) exposes the client implemented in [`consoleLspClient/client.ts`](../src/Language/consoleLspClient/client.ts).
+- [`src/Language/packageInventory.ts`](../src/Language/packageInventory.ts) exposes monitoring coordination and notices from [`packageInventory/`](../src/Language/packageInventory/).
+- [`src/Language/consoleLspClient/virtualRDocument.ts`](../src/Language/consoleLspClient/virtualRDocument.ts)
 - [`resources/r/console-language-server.R`](../resources/r/console-language-server.R)
-- [`resources/r/completion-provider.R`](../resources/r/completion-provider.R) supplements native language-server completion with console argument handling.
-- [`resources/r/completion-runtime.R`](../resources/r/completion-runtime.R) parses cached runtime function signatures.
-- [`resources/r/completion-static.R`](../resources/r/completion-static.R) adapts native source inference to console binding-safety rules.
+- [`resources/r/console-language-server/completion-provider.R`](../resources/r/console-language-server/completion-provider.R) supplements native language-server completion with console argument handling.
+- [`resources/r/console-language-server/completion-runtime.R`](../resources/r/console-language-server/completion-runtime.R) parses cached runtime function signatures.
+- [`resources/r/console-language-server/completion-static.R`](../resources/r/console-language-server/completion-static.R) adapts native source inference to console binding-safety rules.
 
 #### Completion Sources And Modes
 
@@ -699,8 +748,8 @@ precedence. Recent Input remains a text-completion source in both modes.
 Enable `r.console.completion.staticAnalysis` to retain editor-style
 source inference, including function arguments and members inferred from
 unsubmitted input. Session-backed signature handling is implemented in
-`resources/r/completion-runtime.R`; optional source inference is in
-`resources/r/completion-static.R`.
+`resources/r/console-language-server/completion-runtime.R`; optional source inference is in
+`resources/r/console-language-server/completion-static.R`.
 
 Static syntax recovery, lexical scopes, assignments, aliases, return shapes and
 callable metadata belong to `languageserver`. The console adapter reads its
@@ -1625,8 +1674,8 @@ arrive.
 
 #### Syntax Highlighting
 
-`src/Terminal/consoleSyntax.ts` tokenizes console input locally.
-`src/Terminal/syntaxTheme.ts` maps the token types to the active VS Code theme's
+`src/Terminal/rendering/consoleSyntax.ts` tokenizes console input locally.
+`src/Terminal/rendering/syntaxTheme.ts` maps the token types to the active VS Code theme's
 semantic-token colors.
 
 ## 4. Self-managed Console
@@ -1635,7 +1684,7 @@ Self-managed console implementation is split between:
 
 - [`src/extension.ts`](../src/extension.ts)
 - [`src/Terminal/rTerminal.ts`](../src/Terminal/rTerminal.ts)
-- [`src/Runtime/runtimeBackend.ts`](../src/Runtime/runtimeBackend.ts)
+- [`src/Runtime/backend/runtimeBackend.ts`](../src/Runtime/backend/runtimeBackend.ts)
 
 R Console manages the embedded backend's lifetime, frontend attachment, replay
 state, and persistent session records.
@@ -2076,19 +2125,19 @@ may replay a delayed submission with its original timestamp.
 ## 5. Files To Read First
 
 1. [`src/extension.ts`](../src/extension.ts)
-2. [`src/Runtime/runtimeBackend.ts`](../src/Runtime/runtimeBackend.ts)
-3. [`src/Runtime/backendProtocol.ts`](../src/Runtime/backendProtocol.ts)
+2. [`src/Runtime/backend/runtimeBackend.ts`](../src/Runtime/backend/runtimeBackend.ts)
+3. [`src/Runtime/backend/backendProtocol.ts`](../src/Runtime/backend/backendProtocol.ts)
 4. [`src/Terminal/rTerminal.ts`](../src/Terminal/rTerminal.ts)
 5. [`src/Terminal/rTerminal/runtime.ts`](../src/Terminal/rTerminal/runtime.ts)
-6. [`src/Terminal/options.ts`](../src/Terminal/options.ts)
+6. [`src/Terminal/rTerminal/options.ts`](../src/Terminal/rTerminal/options.ts)
 7. [`src/Runtime/VSCR/index.ts`](../src/Runtime/VSCR/index.ts)
 8. [`src/Runtime/VSCR/sess/integration.ts`](../src/Runtime/VSCR/sess/integration.ts)
 9. [`resources/r/console-profile.R`](../resources/r/console-profile.R)
-10. [`sidecar/pty-host/src/host.rs`](../sidecar/pty-host/src/host.rs)
+10. [`sidecar/pty-host/src/runtime/host.rs`](../sidecar/pty-host/src/runtime/host.rs)
 11. [`sidecar/pty-host/src/protocol.rs`](../sidecar/pty-host/src/protocol.rs)
 12. [`sidecar/pty-host/src/main.rs`](../sidecar/pty-host/src/main.rs)
 13. [`src/Terminal/rTerminal/lang.ts`](../src/Terminal/rTerminal/lang.ts)
 14. [`src/Language/completion.ts`](../src/Language/completion.ts)
 15. [`src/Language/consoleLspClient.ts`](../src/Language/consoleLspClient.ts)
-16. [`src/Language/virtualRDocument.ts`](../src/Language/virtualRDocument.ts)
+16. [`src/Language/consoleLspClient/virtualRDocument.ts`](../src/Language/consoleLspClient/virtualRDocument.ts)
 17. [`resources/r/console-language-server.R`](../resources/r/console-language-server.R)

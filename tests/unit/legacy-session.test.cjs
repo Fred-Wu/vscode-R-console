@@ -28,15 +28,15 @@ function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reused
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const entry = session({ legacy: protocolVersion === undefined || protocolVersion === 1, pid: 4242,
     ...(protocolVersion !== undefined && { protocolVersion }) });
-  const registry = loadSource("src/Runtime/persistentSessionRegistry.ts", {
-    "./backendProtocol": { BACKEND_PROTOCOL_VERSION: currentVersion },
+  const registry = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
+    "../backend/backendProtocol": { BACKEND_PROTOCOL_VERSION: currentVersion },
   });
   const bootstrap = path.join(directory, `r-console-session-${entry.terminal.runtime.sessionId}.json`);
   const writeBootstrap = () => fs.writeFileSync(bootstrap, JSON.stringify({ pid: 4242, port: entry.terminal.runtime.port, protocolVersion }));
   writeBootstrap();
   let alive = true;
   const expectedEnvironment = `VSC_R_BACKEND_SESSION_FILE=${environmentMatches ? bootstrap : "/different-session.json"}`;
-  const api = loadSource("src/Runtime/legacySession.ts", {
+  const api = loadSource("src/Runtime/sessions/legacySession.ts", {
     os: { tmpdir: () => directory },
     fs: { ...fs, promises: { ...fs.promises,
       readlink: async () => `/bin/${processName}`,
