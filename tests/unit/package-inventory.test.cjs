@@ -1153,9 +1153,7 @@ for (const lockName of ["00LOCK-example", "00LOCK"]) {
   });
 }
 
-test("a DESCRIPTION replaced by a symlink before metadata inspection is excluded", {
-  skip: process.platform === "win32",
-}, async t => {
+test("a DESCRIPTION replaced by a symlink before metadata inspection is excluded", async t => {
   let description, target, swapped = false;
   const { root, libraries: [library], inventory, changes, install, settle } = fixture(t, 0, {
     promises: { ...fs.promises, lstat: async (file, ...args) => {

@@ -78,7 +78,7 @@ fn transfer(pipe: HANDLE, bytes: &mut [u8], read: bool, deadline: Instant) -> io
     Ok(())
 }
 
-pub(crate) fn read(id: &str, pid: u32) -> io::Result<crate::registry_key::Key> {
+fn exchange(id: &str, pid: u32, request: &mut [u8], is_key: bool) -> io::Result<Vec<u8>> {
     if !crate::registry_key::valid_session_id(id) || pid == 0 {
         return Err(io::Error::other("invalid session key identity"));
     }
@@ -100,19 +100,55 @@ pub(crate) fn read(id: &str, pid: u32) -> io::Result<crate::registry_key::Key> {
     if unsafe { SetNamedPipeHandleState(raw, &mode, null(), null()) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut request = [0u8; 37];
-    request[..4].copy_from_slice(b"RCK1");
-    transfer(raw, &mut request, false, deadline)?;
-    let mut header = [0u8; 9];
+    transfer(raw, request, false, deadline)?;
+    let mut header = vec![0u8; if is_key { 9 } else { 13 }];
     transfer(raw, &mut header, true, deadline)?;
-    if &header[..4] != b"RCK1" || u32::from_le_bytes(header[4..8].try_into().unwrap()) != pid || header[8] != 0 {
-        return Err(io::Error::other("invalid session key response"));
+    if header[..4] != request[..4] || u32::from_le_bytes(header[4..8].try_into().unwrap()) != pid {
+        return Err(io::Error::other("invalid session broker response"));
     }
-    let mut key = crate::registry_key::Key { bytes: [0; 32] };
-    transfer(raw, &mut key.bytes, true, deadline)?;
-    let mut ack = *b"RCK1";
-    transfer(raw, &mut ack, false, deadline)?;
+    let length = if is_key { 32 } else { u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize };
+    if length > crate::registry_key::MAX_RECORD_BYTES { return Err(io::Error::other("session record too large")); }
+    let mut response = vec![0; length];
+    let result = transfer(raw, &mut response, true, deadline).and_then(|()| {
+        let mut ack = *b"RCK1";
+        transfer(raw, &mut ack, false, deadline)
+    });
+    if let Err(error) = result { response.fill(0); return Err(error); }
+    if header[8] != 0 { response.fill(0); return Err(io::Error::other("session record is unavailable in this scope")); }
+    Ok(response)
+}
+
+pub(crate) fn read(id: &str, pid: u32) -> io::Result<crate::registry_key::Key> {
+    let mut request = [0; 37];
+    request[..4].copy_from_slice(b"RCK1");
+    let mut response = exchange(id, pid, &mut request, true)?;
+    let key = crate::registry_key::Key { bytes: response.as_slice().try_into().unwrap() };
+    response.fill(0);
     Ok(key)
+}
+
+pub(crate) fn record(id: &str, pid: u32) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let mut request = vec![0; 37];
+    std::io::stdin().read_exact(&mut request)?;
+    if request[36] != 0 || ![b"RCG3".as_slice(), b"RCP3".as_slice()].contains(&&request[..4]) {
+        return Err(io::Error::other("invalid session record request"));
+    }
+    if &request[..4] == b"RCP3" {
+        let mut length = [0; 4];
+        std::io::stdin().read_exact(&mut length)?;
+        let size = u32::from_le_bytes(length) as usize;
+        if size == 0 || size > crate::registry_key::MAX_RECORD_BYTES { return Err(io::Error::other("invalid record length")); }
+        request.extend_from_slice(&length);
+        request.resize(41 + size, 0);
+        if let Err(error) = std::io::stdin().read_exact(&mut request[41..]) { request.fill(0); return Err(error); }
+    }
+    let response = exchange(id, pid, &mut request, false);
+    request.fill(0);
+    let mut response = response?;
+    let result = std::io::stdout().lock().write_all(&response);
+    response.fill(0);
+    result
 }
 
 #[cfg(test)]
@@ -130,6 +166,28 @@ mod tests {
         let mut other = vec![0usize; std::mem::size_of::<TOKEN_USER>().div_ceil(std::mem::size_of::<usize>())];
         unsafe { (*other.as_mut_ptr().cast::<TOKEN_USER>()).User.Sid = sid.as_mut_ptr().cast(); }
         assert!(verify_user(&other, &current).is_err());
+    }
+
+    #[test]
+    fn record_transfer_verifies_server_and_preserves_the_original_scope() {
+        let bytes = crate::protocol::secure_server_nonce().unwrap();
+        let hex: String = bytes[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let id = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        let _broker = crate::registry_key::start(&id).unwrap();
+        let body = vec![42; crate::registry_key::MAX_RECORD_BYTES];
+        let mut put = vec![0; 37];
+        put[..4].copy_from_slice(b"RCP3");
+        put.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        put.extend_from_slice(&body);
+        assert!(exchange(&id, std::process::id().wrapping_add(1), &mut put, false).is_err());
+        assert_eq!(exchange(&id, std::process::id(), &mut put, false).unwrap(), Vec::<u8>::new());
+        let mut get = vec![0; 37];
+        get[..4].copy_from_slice(b"RCG3");
+        assert_eq!(exchange(&id, std::process::id(), &mut get, false).unwrap(), body);
+        get[4] = 1;
+        assert!(exchange(&id, std::process::id(), &mut get, false).is_err());
+        get[4] = 0;
+        assert_eq!(exchange(&id, std::process::id(), &mut get, false).unwrap(), body);
     }
 
     #[test]

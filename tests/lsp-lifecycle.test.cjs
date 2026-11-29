@@ -700,8 +700,8 @@ test("site libraries excluded by a live snapshot stay excluded on startup and re
 });
 
 for (const useStdio of [false, true]) {
-test(`replacement uses normal profile and environment startup over ${useStdio ? "stdio" : "authenticated TCP"}`, {
-  timeout: 90000, skip: useStdio && process.platform === "win32",
+test(`replacement uses normal profile and environment startup over ${useStdio ? (process.platform === "win32" ? "TCP with stdio requested" : "stdio") : "authenticated TCP"}`, {
+  timeout: 90000,
 }, async t => {
   const { first, second, root, pkg, install, defaults, createClient } = lifecycleFixture(t);
   const marker = path.join(root, "profile-runs");
@@ -732,6 +732,11 @@ test(`replacement uses normal profile and environment startup over ${useStdio ? 
     RCONSOLE_TEST_CREDENTIAL: "synthetic-startup-secret-do-not-persist",
     RCONSOLE_TEST_PROFILE_VALUE: "inherited", RCONSOLE_TEST_UNSET: "inherited", RCONSOLE_TEST_EMPTY: "inherited" };
   const { client, instances, complete, logs } = createClient({ cwd: root, args: [], env, useStdio });
+  const transports = [];
+  for (const [method, name] of [["createStdioTransport", "stdio"], ["createSocketTransport", "tcp"]]) {
+    const original = client[method].bind(client);
+    client[method] = (...args) => { transports.push(name); return original(...args); };
+  }
   client.updateRuntimeLibraryPaths([first, second, ...defaults]);
   await client.start();
   await waitForVerifiedInventory(client);
@@ -751,6 +756,8 @@ test(`replacement uses normal profile and environment startup over ${useStdio ? 
       "each replacement performs normal R startup");
   }
   assert.equal(instances.length, 3, "both replacements authenticate with fresh transport state");
+  assert.deepEqual(transports, Array(3).fill(useStdio && process.platform !== "win32" ? "stdio" : "tcp"),
+    "Windows uses authenticated TCP when the stdio setting is requested");
   assert.deepEqual(fs.readdirSync(client.workingDirectory), [], "restarts must not create state files");
   assert.ok(!logs.join("\n").includes(env.RCONSOLE_TEST_CREDENTIAL), "configuration values must not enter lifecycle logs");
   await client.dispose();

@@ -377,7 +377,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const registryFile = path.join(dir, "persistent-sessions.json");
   const { readSessionRegistryKey } = loadSource("src/Runtime/sessionRegistryKey.ts");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
-  const registry = new PersistentSessionStorage(registryFile, keyReader);
+  const registry = new PersistentSessionStorage(registryFile, keyReader, undefined, undefined, binary);
   assert.deepEqual(await registry.load(), []);
   const saved = savedSession({ ...reconnect, cwd: dir });
   saved.terminal.ui.replay.lines = [output];
@@ -390,13 +390,21 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   }
   backend.detach(session);
   assert.equal(alive(), true, "detach must preserve the R process");
-  const restoredRegistry = new PersistentSessionStorage(registryFile, keyReader);
+  const restoredRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, undefined, binary);
   t.after(() => restoredRegistry.dispose());
   const restoredRecords = await restoredRegistry.load();
   assert.deepEqual(restoredRecords, [saved], "runtime memory key must recover the complete replay after reload");
   restoredRegistry.dispose();
+  assert.equal(fs.existsSync(registryFile + ".credentials"), false, "credentials must stay in runtime memory");
+  const wrongScope = new PersistentSessionStorage(path.join(dir, "another-window.json"), keyReader, undefined, undefined, binary);
+  assert.deepEqual(await wrongScope.load(), [], "a different window cannot discover this runtime");
+  wrongScope.dispose();
+  fs.writeFileSync(registryFile, "{damaged");
+  const damagedReplay = new PersistentSessionStorage(registryFile, keyReader, undefined, undefined, binary);
+  assert.equal((await damagedReplay.load()).length, 1, "malformed replay cannot hide a live runtime");
+  damagedReplay.dispose();
   fs.unlinkSync(registryFile);
-  const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader);
+  const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, undefined, binary);
   t.after(() => credentialsOnlyRegistry.dispose());
   const credentialsOnly = await credentialsOnlyRegistry.load();
   assert.equal(credentialsOnly.length, 1);
@@ -421,7 +429,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   backend.close(session);
   await waitFor(() => !alive(), "shutdown must terminate R");
   credentialsOnlyRegistry.dispose();
-  const endedRegistry = new PersistentSessionStorage(registryFile, keyReader);
+  const endedRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, undefined, binary);
   t.after(() => endedRegistry.dispose());
   assert.deepEqual(await endedRegistry.load(), [], "ended R sessions have no replay to reattach");
   assert.equal(await endedRegistry.save([]), true);

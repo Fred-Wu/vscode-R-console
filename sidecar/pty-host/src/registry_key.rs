@@ -36,8 +36,44 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
     })
 }
 
+pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024;
+
 fn valid_request(request: &[u8; 37]) -> bool {
-    &request[..4] == b"RCK1" && request[4..].iter().all(|value| *value == 0)
+    (&request[..4] == b"RCK1" && request[4..].iter().all(|value| *value == 0)) ||
+        ([b"RCG3".as_slice(), b"RCP3".as_slice()].contains(&&request[..4]) && request[36] == 0)
+}
+
+#[derive(Default)]
+struct ReconnectRecord { scope: Option<[u8; 32]>, bytes: Vec<u8> }
+impl Drop for ReconnectRecord {
+    fn drop(&mut self) {
+        for byte in &mut self.bytes { unsafe { std::ptr::write_volatile(byte, 0) }; }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl ReconnectRecord {
+    fn response(&mut self, request: &[u8; 37], mut incoming: Vec<u8>) -> Vec<u8> {
+        let scope: [u8; 32] = request[4..36].try_into().unwrap();
+        let put = &request[..4] == b"RCP3";
+        let allowed = match self.scope {
+            None => put && !incoming.is_empty() && incoming.len() <= MAX_RECORD_BYTES,
+            Some(saved) => saved == scope && (!put || self.bytes == incoming),
+        };
+        if allowed && put && self.scope.is_none() {
+            self.scope = Some(scope);
+            self.bytes = std::mem::take(&mut incoming);
+        }
+        incoming.fill(0);
+        let body = if allowed && !put { self.bytes.as_slice() } else { &[] };
+        let mut response = Vec::with_capacity(13 + body.len());
+        response.extend_from_slice(&request[..4]);
+        response.extend_from_slice(&std::process::id().to_le_bytes());
+        response.push(if allowed { 0 } else { 1 });
+        response.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        response.extend_from_slice(body);
+        response
+    }
 }
 
 fn reply(key: &Key) -> [u8; 41] {
@@ -172,8 +208,25 @@ fn bind_session_listener(
 }
 
 #[cfg(unix)]
+fn read_bounded(stream: &mut std::os::unix::net::UnixStream, bytes: &mut [u8],
+    stopped: &AtomicBool, deadline: std::time::Instant) -> bool {
+    use std::io::Read;
+    let mut count = 0;
+    while count < bytes.len() && std::time::Instant::now() < deadline && !stopped.load(Ordering::SeqCst) {
+        match stream.read(&mut bytes[count..]) {
+            Ok(0) => return false,
+            Ok(read) => count += read,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+            Err(_) => return false,
+        }
+    }
+    count == bytes.len()
+}
+
+#[cfg(unix)]
 fn platform_start(id: &str, key: Key) -> io::Result<Broker> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::time::Instant;
     let bases = std::iter::once_with(account_key_base);
     #[cfg(target_os = "linux")]
@@ -183,28 +236,37 @@ fn platform_start(id: &str, key: Key) -> io::Result<Broker> {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let thread = thread::spawn(move || {
+        let mut record = ReconnectRecord::default();
         while !stopped.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if stream.set_nonblocking(true).is_err() { continue; }
                     let deadline = Instant::now() + Duration::from_millis(500);
                     let mut request = [0; 37];
-                    let mut count = 0;
-                    while count < request.len() && Instant::now() < deadline && !stopped.load(Ordering::SeqCst) {
-                        match stream.read(&mut request[count..]) {
+                    if !read_bounded(&mut stream, &mut request, &stopped, deadline) || !valid_request(&request) { continue; }
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let mut incoming = Vec::new();
+                    if &request[..4] == b"RCP3" {
+                        let mut length = [0; 4];
+                        if !read_bounded(&mut stream, &mut length, &stopped, deadline) { continue; }
+                        let length = u32::from_le_bytes(length) as usize;
+                        if length == 0 || length > MAX_RECORD_BYTES { continue; }
+                        incoming.resize(length, 0);
+                        if !read_bounded(&mut stream, &mut incoming, &stopped, deadline) { incoming.fill(0); continue; }
+                    }
+                    let mut response = if &request[..4] == b"RCK1" { reply(&key).to_vec() }
+                        else { record.response(&request, incoming) };
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let mut sent = 0;
+                    while sent < response.len() && Instant::now() < deadline && !stopped.load(Ordering::SeqCst) {
+                        match stream.write(&response[sent..]) {
                             Ok(0) => break,
-                            Ok(read) => count += read,
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                            Ok(count) => sent += count,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
                             Err(_) => break,
                         }
                     }
-                    if count != request.len() { continue; }
-                    if !valid_request(&request) { continue; }
-                    if stream.set_nonblocking(false).is_err() { continue; }
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                    let mut response = reply(&key);
-                    let _ = stream.write_all(&response);
                     response.fill(0);
                 },
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
@@ -272,6 +334,7 @@ fn platform_start(id: &str, key: Key) -> io::Result<Broker> {
     let stopped = Arc::clone(&stop);
     let thread = thread::spawn(move || {
         let raw = pipe.as_raw_handle();
+        let mut record = ReconnectRecord::default();
         while !stopped.load(Ordering::SeqCst) {
             let connected = unsafe { ConnectNamedPipe(raw, null_mut()) } != 0;
             let error = io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
@@ -296,7 +359,21 @@ fn platform_start(id: &str, key: Key) -> io::Result<Broker> {
             if count != request.len() || !valid_request(&request) {
                 unsafe { DisconnectNamedPipe(raw); } continue;
             }
-            let mut bytes = reply(&key);
+            let mut incoming = Vec::new();
+            if &request[..4] == b"RCP3" {
+                let mut length = [0; 4];
+                if !read_exact_pipe(raw, &mut length, &stopped, Duration::from_secs(1)) {
+                    unsafe { DisconnectNamedPipe(raw); } continue;
+                }
+                let length = u32::from_le_bytes(length) as usize;
+                if length == 0 || length > MAX_RECORD_BYTES { unsafe { DisconnectNamedPipe(raw); } continue; }
+                incoming.resize(length, 0);
+                if !read_exact_pipe(raw, &mut incoming, &stopped, Duration::from_secs(1)) {
+                    incoming.fill(0); unsafe { DisconnectNamedPipe(raw); } continue;
+                }
+            }
+            let mut bytes = if &request[..4] == b"RCK1" { reply(&key).to_vec() }
+                else { record.response(&request, incoming) };
             let delivered = write_all_pipe(raw, &bytes, &stopped, Duration::from_secs(10));
             bytes.fill(0);
             if delivered {
@@ -314,7 +391,7 @@ fn platform_start(id: &str, key: Key) -> io::Result<Broker> {
 mod tests {
     use super::*;
     #[test]
-    fn only_key_requests_are_accepted() {
+    fn only_supported_requests_are_accepted() {
         let mut request = [0; 37];
         request[..4].copy_from_slice(b"RCK1");
         assert!(valid_request(&request));
@@ -328,6 +405,31 @@ mod tests {
         let response = reply(&Key { bytes: [42; 32] });
         assert_eq!(&response[..4], b"RCK1");
         assert_eq!(&response[9..], &[42; 32]);
+    }
+
+    #[test]
+    fn reconnect_record_is_bounded_immutable_and_scope_bound() {
+        let mut record = ReconnectRecord::default();
+        let mut get = [0; 37];
+        get[..4].copy_from_slice(b"RCG3");
+        get[4..36].fill(42);
+        assert_eq!(record.response(&get, vec![])[8], 1);
+        let mut put = get;
+        put[..4].copy_from_slice(b"RCP3");
+        assert_eq!(record.response(&put, vec![1; MAX_RECORD_BYTES + 1])[8], 1);
+        let body = b"runtime-owned credential".to_vec();
+        assert_eq!(record.response(&put, body.clone())[8], 0);
+        assert_eq!(record.response(&put, body.clone())[8], 0);
+        assert_eq!(record.response(&put, b"replacement".to_vec())[8], 1);
+        let response = record.response(&get, vec![]);
+        assert_eq!(response[8], 0);
+        assert_eq!(&response[13..], body.as_slice());
+        get[4] ^= 1;
+        let response = record.response(&get, vec![]);
+        assert_eq!(response[8], 1);
+        assert_eq!(response.len(), 13);
+        put[4] ^= 1;
+        assert_eq!(record.response(&put, body)[8], 1);
     }
 
     #[test]

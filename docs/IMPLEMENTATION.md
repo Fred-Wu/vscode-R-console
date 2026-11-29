@@ -1655,26 +1655,31 @@ Workspaces store self-managed console records in
 its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions.json`.
 The extension saves the window ID in `context.workspaceState` and reuses it on reload.
 
-The independent credential registry at `persistent-sessions.json.credentials`
-contains the runtime protocol version, session UUID, port, authentication token,
-PID and original terminal options (R path, R args, bracketed paste, cwd).
-The replay registry retains only the matching runtime identity, UI replay state
-(including pending input), terminal location, and optional custom terminal name.
+The runtime's private broker retains a bounded reconnect record in memory:
+protocol version, session UUID, port, authentication token, PID and original
+terminal options (R path, R args, bracketed paste, cwd). The first registration
+binds that record to the SHA-256 scope of the resolved replay path. Registration
+is immutable for the runtime lifetime. The broker exposes it only through the
+same protected local endpoint used for its encryption key. Requests and responses
+are bounded to 64 KiB; Windows uses the packaged helper with anonymous stdin and
+stdout pipes and verifies the connected server PID and user SID.
 
-Both registries reuse the existing session-lifetime key broker. Each record is
-encrypted separately with AES-256-GCM, a fresh 96-bit nonce and a 128-bit
-authentication tag. The registry path, format version, session UUID and runtime
-PID form authenticated associated data. The cleartext JSON envelopes contain
-only the format version, UUID, PID and encryption framing. Each registry has
-its own lock and failure handling.
+The existing temporary bootstrap files contain only port, PID and protocol
+version. They provide discovery hints for private broker queries. Discovery
+bounds directory scanning, candidate count, concurrency and elapsed request time;
+each returned record must match its candidate UUID, live PID and window scope.
+Credentials and terminal options are recovered from the live broker before
+loading replay. Missing or malformed replay therefore opens a fresh console view
+that waits for current backend state. Recovery requires the original runtime,
+its in-memory record and its bootstrap discovery hint to survive.
 
-The session manager restores credentials first, then overlays a valid matching
-replay. If replay cannot be read or authenticated, the original live R process
-can still be reattached in a fresh console view which waits for the backend's
-live state. The independent credential file is saved before rewriting replay;
-existing authenticated combined records remain readable and migrate only after
-their credentials have been saved. Plaintext and incompatible records are never
-reattached.
+The single replay registry stores matching runtime identities, UI replay state
+(including pending input), terminal location and optional custom terminal names.
+Records use AES-256-GCM with fresh 96-bit nonces and 128-bit authentication tags.
+The replay path, format version, UUID and PID form authenticated associated data.
+The cleartext envelope contains only those identities and encryption framing.
+Authenticated combined records from older versions remain readable. Their
+credentials are removed from replay only after successful runtime registration.
 
 Each persistent Rust runtime creates a random 256-bit key before R starts and
 retains it in memory for that process's lifetime. The extension obtains a copy
@@ -1759,16 +1764,16 @@ and deletion command.
 
 ### 4.3 Registry Loading And Pruning
 
-On activation, `extension.ts` loads the credential and replay registries through
+On activation, `extension.ts` discovers runtime records and loads replay through
 `Runtime/persistentSessionRegistry.ts`.
 
 Records are validated individually before reconnecting. A runtime can reconnect
 only with valid current-protocol credentials, structurally valid terminal options,
 a live runtime PID, and the existing authenticated backend connection. Valid
 replay is optional and must match that runtime's UUID and PID. Missing or
-unreadable replay does not block independent credential saves.
+unreadable replay does not block in-memory runtime registration.
 
-Entries with dead runtime PIDs are pruned when the registry is saved. Each file
+Entries with dead runtime PIDs are pruned when the registry is saved. The file
 holds the sessions for its workspace or folderless window. Removing one session
 preserves the remaining records; removing the last record deletes the file.
 Activation saves the pruned registry, cleaning up records left after a crash or
@@ -1776,7 +1781,8 @@ reboot. An empty window keeps its registry absent. Live entries
 whose keys are temporarily unavailable or whose authentication fails retain their
 original ciphertext for retry; other sessions remain usable. Decrypted incompatible
 records are retained for authenticated shutdown only, not for reattachment.
-Unreadable or malformed registry files are preserved and saving is disabled for the affected file only.
+Unreadable or malformed replay files are preserved and replay saving is disabled.
+The runtime retains its reconnect record until it exits.
 
 Plaintext registry files are never migrated or reattached. On protocol upgrade, the
 extension stores only the old session UUID, PID, port, protocol version, and

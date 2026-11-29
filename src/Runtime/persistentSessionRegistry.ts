@@ -4,6 +4,7 @@ import { spawn } from "child_process";
 import * as path from "path";
 import type * as vscode from "vscode";
 import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../Terminal/rTerminal";
+import { RuntimeSessionReconnectStore, type SessionReconnectStore } from "./sessionReconnectStore";
 import { BACKEND_PROTOCOL_VERSION } from "./backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 
@@ -148,12 +149,6 @@ export class PersistentSessionRegistry {
   private disposed = false;
   private reportedError: string | undefined;
   private readonly scope: string;
-  private readonly savedIdentities = new Set<string>();
-
-  /** Only records freshly committed by the most recent save may replace a legacy replay. */
-  wasSaved(identity: SessionRegistryIdentity): boolean {
-    return this.savedIdentities.has(identityKey(identity));
-  }
 
   constructor(readonly filePath: string, private readonly readKey: SessionRegistryKeyReader = readSessionRegistryKey,
     private readonly onError: (message: string) => void = () => {},
@@ -296,7 +291,6 @@ export class PersistentSessionRegistry {
   }
 
   save(sessions: PersistedConsoleRecord[]): Promise<boolean> {
-    this.savedIdentities.clear();
     if (!this.writable || this.disposed) return Promise.resolve(false);
     if (sessions.length > MAX_REGISTRY_SESSIONS) {
       this.reportError("R Console has too many sessions to save. The existing saved data has been retained.");
@@ -381,7 +375,6 @@ export class PersistentSessionRegistry {
     this.writable = false;
     this.generation++;
     this.clearKeys();
-    this.savedIdentities.clear();
   }
 
   private clearKeys(): void {
@@ -544,10 +537,6 @@ export class PersistentSessionRegistry {
       for (const id of this.recordMetadata.keys()) if (!retained.has(id)) this.recordMetadata.delete(id);
       this.opaque = opaque;
       this.encryptedRecords = new Map([...rows, ...opaque].map(row => [identityKey(row), row]));
-      this.savedIdentities.clear();
-      for (const result of encrypted) {
-        if (result.status === "fulfilled") this.savedIdentities.add(identityKey(result.value));
-      }
       if (incomplete) {
         this.reportError("Some R Console sessions could not be saved. Their previous encrypted records have been retained where available; other sessions were saved successfully.");
       } else this.reportedError = undefined;
@@ -586,32 +575,27 @@ function runtimeOnlyRecord(value: unknown): PersistedConsoleRecord | undefined {
   };
 }
 
-/** Credentials and replay use the same authenticated runtime key transport,
- * but distinct files, locks and associated-data scopes. Never replace the
- * old combined record before its credentials have been durably saved. */
+/** Reconnect data belongs to the live runtime; the single encrypted file holds UI replay. */
 export class PersistentSessionStorage {
-  private readonly credentials: PersistentSessionRegistry;
   private readonly replay: PersistentSessionRegistry;
+  private readonly scope: string;
+  private readonly registered = new Set<string>();
+  private reportedError: string | undefined;
   private runtimeRecords = new Map<string, PersistedConsoleRecord>();
   private queue: Promise<unknown> = Promise.resolve();
   private scheduledSave: { records?: PersistedConsoleRecord[]; runtimes: PersistedConsoleRecord[]; result: Promise<boolean> } | undefined;
   private disposed = false;
 
   constructor(filePath: string, readKey: SessionRegistryKeyReader = readSessionRegistryKey,
-    private readonly onError: (message: string) => void = () => {}, shutdownStorage?: ShutdownStorage, nativeHelper?: string) {
-    this.credentials = new PersistentSessionRegistry(filePath + ".credentials", readKey, onError, shutdownStorage, nativeHelper, {
-      encode(record) {
-        const entry = runtimeOnlyRecord(record);
-        if (!entry) throw new Error("Invalid reconnect record");
-        return { terminal: { runtime: entry.terminal.runtime, options: entry.terminal.options } };
-      },
-      decode: record => isLegacyConsoleRecord(record) ? record : runtimeOnlyRecord(record),
-    });
+    private readonly onError: (message: string) => void = () => {}, shutdownStorage?: ShutdownStorage,
+    nativeHelper = path.resolve(__dirname, "../../bundled/bin", process.platform === "win32" ? "R_CONSOLE_HOST.exe" : "R_CONSOLE_HOST"),
+    private readonly reconnectStore: SessionReconnectStore = new RuntimeSessionReconnectStore(nativeHelper)) {
+    this.scope = digest(path.resolve(filePath));
     this.replay = new PersistentSessionRegistry(filePath, readKey, onError, shutdownStorage, nativeHelper, {
       encode: record => {
         if (!isPersistedConsoleRecord(record)) throw new Error("Invalid console replay");
         const identity = identityOf(record);
-        if (!identity || !this.credentials.wasSaved(identity)) throw new Error("Reconnect credentials not saved");
+        if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Reconnect credentials unavailable in runtime");
         return { terminal: { runtime: identity, ui: record.terminal.ui },
           location: record.location, terminalName: record.terminalName };
       },
@@ -622,29 +606,31 @@ export class PersistentSessionStorage {
           return { terminal: { runtime: entry.terminal.runtime, options: entry.terminal.options, ui: record.terminal.ui },
             location: record.location, terminalName: record.terminalName };
         }
-        // A pre-split authenticated record can migrate on the next save.
-        // A split replay without its independent credentials cannot reconnect.
+        // Authenticated combined records from older runtimes remain readable.
         return record;
       },
     });
   }
 
-  get legacySessions(): LegacyConsoleRecord[] {
-    const entries = [...this.credentials.legacySessions, ...this.replay.legacySessions];
-    return [...new Map(entries.map(entry => [identityKey(identityOf(entry)!), entry])).values()];
-  }
-
-  async forgetLegacySession(entry: LegacyConsoleRecord): Promise<boolean> {
-    const results = await Promise.all([this.credentials.forgetLegacySession(entry), this.replay.forgetLegacySession(entry)]);
-    return results.every(Boolean);
-  }
+  get legacySessions(): LegacyConsoleRecord[] { return this.replay.legacySessions; }
+  forgetLegacySession(entry: LegacyConsoleRecord): Promise<boolean> { return this.replay.forgetLegacySession(entry); }
 
   load(): Promise<PersistedConsoleRecord[]> {
     this.scheduledSave = undefined;
     const pending = this.queue.then(async () => {
       if (this.disposed) return [];
-      this.runtimeRecords = new Map((await this.credentials.load()).map(entry => [identityKey(identityOf(entry)!), entry]));
+      this.registered.clear();
+      this.runtimeRecords.clear();
       try {
+        try {
+          for (const value of await this.reconnectStore.load(this.scope)) {
+            const entry = runtimeOnlyRecord(value);
+            if (!entry || !hasLivePersistedRuntime(entry) || this.runtimeRecords.size >= MAX_REGISTRY_SESSIONS) continue;
+            const id = identityKey(identityOf(entry)!);
+            this.runtimeRecords.set(id, entry);
+            this.registered.add(id);
+          }
+        } catch { this.report("R Console could not discover its live sessions. Saved replay will still be checked."); }
         for (const entry of await this.replay.load()) this.runtimeRecords.set(identityKey(identityOf(entry)!), entry);
         return this.disposed ? [] : [...this.runtimeRecords.values()];
       } finally { this.runtimeRecords.clear(); }
@@ -655,14 +641,16 @@ export class PersistentSessionStorage {
 
   save(sessions: PersistedConsoleRecord[]): Promise<boolean> {
     if (this.disposed) return Promise.resolve(false);
-    if (sessions.length > MAX_REGISTRY_SESSIONS) {
-      try { this.onError("R Console has too many sessions to save. The existing saved data has been retained."); } catch {}
+    if (sessions.length > MAX_REGISTRY_SESSIONS || new Set(sessions.map(entry => {
+      const id = identityOf(entry); return id && identityKey(id);
+    })).size !== sessions.length) {
+      this.report("R Console has too many or duplicate sessions to save. Existing saved data has been retained.");
       return Promise.resolve(false);
     }
     const runtimes = sessions.map(runtimeOnlyRecord).filter((entry): entry is PersistedConsoleRecord => entry !== undefined);
     let records: PersistedConsoleRecord[] | undefined;
     try { records = JSON.parse(JSON.stringify(sessions)); }
-    catch { try { this.onError("R Console could not encode its console replay. Existing replay data has been preserved."); } catch {} }
+    catch { this.report("R Console could not encode its console replay. Existing replay data has been preserved."); }
     if (this.scheduledSave) {
       this.scheduledSave.records = records;
       this.scheduledSave.runtimes = runtimes;
@@ -672,9 +660,25 @@ export class PersistentSessionStorage {
     const pending = this.queue.then(async () => {
       if (this.scheduledSave === batch) this.scheduledSave = undefined;
       if (this.disposed) return false;
-      const credentialsSaved = await this.credentials.save(batch.runtimes);
+      let complete = true;
+      const deadline = Date.now() + KEY_READ_BUDGET_MS;
+      await mapRegistryEntries(batch.runtimes, async entry => {
+        const identity = identityOf(entry)!;
+        const id = identityKey(identity);
+        if (this.registered.has(id)) return;
+        try {
+          if (this.disposed || Date.now() >= deadline) throw new Error("Runtime registration budget exhausted");
+          await this.reconnectStore.save(identity, this.scope, { terminal: {
+            runtime: entry.terminal.runtime, options: entry.terminal.options,
+          } });
+          if (!this.disposed) this.registered.add(id);
+        } catch { complete = false; }
+      });
+      if (!complete) this.report("Some R Console reconnect credentials could not be retained in runtime memory. Existing saved data has been preserved where available.");
+      if (this.disposed) return false;
       const replaySaved = batch.records !== undefined && await this.replay.save(batch.records);
-      return credentialsSaved && replaySaved;
+      if (complete) this.reportedError = undefined;
+      return complete && replaySaved;
     });
     batch.result = pending;
     this.scheduledSave = batch;
@@ -682,11 +686,17 @@ export class PersistentSessionStorage {
     return pending;
   }
 
+  private report(message: string): void {
+    if (this.disposed || this.reportedError === message) return;
+    this.reportedError = message;
+    try { this.onError(message); } catch {}
+  }
+
   dispose(): void {
     this.disposed = true;
     this.scheduledSave = undefined;
     this.runtimeRecords.clear();
-    this.credentials.dispose();
+    this.registered.clear();
     this.replay.dispose();
   }
 }

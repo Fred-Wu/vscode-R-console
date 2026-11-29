@@ -9,17 +9,25 @@ const { session } = require("../helpers/persistent-session.cjs");
 const { PersistentSessionStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts");
 
 function fixture(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-split-session-"));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-memory-session-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const file = path.join(directory, "persistent-sessions.json");
-  const credentialFile = file + ".credentials";
-  const keys = registryKeys();
-  const create = () => {
-    const registry = new PersistentSessionStorage(file, keys.readKey);
+  const keys = registryKeys(), memory = new Map();
+  const store = {
+    async load(scope) { return [...memory.values()].filter(row => row.scope === scope).map(row => row.record); },
+    async save(identity, scope, record) {
+      const id = `${identity.sessionId}:${identity.pid}`;
+      const existing = memory.get(id);
+      if (existing) assert.deepEqual(existing, { scope, record });
+      memory.set(id, { scope, record: structuredClone(record) });
+    },
+  };
+  const create = (filePath = file) => {
+    const registry = new PersistentSessionStorage(filePath, keys.readKey, undefined, undefined, undefined, store);
     t.after(() => registry.dispose());
     return registry;
   };
-  return { file, credentialFile, keys, create };
+  return { directory, file, keys, memory, store, create };
 }
 
 function assertRuntimeOnly(restored, entry) {
@@ -34,8 +42,8 @@ function assertRuntimeOnly(restored, entry) {
 }
 
 for (const failure of ["missing", "malformed", "not a file", "bad authentication tag"]) {
-  test(`recover authenticated runtime independently of ${failure} replay`, async t => {
-    const { file, credentialFile, keys, create } = fixture(t);
+  test(`runtime memory recovers independently of ${failure} replay`, async t => {
+    const { file, directory, keys, memory, create } = fixture(t);
     const entry = session();
     entry.terminal.ui.inputText = "unsent code";
     const original = create();
@@ -44,16 +52,13 @@ for (const failure of ["missing", "malformed", "not a file", "bad authentication
     original.dispose();
     const replay = keys.read(file).sessions[0];
     assert.deepEqual(replay.terminal.runtime, { sessionId: entry.terminal.runtime.sessionId, pid: process.pid });
+    assert.equal(replay.terminal.options, undefined);
     assert.equal(replay.terminal.ui.inputText, "unsent code");
-    const credential = keys.read(credentialFile).sessions[0];
+    assert.deepEqual(fs.readdirSync(directory).filter(name => !name.endsWith(".lock")), ["persistent-sessions.json"]);
+    const credential = [...memory.values()][0].record;
     assert.deepEqual(credential.terminal.runtime, entry.terminal.runtime);
-    assert.deepEqual(credential.terminal.options, entry.terminal.options);
     assert.equal(credential.terminal.ui, undefined);
-    assert.equal(credential.terminalName, undefined);
-    assert.equal(fs.readFileSync(credentialFile, "utf8").includes(entry.terminal.runtime.authToken), false);
-    const healthy = create();
-    assert.deepEqual(await healthy.load(), [entry]);
-    healthy.dispose();
+    assert.deepEqual(await create().load(), [entry]);
     if (failure === "missing") fs.unlinkSync(file);
     else if (failure === "malformed") fs.writeFileSync(file, "{broken");
     else if (failure === "not a file") { fs.unlinkSync(file); fs.mkdirSync(file); }
@@ -66,7 +71,6 @@ for (const failure of ["missing", "malformed", "not a file", "bad authentication
     const records = await restored.load();
     assert.equal(records.length, 1);
     assertRuntimeOnly(records[0], entry);
-    // A broken replay must not prevent persisting a newly connected runtime.
     const another = session();
     await restored.save([...records, another]);
     restored.dispose();
@@ -78,73 +82,85 @@ for (const failure of ["missing", "malformed", "not a file", "bad authentication
   });
 }
 
-test("migrate a combined encrypted record without losing its replay", async t => {
-  const { file, credentialFile, keys, create } = fixture(t);
+test("combined encrypted records migrate to runtime memory before credentials leave replay", async t => {
+  const { file, keys, create, memory } = fixture(t);
   const entry = session();
   keys.seed(file, { sessions: [entry] });
   const registry = create();
   assert.deepEqual(await registry.load(), [entry]);
   assert.equal(await registry.save([entry]), true);
+  assert.equal(memory.size, 1);
   assert.equal(keys.read(file).sessions[0].terminal.runtime.authToken, undefined);
-  assert.deepEqual(keys.read(credentialFile).sessions[0].terminal.runtime, entry.terminal.runtime);
   registry.dispose();
   assert.deepEqual(await create().load(), [entry]);
   fs.unlinkSync(file);
   assertRuntimeOnly((await create().load())[0], entry);
 });
 
-test("failed credential migration preserves the only existing authenticated reconnect record", async t => {
-  const { file, credentialFile, keys, create } = fixture(t);
+test("an older or unavailable broker preserves the last authenticated combined record", async t => {
+  const { file, keys, create, store } = fixture(t);
   const entry = session();
   keys.seed(file, { sessions: [entry] });
-  fs.mkdirSync(credentialFile);
+  store.save = async () => { throw new Error("No memory record support"); };
   const registry = create();
   assert.deepEqual(await registry.load(), [entry]);
   assert.equal(await registry.save([entry]), false);
   assert.deepEqual(keys.read(file).sessions, [entry]);
-  assert.equal(fs.statSync(credentialFile).isDirectory(), true);
 });
 
-for (const failure of ["missing", "wrong key", "copied replay"]) {
-  test(`split replay cannot reconnect without valid independent credentials (${failure})`, async t => {
-    const { file, credentialFile, keys, create } = fixture(t);
-    const entry = session();
-    const registry = create();
-    await registry.load();
-    assert.equal(await registry.save([entry]), true);
-    registry.dispose();
-    if (failure === "missing") fs.unlinkSync(credentialFile);
-    else if (failure === "wrong key") keys.runtimes.get(`${entry.terminal.runtime.sessionId}:${process.pid}`).key = Buffer.alloc(32, 7);
-    else fs.copyFileSync(file, credentialFile);
-    const restored = create();
-    assert.deepEqual(await restored.load(), []);
-    assert.equal(await restored.save([]), true);
-    assert.equal(fs.existsSync(file), true, "unreadable authenticated replay is retained");
-  });
-}
-
-test("closing sessions removes both independent records", async t => {
-  const { file, credentialFile, create } = fixture(t);
-  const first = session(), second = session();
+test("replay cannot reconnect once runtime credentials are gone", async t => {
+  const { file, memory, create } = fixture(t);
+  const entry = session();
   const registry = create();
   await registry.load();
-  assert.equal(await registry.save([first, second]), true);
-  assert.equal(await registry.save([second]), true);
-  assert.deepEqual(await create().load(), [second]);
-  assert.equal(await registry.save([]), true);
-  assert.equal(fs.existsSync(file), false);
-  assert.equal(fs.existsSync(credentialFile), false);
+  assert.equal(await registry.save([entry]), true);
+  registry.dispose();
+  memory.clear();
+  const restored = create();
+  assert.deepEqual(await restored.load(), []);
+  assert.equal(await restored.save([]), true);
+  assert.equal(fs.existsSync(file), true, "live unreadable replay is retained for retry");
 });
 
-test("a replay encoding failure cannot prevent the independent credential save", async t => {
-  const { file, credentialFile, keys, create } = fixture(t);
+test("runtime discovery and replay remain scoped to their original window", async t => {
+  const { file, create } = fixture(t);
+  const entry = session(), registry = create();
+  await registry.load(); await registry.save([entry]); registry.dispose();
+  const other = file + ".other";
+  fs.copyFileSync(file, other);
+  assert.deepEqual(await create(other).load(), []);
+});
+
+test("a replay encoding failure still retains credentials in runtime memory", async t => {
+  const { file, memory, create } = fixture(t);
   const entry = session();
   entry.terminal.ui.invalidCycle = entry.terminal.ui;
   const registry = create();
   await registry.load();
   assert.equal(await registry.save([entry]), false);
   assert.equal(fs.existsSync(file), false);
-  assert.deepEqual(keys.read(credentialFile).sessions[0].terminal.runtime, entry.terminal.runtime);
+  assert.equal(memory.size, 1);
   registry.dispose();
   assertRuntimeOnly((await create().load())[0], entry);
+});
+
+test("duplicate identities are rejected before registering or replacing data", async t => {
+  const { file, memory, create } = fixture(t);
+  const registry = create(), entry = session();
+  await registry.load();
+  assert.equal(await registry.save([entry, structuredClone(entry)]), false);
+  assert.equal(memory.size, 0);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("disposing while credentials register cannot write replay", async t => {
+  const { file, store, create } = fixture(t);
+  let release, started;
+  const began = new Promise(resolve => { started = resolve; });
+  store.save = () => { started(); return new Promise(resolve => { release = resolve; }); };
+  const registry = create(); await registry.load();
+  const save = registry.save([session()]); await began;
+  registry.dispose(); release();
+  assert.equal(await save, false);
+  assert.equal(fs.existsSync(file), false);
 });

@@ -4516,46 +4516,6 @@ mod windows_host {
         }
 
         #[test]
-        #[ignore = "replaced by unicode-safe regression tests below"]
-        fn decodes_plain_utf8_console_text_without_markers() {
-            let bytes = "[1] \"日本語\" \"🙂 emoji\"".as_bytes();
-            assert_eq!(
-                decode_windows_console_text_with_code_page(bytes, 1252),
-                "[1] \"日本語\" \"🙂 emoji\""
-            );
-        }
-
-        #[test]
-        #[ignore = "replaced by unicode-safe regression tests below"]
-        fn decodes_utf8_latin_text_without_markers() {
-            let bytes = b"caf\xc3\xa9";
-            assert_eq!(
-                decode_windows_console_text_with_code_page(bytes, 1252),
-                "café"
-            );
-        }
-
-        #[test]
-        #[ignore = "replaced by unicode-safe regression tests below"]
-        fn preserves_legacy_code_page_text_when_not_utf8() {
-            let bytes = b"caf\xe9";
-            assert_eq!(
-                decode_windows_console_text_with_code_page(bytes, 1252),
-                "café"
-            );
-        }
-
-        #[test]
-        #[ignore = "replaced by unicode-safe regression tests below"]
-        fn preserves_shift_jis_console_text() {
-            let bytes = &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
-            assert_eq!(
-                decode_windows_console_text_with_code_page(bytes, 932),
-                "日本語"
-            );
-        }
-
-        #[test]
         fn decodes_utf8_console_text_without_markers_unicode_safe() {
             let bytes = "[1] \"\u{65e5}\u{672c}\u{8a9e}\" \"\u{1f642} emoji\"".as_bytes();
             assert_eq!(

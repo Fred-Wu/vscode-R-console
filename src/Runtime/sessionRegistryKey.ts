@@ -46,7 +46,7 @@ export function sessionRegistryKeyEndpoints(identity: SessionRegistryIdentity): 
  * with a user-only DACL. Its key is created and retained by the Rust runtime.
  * Endpoints are derived locally; a saved record cannot choose a network path. */
 export async function readSessionRegistryKey(identity: SessionRegistryIdentity, nativeHelper?: string): Promise<Buffer> {
-  const endpoints = sessionRegistryKeyEndpoints(identity);
+  if (!isSessionRegistryIdentity(identity)) throw new Error("Invalid session key identity");
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session key verification is unavailable");
     return new Promise((resolve, reject) => {
@@ -64,6 +64,11 @@ export async function readSessionRegistryKey(identity: SessionRegistryIdentity, 
   }
   const request = Buffer.alloc(37);
   request.write("RCK1", "ascii");
+  return exchangeUnixBroker(identity, request);
+}
+
+async function exchangeUnixBroker(identity: SessionRegistryIdentity, request: Buffer): Promise<Buffer> {
+  const endpoints = sessionRegistryKeyEndpoints(identity);
   const deadline = Date.now() + 3000;
   while (true) {
     let failure: unknown;
@@ -93,7 +98,7 @@ export async function readSessionRegistryKey(identity: SessionRegistryIdentity, 
             }
             connectPath = `/proc/self/fd/${directoryFd}/${path.basename(endpoint)}`;
           }
-          return await receiveKey(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()));
+          return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()));
         } finally {
           if (directoryFd !== undefined) fs.closeSync(directoryFd);
         }
@@ -111,7 +116,7 @@ export async function readSessionRegistryKey(identity: SessionRegistryIdentity, 
   }
 }
 
-function receiveKey(endpoint: string, pid: number, request: Buffer, timeout: number): Promise<Buffer> {
+function receiveBrokerResponse(endpoint: string, pid: number, request: Buffer, timeout: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ path: endpoint });
     let bytes = Buffer.alloc(0);
@@ -130,13 +135,19 @@ function receiveKey(endpoint: string, pid: number, request: Buffer, timeout: num
     socket.on("close", () => { if (!settled) finish(new Error("Session key connection closed")); });
     socket.on("data", chunk => {
       if (settled) return;
-      if (bytes.length + chunk.length > 41) { finish(new Error("Invalid session key response")); return; }
+      const isKey = request.subarray(0, 4).toString("ascii") === "RCK1";
+      if (bytes.length + chunk.length > (isKey ? 41 : 13 + MAX_SESSION_RECORD_BYTES)) { finish(new Error("Invalid session key response")); return; }
       const combined = Buffer.concat([bytes, chunk]);
       bytes.fill(0);
       chunk.fill(0);
       bytes = combined;
-      if (bytes.length !== 41) return;
-      if (bytes.subarray(0, 4).toString("ascii") !== "RCK1" || bytes.readUInt32LE(4) !== pid) {
+      if (bytes.length < (isKey ? 41 : 13)) return;
+      const length = isKey ? 41 : 13 + bytes.readUInt32LE(9);
+      if (length > 13 + MAX_SESSION_RECORD_BYTES || bytes.length > length) {
+        finish(new Error("Invalid session broker response length")); return;
+      }
+      if (bytes.length < length) return;
+      if (!bytes.subarray(0, 4).equals(request.subarray(0, 4)) || bytes.readUInt32LE(4) !== pid) {
         finish(new Error("Session key belongs to a different runtime"));
         return;
       }
@@ -144,8 +155,40 @@ function receiveKey(endpoint: string, pid: number, request: Buffer, timeout: num
         finish(new Error("Invalid session key response"));
         return;
       }
-      const key = Buffer.from(bytes.subarray(9));
+      const key = Buffer.from(bytes.subarray(isKey ? 9 : 13));
       finish(undefined, key);
     });
   });
+}
+
+export const MAX_SESSION_RECORD_BYTES = 64 * 1024;
+
+/** Only private local IPC carries reconnect credentials; helper arguments contain identity only. */
+export async function exchangeSessionRecord(identity: SessionRegistryIdentity, scope: string,
+  record: unknown | undefined, nativeHelper?: string): Promise<unknown> {
+  if (!isSessionRegistryIdentity(identity) || !/^[0-9a-f]{64}$/.test(scope)) throw new Error("Invalid session scope");
+  const payload = record === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(record));
+  if (payload.length > MAX_SESSION_RECORD_BYTES) { payload.fill(0); throw new Error("Session reconnect record too large"); }
+  const request = Buffer.alloc(37 + (record === undefined ? 0 : 4 + payload.length));
+  request.write(record === undefined ? "RCG3" : "RCP3", "ascii");
+  Buffer.from(scope, "hex").copy(request, 4);
+  if (record !== undefined) { request.writeUInt32LE(payload.length, 37); payload.copy(request, 41); }
+  payload.fill(0);
+  let response: Buffer | undefined;
+  try {
+    if (process.platform === "win32") {
+      if (!nativeHelper) throw new Error("Native session verification is unavailable");
+      response = await new Promise<Buffer>((resolve, reject) => {
+        const child = execFile(nativeHelper, ["--session-record", identity.sessionId, String(identity.pid)],
+          { encoding: "buffer", timeout: 3500, maxBuffer: MAX_SESSION_RECORD_BYTES, windowsHide: true }, (error, stdout, stderr) => {
+            stderr.fill(0);
+            if (error) { stdout.fill(0); reject(new Error("Session reconnect broker could not be authenticated or read")); }
+            else resolve(stdout);
+          });
+        child.stdin?.on("error", () => {});
+        child.stdin?.end(request);
+      });
+    } else response = await exchangeUnixBroker(identity, request);
+    return record === undefined ? JSON.parse(response.toString("utf8")) : undefined;
+  } finally { request.fill(0); response?.fill(0); }
 }
