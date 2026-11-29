@@ -240,3 +240,175 @@ test("credential-bearing records are rejected before they enter the save queue",
   assert.deepEqual(fs.readFileSync(file), original);
   assert.equal(keys.read(file).sessions[0].terminal.runtime.authToken, undefined);
 });
+
+async function oldProcess(t) {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  await once(child, 'spawn');
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit'); child.kill(); await exited;
+  };
+  t.after(stop);
+  return { pid: child.pid, stop };
+}
+
+for (const protocolVersion of [2, 3]) {
+  test(`production storage exposes protocol ${protocolVersion} shutdown and resumes replay after confirmed exit`, async t => {
+    const { directory, file, memory, keys, create } = fixture(t);
+    const process = await oldProcess(t), old = session({ protocolVersion, pid: process.pid });
+    const original = JSON.stringify({ sessions: [old], metadata: 'original replay stays here' });
+    fs.writeFileSync(file, original);
+    let registry = create();
+    assert.deepEqual(await registry.load(), []);
+    assert.equal(registry.legacySessions.length, 1);
+    assert.equal(registry.legacySessions[0].terminal.runtime.authToken, old.terminal.runtime.authToken);
+    assert.equal(memory.size, 0, 'old records never enter runtime discovery');
+    assert.equal(keys.runtimes.size, 0, 'no old runtime encryption key is requested');
+    const current = session();
+    assert.equal(await registry.save([current]), false);
+    assert.equal(memory.size, 1, 'new sessions register independently while old cleanup is pending');
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    registry.dispose(); registry = create();
+    assertRuntimeOnly((await registry.load())[0], current);
+    const selected = registry.legacySessions[0];
+    assert.ok(selected, 'dismissal and reload retain shutdown access');
+    assert.equal(await registry.forgetLegacySession(selected), false, 'failed shutdown cannot discard a running process');
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    await process.stop();
+    assert.equal(await registry.forgetLegacySession(selected), true);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(await registry.save([current]), true);
+    assert.equal(JSON.parse(fs.readFileSync(file)).format, 'r-console-session-records');
+    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /original replay stays here|authToken/);
+    assert.deepEqual(await create().load(), [current]);
+    assert.deepEqual(fs.readdirSync(directory).filter(name => !name.endsWith('.lock')), ['persistent-sessions.json']);
+  });
+}
+
+test('partial shutdown preserves the complete original JSON until the remaining session exits', async t => {
+  const { file, create } = fixture(t);
+  const first = await oldProcess(t), second = await oldProcess(t);
+  const original = JSON.stringify({ sessions: [session({ protocolVersion: 2, pid: first.pid }), session({ protocolVersion: 3, pid: second.pid })] });
+  fs.writeFileSync(file, original);
+  const registry = create(); await registry.load();
+  const selected = registry.legacySessions[0];
+  await first.stop();
+  assert.equal(await registry.forgetLegacySession(selected), true);
+  assert.equal(registry.legacySessions.length, 1);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  await second.stop();
+  assert.equal(await registry.save([]), true, 'heartbeat cleans up sessions that exit independently');
+  assert.equal(fs.existsSync(file), false);
+});
+
+for (const protocolVersion of [4, 99]) {
+  test(`shutdown preserves mixed live protocol ${protocolVersion} records`, async t => {
+    const { file, create } = fixture(t);
+    const old = await oldProcess(t), compatible = await oldProcess(t);
+    const original = JSON.stringify({ sessions: [session({ protocolVersion: 2, pid: old.pid }), session({ protocolVersion, pid: compatible.pid })] });
+    fs.writeFileSync(file, original);
+    const registry = create(); await registry.load();
+    const selected = registry.legacySessions[0];
+    await old.stop();
+    assert.equal(await registry.forgetLegacySession(selected), true);
+    assert.equal(await registry.save([]), false);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    await compatible.stop();
+    assert.equal(await registry.save([]), true);
+    assert.equal(fs.existsSync(file), false);
+  });
+}
+
+test('already exited old sessions are removed on activation without reading keys or registering them', async t => {
+  const { file, memory, keys, create } = fixture(t);
+  const old = await oldProcess(t);
+  fs.writeFileSync(file, JSON.stringify({ sessions: [session({ protocolVersion: 2, pid: old.pid })] }));
+  await old.stop();
+  const registry = create();
+  assert.deepEqual(await registry.load(), []);
+  assert.deepEqual(registry.legacySessions, []);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(memory.size, 0);
+  assert.equal(keys.runtimes.size, 0);
+  assert.equal(await registry.save([session()]), true);
+});
+
+test('cleanup detects external changes and retries only after rereading the original registry', async t => {
+  const { file, create } = fixture(t);
+  const old = await oldProcess(t);
+  const original = JSON.stringify({ sessions: [session({ protocolVersion: 2, pid: old.pid })] });
+  fs.writeFileSync(file, original);
+  const registry = create(); await registry.load();
+  const selected = registry.legacySessions[0];
+  await old.stop();
+  fs.writeFileSync(file, original + '\n');
+  assert.equal(await registry.forgetLegacySession(selected), false);
+  assert.equal(await registry.save([]), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), original + '\n');
+  await registry.load();
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(await registry.save([session()]), true);
+});
+
+test('production upgrade notice supports dismissal, failed shutdown, and retry through session management', async t => {
+  const { file, create } = fixture(t);
+  const old = await oldProcess(t);
+  const original = JSON.stringify({ sessions: [session({ protocolVersion: 2, pid: old.pid })] });
+  fs.writeFileSync(file, original);
+  const registry = create(); await registry.load();
+  const state = new Map(), warnings = [], errors = [];
+  let answer = 'Cancel', fail = true, closed = 0;
+  const { showLegacySessionNotice, manageLegacySessions } = loadSource('src/Terminal/rTerminal/legacySessionNotice.ts', {
+    vscode: { window: {
+      showWarningMessage: async message => { warnings.push(message); return answer; },
+      showErrorMessage: async message => { errors.push(message); },
+    } },
+    '../../Runtime/sessions/legacySession': { closeLegacySession: async entry => {
+      assert.equal(entry.terminal.runtime.pid, old.pid);
+      if (fail) throw new Error('Shutdown failed');
+      await old.stop(); closed++;
+    } },
+  });
+  const memento = { get: (key, fallback) => state.get(key) ?? fallback, update: async (key, value) => { state.set(key, value); } };
+  await showLegacySessionNotice(memento, registry);
+  assert.equal(warnings.length, 1);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  const reloaded = create(); await reloaded.load();
+  await showLegacySessionNotice(memento, reloaded);
+  assert.equal(warnings.length, 1, 'dismissed notice stays dismissed after reload');
+  answer = 'Close Old Session';
+  await manageLegacySessions(reloaded);
+  assert.equal(errors.length, 1);
+  assert.equal(reloaded.legacySessions.length, 1);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  fail = false;
+  await manageLegacySessions(reloaded);
+  assert.equal(closed, 1);
+  assert.equal(reloaded.legacySessions.length, 0);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('production storage exposes decryptable older encrypted sessions without copying their credentials', async t => {
+  const { file, keys, create, memory } = fixture(t);
+  const process = await oldProcess(t), old = session({ protocolVersion: 3, pid: process.pid });
+  keys.seed(file, { sessions: [old] });
+  const ciphertext = JSON.parse(fs.readFileSync(file)).sessions[0];
+  const registry = create();
+  assert.deepEqual(await registry.load(), []);
+  const selected = registry.legacySessions[0];
+  assert.equal(selected.terminal.runtime.authToken, old.terminal.runtime.authToken);
+  const current = session();
+  assert.equal(await registry.save([current]), true);
+  assert.equal(memory.size, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).sessions.find(row => row.sessionId === old.terminal.runtime.sessionId), ciphertext);
+  const reloaded = create();
+  assert.deepEqual(await reloaded.load(), [current]);
+  assert.equal(reloaded.legacySessions.length, 1);
+  await process.stop();
+  assert.equal(await reloaded.forgetLegacySession(reloaded.legacySessions[0] ?? selected), true);
+  assert.equal(await reloaded.save([current]), true);
+  assert.equal(JSON.parse(fs.readFileSync(file)).sessions.length, 1);
+  assert.deepEqual(await create().load(), [current]);
+});

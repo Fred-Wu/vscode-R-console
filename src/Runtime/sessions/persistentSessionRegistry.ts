@@ -103,7 +103,6 @@ type ShutdownRecord = {
     runtime: SessionRegistryIdentity & { port: number; protocolVersion: number; authToken?: string };
   };
 };
-type ShutdownStorage = Pick<vscode.SecretStorage, "get" | "store" | "delete">;
 type SessionRecordCodec = {
   encode(record: unknown): unknown;
   decode(record: unknown): unknown;
@@ -134,6 +133,7 @@ export function isLegacyConsoleRecord(value: unknown): value is LegacyConsoleRec
 /** Retain incompatible records without ever passing them to authenticated reconnect. */
 export class PersistentSessionRegistry {
   private legacyRecords: ShutdownRecord[] = [];
+  private plaintextIdentities: (SessionRegistryIdentity | undefined)[] | undefined;
   private metadata: Record<string, unknown> = {};
   private readonly recordMetadata = new Map<string, Record<string, unknown>>();
   private writable = false;
@@ -151,7 +151,6 @@ export class PersistentSessionRegistry {
 
   constructor(readonly filePath: string, private readonly readKey: SessionRegistryKeyReader = readSessionRegistryKey,
     private readonly onError: (message: string) => void = () => {},
-    private readonly shutdownStorage?: ShutdownStorage,
     private readonly nativeHelper = path.resolve(__dirname, "../../../bundled/bin",
       process.platform === "win32" ? "R_CONSOLE_HOST.exe" : "R_CONSOLE_HOST"),
     private readonly codec?: SessionRecordCodec) {
@@ -175,6 +174,8 @@ export class PersistentSessionRegistry {
     this.generation++;
     this.failedKeys.clear();
     this.metadata = {};
+    this.legacyRecords = [];
+    this.plaintextIdentities = undefined;
     this.recordMetadata.clear();
     this.opaque = [];
     this.encryptedRecords.clear();
@@ -223,7 +224,7 @@ export class PersistentSessionRegistry {
               const value = JSON.parse(plaintext.toString("utf8"));
               if (!isObjectRecord(value) || identityKey(identityOf(value.record) ?? { sessionId: "", pid: 0 }) !== identityKey(row) ||
                   !isObjectRecord(value.metadata)) throw new Error("Registry identity mismatch");
-              if (this.codec) value.record = this.codec.decode(value.record);
+              if (this.codec && !isLegacyConsoleRecord(value.record)) value.record = this.codec.decode(value.record);
               if (!isPersistedConsoleRecord(value.record) && !isLegacyConsoleRecord(value.record)) {
                 this.opaque.push(row);
                 return;
@@ -245,39 +246,23 @@ export class PersistentSessionRegistry {
         if (Object.hasOwn(parsed, "format")) throw new Error("Unsupported registry format");
         records = parsed.sessions;
       }
-      // Keep shutdown credentials separate from restorable records, even if
-      // the user later cancels the upgrade prompt.
-      const legacy = records.some(isLegacyConsoleRecord);
-      try {
-        await this.retainShutdownRecords(records);
-      } catch (error) {
-        if (plaintext || legacy) throw error;
-        this.reportError("R Console could not read its old-session shutdown credentials.");
-      }
+      this.legacyRecords = records.map(shutdownRecord).filter((entry): entry is ShutdownRecord =>
+        entry !== undefined && isProcessAlive(entry.terminal.runtime.pid));
       if (this.disposed) return [];
       if (plaintext) {
-        // A same/newer protocol record cannot be safely classified as an old
-        // shutdown-only runtime. Never discard its last reconnect information.
-        if (records.some(entry => {
-          const record = entry as { terminal?: { runtime?: { protocolVersion?: number } } } | null;
-          const version = record?.terminal?.runtime?.protocolVersion;
-          const id = identityOf(entry);
-          return typeof version === "number" && version >= BACKEND_PROTOCOL_VERSION &&
-            id !== undefined && isProcessAlive(id.pid);
-        })) throw new Error("Live plaintext session cannot be safely replaced before the protocol upgrade");
-        // No plaintext replay is restored or converted. Remove the file only
-        // after securing old-protocol shutdown credentials.
-        await this.withFileLock(() => {
-          this.assertRegistryUnchanged();
-          fs.rmSync(this.filePath, { force: true });
-          this.originalDigest = undefined;
-        });
-        this.writable = true;
+        // The original file is the retry source. Keep it byte-for-byte until
+        // every recorded process is known to have stopped, including mixed versions.
+        this.plaintextIdentities = records.map(identityOf);
+        await this.cleanupPlaintext();
         return [];
+      }
+      // Keep old encrypted records in their original ciphertext until shutdown.
+      const legacyIds = new Set(this.legacyRecords.map(entry => identityKey(entry.terminal.runtime)));
+      for (const [id, row] of this.encryptedRecords) {
+        if (legacyIds.has(id)) this.opaque.push(row);
       }
       const sessions = records.filter(isPersistedConsoleRecord).filter(hasLivePersistedRuntime);
       this.writable = true;
-      if (legacy) await this.saveInternal(sessions);
       return sessions;
     } catch (error) {
       this.writable = false;
@@ -290,7 +275,7 @@ export class PersistentSessionRegistry {
   }
 
   save(sessions: PersistedConsoleRecord[]): Promise<boolean> {
-    if (!this.writable || this.disposed) return Promise.resolve(false);
+    if (this.disposed || (!this.writable && !this.plaintextIdentities)) return Promise.resolve(false);
     if (sessions.length > MAX_REGISTRY_SESSIONS) {
       this.reportError("R Console has too many sessions to save. The existing saved data has been retained.");
       return Promise.resolve(false);
@@ -305,9 +290,15 @@ export class PersistentSessionRegistry {
     }
     const generation = this.generation;
     const batch = { records, generation, result: Promise.resolve(false) };
-    const pending = this.queue.then(() => {
+    const pending = this.queue.then(async () => {
       if (this.scheduledSave === batch) this.scheduledSave = undefined;
-      return generation === this.generation ? this.saveInternal(batch.records) : false;
+      if (generation !== this.generation) return false;
+      try { if (!await this.cleanupPlaintext()) return false; }
+      catch {
+        this.reportError("R Console could not remove its old session registry. The original file has been preserved for retry.");
+        return false;
+      }
+      return this.saveInternal(batch.records);
     });
     batch.result = pending;
     this.scheduledSave = batch;
@@ -315,37 +306,20 @@ export class PersistentSessionRegistry {
     return pending;
   }
 
-  private get shutdownStorageKey(): string {
-    return "r-console.legacy-shutdown.v1:" + this.scope;
-  }
-
-  private async retainShutdownRecords(records: unknown[]): Promise<void> {
-    const incoming = records.map(shutdownRecord).filter((entry): entry is ShutdownRecord =>
-      entry !== undefined && isProcessAlive(entry.terminal.runtime.pid));
-    if (!this.shutdownStorage) {
-      if (incoming.length) throw new Error("Secure shutdown storage unavailable");
-      return;
-    }
-    const saved = await this.shutdownStorage.get(this.shutdownStorageKey);
-    const decoded: unknown = saved === undefined ? [] : JSON.parse(saved);
-    if (!Array.isArray(decoded)) throw new Error("Invalid shutdown storage");
-    const entries = new Map<string, ShutdownRecord>();
-    for (const value of [...decoded, ...incoming]) {
-      const entry = shutdownRecord(value);
-      if (!entry || !isProcessAlive(entry.terminal.runtime.pid)) continue;
-      const id = identityKey(entry.terminal.runtime);
-      if (!entries.has(id)) entries.set(id, entry);
-    }
-    const next = [...entries.values()];
-    if (this.disposed) return;
-    if (saved !== (next.length ? JSON.stringify(next) : undefined)) await this.writeShutdownRecords(next);
-    this.legacyRecords = next;
-  }
-
-  private async writeShutdownRecords(records: ShutdownRecord[]): Promise<void> {
-    if (!this.shutdownStorage) throw new Error("Secure shutdown storage unavailable");
-    if (records.length) await this.shutdownStorage.store(this.shutdownStorageKey, JSON.stringify(records));
-    else await this.shutdownStorage.delete(this.shutdownStorageKey);
+  private async cleanupPlaintext(): Promise<boolean> {
+    if (!this.plaintextIdentities) return this.writable;
+    const stopped = () => this.plaintextIdentities!.every(identity => identity !== undefined && !isProcessAlive(identity.pid));
+    if (!stopped()) return false;
+    await this.withFileLock(() => {
+      this.assertRegistryUnchanged();
+      if (!stopped()) throw new Error("An old session process is still running");
+      fs.rmSync(this.filePath, { force: true });
+      this.originalDigest = undefined;
+    });
+    this.plaintextIdentities = undefined;
+    this.legacyRecords = [];
+    this.writable = true;
+    return true;
   }
 
   forgetLegacySession(entry: LegacyConsoleRecord): Promise<boolean> {
@@ -354,14 +328,15 @@ export class PersistentSessionRegistry {
       const selected = shutdownRecord(entry);
       if (!selected) return false;
       const id = identityKey(selected.terminal.runtime);
-      const next = this.legacyRecords.filter(item => identityKey(item.terminal.runtime) !== id);
-      if (next.length === this.legacyRecords.length) return true;
+      if (!this.legacyRecords.some(item => identityKey(item.terminal.runtime) === id)) return true;
+      if (isProcessAlive(selected.terminal.runtime.pid)) return false;
       try {
-        await this.writeShutdownRecords(next);
-        this.legacyRecords = next;
+        // Other live or unidentifiable rows keep the original file available.
+        await this.cleanupPlaintext();
+        this.legacyRecords = this.legacyRecords.filter(item => identityKey(item.terminal.runtime) !== id);
         return true;
       } catch {
-        this.reportError("R Console could not remove the old session's saved shutdown credentials.");
+        this.reportError("R Console could not remove its old session registry. The original file has been preserved for retry.");
         return false;
       }
     });
@@ -576,7 +551,7 @@ export class PersistentSessionStorage {
     this.scope = digest(path.resolve(filePath));
     this.replay = new PersistentSessionRegistry(filePath, readKey, message => {
       if (!this.legacyReplayRequiresRestart || !message.startsWith("Some saved R Console sessions could not be decrypted.")) onError(message);
-    }, undefined, nativeHelper, {
+    }, nativeHelper, {
       encode: record => {
         if (!isPersistedConsoleRecord(record)) throw new Error("Invalid console replay");
         const identity = identityOf(record);

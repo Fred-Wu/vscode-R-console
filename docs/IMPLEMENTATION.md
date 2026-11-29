@@ -1858,13 +1858,22 @@ original ciphertext for retry; other sessions remain usable. Decrypted incompati
 records are retained for authenticated shutdown only, not for reattachment.
 Unreadable or malformed registry files are preserved and saving is disabled.
 
-Existing plaintext or credential-bearing legacy registries are preserved when
-runtime discovery cannot restore their sessions. They are never used as a
-credential fallback. Runtimes without the memory credential service require a
-new session. The extension does not create credential files or SecretStorage
-entries. Older sessions discovered through a compatible broker retain only
-non-secret shutdown identity in the extension; confirmed shutdown fetches the
-credential for that connection and clears it after authentication.
+Plaintext registries from older releases supply minimal in-memory shutdown records
+for incompatible runtimes. The original file remains byte-for-byte intact while
+any recorded process is alive or cannot be identified. Dismissing the upgrade
+notice or failing shutdown leaves it available for retry through Manage Persistent
+Sessions and after reload. Once every recorded process has exited, cleanup checks
+the file digest under the registry lock and deletes it. Activation, confirmed
+shutdown and heartbeat saves can perform this cleanup; encrypted replay saving
+then resumes. Mixed current or newer protocol records remain protected until their
+processes exit. Malformed records without a valid process identity prevent deletion.
+Old replay and credentials are never migrated or written to SecretStorage.
+
+New sessions register independently through runtime memory while cleanup is pending.
+Older sessions discovered through a compatible broker retain only non-secret
+shutdown identity in the extension; confirmed shutdown fetches the credential for
+that connection and clears it after authentication. Decryptable older encrypted
+records retain their original ciphertext until their processes exit.
 
 Records are recognized as older sessions when their protocol version is lower
 than the current version and their runtime identity is valid. Records
@@ -1876,7 +1885,7 @@ Session** and **Cancel**. Clicking Close confirms shutdown, with a picker by PID
 only when multiple old sessions exist. The picker supports
 multiple selection with all old sessions preselected, including previously
 dismissed ones. Confirming closes the selected sessions; cancelling or clearing
-every selection closes none. A failure retains that session's non-secret shutdown identity and permits
+every selection closes none. A failure retains that session's shutdown record and permits
 closing the other selected sessions. There is no details
 page or second confirmation. Cancel leaves the old R processes and any preserved registry untouched. The session manager also provides the authenticated
 close action after reload. Manually closing an identifiable surviving old
