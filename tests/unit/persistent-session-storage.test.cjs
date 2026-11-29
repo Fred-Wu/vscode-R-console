@@ -41,6 +41,28 @@ function assertRuntimeOnly(restored, entry) {
   assert.equal(restored.terminalName, undefined);
 }
 
+test('startup registration bypasses pending replay work and only stores reconnect options', async t => {
+  const { file, create } = fixture(t);
+  const registry = create(), entry = session();
+  registry.queue = new Promise(() => {});
+  await registry.registerRuntime(entry.terminal.runtime, { ...entry.terminal.options, env: { SECRET: 'excluded' } });
+  assert.equal(fs.existsSync(file), false);
+  assertRuntimeOnly((await create().load())[0], entry);
+});
+
+test('failed startup registration stays retryable and rejects after disposal', async t => {
+  const { store, create, memory } = fixture(t);
+  const registry = create(), entry = session(), save = store.save;
+  store.save = async () => { throw new Error('broker unavailable'); };
+  await assert.rejects(registry.registerRuntime(entry.terminal.runtime, entry.terminal.options), /broker unavailable/);
+  assert.equal(memory.size, 0);
+  store.save = save;
+  await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+  assert.equal(memory.size, 1);
+  registry.dispose();
+  await assert.rejects(registry.registerRuntime(entry.terminal.runtime, entry.terminal.options), /disposed/);
+});
+
 for (const failure of ["missing", "malformed", "not a file", "bad authentication tag"]) {
   test(`runtime memory recovers independently of ${failure} replay`, async t => {
     const { file, directory, keys, memory, create } = fixture(t);

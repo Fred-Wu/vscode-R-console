@@ -4,6 +4,7 @@ import { spawn } from "child_process";
 import * as path from "path";
 import type * as vscode from "vscode";
 import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../Terminal/rTerminal";
+import type { RuntimeSessionReconnectInfo } from "./runtimeBackend";
 import { RuntimeSessionReconnectStore, type SessionReconnectStore } from "./sessionReconnectStore";
 import { BACKEND_PROTOCOL_VERSION } from "./backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
@@ -686,10 +687,7 @@ export class PersistentSessionStorage {
         if (this.registered.has(id)) return;
         try {
           if (this.disposed || Date.now() >= deadline) throw new Error("Runtime registration budget exhausted");
-          await this.reconnectStore.save(identity, this.scope, { terminal: {
-            runtime: entry.terminal.runtime, options: entry.terminal.options,
-          } });
-          if (!this.disposed) this.registered.add(id);
+          await this.registerRuntime(entry.terminal.runtime, entry.terminal.options);
         } catch { complete = false; }
       });
       if (!complete) this.report("Some R Console sessions could not be registered in runtime memory. Existing saved data has been preserved where available.");
@@ -702,6 +700,21 @@ export class PersistentSessionStorage {
     this.scheduledSave = batch;
     this.queue = pending.catch(() => false);
     return pending;
+  }
+
+  /** Startup discovery must complete independently of the replay save queue. */
+  async registerRuntime(runtime: RuntimeSessionReconnectInfo, options: PersistedRTerminalOptions): Promise<void> {
+    if (this.disposed) throw new Error("Session registration storage has been disposed");
+    const entry = runtimeOnlyRecord({ terminal: { runtime, options } });
+    if (!entry) throw new Error("Invalid runtime registration");
+    const identity = identityOf(entry)!;
+    const id = identityKey(identity);
+    if (this.registered.has(id)) return;
+    await this.reconnectStore.save(identity, this.scope, { terminal: {
+      runtime: entry.terminal.runtime, options: entry.terminal.options,
+    } });
+    if (this.disposed) throw new Error("Session registration storage has been disposed");
+    this.registered.add(id);
   }
 
   private report(message: string): void {

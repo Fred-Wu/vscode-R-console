@@ -3,6 +3,18 @@ const { test } = require("node:test");
 const { createTerminal, nextPrompt, deferred, runtime } = require("../helpers/submission-terminal.cjs");
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+test('terminal startup forwards its workspace runtime registration to the backend', async () => {
+  const { terminal } = createTerminal();
+  const register = async () => {};
+  terminal.registerRuntime = register;
+  terminal.options.rPath = '/R'; terminal.options.rArgs = [];
+  let startOptions;
+  terminal.runtimeBackend.start = (_args, options) => { startOptions = options; return {}; };
+  terminal.runtimeBackend.attach = () => {};
+  await runtime.startRuntime(terminal.runtimeHostAdapter);
+  assert.equal(startOptions.registerRuntime, register);
+});
+
 function consoleSession() {
   const fixture = createTerminal();
   const { terminal } = fixture;

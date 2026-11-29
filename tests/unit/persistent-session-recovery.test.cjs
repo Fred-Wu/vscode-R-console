@@ -190,3 +190,21 @@ test('multiple requested failures share one standard notification and one recove
     'R Console (100), R Console (101), R Console (102): runtime connection failed. ' +
     'vscode-R attachment was not attempted. Retry through Manage Persistent Sessions later.');
 });
+
+test('a pending session cannot delay another failure notification or its retry', async () => {
+  const f = fixture();
+  const pending = f.add('busy', 'pending'), failed = f.add('failed', 'vscode-r');
+  const batch = f.attachPersistentSessions([pending, failed, f.add('ready')], f.context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.errors.length, 1, 'report the completed failure while the busy session still waits');
+  assert.match(f.errors[0].message, /R Console \(101\): vscode-R attachment failed/);
+  assert.equal(f.attachmentOperations.has('busy'), true);
+  f.outcomes.set('failed', undefined);
+  await f.managePersistentSessions(f.context, { action: 'retry', sessionIds: ['failed'] });
+  assert.deepEqual(f.retries, ['failed']);
+  assert.equal(f.attachmentOperations.has('busy'), true);
+  f.outcomes.set('busy', undefined);
+  f.collectManagedPersistentSessions().find(s => s.sessionId === 'busy').attachedRecord.rTerminal.settle();
+  await batch;
+  assert.equal(f.errors.length, 1);
+});

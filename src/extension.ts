@@ -264,6 +264,9 @@ async function createRTerminal(
   const rTerminal = new RTerminal(options, context.extensionPath, undefined, undefined, {
     folder: context.globalStorageUri.fsPath,
     state: context.globalState,
+  }, undefined, runtime => {
+    if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
+    return persistentRegistry.registerRuntime(runtime, options);
   });
   const record = createConsoleRecord(
     rTerminal,
@@ -613,11 +616,25 @@ async function reportAttachmentFailures(sessions: readonly ManagedPersistentSess
 async function attachPersistentSessions(sessions: readonly ManagedPersistentSession[], context: vscode.ExtensionContext): Promise<void> {
   const liveViews = new Map(collectManagedPersistentSessions().map(session => [session.sessionId, session]));
   const unique = [...new Map(sessions.map(session => [session.sessionId, liveViews.get(session.sessionId) ?? session])).values()];
-  const started: ManagedPersistentSession[] = [];
+  let completed: ManagedPersistentSession[] = [];
+  const reports: Promise<void>[] = [];
+  const reportCompleted = (session: ManagedPersistentSession): void => {
+    completed.push(session);
+    if (completed.length !== 1) return;
+    // Coalesce results from the same turn without waiting for busy R sessions.
+    queueMicrotask(() => {
+      const batch = completed;
+      completed = [];
+      const current = collectManagedPersistentSessions();
+      const report = reportAttachmentFailures(batch.map(item => current.find(view => view.sessionId === item.sessionId) ?? item));
+      // A notification action can reject before other selected sessions settle.
+      void report.catch(() => {});
+      reports.push(report);
+    });
+  };
   await Promise.all(unique.map(async session => {
     let operation = attachmentOperations.get(session.sessionId);
     if (operation) { await operation; return; }
-    started.push(session);
     attachmentFailures.delete(session.sessionId);
     operation = attachPersistentSession(session, context).catch((error): AttachmentResult => ({
       status: "failed", stage: "runtime", message: error instanceof Error ? error.message : String(error),
@@ -632,11 +649,10 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
         if (record.sessionId === session.sessionId) record.rTerminal.attachment.managed = false;
       }
     }
+    schedulePersistPersistentSessions();
+    reportCompleted(session);
   }));
-  schedulePersistPersistentSessions();
-  // Match current views rather than the detached records captured before the attempts.
-  const current = collectManagedPersistentSessions();
-  await reportAttachmentFailures(started.map(session => current.find(item => item.sessionId === session.sessionId) ?? session));
+  await Promise.all(reports);
 }
 
 async function attachPersistentSession(session: ManagedPersistentSession, context: vscode.ExtensionContext): Promise<AttachmentResult> {
@@ -697,7 +713,11 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     session.entry.terminal,
     terminalName,
     { folder: context.globalStorageUri.fsPath, state: context.globalState },
-    attachment
+    attachment,
+    runtime => {
+      if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
+      return persistentRegistry.registerRuntime(runtime, options);
+    }
   );
   const record = createConsoleRecord(rTerminal, session.entry.location);
   record.terminalName = terminalName;

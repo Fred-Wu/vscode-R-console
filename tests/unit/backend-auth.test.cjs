@@ -311,6 +311,45 @@ test('startup awaits the detached runtime identity before checking the exited la
   assert.equal(await backend.connectSocketWithRetry(state, 1), socket);
 });
 
+for (const outcome of ['pending', 'failed', 'transient', 'ephemeral']) {
+  test(`startup registration gates authentication (${outcome})`, async () => {
+    const info = { sessionId: 'test', pid: process.pid, port: 12345, protocolVersion: 4 };
+    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
+      './sessionRegistryKey': { readSessionConnection: async () => info },
+    });
+    const backend = new RustSidecarRuntimeBackend('unused');
+    let registrations = 0, connections = 0, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const socket = { destroy() {} };
+    backend.connectSocket = async () => { connections++; return socket; };
+    backend.waitForRuntimeState = async value => value;
+    const state = { reconnectInfo: { sessionId: 'test' }, attachGeneration: 1,
+      startup: Promise.resolve({ persistent: outcome !== 'ephemeral', runtime: info }),
+      registerRuntime: async () => {
+        registrations++;
+        if (outcome === 'pending') await gate;
+        if (outcome === 'failed' || (outcome === 'transient' && registrations === 1)) throw Error('registration unavailable');
+      },
+    };
+    const operation = backend.connectSocketWithRetry(state, 1);
+    if (outcome === 'pending') {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(connections, 0);
+      assert.equal(state.hostConnected, undefined);
+      release();
+    }
+    if (outcome === 'failed') {
+      await assert.rejects(operation, /registration unavailable/);
+      assert.equal(registrations, 3);
+      assert.equal(connections, 0);
+    } else {
+      assert.equal(await operation, socket);
+      assert.equal(registrations, outcome === 'ephemeral' ? 0 : outcome === 'transient' ? 2 : 1);
+      assert.equal(connections, 1);
+    }
+  });
+}
+
 test('an ephemeral startup retains its operation credential across a transient handshake failure', async t => {
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
     './sessionRegistryKey': { isSessionRegistryIdentity: () => true,

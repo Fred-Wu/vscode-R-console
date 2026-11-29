@@ -9,6 +9,56 @@ const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { BACKEND_PROTOCOL_VERSION } = loadSource("src/Runtime/backendProtocol.ts");
 
+test('runtime initialization registers discovery before authentication and any replay save', { timeout: 30000 }, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/persistentSessionRegistry.ts');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-initial-registration-'));
+  const file = path.join(directory, 'persistent-sessions.json');
+  const binary = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
+  const storage = new PersistentSessionStorage(file, undefined, undefined, binary);
+  const reader = new PersistentSessionStorage(file, undefined, undefined, binary);
+  const backend = new RustSidecarRuntimeBackend(binary);
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const options = { rPath: path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R'),
+    rArgs: ['--vanilla', '--quiet'], bracketedPaste: true, cwd: directory };
+  let registered = false, pid, failure, connection;
+  const connect = backend.connectSocket.bind(backend);
+  backend.connectSocket = async (...args) => {
+    assert.equal(registered, true, 'registration must precede the first authenticated connection');
+    return connect(...args);
+  };
+  const handle = backend.start([options.rPath, ...options.rArgs], {
+    cwd: directory, env: { ...process.env, R_HOME: rHome },
+    registerRuntime: async runtime => {
+      pid = runtime.pid;
+      await storage.registerRuntime(runtime, options);
+      registered = true;
+    },
+  });
+  t.after(async () => {
+    pid ??= backend.getPid(handle);
+    backend.close(handle); backend.detach(handle);
+    if (pid && isProcessAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    storage.dispose(); reader.dispose();
+    await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  backend.attach(handle, { onError: error => { failure = error; } });
+  const deadline = Date.now() + 10000;
+  while (!(connection = backend.getReconnectInfo(handle))) {
+    if (failure) throw failure;
+    assert.ok(Date.now() < deadline, 'initialization must complete');
+    await delay(20, undefined, { signal: t.signal });
+  }
+  // Losing the client without ever saving replay must leave a discoverable runtime.
+  backend.detach(handle);
+  assert.equal(fs.existsSync(file), false);
+  const recovered = await reader.load();
+  assert.equal(recovered.length, 1);
+  assert.deepEqual(recovered[0].terminal.runtime, connection);
+  assert.deepEqual(recovered[0].terminal.options, options);
+  assert.deepEqual(recovered[0].terminal.ui.replay.lines, []);
+});
+
 test("a denied key broker leaves R usable, disables persistence, and exits on disconnect", {
   skip: process.platform !== "darwin", timeout: 30000,
 }, async t => {

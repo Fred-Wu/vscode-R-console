@@ -15,6 +15,7 @@ import {
   RuntimeBackend,
   type RuntimeSessionHandle,
   RustSidecarRuntimeBackend,
+  type RuntimeSessionReconnectInfo,
 } from "../../Runtime/runtimeBackend";
 import {
   getVscodeRIntegration,
@@ -114,6 +115,7 @@ export async function requestRuntimeParseStatus(host: RuntimeHost, code: string)
 
 export type RuntimeHost = {
   readonly attachment?: SessionAttachment;
+  readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>;
   options: RTerminalOptions;
   extensionPath: string;
   runtimeBackend: RuntimeBackend | undefined;
@@ -294,6 +296,7 @@ export async function startRuntime(host: RuntimeHost): Promise<void> {
     host.rProcess = host.runtimeBackend.start(args, {
       cwd: host.options.cwd,
       env: runtimeEnv,
+      registerRuntime: host.registerRuntime,
     });
     integration.afterRuntimeStarted();
     primeRuntimeAttach(host);

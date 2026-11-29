@@ -248,7 +248,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     restoreState?: PersistedRTerminalState,
     terminalName?: string,
     private readonly historyStorage?: { folder: string; state: vscode.Memento },
-    readonly attachment = new SessionAttachment()
+    readonly attachment = new SessionAttachment(),
+    private readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>
   ) {
     if (terminalName && !isDefaultRuntimeTerminalName(terminalName)) {
       this.customTerminalName = terminalName;
@@ -503,6 +504,7 @@ export class RTerminal implements vscode.Pseudoterminal {
         self.extensionPath = value;
       },
       get attachment() { return self.attachment; },
+      get registerRuntime() { return self.registerRuntime; },
       get runtimeBackend() {
         return self.runtimeBackend;
       },

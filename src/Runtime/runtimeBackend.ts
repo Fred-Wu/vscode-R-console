@@ -28,7 +28,9 @@ import {
   parseBackendFrames,
 } from "./backendProtocol";
 
-type RuntimeBackendStartOptions = Pick<SpawnOptions, "cwd" | "env">;
+type RuntimeBackendStartOptions = Pick<SpawnOptions, "cwd" | "env"> & {
+  registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>;
+};
 
 type RuntimeBackendHandlers = {
   onStdout?: (data: string) => void;
@@ -86,6 +88,7 @@ type BackendSessionState = {
   child?: ChildProcess;
   childListenersAttached: boolean;
   startup?: Promise<{ persistent: boolean; runtime: RuntimeSessionReconnectInfo }>;
+  registerRuntime?: RuntimeBackendStartOptions["registerRuntime"];
   initialCredential?: Buffer;
   reconnectInfo: Partial<RuntimeSessionReconnectInfo> & Pick<RuntimeSessionReconnectInfo, "sessionId">;
   socket?: net.Socket;
@@ -157,6 +160,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       child,
       childListenersAttached: false,
       startup: readStartupConnection(child, sessionId),
+      registerRuntime: options.registerRuntime,
       initialCredential: Buffer.from(authToken, "ascii"),
       reconnectInfo: { sessionId },
       socketCarry: Buffer.alloc(0),
@@ -624,6 +628,13 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       if (!startup.persistent) {
         assertBackendProtocolVersion(startup.runtime.protocolVersion);
         return startup.runtime;
+      }
+      // The first authenticated client enables unlimited reconnect lifetime.
+      // Register discovery first, while the host still has its startup deadline.
+      if (state.registerRuntime) {
+        assertBackendProtocolVersion(startup.runtime.protocolVersion);
+        await state.registerRuntime(startup.runtime);
+        state.registerRuntime = undefined;
       }
     }
     const info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid);

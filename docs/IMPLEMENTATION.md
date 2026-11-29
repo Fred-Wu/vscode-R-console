@@ -300,8 +300,9 @@ information in the protected runtime broker. The `RCI1` request returns:
 ```
 
 A bounded anonymous pipe reports startup identity and whether persistence is
-available, then closes. Persistent startup reads the connection record from the
-broker, verifies the original PID, requires protocol version 4 and connects to
+available, then closes. Persistent startup registers its workspace-scoped launch
+options in the broker, reads the live connection record, verifies the original PID,
+requires protocol version 4 and connects to
 the loopback server. A non-persistent runtime uses the initial connection record
 from its inherited pipe. Connection information remains in process memory.
 Before exchanging session traffic, both peers prove
@@ -1744,6 +1745,12 @@ connection-credential (`RCA1`) requests return independent session secrets. Reco
 registration (`RCP3`) and retrieval (`RCG3`) bind immutable terminal options to one
 window scope and allow at most 64 KiB. Requests and responses have bounded deadlines. The
 Windows client acknowledges receipt before the server disconnects the pipe.
+Runtime initialization registers these options and the workspace scope before the
+first authenticated runtime connection. Registration uses the existing broker and
+runs independently of the replay save queue. A failed registration consumes a
+startup connection attempt; until it succeeds, reconnect state is unavailable and
+the host retains its bounded initial connection lifetime. Replay saving also checks
+registration before encrypting a session's display state.
 Windows key reads run through the bundled native helper, which holds the connected
 pipe while verifying `GetNamedPipeServerProcessId` against the expected runtime PID
 and comparing the server's process-token user SID with its own. It requests only
@@ -1873,9 +1880,9 @@ Creating a console follows this implementation path:
 4. `RTerminal` calls the runtime backend to start a session
 5. `runtimeBackend.ts` starts `R_CONSOLE_HOST`
 6. the backend publishes connection details in memory and reports startup through its anonymous pipe
-7. TypeScript connects to the loopback server
+7. TypeScript registers workspace-scoped reconnection information and connects to the loopback server
 8. backend events update terminal state
-9. the extension schedules persistence of the session record
+9. the extension schedules encrypted replay saving
 
 #### Clipboard Paste
 
@@ -1935,14 +1942,14 @@ and stops the dependent vscode-R stage. A vscode-R attachment failure leaves the
 connected R console usable. Concurrent requests for the same session share one
 attachment operation.
 
-Each reattachment request produces at most one standard VS Code failure
-notification. A request for one session identifies that session; a multi-selection
-or Attach All request combines only its failed sessions. The message identifies
+Completed attachment failures produce a standard VS Code failure notification
+without waiting for other selected sessions. Failures completed in the same turn
+share one notification; later failures produce their own notification. The message identifies
 sessions as `R Console (<PID>)`, groups them by failed connection stage, and offers
 shared **Retry** and **Close** buttons with recovery guidance. The existing review
 picker presents the failed sessions as individual preselected rows.
 Both buttons invoke the existing manager command with only the failed sessions
-from that request. Its review picker preselects those rows. Successful and
+from that notification. Its review picker preselects those rows. Successful and
 unrelated sessions remain excluded. The manager refreshes state after review;
 recovered sessions and attempts already in progress are excluded. Retry starts
 runtime IPC for disconnected sessions or only sess for consoles whose IPC works.
