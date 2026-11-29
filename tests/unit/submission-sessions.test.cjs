@@ -3,6 +3,80 @@ const { test } = require("node:test");
 const { createTerminal, nextPrompt, deferred, runtime } = require("../helpers/submission-terminal.cjs");
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+test('a restored terminal never starts a replacement when R dies before open', () => {
+  const loadSource = require('../helpers/load-source.cjs');
+  let backend = { reconnect: () => ({ sessionId: 'original' }), isAlive: () => false, detach() {} };
+  const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+    vscode: { EventEmitter: class { fire() {} }, window: { onDidChangeActiveColorTheme() {} },
+      workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }), onDidChangeConfiguration() {} } },
+    './history': { HistoryManager: class { load() {} setSearchNoDuplicates() {} } },
+    './inlineCompletion': { InlineCompletion: class {} },
+    './rTerminal/lang': { RTermLang: class {} },
+    './rTerminal/runtime': { createRuntimeBackend: () => backend,
+      primeRuntimeAttach() {}, attachRuntimeSession() {}, updateRuntimeTerminalName() {} },
+  });
+  Object.assign(RTerminal.prototype, {
+    createReplayTerminal: () => ({ _core: { unicodeService: {} } }),
+    createWriteEmitter: () => ({ fire() {} }), loadSettings() {}, applyPersistedUiSnapshot() {},
+  });
+  const restored = new RTerminal({ rArgs: [] }, '', { runtime: { sessionId: 'original' }, ui: {} }, undefined, { folder: '/storage' });
+  let starts = 0;
+  restored.startR = () => { starts++; };
+  restored.lang.start = async () => {};
+  restored.open();
+  assert.equal(starts, 0, 'restore must not launch another process while its attachment is pending');
+  assert.equal(restored.rProcess?.sessionId, 'original');
+  assert.equal(restored.attachment.failure?.stage, 'runtime');
+  restored.rProcess = null;
+  restored.attachment.cancel();
+  restored.open();
+  assert.equal(starts, 0, 'a completed exit before open cannot convert restoration into creation');
+
+  const fresh = new RTerminal({ rArgs: [] }, '', undefined, undefined, { folder: '/storage' });
+  fresh.startR = () => { starts++; };
+  fresh.lang.start = async () => {};
+  fresh.open();
+  assert.equal(starts, 1, 'new console creation still starts R');
+  backend = undefined;
+  const unavailable = new RTerminal({ rArgs: [] }, '', { runtime: { sessionId: 'original' }, ui: {} }, undefined, { folder: '/storage' });
+  unavailable.startR = () => { starts++; };
+  unavailable.open();
+  assert.equal(starts, 1);
+  assert.equal(unavailable.attachment.failure?.stage, 'runtime', 'missing backend must settle recovery');
+});
+
+for (const attachmentState of ['pending', 'ready']) test(`socket loss settles ${attachmentState} attachment as a recoverable runtime failure`, async () => {
+  const { EventEmitter } = require('node:events');
+  const loadSource = require('../helpers/load-source.cjs');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const f = consoleSession(), backend = new RustSidecarRuntimeBackend('unused');
+  const info = { sessionId: '44444444-4444-4444-4444-444444444444', pid: process.pid, port: 12345, protocolVersion: 4 };
+  const session = backend.reconnect(info), socket = Object.assign(new EventEmitter(), { resume() {}, destroy() {} });
+  backend.connectSocketWithRetry = async () => socket;
+  f.terminal.runtimeBackend = backend;
+  f.terminal.rProcess = session;
+  f.terminal.attachment = new SessionAttachment(attachmentState === 'pending');
+  const state = backend.sessionStates.get(session);
+  runtime.attachRuntimeSession(f.terminal.runtimeHostAdapter);
+  await settle();
+  backend.handleSessionControlEvent(state, { type: 'host-connected', capabilities: ['session-control'] });
+  f.terminal.sessionHostConnected = true;
+  f.terminal.attachment.runtimeReady = true;
+  if (attachmentState === 'ready') f.terminal.attachment.ready();
+  let saved;
+  f.terminal.attachment.onFailure = () => { saved = backend.getReconnectInfo(session); };
+  socket.emit('close');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(f.terminal.attachment.state, 'failed');
+  assert.equal(f.terminal.attachment.failure.stage, 'runtime');
+  if (attachmentState === 'pending') assert.equal((await f.terminal.attachment.result).status, 'failed');
+  else assert.deepEqual(saved, info, 'unmanaged connection loss retains identity for its recovery notification');
+  assert.equal(backend.isAlive(session), true);
+  assert.equal(f.terminal.rProcess, null);
+  assert.deepEqual(f.closed, []);
+});
+
 test('terminal startup forwards its workspace runtime registration to the backend', async () => {
   const { terminal } = createTerminal();
   const register = async () => {};

@@ -75,6 +75,7 @@ export type RuntimeSessionHandle = {
 type BackendSessionState = {
   capabilities: Set<BackendCapability>;
   hostConnected: boolean;
+  reconnectReady?: boolean;
   nextRequestId: number;
   pendingMemberRequests: Map<number, { resolve: (result: MemberInspectionResult) => void; timeout: NodeJS.Timeout }>;
   pendingParseRequests: Map<
@@ -223,6 +224,8 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         ) {
           return;
         }
+        // Retire any socket-close check waiting for this process-exit event.
+        state.attachGeneration += 1;
         if (state.socket && !state.socket.destroyed) {
           state.socket.destroy();
         }
@@ -499,7 +502,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       return undefined;
     }
     const state = this.sessionStates.get(session);
-    if (!state || !state.hostConnected || state.capabilities.has("ephemeral-session")) {
+    if (!state || (!state.hostConnected && !state.reconnectReady) || state.capabilities.has("ephemeral-session")) {
       return undefined;
     }
     const { sessionId, port, pid, protocolVersion } = state.reconnectInfo;
@@ -606,7 +609,15 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         this.resolvePendingParseRequests(state, 1);
         this.resolvePendingMemberRequests(state);
         if (!state.explicitClose && wasHostConnected) {
-          state.handlers?.onExit?.(0);
+          const report = () => {
+            if (state.attachGeneration !== generation || state.explicitClose || state.socket) return;
+            if (!state.capabilities.has("ephemeral-session") && isRuntimeSessionPidAlive(state.reconnectInfo.pid)) {
+              state.handlers?.onError?.(new Error("The R runtime connection was lost. The R process is still running."));
+            } else state.handlers?.onExit?.(0);
+          };
+          // Normal process exit can close TCP just before its exit event arrives.
+          if (isRuntimeSessionPidAlive(state.reconnectInfo.pid)) setTimeout(report, RECONNECT_SOCKET_RETRY_MS);
+          else report();
         }
       });
       socket.resume();
@@ -792,6 +803,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         return;
       case "host-connected":
         state.hostConnected = true;
+        state.reconnectReady = true;
         for (const capability of event.capabilities) {
           state.capabilities.add(capability);
         }

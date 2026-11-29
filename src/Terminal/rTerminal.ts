@@ -47,6 +47,7 @@ import {
 import {
   createRuntimeBackend,
   requestRuntimeSessionAttachment,
+  notifyRuntimeInputChanged,
   closeRuntimeVscodeRIntegration,
   enqueueRuntimeSubmission,
   reserveRuntimeSubmission,
@@ -186,7 +187,9 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   private syntax: ConsoleSyntax;
   private renderer: Renderer;
-  private inputState = new InputState();
+  private inputState = new InputState(() => this.onInputChanged());
+  private inputChangeScheduled = false;
+  private readonly restoringPersistentSession: boolean;
   private keyProcessor = new KeyProcessor();
 
   private rHistory: HistoryManager;
@@ -251,6 +254,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     readonly attachment = new SessionAttachment(),
     private readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>
   ) {
+    this.restoringPersistentSession = Boolean(restoreState?.runtime);
     if (terminalName && !isDefaultRuntimeTerminalName(terminalName)) {
       this.customTerminalName = terminalName;
     }
@@ -505,6 +509,8 @@ export class RTerminal implements vscode.Pseudoterminal {
       },
       get attachment() { return self.attachment; },
       get registerRuntime() { return self.registerRuntime; },
+      hasPendingInput: () => self.inBracketPaste || Boolean(self.pendingProgrammaticInput) ||
+        self.pendingConsoleInputLines.length > 0 || self.submissionQueue.length > 0,
       get runtimeBackend() {
         return self.runtimeBackend;
       },
@@ -763,6 +769,13 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.writeEmitter.fire("\x1b[?2004h");
 
     const runtimeWasRunning = this.isRunning();
+    if (!runtimeWasRunning && this.restoringPersistentSession) {
+      if (this.attachment.state === "pending") {
+        if (this.rProcess) this.runtimeBackend?.detach(this.rProcess);
+        this.attachment.fail("runtime", "The original R runtime is no longer available for reattachment.");
+      }
+      return;
+    }
     if (!runtimeWasRunning && this.attachment?.failure?.stage === "runtime") return;
     if (!runtimeWasRunning) {
       this.startR();
@@ -860,6 +873,19 @@ export class RTerminal implements vscode.Pseudoterminal {
     }
   }
 
+  private onInputChanged(): void {
+    if (this.inputChangeScheduled) return;
+    this.inputChangeScheduled = true;
+    // Recheck after the complete edit, including reset-and-replace history edits.
+    queueMicrotask(() => {
+      this.inputChangeScheduled = false;
+      if (this.mode === "ready" && this.inputState.text.length === 0 &&
+          !this.runtimeHost().hasPendingInput?.()) {
+        notifyRuntimeInputChanged(this.runtimeHost());
+      }
+    });
+  }
+
   handleInput(data: string): void {
     if (this.consumeBufferedProgrammaticInput(data)) {
       return;
@@ -889,6 +915,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     for (const action of actions) {
       this.applyKeyAction(action);
     }
+    // Completing an empty paste can make input safe without changing its text.
+    if (this.inputState.text.length === 0) this.onInputChanged();
   }
 
   private consumeBufferedProgrammaticInput(data: string): boolean {

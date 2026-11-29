@@ -76,3 +76,52 @@ for (const protocolVersion of [1, 2, 3, 4, 5]) {
     backend.detach(session);
   });
 }
+
+test('losing an authenticated connection to a surviving runtime reports failure, not exit', async () => {
+  const backend = new RustSidecarRuntimeBackend('unused');
+  const session = backend.reconnect({ sessionId: '33333333-3333-3333-3333-333333333333',
+    pid: process.pid, port: 12345, protocolVersion: 4 });
+  const socket = Object.assign(new EventEmitter(), { destroyed: false, resume() {}, destroy() { this.destroyed = true; } });
+  backend.connectSocketWithRetry = async () => socket;
+  const errors = [], exits = [];
+  backend.attach(session, { onError: error => errors.push(error), onExit: code => exits.push(code) });
+  await new Promise(resolve => setImmediate(resolve));
+  const info = Buffer.concat([string('embedded-r-host'), u32(1), string('session-control')]);
+  socket.emit('data', Buffer.concat([frame(1, Buffer.concat([u32(4), info])), frame(2, info)]));
+  assert.ok(backend.getReconnectInfo(session));
+  socket.emit('close');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(errors.length, 1);
+  assert.deepEqual(exits, []);
+  assert.equal(backend.isAlive(session), true);
+  assert.equal(backend.getReconnectInfo(session)?.sessionId, session.sessionId);
+  assert.equal(backend.canUseSessionCommands(session), false);
+  backend.detach(session);
+});
+
+for (const outcome of ['exits', 'detach', 'reattach']) test(`a socket close followed by ${outcome} does not report a stale connection failure`, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  await once(child, 'spawn');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const backend = new RustSidecarRuntimeBackend('unused');
+  const session = backend.reconnect({ sessionId: '55555555-5555-5555-5555-555555555555',
+    pid: child.pid, port: 12345, protocolVersion: 4 });
+  const socket = Object.assign(new EventEmitter(), { resume() {}, destroy() {} });
+  backend.connectSocketWithRetry = async () => socket;
+  const errors = [], exits = [];
+  const handlers = { onError: error => errors.push(error), onExit: code => exits.push(code) };
+  backend.attach(session, handlers);
+  await new Promise(resolve => setImmediate(resolve));
+  backend.handleSessionControlEvent(backend.sessionStates.get(session), { type: 'host-connected', capabilities: ['session-control'] });
+  socket.emit('close');
+  if (outcome === 'exits') { const exited = once(child, 'exit'); child.kill(); await exited; }
+  if (outcome === 'detach') backend.detach(session);
+  if (outcome === 'reattach') backend.attach(session, handlers);
+  t.mock.timers.tick(100);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(exits, outcome === 'exits' ? [0] : []);
+  backend.detach(session);
+});

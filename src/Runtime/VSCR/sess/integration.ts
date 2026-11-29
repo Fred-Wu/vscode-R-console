@@ -328,6 +328,10 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     void this.reconnectRestoredRuntime();
   }
 
+  override handleInputChanged(): void {
+    void this.reconnectRestoredRuntime();
+  }
+
   override handleMainPrompt(): void {
     this.mainPromptObserved = true;
     if (this.initialBootstrapPending) {
@@ -570,6 +574,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         this.host.promptKind === "main" &&
         this.host.activeSubmission === null &&
         !this.host.submissionPending &&
+        !this.host.hasPendingInput?.() &&
         this.host.inputState.text.length === 0 &&
         this.host.runtimeBackend?.canUseSessionCommands(this.host.rProcess)
     );

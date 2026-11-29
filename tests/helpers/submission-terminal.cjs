@@ -33,7 +33,7 @@ function createTerminal() {
     submissionPending: false, awaitingExecutionStart: false,
     rProcess: {}, sessionHostConnected: true,
     nameEmitter: { fire() {} }, closeEmitter: { fire() {} }, notifyDisplayPidChanged() {},
-    inputState: new InputState(), keyProcessor: new KeyProcessor(),
+    inputState: new InputState(() => terminal.onInputChanged()), keyProcessor: new KeyProcessor(),
     dimensions: { columns: 80, rows: 24 }, lastWriteEndedWithNewline: true,
     lang: { refreshCompletionContextDocument: async () => {}, updateInput() {}, clearSessionState() {},
       updateRuntimeBusy(busy) { this.runtimeBusy = busy; },

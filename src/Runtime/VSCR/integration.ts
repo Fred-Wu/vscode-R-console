@@ -14,6 +14,7 @@ export interface VscodeRSessionIntegration {
   handleRuntimeState(): void;
   requestAttachment(): void;
   handleMainPrompt(): void;
+  handleInputChanged(): void;
   handleRuntimePid(pid: number): void;
   handleRuntimeExit(): void;
   setActive(active: boolean, terminal?: vscode.Terminal): void;
@@ -39,6 +40,7 @@ export abstract class BaseVscodeRSessionIntegration
   handleRuntimeState(): void { this.host.attachment?.ready(); }
   requestAttachment(): void { this.host.attachment?.ready(); }
   handleMainPrompt(): void {}
+  handleInputChanged(): void {}
   handleRuntimePid(_pid: number): void {}
   handleRuntimeExit(): void {}
   setActive(_active: boolean, _terminal?: vscode.Terminal): void {}

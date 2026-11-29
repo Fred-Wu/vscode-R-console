@@ -1240,3 +1240,63 @@ test('managed background reattachment waits for live runtime state and retries w
   assert.deepEqual(fixture.warnings, [], 'manager owns the batch notification');
   assert.equal(fixture.host.mode, 'ready');
 });
+
+for (const edit of ['Ctrl+C', 'Escape', 'Backspace', 'Delete', 'history']) {
+test(`clearing restored input with ${edit} resumes pending attachment without a prompt or refocus`, async t => {
+  const { createTerminal, runtime } = require('../helpers/submission-terminal.cjs');
+  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { terminal, commands } = createTerminal();
+  const fixture = integrationFixture(t, { endpoint: 'upstream' });
+  terminal.extensionPath = path.resolve(__dirname, '../..');
+  terminal.attachment = new SessionAttachment(true);
+  terminal.attachment.runtimeReady = true;
+  terminal.rProcess = { sessionId: randomUUID() };
+  terminal.inputState.insertText('unsent <- 42');
+  const integration = fixture.create(terminal.runtimeHostAdapter);
+  const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+    vscode: { EventEmitter: class {}, workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }) } },
+    './rTerminal/lang': {},
+    './rTerminal/runtime': { ...runtime, notifyRuntimeInputChanged: () => integration.handleInputChanged() },
+  });
+  Object.setPrototypeOf(terminal, RTerminal.prototype);
+  integration.handleRuntimeState(); integration.handleMainPrompt();
+  await delay(20);
+  assert.deepEqual(commands, []);
+  if (edit === 'Ctrl+C') terminal.handleInput('\x03');
+  if (edit === 'Escape') { terminal.handleInput('\x1b'); terminal.handleInput('\x1b'); }
+  if (edit === 'Backspace') terminal.handleInput('\x7f'.repeat(terminal.inputState.text.length));
+  if (edit === 'Delete') { terminal.inputState.cursorPosition = 0; terminal.handleInput('\x1b[3~'.repeat(terminal.inputState.text.length)); }
+  if (edit === 'history') terminal.inputState.applyHistoryEntry(null);
+  assert.equal(terminal.inputState.text, '');
+  await waitFor(() => commands.length === 1);
+  assert.equal(commands.length, 1, 'clearing the draft should wake the pending safe attachment');
+  assert.equal(commands[0].type, 'submit');
+  assert.equal(terminal.attachment.state, 'pending');
+});
+}
+
+test('input changes preserve attachment safety and the exhausted retry limit', async t => {
+  const fixture = integrationFixture(t, { endpoint: 'upstream' });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  const integration = fixture.create();
+  integration.handleMainPrompt();
+  integration.managedRequest = true;
+  for (const unsafe of [
+    { mode: 'executing' }, { mode: 'reply' }, { promptReady: false }, { promptKind: 'cont' },
+    { activeSubmission: {} }, { submissionPending: true }, { inputState: { text: 'still editing' } },
+    { hasPendingInput: () => true },
+  ]) {
+    const previous = Object.fromEntries(Object.keys(unsafe).map(key => [key, fixture.host[key]]));
+    Object.assign(fixture.host, unsafe);
+    integration.handleInputChanged();
+    await delay(5);
+    assert.equal(fixture.commands.length, 0);
+    Object.assign(fixture.host, previous);
+  }
+  integration.reconnectRetryBlocked = true;
+  integration.reconnectAttempts = 3;
+  integration.handleInputChanged();
+  await delay(10);
+  assert.equal(fixture.commands.length, 0);
+  assert.equal(integration.reconnectAttempts, 3);
+});

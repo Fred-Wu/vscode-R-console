@@ -342,6 +342,12 @@ confirmation each have a three-second timeout. A failed socket is closed before
 the next attempt. Detach invalidates the operation generation so a late broker
 response or authenticated socket cannot reconnect a discarded console view.
 
+After a confirmed connection, runtime identity remains available when its socket
+is lost. A one-shot 100 ms check allows process-exit notification to arrive; if
+the persistent runtime is still alive, the backend reports a runtime connection
+failure. Detach, shutdown, and a newer attachment invalidate that check. A
+confirmed process exit follows normal terminal cleanup.
+
 The runtime checks process liveness before reconnecting:
 
 - if the recorded backend pid is dead, the reconnect info is discarded
@@ -1931,11 +1937,20 @@ Attaching a detached console follows this implementation path:
 1. The existing persistent-session manager loads the selected runtime records and
    combines current settings with persisted launch options.
 2. `RTerminal` rebuilds the frontend and terminal replay, then starts runtime IPC
-   reattachment with three sequential attempts.
+   reattachment with three sequential attempts. The terminal retains its restoration
+   mode throughout its lifetime, so opening its view can only use the original runtime.
+   An unavailable runtime at view opening settles the runtime attachment as failed.
 3. Successful authentication, protocol negotiation, and live session state enable
    console input and output. Historical replay prompts cannot enable sess setup.
 4. The sess integration attaches R to vscode-R with three sequential attempts,
    submitting its command only at an empty main prompt.
+
+Input changes schedule one deferred readiness check after the complete edit.
+Clearing a restored draft resumes pending attachment when live prompt state and
+the existing submission guards permit it. Buffered paste, queued input, running
+commands, and nested prompts defer attachment. The check preserves the current
+attempt count and leaves an exhausted attempt sequence blocked until recovery
+is explicitly requested or the console is refocused.
 
 A runtime IPC failure leaves the surviving R process available for later recovery
 and stops the dependent vscode-R stage. A vscode-R attachment failure leaves the

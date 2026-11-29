@@ -141,6 +141,7 @@ export type RuntimeHost = {
   historyBrowsing: boolean;
   historyCollapsed: boolean;
   inputState: InputState;
+  hasPendingInput?(): boolean;
   syntax: ConsoleSyntax;
   renderer: Renderer;
   lang: RTermLang;
@@ -315,6 +316,10 @@ export async function startRuntime(host: RuntimeHost): Promise<void> {
 
 export function requestRuntimeSessionAttachment(host: RuntimeHost): void {
   vscodeRIntegration(host).requestAttachment();
+}
+
+export function notifyRuntimeInputChanged(host: RuntimeHost): void {
+  vscodeRIntegration(host).handleInputChanged();
 }
 
 export function primeRuntimeAttach(

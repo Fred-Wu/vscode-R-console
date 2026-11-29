@@ -463,36 +463,38 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const wrongScope = new PersistentSessionStorage(path.join(dir, "another-window.json"), keyReader, undefined, binary);
   assert.deepEqual(await wrongScope.load(), [], "a different window cannot discover this runtime");
   wrongScope.dispose();
-  fs.writeFileSync(registryFile, "{damaged");
-  const damagedReplay = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
-  assert.equal((await damagedReplay.load()).length, 1, "malformed replay cannot hide a live runtime");
-  damagedReplay.dispose();
-  fs.unlinkSync(registryFile);
-  const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
-  t.after(() => credentialsOnlyRegistry.dispose());
-  const credentialsOnly = await credentialsOnlyRegistry.load();
-  assert.equal(credentialsOnly.length, 1);
-  assert.deepEqual(credentialsOnly[0].terminal.runtime, reconnect);
-  assert.deepEqual(credentialsOnly[0].terminal.ui.replay.lines, []);
-  assert.equal(credentialsOnly[0].terminal.ui.inputText, "");
-  assert.equal(credentialsOnly[0].terminal.ui.promptReady, false);
-  backend = new RustSidecarRuntimeBackend(binary);
-  instrument(backend);
-  session = backend.reconnect(credentialsOnly[0].terminal.runtime);
-  events.length = 0;
-  backend.attach(session, handlers);
-  // The snapshot follows the session-state frame and can arrive in a separate
-  // socket read. Wait for both before checking the restored library search order.
-  await waitFor(() => backend.canUseSessionCommands(session) &&
-    events.some(event => event.type === "session-state" && event.wait.kind === "top-level") &&
-    events.some(event => event.type === "library-paths"), "reconnect state and library paths");
-  assert.deepEqual(events.filter(event => event.type === "library-paths").at(-1)?.paths,
-    initialLibraries.paths, "reconnecting receives the most recent completed library snapshot");
-  await submit('cat("RESTORED:", answer, "\\n")', "RESTORED: 42");
+  for (const replay of ['damaged', 'missing']) {
+    if (replay === 'damaged') fs.writeFileSync(registryFile, '{damaged');
+    else fs.unlinkSync(registryFile);
+    const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
+    t.after(() => credentialsOnlyRegistry.dispose());
+    const credentialsOnly = await credentialsOnlyRegistry.load();
+    assert.equal(credentialsOnly.length, 1);
+    assert.deepEqual(credentialsOnly[0].terminal.runtime, reconnect);
+    assert.deepEqual(credentialsOnly[0].terminal.ui.replay.lines, []);
+    assert.equal(credentialsOnly[0].terminal.ui.inputText, '');
+    assert.equal(credentialsOnly[0].terminal.ui.promptReady, false);
+    backend = new RustSidecarRuntimeBackend(binary);
+    instrument(backend);
+    session = backend.reconnect(credentialsOnly[0].terminal.runtime);
+    events.length = 0;
+    backend.attach(session, handlers);
+    await waitFor(() => backend.canUseSessionCommands(session) &&
+      events.some(event => event.type === 'session-state' && event.wait.kind === 'top-level') &&
+      events.some(event => event.type === 'library-paths'), `${replay} replay reconnect state and library paths`);
+    assert.deepEqual(events.filter(event => event.type === 'library-paths').at(-1)?.paths,
+      initialLibraries.paths, 'reconnecting receives the most recent completed library snapshot');
+    await submit(`cat("RESTORED_${replay}:", answer, "\\n")`, `RESTORED_${replay}: 42`);
+    assert.equal(backend.getPid(session), pid);
+    if (replay === 'damaged') {
+      assert.equal(fs.readFileSync(registryFile, 'utf8'), '{damaged');
+      backend.detach(session);
+    }
+    credentialsOnlyRegistry.dispose();
+  }
   stage = "shutdown";
   backend.close(session);
   await waitFor(() => !alive(), "shutdown must terminate R");
-  credentialsOnlyRegistry.dispose();
   const endedRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   t.after(() => endedRegistry.dispose());
   assert.deepEqual(await endedRegistry.load(), [], "ended R sessions have no replay to reattach");
@@ -574,13 +576,16 @@ test('exhausted vscode-R attachment leaves real R evaluation available', { timeo
   assert.equal(backend.getPid(runtime), pid);
 });
 
-test('three failed runtime IPC attempts preserve R for a later reconnect and verified close', { timeout: 30000 }, async t => {
+test('runtime connection loss and three failed IPC attempts preserve R for a later reconnect and verified close', { timeout: 30000 }, async t => {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-ipc-retry-'));
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
   const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
   const backendPath = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
   const original = new RustSidecarRuntimeBackend(backendPath);
+  let activeSocket;
+  const originalConnect = original.connectSocket.bind(original);
+  original.connectSocket = async (...args) => (activeSocket = await originalConnect(...args));
   const runtime = original.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env: { ...process.env, R_HOME: rHome } });
   let ready = false, output = '', failure, pid, retryBackend, retryHandle;
   async function waitFor(check) {
@@ -591,8 +596,10 @@ test('three failed runtime IPC attempts preserve R for a later reconnect and ver
       await delay(20, undefined, { signal: t.signal });
     }
   }
+  const exits = [];
   const handlers = {
     onStdout: text => { output += text; }, onError: error => { failure = error; },
+    onExit: code => exits.push(code),
     onControl: event => { if (event.type === 'session-state' && event.wait.kind === 'top-level' || event.type === 'prompt' && event.kind === 'main') ready = true; },
   };
   t.after(async () => {
@@ -606,7 +613,14 @@ test('three failed runtime IPC attempts preserve R for a later reconnect and ver
   pid = original.getPid(runtime);
   original.sendSessionCommand(runtime, { type: 'submit', code: 'survived_retry <- 42; cat("SAVED_RETRY_STATE\\n")' });
   await waitFor(() => output.includes('SAVED_RETRY_STATE'));
+  activeSocket.destroy();
+  await waitFor(() => failure !== undefined || exits.length > 0);
+  assert.match(failure?.message ?? '', /connection was lost/);
+  assert.deepEqual(exits, []);
+  assert.equal(original.isAlive(runtime), true);
   const info = original.getReconnectInfo(runtime);
+  assert.ok(info, 'connection loss must retain the original recovery identity');
+  failure = undefined;
   original.detach(runtime);
   retryBackend = new RustSidecarRuntimeBackend(backendPath);
   retryHandle = retryBackend.reconnect(info);
