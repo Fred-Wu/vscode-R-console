@@ -3043,8 +3043,12 @@ export class RTerminal implements vscode.Pseudoterminal {
       return;
     }
     this.writeEmitter.fire("\r\n");
-    await this.forceClose();
-    this.closeEmitter.fire(0);
+    try {
+      await this.forceClose();
+      this.closeEmitter.fire(0);
+    } catch (error) {
+      void vscode.window.showErrorMessage(`Could not close R Console: ${String(error)}. Its session record has been kept.`);
+    }
   }
 
   private releaseExtensionResources(): Promise<void> {
@@ -3065,7 +3069,23 @@ export class RTerminal implements vscode.Pseudoterminal {
     return this.extensionResourcesDisposePromise;
   }
 
+  private permanentClose: Promise<void> | undefined;
+
   forceClose(): Promise<void> {
+    if (this.permanentClose) return this.permanentClose;
+    const closing = this.forceCloseInternal();
+    this.permanentClose = closing;
+    void closing.catch(() => {
+      if (this.permanentClose === closing) this.permanentClose = undefined;
+    });
+    return closing;
+  }
+
+  private async forceCloseInternal(): Promise<void> {
+    if (this.rProcess && this.runtimeBackend &&
+        (this.restoringPersistentSession || this.runtimeBackend.getReconnectInfo(this.rProcess))) {
+      await this.closePersistentRuntime();
+    }
     const cleanup = this.releaseExtensionResources();
 
     if (this.rProcess) {

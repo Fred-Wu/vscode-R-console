@@ -1980,6 +1980,10 @@ Close uses the manager's existing modal confirmation. Recovery-triggered Close
 rechecks failures after that confirmation to exclude sessions that recovered
 while the window was open.
 
+Permanent closure of an attached persistent console uses the same verified shutdown
+procedure for manager actions, terminal and editor-tab closure, and keyboard closure.
+Concurrent close requests share one operation. Runtime shutdown completes before
+frontend resources and saved replay are removed; a failed operation remains retryable.
 Attached close sends the shutdown frame through authenticated runtime IPC.
 Detached close retrieves live metadata and credentials from the protected broker,
 authenticates the runtime socket, and sends the same shutdown frame. Both paths

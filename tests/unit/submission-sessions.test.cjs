@@ -357,3 +357,35 @@ test('closing a console settles the manager while a connection attempt is pendin
   await fixture.terminal.forceClose();
   assert.deepEqual(await result, { status: 'cancelled' });
 });
+
+for (const fails of [true, false]) test(`keyboard Close ${fails ? 'reports failed shutdown without closing the view' : 'closes after verification'}`, async () => {
+  const loadSource = require('../helpers/load-source.cjs');
+  const errors = [];
+  const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+    vscode: { EventEmitter: class {}, window: { showWarningMessage: async () => 'Yes', showErrorMessage: message => errors.push(message) } },
+    './rTerminal/lang': {}, './rTerminal/runtime': {},
+  });
+  const terminal = Object.create(RTerminal.prototype);
+  let closed = 0, attempts = 0;
+  terminal.writeEmitter = { fire() {} };
+  terminal.closeEmitter = { fire() { closed++; } };
+  terminal.forceClose = async () => { attempts++; if (fails) throw Error('shutdown unavailable'); };
+  await terminal.confirmAndClose();
+  assert.equal(attempts, 1);
+  assert.equal(closed, fails ? 0 : 1);
+  assert.equal(errors.length, fails ? 1 : 0);
+  if (fails) assert.match(errors[0], /record has been kept/);
+});
+
+test('closing a restored console before attachment is ready still verifies the original runtime', async () => {
+  const { terminal } = consoleSession();
+  terminal.restoringPersistentSession = true;
+  terminal.runtimeBackend.getReconnectInfo = () => undefined;
+  terminal.runtimeBackend.closeAndWait = async () => { throw Error('runtime unavailable'); };
+  let released = false;
+  terminal.releaseExtensionResources = async () => { released = true; };
+  const original = terminal.rProcess;
+  await assert.rejects(terminal.forceClose(), /runtime unavailable/);
+  assert.equal(terminal.rProcess, original);
+  assert.equal(released, false);
+});

@@ -202,7 +202,8 @@ test(`verified permanent closure disposes the ${restored ? 'reattached' : 'origi
     assert.equal(session, handle);
     throw new Error('shutdown failed');
   };
-  await assert.rejects(terminal.closePersistentRuntime(), /shutdown failed/);
+  terminal.runtimeBackend.getReconnectInfo = () => ({ sessionId: handle.sessionId });
+  await assert.rejects(terminal.forceClose(), /shutdown failed/);
   assert.equal(terminal.rProcess, handle);
   assert.equal(terminal.attachment.state, 'ready');
   assert.equal(fixture.proxiesByRuntimeSession.get(handle.sessionId), proxy);
@@ -212,7 +213,8 @@ test(`verified permanent closure disposes the ${restored ? 'reattached' : 'origi
 
   const shutdown = deferred();
   terminal.runtimeBackend.closeAndWait = () => shutdown.promise;
-  const closing = terminal.closePersistentRuntime();
+  const closing = terminal.forceClose();
+  assert.equal(terminal.forceClose(), closing, 'concurrent closes share verification');
   assert.equal(server.listening, true, 'retain the proxy until shutdown is verified');
   shutdown.resolve(); // Explicit shutdown does not invoke the runtime exit callback.
   await closing;

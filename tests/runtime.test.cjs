@@ -9,6 +9,16 @@ const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { BACKEND_PROTOCOL_VERSION } = loadSource("src/Runtime/backendProtocol.ts");
 
+// Runtime discovery scans a bounded page; previous runs may leave exited broker sockets.
+async function discoverSession(storage, sessionId) {
+  const deadline = Date.now() + 10000;
+  for (;;) {
+    const records = await storage.load();
+    if ([...records, ...storage.legacySessions].some(entry => entry.terminal.runtime.sessionId === sessionId)) return records;
+    assert.ok(Date.now() < deadline, 'runtime must be found across bounded discovery pages');
+  }
+}
+
 test('runtime initialization registers discovery before authentication and any replay save', { timeout: 30000 }, async t => {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
   const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/persistentSessionRegistry.ts');
@@ -52,7 +62,7 @@ test('runtime initialization registers discovery before authentication and any r
   // Losing the client without ever saving replay must leave a discoverable runtime.
   backend.detach(handle);
   assert.equal(fs.existsSync(file), false);
-  const recovered = await reader.load();
+  const recovered = await discoverSession(reader, handle.sessionId);
   assert.equal(recovered.length, 1);
   assert.deepEqual(recovered[0].terminal.runtime, connection);
   assert.deepEqual(recovered[0].terminal.options, options);
@@ -184,7 +194,7 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   backend.detach(handle);
   const upgraded = new registry.PersistentSessionStorage(file, keyReader, undefined, binary);
   t.after(() => upgraded.dispose());
-  assert.deepEqual(await upgraded.load(), [], "older protocols must not reattach");
+  assert.deepEqual(await discoverSession(upgraded, handle.sessionId), [], "older protocols must not reattach");
   assert.equal(upgraded.legacySessions.length, 1, "memory discovery must preserve authenticated shutdown");
   await closeLegacySession(upgraded.legacySessions[0], binary);
   assert.equal(registry.isProcessAlive(pid), false);
@@ -456,7 +466,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   assert.equal(alive(), true, "detach must preserve the R process");
   const restoredRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   t.after(() => restoredRegistry.dispose());
-  const restoredRecords = await restoredRegistry.load();
+  const restoredRecords = await discoverSession(restoredRegistry, session.sessionId);
   assert.deepEqual(restoredRecords, [saved], "runtime memory key must recover the complete replay after reload");
   restoredRegistry.dispose();
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "credentials must stay in runtime memory");
@@ -468,7 +478,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     else fs.unlinkSync(registryFile);
     const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
     t.after(() => credentialsOnlyRegistry.dispose());
-    const credentialsOnly = await credentialsOnlyRegistry.load();
+    const credentialsOnly = await discoverSession(credentialsOnlyRegistry, session.sessionId);
     assert.equal(credentialsOnly.length, 1);
     assert.deepEqual(credentialsOnly[0].terminal.runtime, reconnect);
     assert.deepEqual(credentialsOnly[0].terminal.ui.replay.lines, []);
@@ -643,4 +653,69 @@ test('runtime connection loss and three failed IPC attempts preserve R for a lat
   retryBackend.detach(retryHandle);
   await retryBackend.closeAndWait(retryHandle);
   assert.throws(() => process.kill(pid, 0), error => error.code === 'ESRCH');
+});
+
+test('ordinary persistent close preserves replay when shutdown is unavailable and verifies a later retry', {
+  skip: process.platform === 'win32', timeout: 30000,
+}, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/persistentSessionRegistry.ts');
+  const { createTerminal } = require('./helpers/submission-terminal.cjs');
+  const { session: savedSession } = require('./helpers/persistent-session.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-ordinary-close-'));
+  const file = path.join(directory, 'persistent-sessions.json');
+  const binary = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
+  const storage = new PersistentSessionStorage(file, undefined, undefined, binary);
+  const backend = new RustSidecarRuntimeBackend(binary);
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const options = { rPath: path.join(rHome, 'bin/R'), rArgs: ['--vanilla', '--quiet'], bracketedPaste: true, cwd: directory };
+  let pid, handle;
+  t.after(async () => {
+    if (pid && isProcessAlive(pid)) { try { process.kill(pid, 'SIGCONT'); process.kill(pid, 'SIGKILL'); } catch {} }
+    if (handle) backend.detach(handle);
+    storage.dispose();
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  });
+  await storage.load();
+  handle = backend.start([options.rPath, ...options.rArgs], {
+    cwd: directory, env: { ...process.env, R_HOME: rHome },
+    registerRuntime: runtime => storage.registerRuntime(runtime, options),
+  });
+  let ready = false, failure;
+  backend.attach(handle, { onControl: event => { if (event.type === 'prompt') ready = true; }, onError: error => { failure = error; } });
+  const deadline = Date.now() + 10000;
+  while (!ready || !backend.getReconnectInfo(handle)) {
+    if (failure) throw failure;
+    assert.ok(Date.now() < deadline);
+    await delay(20, undefined, { signal: t.signal });
+  }
+  const runtime = backend.getReconnectInfo(handle); pid = runtime.pid;
+  const entry = savedSession(runtime); entry.terminal.options = options;
+  entry.terminal.ui.inputText = 'unsent_result <- 42';
+  await storage.save([entry]);
+  const { terminal } = createTerminal();
+  terminal.runtimeBackend = backend; terminal.rProcess = handle;
+  terminal.attachment = new (loadSource('src/Runtime/sessionAttachment.ts').SessionAttachment)();
+  let released = false;
+  terminal.releaseExtensionResources = async () => { released = true; };
+  terminal.terminalState = { dispose() {} };
+  // A stopped runtime and disconnected transport cannot accept shutdown.
+  process.kill(pid, 'SIGSTOP');
+  backend.sessionStates.get(handle).socket.destroy();
+  await assert.rejects(terminal.forceClose());
+  assert.equal(released, false);
+  assert.equal(terminal.rProcess, handle);
+  assert.equal(isProcessAlive(pid), true);
+  assert.equal(backend.isAlive(handle), true);
+  await storage.save([entry]);
+  process.kill(pid, 'SIGCONT');
+  const [recovered] = await discoverSession(storage, handle.sessionId);
+  assert.equal(recovered.terminal.runtime.sessionId, runtime.sessionId);
+  assert.equal(recovered.terminal.ui.inputText, 'unsent_result <- 42');
+  await terminal.forceClose();
+  assert.equal(isProcessAlive(pid), false);
+  assert.equal(released, true);
+  assert.equal(terminal.rProcess, null);
+  await storage.save([]);
+  assert.equal(fs.existsSync(file), false);
 });

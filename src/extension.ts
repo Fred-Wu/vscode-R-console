@@ -799,12 +799,8 @@ async function closePersistentSessions(
 
   for (const session of liveSessions) {
     if (session.attachedRecord) {
-      try {
-        await session.attachedRecord.rTerminal.closePersistentRuntime();
-        closeConsoleRecordPermanently(session.attachedRecord);
+      if (await closeConsoleRecordPermanently(session.attachedRecord)) {
         attachmentFailures.delete(session.sessionId);
-      } catch (error) {
-        void vscode.window.showErrorMessage(`Could not close ${formatManagedSessionLabel(session)}: ${String(error)}. Its session record has been kept.`);
       }
     }
   }
@@ -979,14 +975,23 @@ function disposeConsoleRecord(record: ConsoleRecord): void {
   schedulePersistPersistentSessions();
 }
 
-function closeConsoleRecordPermanently(record: ConsoleRecord): void {
+async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boolean> {
   const terminalToDispose = record.terminal;
+  record.sessionId ??= getPersistentSessionIdForRecord(record);
+  try {
+    const closing = record.rTerminal.forceClose();
+    trackTerminalCleanup(closing);
+    await closing;
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Could not close R Console: ${String(error)}. Its session record has been kept.`);
+    return false;
+  }
   forgetPersistentSessionForRecord(record);
-  trackTerminalCleanup(record.rTerminal.forceClose());
   disposeConsoleRecord(record);
   if (terminalToDispose) {
     terminalToDispose.dispose();
   }
+  return true;
 }
 
 function forgetPersistentSessionForRecord(record: ConsoleRecord): void {
@@ -1045,7 +1050,7 @@ async function handleRunningConsoleClose(record: ConsoleRecord): Promise<void> {
     );
 
     if (result === "Close" || !record.rTerminal.requiresCloseConfirmation()) {
-      closeConsoleRecordPermanently(record);
+      await closeConsoleRecordPermanently(record);
       return;
     }
   } finally {

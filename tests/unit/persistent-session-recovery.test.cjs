@@ -31,11 +31,13 @@ function fixture() {
     exportPersistentState() { return this.state; }
     onDidChangePid() { return { dispose() {} }; }
     getPid() { return this.state.runtime.pid; }
+    requiresCloseConfirmation() { return this.running; }
+    reattachToNewTerminal() {}
     preserveTerminalName() {}
     getTerminalName() { return 'R Console'; }
     setVscodeRSessionTerminal() {}
     async closePersistentRuntime() { await shutdown(this.state.runtime); }
-    async forceClose() { this.running = false; }
+    async forceClose() { await this.closePersistentRuntime(); this.running = false; }
   }
   async function shutdown(runtime) {
     closed.push(runtime.sessionId);
@@ -62,7 +64,7 @@ function fixture() {
     './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/options': {},
     './Terminal/legacySessionNotice': {}, './Runtime/sessionRegistryKey': {}, './Runtime/runtimeBackend': {},
     './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
+  }, {}, ['handleRunningConsoleClose', 'closeConsoleRecordPermanently', 'managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
   function add(id, outcome) {
     outcomes.set(id, outcome);
     const entry = { terminalName: id, location: { kind: 'panel' }, terminal: { options: { rPath: '/R', rArgs: [] }, runtime: { sessionId: id, pid: 100 + api.persistentSessionRecords.size } } };
@@ -207,4 +209,36 @@ test('a pending session cannot delay another failure notification or its retry',
   f.collectManagedPersistentSessions().find(s => s.sessionId === 'busy').attachedRecord.rTerminal.settle();
   await batch;
   assert.equal(f.errors.length, 1);
+});
+
+for (const kind of ['panel', 'editor']) test(`ordinary ${kind} close preserves the record and view after shutdown fails, and permits retry`, async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('ordinary')], f.context);
+  const record = f.collectManagedPersistentSessions()[0].attachedRecord;
+  record.location = { kind };
+  f.closeErrors.add('ordinary');
+  await f.handleRunningConsoleClose(record);
+  assert.deepEqual(f.closed, ['ordinary']);
+  assert.equal(f.persistentSessionRecords.has('ordinary'), true);
+  assert.equal(f.rTerminalToRecord.has(record.rTerminal), true);
+  assert.equal(record.rTerminal.running, true);
+  assert.match(f.errors.at(-1).message, /record has been kept/);
+  f.closeErrors.delete('ordinary');
+  await f.handleRunningConsoleClose(record);
+  assert.equal(f.persistentSessionRecords.has('ordinary'), false);
+  assert.equal(f.rTerminalToRecord.has(record.rTerminal), false);
+});
+
+test('ordinary close retains identity and replay while shutdown is pending', async () => {
+  const f = fixture();
+  await f.attachPersistentSessions([f.add('pending-close')], f.context);
+  const record = f.collectManagedPersistentSessions()[0].attachedRecord;
+  let finish;
+  record.rTerminal.forceClose = () => new Promise(resolve => { finish = resolve; });
+  const closing = f.closeConsoleRecordPermanently(record);
+  assert.equal(f.persistentSessionRecords.has('pending-close'), true);
+  assert.equal(f.rTerminalToRecord.has(record.rTerminal), true);
+  finish();
+  assert.equal(await closing, true);
+  assert.equal(f.persistentSessionRecords.has('pending-close'), false);
 });

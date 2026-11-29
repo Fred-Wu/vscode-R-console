@@ -43,6 +43,7 @@ function createTerminal() {
     syntax: { setSource() {}, highlightLines(lines) { return lines; } },
     runtimeBackend: {
       isAlive: () => true,
+      getReconnectInfo: () => undefined,
       hasCapability: () => false,
       canUseSessionCommands: () => true,
       sendSessionCommand(session, command) { commands.push(command); return true; },
