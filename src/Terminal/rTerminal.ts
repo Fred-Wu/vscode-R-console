@@ -55,7 +55,6 @@ import {
   finishRuntimeSubmission,
   getCachedRuntimeWorkspaceData,
   getRuntimeTerminalName,
-  getRuntimeVscodeRDisplayPid,
   isDefaultRuntimeTerminalName,
   interruptRuntime,
   attachRuntimeSession,
@@ -3240,10 +3239,6 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   private getDisplayPid(): number | undefined {
-    const integrationPid = getRuntimeVscodeRDisplayPid(this.runtimeHost());
-    if (typeof integrationPid === "number") {
-      return integrationPid;
-    }
     if (typeof this.backendChildPid === "number") {
       return this.backendChildPid;
     }

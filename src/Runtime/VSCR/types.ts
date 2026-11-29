@@ -20,9 +20,4 @@ export type WorkspaceData = {
 
 export type VscodeRIntegrationOptions =
   | { kind: "disabled" }
-  | { kind: "sess" }
-  | {
-      kind: "legacy";
-      watcherDir: string;
-      initPath: string;
-    };
+  | { kind: "sess" };

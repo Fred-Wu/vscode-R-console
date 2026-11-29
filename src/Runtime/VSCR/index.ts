@@ -1,7 +1,6 @@
 import type { RuntimeHost } from "../../Terminal/rTerminal/runtime";
 import { DisabledVscodeRIntegration } from "./disabled/integration";
 import type { VscodeRSessionIntegration } from "./integration";
-import { LegacyVscodeRIntegration } from "./legacy/integration";
 import {
   disposeSessProxyForRuntimeSession,
   SessVscodeRIntegration,
@@ -23,9 +22,6 @@ export function getVscodeRIntegration(host: RuntimeHost): VscodeRSessionIntegrat
   const options = host.options.vscodeR;
   let integration: VscodeRSessionIntegration;
   switch (options.kind) {
-    case "legacy":
-      integration = new LegacyVscodeRIntegration(host, options);
-      break;
     case "sess":
       integration = new SessVscodeRIntegration(host);
       break;

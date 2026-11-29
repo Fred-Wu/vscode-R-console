@@ -228,10 +228,6 @@ export function getCachedRuntimeWorkspaceData(
   return vscodeRIntegration(host).getCachedWorkspaceData();
 }
 
-export function getRuntimeVscodeRDisplayPid(host: RuntimeHost): number | undefined {
-  return vscodeRIntegration(host).getDisplayPid();
-}
-
 export function disposeRuntimeVscodeRIntegrationUi(host: RuntimeHost): void {
   vscodeRIntegration(host).disposeUi();
 }
@@ -327,7 +323,6 @@ export function primeRuntimeAttach(
 ): void {
   host.sessionHostConnected = false;
   host.promptReady = false;
-  vscodeRIntegration(host).primeAttach();
 }
 
 export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boolean = false, newRuntime = false): void {
@@ -473,7 +468,6 @@ function applyRuntimeSessionState(
   if (typeof event.pid === "number" && Number.isFinite(event.pid) && event.pid > 0) {
     host.backendChildPid = event.pid;
     updateRuntimeTerminalName(host);
-    vscodeRIntegration(host).handleRuntimePid(event.pid);
   }
 
   host.sessionHostConnected = true;
