@@ -1,19 +1,26 @@
 import { parentPort, workerData } from "worker_threads";
 import { InventoryPublicationDeferred, PackageInventory, type PackageInventoryChange } from "./packageInventory";
 import type { LibraryMonitoringReview } from "./libraryMonitoringNotice";
+import { sameLibraryPin } from "./libraryLocationPin";
 
 const port = parentPort!;
 let sequence = 0, epoch = 0;
+let monitoringWork = 0;
 let offer: { id: number; change: PackageInventoryChange; resolve(): void; reject(error: Error): void } | undefined;
 let review: { id: number; request: LibraryMonitoringReview } | undefined;
-const inventory = new PackageInventory(change => new Promise<void>((resolve, reject) => {
-  offer = { id: ++sequence, change, resolve, reject };
-  port.postMessage({ type: "offer", id: offer.id, epoch, library: change.libraries[0] });
-}), message => port.postMessage({ type: "log", message }), request => {
+function requestReview(request: LibraryMonitoringReview): void {
   review = { id: ++sequence, request };
   const { library, previousRoot, entry, reason } = request;
   port.postMessage({ type: "review", id: review.id, library, previousRoot, entry, reason });
-}, { onInvalidated: () => port.postMessage({ type: "invalidate", epoch: ++epoch }),
+}
+const inventory = new PackageInventory(change => new Promise<void>((resolve, reject) => {
+  offer = { id: ++sequence, change, resolve, reject };
+  port.postMessage({ type: "offer", id: offer.id, epoch, library: change.libraries[0] });
+}), message => port.postMessage({ type: "log", message }), requestReview,
+{ onInvalidated: (observing = true) => port.postMessage({ type: "invalidate", epoch: ++epoch, observing }),
+  onMonitoringWork: running => {
+    if (running ? monitoringWork++ === 0 : --monitoringWork === 0) port.postMessage({ type: "work", running });
+  },
   reportInventory: false, publishUnchanged: true });
 
 port.on("message", async message => {
@@ -39,12 +46,23 @@ port.on("message", async message => {
         return;
       }
       case "review":
-      case "approve": {
+      case "prepareApproval": {
         const active = review;
         if (!active || active.id !== message.id || !active.request.isCurrent()) throw new Error("Location review expired");
-        const value = message.type === "review" ? await active.request.review()
-          : await active.request.approve(message.proposal);
+        // Preparation is read-only. A late reply cannot resume monitoring:
+        // only the coordinator can commit a preparation received in time.
+        const proposal = await active.request.review();
+        const value = message.type === "review" ? proposal
+          : !!proposal && active.request.isCurrent() && sameLibraryPin(proposal, message.proposal);
         port.postMessage({ type: "reply", request: message.request, value });
+        return;
+      }
+      case "resume": {
+        const active = review;
+        if (!active || active.id !== message.id || !active.request.isCurrent()) return;
+        // Approval rechecks the physical identity before installing the pin.
+        // A change after preparation requires another explicit user decision.
+        if (!await active.request.approve(message.proposal) && active.request.isCurrent()) requestReview(active.request);
         return;
       }
     }

@@ -39,6 +39,7 @@ export class LibraryPathEntryMonitor {
     private readonly filesystem: Pick<typeof fs, "lstatSync" | "watch"> = fs,
     private readonly clock: EntryRetryClock = systemClock,
     private readonly onValidEvent: (library: string) => void = () => {},
+    private readonly onWork: (running: boolean) => void = () => {},
   ) {}
 
   add(library: string, pin: LibraryPin): void {
@@ -144,6 +145,7 @@ export class LibraryPathEntryMonitor {
     // wanted set after removals instead of re-entering with obsolete entries.
     if (this.reconciling) { this.reconcileAgain = true; return; }
     this.reconciling = true;
+    this.onWork(true);
     try {
       do {
         this.reconcileAgain = false;
@@ -151,7 +153,7 @@ export class LibraryPathEntryMonitor {
         this.queuedRetries.clear();
         this.reconcileOnce(retries);
       } while (!this.disposed && this.reconcileAgain);
-    } finally { this.reconciling = false; }
+    } finally { this.reconciling = false; this.onWork(false); }
   }
 
   private reconcileOnce(allowedRetries: Set<string>): void {
@@ -244,11 +246,15 @@ export class LibraryPathEntryMonitor {
     const name = filename == null ? undefined : String(filename);
     const affected = new Set([...entries.values()].filter(entry => !name || (process.platform === "win32"
       ? name.toLowerCase() === entry.name.toLowerCase() : name === entry.name)).map(entry => entry.library));
-    for (const library of affected) {
-      if (this.validate(library)) {
-        this.onValidEvent(library);
-        this.onLibraryEvent(library);
+    if (!affected.size) return;
+    this.onWork(true);
+    try {
+      for (const library of affected) {
+        if (this.validate(library)) {
+          this.onValidEvent(library);
+          this.onLibraryEvent(library);
+        }
       }
-    }
+    } finally { this.onWork(false); }
   }
 }

@@ -7,6 +7,7 @@ import { BACKEND_AUTH_TIMEOUT_MS } from "../Runtime/backendAuthentication";
 import * as os from "os";
 import * as path from "path";
 import * as readline from "readline";
+import type { Readable, Writable } from "stream";
 import { URL } from "url";
 import * as vscode from "vscode";
 import {
@@ -116,6 +117,7 @@ export class ConsoleLspClient implements CompletionProvider {
   private terminationPromise: Promise<boolean> | undefined;
   private disposed = false;
   private spawnedServer: ChildProcess | undefined;
+  private readonly serverTransports = new WeakMap<ChildProcess, (Readable | Writable)[]>();
   private pendingSocketServer: net.Server | undefined;
   private syncedDocuments = new Map<string, { document: vscode.TextDocument; version: number }>();
   private documentSyncPromise: Promise<void> = Promise.resolve();
@@ -1150,6 +1152,7 @@ export class ConsoleLspClient implements CompletionProvider {
           return;
         }
         settled = true;
+        this.serverTransports.set(child, [child.stdout, child.stdin]);
         resolve({ reader: child.stdout, writer: child.stdin });
       });
       child.once("error", (error) => {
@@ -1202,6 +1205,7 @@ export class ConsoleLspClient implements CompletionProvider {
             return;
           }
           const child = this.spawnedServer;
+          if (child) this.serverTransports.set(child, [socket]);
           settled = true;
           if (this.pendingSocketServer === server) this.pendingSocketServer = undefined;
           socket.on("error", (error) => this.logServerError(error, child));
@@ -1463,6 +1467,7 @@ export class ConsoleLspClient implements CompletionProvider {
 
     const terminationPromise = (async (): Promise<boolean> => {
       if (child.exitCode !== null || child.signalCode !== null) {
+        await this.closeServerTransport(child);
         if (this.spawnedServer === child) {
           this.spawnedServer = undefined;
         }
@@ -1510,6 +1515,7 @@ export class ConsoleLspClient implements CompletionProvider {
       }
 
       await exitPromise;
+      await this.closeServerTransport(child);
       if (this.spawnedServer === child) {
         this.spawnedServer = undefined;
       }
@@ -1522,6 +1528,20 @@ export class ConsoleLspClient implements CompletionProvider {
       }
     });
     return terminationPromise;
+  }
+
+  private async closeServerTransport(child: ChildProcess): Promise<void> {
+    const streams = this.serverTransports.get(child);
+    if (!streams) return;
+    this.serverTransports.delete(child);
+    await Promise.all(streams.map(stream => new Promise<void>(resolve => {
+      if (stream.closed) { resolve(); return; }
+      stream.once("close", resolve);
+      stream.destroy();
+    })));
+    // Let the language client process connection closure before disposal can
+    // attempt a graceful shutdown on a process that has already been killed.
+    await new Promise<void>(resolve => setImmediate(resolve));
   }
 
   private async disableConsoleDiagnostics(client: ConsoleLanguageClient): Promise<void> {

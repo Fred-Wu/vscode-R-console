@@ -1295,7 +1295,7 @@ only after the final validation succeeds. Cancellation is checked before and aft
 each entry read and each ancestor lookup. Completion, cancellation and failures
 close the directory handle. A full 4,096-entry listing needs 131 path validations.
 
-Each configured library has a dedicated Node worker thread. Pin capture,
+Each actively monitored library has a dedicated Node worker thread. Pin capture,
 validation, metadata inspection and watcher registration run in that worker;
 the extension-host thread combines inventories in configured search order and
 owns language-server requests and location-approval prompts. Filesystem calls run
@@ -1309,23 +1309,36 @@ failed or superseded publications retain changes for retry. Quiet-library
 observations renew their epochs without sending redundant LSP requests.
 
 A worker validation or location-review request has a five-second waiting deadline.
-Startup and request deadlines log an unavailable library once per episode.
+Initial discovery and filesystem invalidations start an observation deadline;
+the next offered inventory clears it. Further invalidations preserve the original
+deadline. Ancestor validation and watcher maintenance signal their start and finish,
+so a stalled check is detected even before inventory invalidation. Maintenance that
+finishes after its deadline requests one recovery scan on its existing worker.
+Runtime evaluation pauses observation deadlines until monitoring resumes.
+Startup, observation and request deadlines log an unavailable library once per episode.
 A pending request retains its slot until the worker replies or exits. Subsequent
 requests do not accumulate behind a blocked call. Busy state, publication
 acknowledgements and explicit rescans use a bounded,
 coalescing control queue. Stopping a location review marks the worker stopped
-locally before requesting termination; late approval results cannot reactivate
-that location. Unresponsive libraries retain their verified inventory and are
+locally before requesting termination. Location approval first verifies the proposed
+pin in a read-only request. The coordinator sends a resume command only when that
+verification succeeds before its deadline and the review is still current. A timed-out
+verification leaves monitoring suspended and requires a fresh confirmation. Resumption
+checks the pin again and requests another review if the location changed.
+Unresponsive libraries retain their verified inventory and are
 excluded from automatic reconciliation while healthy changes publish. Worker
 replies after a deadline trigger a fresh validation attempt. Crashed workers
 remain unavailable until their paths are removed and reconfigured.
 
 Removing a library or disposing the console requests worker termination.
 Uninterruptible OS calls can delay thread exit, so a retired worker retains its
-slot until it actually exits. New worker allocation stops when the retained
-worker count reaches the current
-configured library count plus four. Further paths remain unavailable until slots
-are released. Each worker has its own V8 isolate and adds baseline memory overhead in addition to its inventory and watcher data.
+slot until it actually exits. All consoles in one extension host share an absolute
+budget of 32 library workers, including workers waiting to exit after removal or
+console disposal. Each coordinator additionally allows at most four retired slots
+beyond its configured library count. Further paths remain unavailable; an actual
+worker exit wakes deferred allocation without filesystem polling. Deferred paths
+retain their positions in the live R library search order. Each worker has its own
+V8 isolate and adds baseline memory overhead in addition to its inventory and watcher data.
 
 Each library watcher serializes its asynchronous reconciliations. Notifications
 received during enumeration queue one follow-up reconciliation. Pausing evaluation
@@ -1375,7 +1388,9 @@ the earliest scheduled publication.
 Lock presence
 is logged once per library until the lock clears. Initial discovery establishes
 each library's baseline silently at the package level, including workers that
-finish after another library has published. Only subsequent package additions,
+finish after another library has published. Baseline discovery preserves pending
+completion requests; changes to previously observed installations invalidate them.
+Only subsequent package additions,
 removals and updates produce package-level change logs. The initial search-order
 listing and totals wait for every library's verified baseline or a reported
 monitoring failure. A failed initial scan has an explicitly unknown package count.
@@ -1404,7 +1419,9 @@ warmup. Expiry cancels supported LSP requests, rejects the publication, releases
 waiting callers and ignores late results. Completion remains unavailable from a
 client whose reconciliation timed out. One automatic replacement is permitted
 after a timeout, and the old R language-server process must exit before replacement
-starts. A successful reconciliation resets this recovery budget. If the
+starts. Forced termination also closes the server transport and lets the language
+client process its closure before client disposal or replacement proceeds.
+A successful reconciliation resets this recovery budget. If the
 replacement fails or also times out, automatic replacements stop and the lifecycle
 log asks the user to reopen the console. The coordinator stops after five failed
 reconciliation attempts for an unchanged inventory; new observations or an

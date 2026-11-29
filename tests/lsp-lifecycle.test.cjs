@@ -100,7 +100,8 @@ test("a temporarily missing library retries the unchanged live snapshot until R 
   assert.equal(instances.length, 1, "unavailable roots do not cause server churn");
   fs.mkdirSync(missing);
   await waitFor(() => client.syncedLibraryPaths?.key === JSON.stringify(requested), "unchanged snapshot retried after recovery");
-  assert.deepEqual(await instances.at(-1).sendRequest("rConsole/libraryPaths", {}), requested);
+  assert.deepEqual(await instances.at(-1).sendRequest("rConsole/libraryPaths", {}),
+    requested.map(library => process.platform === "win32" ? library.replace(/\\/g, "/") : library));
   assert.equal(instances.length, 2, "effective order change refreshes the server once");
 });
 
@@ -125,6 +126,21 @@ test("late discovery preserves static completion catalogs for unchanged loaded p
   assert.deepEqual(result.restart, [], 'unchanged loaded installations retain the server');
   assert.ok((await complete(query)).some(item => item.label === 'Sepal.Length'));
   assert.equal(instances.length, 1);
+  const { packageInventoryPublication } = loadSource('src/Language/packageInventory.ts');
+  const libraries = libraryRoots.map(root => ({ path: root, root, packages: new Map() }));
+  for (const [name, copies] of Object.entries(installations)) {
+    for (const target of copies) {
+      const library = libraries.find(row => row.root === path.dirname(target).replace(/\\/g, '/'));
+      library.packages.set(name, { name, path: target, target, identity: target });
+    }
+  }
+  const previous = libraries.map(row => ({ ...row, packages: new Map(), initializing: true, unavailable: true }));
+  let invalidated = 0;
+  client.options.onPackagesChanged = () => invalidated++;
+  const publication = packageInventoryPublication(libraries, previous, new Map(), true,
+    () => true, async () => publication);
+  await client.refreshPackages(publication);
+  assert.equal(invalidated, 0, 'late baseline discovery must not cancel an in-flight completion');
 });
 
 test("R startup distinguishes absent, empty and incomplete library snapshots", t => {

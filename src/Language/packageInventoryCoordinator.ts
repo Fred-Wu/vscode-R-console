@@ -3,12 +3,13 @@ import { Worker, type WorkerOptions } from "worker_threads";
 import { librarySignature, reportPackageInventory, packageInventoryPublication, type LibraryInventory, type PackageInstallation, type PackageInventoryChange, type PackageInventoryReportState } from "./packageInventory";
 import type { LibraryPin } from "./libraryLocationPin";
 import type { LibraryMonitoringReview } from "./libraryMonitoringNotice";
+import { packageInventoryWorkerBudget, type PackageInventoryWorkerBudget } from "./packageInventoryWorkerBudget";
 
 type Reply = { epoch?: number; library?: LibraryInventory; value?: unknown; error?: string };
 type Slot = {
   library: string; worker: Worker; epoch: number; active: boolean; exited: boolean; stopped?: boolean; review?: number;
   offer?: { id: number; epoch: number; library: LibraryInventory };
-  unresponsive?: boolean; startupTimer?: NodeJS.Timeout;
+  unresponsive?: boolean; observationPending: boolean; workPending?: boolean; observationTimer?: NodeJS.Timeout;
   controls: Map<string, object>; controlFlight?: number; committedOffer?: number;
   request?: { id: number; resolve(reply: Reply): void; reject(error: Error): void };
 };
@@ -16,6 +17,7 @@ type Options = {
   workerPath?: string;
   waitMs?: number;
   createWorker?: (filename: string, options: WorkerOptions) => Worker;
+  workerBudget?: PackageInventoryWorkerBudget;
 };
 
 /** Filesystem calls and watcher registration are isolated per configured library.
@@ -38,12 +40,21 @@ export class PackageInventoryCoordinator {
   private retryDelay = 1000;
   private failure?: { key: string; attempts: number };
   private readonly waitMs: number;
+  private readonly workerBudget: PackageInventoryWorkerBudget;
+  private readonly deferred = new Set<string>();
+  private readonly resumeDeferred = () => {
+    if (this.disposed) return;
+    for (const library of [...this.deferred]) this.startWorker(library);
+    if (!this.deferred.size) this.workerBudget.cancel(this.resumeDeferred);
+    this.schedule(0);
+  };
 
   constructor(private readonly onChange: (change: PackageInventoryChange) => Promise<void>,
     private readonly log: (message: string) => void,
     private readonly onLocationChange: (review: LibraryMonitoringReview) => void,
     private readonly options: Options = {}) {
     this.waitMs = options.waitMs ?? 5000;
+    this.workerBudget = options.workerBudget ?? packageInventoryWorkerBudget;
   }
 
   setLibraryPaths(paths: string[]): void {
@@ -51,40 +62,49 @@ export class PackageInventoryCoordinator {
     this.paths = [...new Set(paths)];
     this.failure = undefined;
     this.revision++;
+    for (const library of this.deferred) if (!this.paths.includes(library)) this.deferred.delete(library);
+    if (!this.deferred.size) this.workerBudget.cancel(this.resumeDeferred);
     for (const [library, slot] of this.slots) {
       if (this.paths.includes(library) && slot.active) continue;
       slot.active = false;
-      clearTimeout(slot.startupTimer);
+      this.clearObservationDeadline(slot);
       slot.request?.reject(new Error("Library removed"));
       // terminate() may wait for a blocked OS call. Keep the slot until exit.
       if (slot.exited) this.slots.delete(library);
       else void slot.worker.terminate().catch(() => {});
     }
     for (const library of this.paths) if (!this.slots.has(library)) this.startWorker(library);
+    if (!this.deferred.size) this.workerBudget.cancel(this.resumeDeferred);
     this.schedule(250);
   }
 
   private startWorker(library: string): void {
-    if (this.disposed || !this.paths.includes(library)) return;
+    if (this.disposed || !this.paths.includes(library) || this.slots.has(library)) return;
     // Removed paths can remain inside an uninterruptible kernel call. Allow
     // only four extra retired slots across configuration churn.
     if (this.slots.size >= this.paths.length + 4) {
       this.log(`[Libraries] Monitoring deferred: ${library} - waiting for retired filesystem workers to exit`);
       return;
     }
+    const release = this.workerBudget.acquire();
+    if (!release) {
+      if (!this.deferred.has(library)) this.log(`[Libraries] Monitoring deferred: ${library} - extension-wide limit of ${this.workerBudget.limit} filesystem workers reached`);
+      this.deferred.add(library);
+      this.workerBudget.wait(this.resumeDeferred);
+      return;
+    }
+    this.deferred.delete(library);
     let worker: Worker;
     try { worker = (this.options.createWorker ?? ((file, options) => new Worker(file, options)))(
       this.options.workerPath ?? path.join(__dirname, "packageInventoryWorker.js"), { workerData: { library } }); }
     catch (error) {
+      release();
       this.log(`[Libraries] Monitoring unavailable: ${library} - worker could not start (${String(error)})`);
       return;
     }
-    const slot: Slot = { library, worker, epoch: 0, active: true, exited: false, controls: new Map() };
+    const slot: Slot = { library, worker, epoch: 0, active: true, exited: false, observationPending: true, controls: new Map() };
     this.slots.set(library, slot);
-    slot.startupTimer = setTimeout(() => {
-      if (!this.disposed && slot.active && !slot.exited && !slot.offer) this.unresponsive(slot);
-    }, this.waitMs);
-    slot.startupTimer.unref();
+    this.observe(slot);
     worker.on("message", message => {
       if (message.type === "controlDone") {
         if (slot.controlFlight === message.control) slot.controlFlight = undefined;
@@ -100,9 +120,29 @@ export class PackageInventoryCoordinator {
       }
       if (!slot.active || slot.stopped || this.disposed) return;
       if (message.type === "log") this.log(message.message);
-      else if (message.type === "invalidate") slot.epoch = message.epoch;
+      else if (message.type === "work") {
+        slot.workPending = message.running;
+        if (message.running) this.observe(slot);
+        else {
+          if (!slot.observationPending) this.clearObservationDeadline(slot);
+          // A completed maintenance operation may produce no inventory event.
+          // Recover a timed-out operation with one rescan on the same worker.
+          if (slot.unresponsive && !slot.observationPending) {
+            slot.observationPending = true;
+            this.control(slot, "refresh", { type: "refresh" });
+          }
+        }
+      }
+      else if (message.type === "invalidate") {
+        slot.epoch = message.epoch;
+        if (message.observing !== false) {
+          slot.observationPending = true;
+          this.observe(slot);
+        }
+      }
       else if (message.type === "offer") {
-        clearTimeout(slot.startupTimer);
+        slot.observationPending = false;
+        if (!slot.workPending) this.clearObservationDeadline(slot);
         slot.epoch = message.epoch;
         slot.offer = message;
         this.schedule(50);
@@ -114,8 +154,9 @@ export class PackageInventoryCoordinator {
       this.log(`[Libraries] Monitoring unavailable: ${library} - ${error.message}; reconfigure to retry`);
     });
     worker.on("exit", () => {
-      clearTimeout(slot.startupTimer);
+      this.clearObservationDeadline(slot);
       slot.exited = true;
+      release();
       slot.epoch++;
       if (slot.active && !slot.stopped && !this.disposed) this.log(`[Libraries] Monitoring stopped: ${library} - worker exited; reconfigure to retry`);
       slot.request?.reject(new Error("Library worker exited"));
@@ -130,6 +171,20 @@ export class PackageInventoryCoordinator {
     });
     if (this.busy) this.control(slot, "busy", { type: "busy", busy: true });
     worker.unref();
+  }
+
+  private clearObservationDeadline(slot: Slot): void {
+    clearTimeout(slot.observationTimer);
+    slot.observationTimer = undefined;
+  }
+
+  private observe(slot: Slot): void {
+    if (this.busy || !(slot.observationPending || slot.workPending) || slot.observationTimer || slot.unresponsive) return;
+    slot.observationTimer = setTimeout(() => {
+      slot.observationTimer = undefined;
+      if (!this.disposed && slot.active && !slot.exited && !slot.stopped && (slot.observationPending || slot.workPending)) this.unresponsive(slot);
+    }, this.waitMs);
+    slot.observationTimer.unref();
   }
 
   private control(slot: Slot, key: string, message: object): void {
@@ -180,8 +235,13 @@ export class PackageInventoryCoordinator {
       approve: async proposal => {
         if (!current()) return false;
         try {
-          const accepted = (await this.request(slot, { type: "approve", id: message.id, proposal })).value === true && current();
-          if (accepted) slot.review = undefined;
+          const accepted = (await this.request(slot, { type: "prepareApproval", id: message.id, proposal })).value === true && current();
+          if (accepted) {
+            slot.review = undefined;
+            slot.observationPending = true;
+            this.observe(slot);
+            this.control(slot, "resume", { type: "resume", id: message.id, proposal });
+          }
           return accepted;
         } catch { return false; }
       },
@@ -190,7 +250,7 @@ export class PackageInventoryCoordinator {
         // Stop locally before requesting termination: a blocked approval may
         // finish late, but it must never reactivate a rejected location.
         slot.stopped = true;
-        clearTimeout(slot.startupTimer);
+        this.clearObservationDeadline(slot);
         slot.review = undefined;
         slot.request?.reject(new Error("Library monitoring stopped"));
         this.log(`[Libraries] Monitoring stopped by user: ${library}; reconfigure to resume`);
@@ -204,7 +264,10 @@ export class PackageInventoryCoordinator {
     if (this.disposed || busy === this.busy) return;
     this.busy = busy;
     this.revision++;
-    for (const slot of this.slots.values()) if (slot.active && !slot.exited) this.control(slot, "busy", { type: "busy", busy });
+    for (const slot of this.slots.values()) if (slot.active && !slot.exited) {
+      if (busy) this.clearObservationDeadline(slot); else this.observe(slot);
+      this.control(slot, "busy", { type: "busy", busy });
+    }
     if (!busy) this.schedule(250);
   }
 
@@ -223,7 +286,11 @@ export class PackageInventoryCoordinator {
     if (this.disposed || this.busy) return Promise.resolve();
     if (rescan) this.failure = undefined;
     if (rescan) for (const slot of this.slots.values()) {
-      if (slot.active && !slot.exited && !slot.request) this.control(slot, "refresh", { type: "refresh" });
+      if (slot.active && !slot.exited && !slot.stopped && !slot.request) {
+        slot.observationPending = true;
+        this.observe(slot);
+        this.control(slot, "refresh", { type: "refresh" });
+      }
     }
     if (this.pending) { this.again = true; return this.pending; }
     if (this.timer) clearTimeout(this.timer);
@@ -269,6 +336,7 @@ export class PackageInventoryCoordinator {
       libraries = await Promise.all(libraries.map(async library => {
         const slot = this.slots.get(library.path), offer = offered.get(library.path);
         if (slot?.stopped) return { ...this.retained(library.path), suspended: true };
+        if (slot?.unresponsive && slot.workPending) return this.retained(library.path);
         if (!current() || !slot?.active || slot.exited || !offer || slot.offer !== offer) return this.retained(library.path);
         if (!pins) {
           if (slot.epoch !== offer.epoch && !library.suspended && !library.unavailable) return this.retained(library.path);
@@ -306,9 +374,13 @@ export class PackageInventoryCoordinator {
       const changed = candidate.libraries.some(library => (validated.has(library.path) || this.slots.get(library.path)?.exited ||
         this.slots.get(library.path)?.stopped || this.slots.get(library.path)?.unresponsive) &&
         librarySignature(library) !== librarySignature(this.libraries.find(previous => previous.path === library.path) ?? this.retained(library.path)));
+      const recovering = candidate.libraries.some(library => {
+        const slot = this.slots.get(library.path);
+        return slot?.unresponsive && !slot.workPending && !slot.request && !!slot.offer;
+      });
       // A quiet sibling finishing first must not reconcile an older snapshot
       // while changed libraries are still confirming their observations.
-      if (this.initialized && !orderChanged && !changed) { accepted = true; return; }
+      if (this.initialized && !orderChanged && !changed && !recovering) { accepted = true; return; }
       const key = JSON.stringify(candidate.libraries.map(librarySignature));
       if (this.failure?.key !== key) this.failure = { key, attempts: 0 };
       if (this.failure.attempts >= 5) { failed = true; return; }
@@ -342,9 +414,11 @@ export class PackageInventoryCoordinator {
     this.disposed = true;
     this.revision++;
     clearTimeout(this.timer);
+    this.workerBudget.cancel(this.resumeDeferred);
+    this.deferred.clear();
     for (const slot of this.slots.values()) {
       slot.active = false;
-      clearTimeout(slot.startupTimer);
+      this.clearObservationDeadline(slot);
       slot.request?.reject(new Error("Inventory disposed"));
       void slot.worker.terminate().catch(() => {});
     }

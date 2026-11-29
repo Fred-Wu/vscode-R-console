@@ -127,7 +127,8 @@ export class PackageInventory {
     private readonly onChange: (change: PackageInventoryChange) => Promise<void>,
     private readonly log: (message: string) => void,
     private readonly onLocationChange: (review: LibraryMonitoringReview) => void = () => {},
-    private readonly options: { onInvalidated?: () => void; reportInventory?: boolean; publishUnchanged?: boolean } = {},
+    private readonly options: { onInvalidated?: (observing?: boolean) => void; onMonitoringWork?: (running: boolean) => void;
+      reportInventory?: boolean; publishUnchanged?: boolean } = {},
   ) {
     this.entryMonitor = new LibraryPathEntryMonitor(
       library => this.validateForEvent(library), message => this.log(message), fs, undefined, library => {
@@ -140,7 +141,7 @@ export class PackageInventory {
           this.dirtyLibraries.add(library);
           this.schedule(250);
         });
-      });
+      }, options.onMonitoringWork);
   }
 
   /** Accumulate one console evaluation's filesystem changes until its main prompt. */
@@ -149,7 +150,7 @@ export class PackageInventory {
     this.runtimeBusy = busy;
     if (busy && (this.timer || this.retryTimer || this.pending || this.candidates.size)) this.scanAfterEvaluation = true;
     this.revision++;
-    this.options.onInvalidated?.();
+    this.options.onInvalidated?.(false);
     this.candidates.clear();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
@@ -167,6 +168,7 @@ export class PackageInventory {
 
   private validateForEvent(library: string): boolean {
     if (this.disposed || !this.paths.includes(library) || this.suspended.has(library)) return false;
+    this.options.onMonitoringWork?.(true);
     try { return this.libraryTarget(library) !== undefined; }
     catch {
       // A transient failure is not a new identity. Keep the pin and recover
@@ -176,7 +178,7 @@ export class PackageInventory {
         this.schedule(250);
       } else this.scheduleRetry();
       return false;
-    }
+    } finally { this.options.onMonitoringWork?.(false); }
   }
 
   setLibraryPaths(paths: string[]): void {
@@ -304,6 +306,12 @@ export class PackageInventory {
   }
 
   private watchLibrary(library: string, recovering = false): void {
+    this.options.onMonitoringWork?.(true);
+    try { this.startLibraryWatch(library, recovering); }
+    finally { this.options.onMonitoringWork?.(false); }
+  }
+
+  private startLibraryWatch(library: string, recovering: boolean): void {
     if (this.disposed || this.suspended.has(library) || this.watchers.has(library)) return;
     let watcher: PackageDirectoryWatcher | undefined;
     try {
@@ -328,7 +336,8 @@ export class PackageInventory {
           this.dirtyLibraries.add(library);
         }
         this.schedule(250);
-      }, (reason) => this.log(`[Libraries] Limited package monitoring: ${library} - ${reason}; root events remain active`), this.runtimeBusy);
+      }, (reason) => this.log(`[Libraries] Limited package monitoring: ${library} - ${reason}; root events remain active`), this.runtimeBusy,
+      this.options.onMonitoringWork);
       if (this.libraryTarget(library) !== pin) { watcher.close(); return; }
       watcher.on("error", error => {
         if (this.disposed || this.watchers.get(library) !== watcher) return;
@@ -994,7 +1003,8 @@ class PackageDirectoryWatcher extends EventEmitter {
   constructor(private readonly root: string, private readonly rootIsValid: () => boolean,
     private readonly validateRoot: (isCurrent: () => boolean) => Promise<boolean>,
     onChange: (event: string, filename?: string) => void,
-    private readonly onLimited?: (message: string) => void, private paused = false) {
+    private readonly onLimited?: (message: string) => void, private paused = false,
+    private readonly onWork: (running: boolean) => void = () => {}) {
     super();
     this.on("change", onChange);
     try {
@@ -1029,9 +1039,11 @@ class PackageDirectoryWatcher extends EventEmitter {
       this.timer = undefined;
       this.refreshPending = false;
       const revision = this.revision;
+      this.onWork(true);
       const request = this.refresh(revision).catch(error => {
         if (!this.closed && revision === this.revision) this.emit("error", error);
       }).finally(() => {
+        this.onWork(false);
         if (this.refreshPromise === request) this.refreshPromise = undefined;
         if (this.refreshPending) this.scheduleRefresh();
       });
@@ -1151,6 +1163,7 @@ class PackageDirectoryWatcher extends EventEmitter {
   private retryPackages(): void {
     this.packageRetryTimer = undefined;
     if (this.closed || this.paused) return;
+    this.onWork(true);
     try {
       const now = Date.now();
       for (const [directory, failure] of this.failedPackages) {
@@ -1164,6 +1177,7 @@ class PackageDirectoryWatcher extends EventEmitter {
       }
       if (this.rootIsValid() && !this.closed) this.schedulePackageRetry();
     } catch (error) { if (!this.closed) this.emit("error", error); }
+    finally { this.onWork(false); }
   }
 
   private async refresh(revision: number): Promise<void> {
@@ -1252,8 +1266,15 @@ export function packageInventoryPublication(libraries: LibraryInventory[], previ
         if (packages.get(name) === item) unmonitored.add(name);
       }
     }
+    // Each library establishes its own baseline. Discovering an existing
+    // installation later must not cancel completion requests as a new install.
+    const baselineEntries = new Set(libraries.filter(library => {
+      const previous = previousLibraries.find(row => row.path === library.path);
+      return !previous || previous.initializing;
+    }).flatMap(library => [...library.packages.values()]));
     const changed = [...new Set([...previousPackages.keys(), ...packages.keys()])].filter(name =>
-      !unmonitored.has(name) && previousPackages.get(name)?.identity !== packages.get(name)?.identity);
+      !unmonitored.has(name) && previousPackages.get(name)?.identity !== packages.get(name)?.identity &&
+      (previousPackages.has(name) || !baselineEntries.has(packages.get(name)!)));
     const changedInstallationPaths = new Set<string>();
     for (const library of libraries) {
       if (library.suspended || library.unavailable) continue;

@@ -211,7 +211,7 @@ test("configuration churn cannot accumulate unbounded workers blocked in OS call
       workers.push(worker); return worker;
     },
   });
-  t.after(() => inventory.dispose());
+  t.after(() => { inventory.dispose(); workers.forEach(worker => worker.emit("exit", 0)); });
   for (let index = 0; index < 30; index++) inventory.setLibraryPaths([`/offline-${index}`]);
   assert.ok(workers.length <= 5, "one configured path plus four retired slots");
   workers[0].emit("exit", 0);
@@ -362,7 +362,7 @@ test("ready worker observations advance the startup deadline without later offer
   const worker = new EventEmitter();
   worker.unref = () => {};
   worker.postMessage = () => {};
-  worker.terminate = async () => 0;
+  worker.terminate = async () => { worker.emit("exit", 0); return 0; };
   let publications = 0;
   const inventory = new PackageInventoryCoordinator(async () => { publications++; }, () => {}, () => {},
     { createWorker: () => worker });
@@ -450,4 +450,226 @@ test("combined reports keep routine verification silent and retain genuine packa
   logs.length = 0;
   publish([healthy, verified], [healthy, verified], true);
   assert.deepEqual(logs, [], "unchanged healthy status stays quiet");
+});
+
+test("late baselines preserve completion while concurrent installs and later updates invalidate it", () => {
+  const { packageInventoryPublication } = loadSource("src/Language/packageInventory.ts");
+  const installed = (root, identity) => ({ name: "example", path: `${root}/example`, target: `${root}/example`, identity });
+  const existing = installed("/late", "existing"), added = installed("/ready", "added");
+  const ready = { path: "/ready", packages: new Map() };
+  const pending = { path: "/late", packages: new Map(), initializing: true, unavailable: true };
+  const baseline = { path: "/late", packages: new Map([["example", existing]]) };
+  const publish = (next, previous, selected) => packageInventoryPublication(next, previous, selected, true, () => true, async () => {});
+  const initial = publish([ready, baseline], [ready, pending], new Map());
+  assert.deepEqual(initial.changed, [], "first discovery leaves in-flight completion intact");
+  const concurrent = publish([{ ...ready, packages: new Map([["example", added]]) }, baseline], [ready, pending], new Map());
+  assert.deepEqual(concurrent.changed, ["example"], "a real install in an observed library still invalidates completion");
+  const updated = { ...baseline, packages: new Map([["example", installed("/late", "updated")]]) };
+  assert.deepEqual(publish([ready, updated], [ready, baseline], initial.packages).changed, ["example"]);
+});
+
+test("an isolated library detects a post-discovery stall and recovers its retained inventory", async t => {
+  const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
+  t.after(() => { Atomics.store(flags, 0, 3); Atomics.notify(flags, 0); });
+  const f = fixture(t, { createWorker(file, options) {
+    return new Worker(`
+      const fs = require('node:fs'), {workerData} = require('node:worker_threads');
+      const original = fs.lstatSync, gate = new Int32Array(workerData.gate);
+      fs.lstatSync = function(file, ...args) {
+        if (String(file) === workerData.library && file.endsWith('first') && Atomics.load(gate, 0) === 1) {
+          Atomics.store(gate, 0, 2);
+          while (Atomics.load(gate, 0) === 2) Atomics.wait(gate, 0, 2);
+        }
+        return original.call(fs, file, ...args);
+      };
+      require(workerData.file);
+    `, { eval: true, workerData: { ...options.workerData, file, gate } });
+  } });
+  const [slow] = f.libraries;
+  const original = f.install(slow, "slow");
+  f.inventory.setLibraryPaths([slow]);
+  await until(() => f.inventory.packages.has("slow") && !f.inventory.pending && !f.inventory.timer);
+  const verified = f.inventory.packages.get("slow").identity;
+  Atomics.store(flags, 0, 1);
+  fs.appendFileSync(path.join(original, "DESCRIPTION"), "Title: updated\n");
+  await until(() => Atomics.load(flags, 0) === 2);
+  await until(() => f.inventory.libraries[0].unavailable, "isolated stall is published");
+  const slot = f.inventory.slots.get(slow);
+  assert.ok(slot.epoch > slot.offer.epoch, 'invalidation reached coordinator');
+  assert.equal(!!f.inventory.libraries[0].unavailable, true);
+  assert.equal(!!slot.unresponsive, true);
+
+  assert.equal(f.inventory.packages.get('slow').identity, verified);
+  assert.equal(f.workers.length, 1);
+  const outstanding = slot.request;
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(slot.request, outstanding, "deadlines do not queue repeated filesystem checks");
+  assert.equal(f.workers.length, 1);
+  Atomics.store(flags, 0, 3); Atomics.notify(flags, 0);
+  await until(() => f.inventory.packages.get("slow").identity !== verified, "deferred updates recover after validation returns");
+});
+
+test("a timed-out approval stays suspended until a fresh confirmation", async t => {
+  const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
+  t.after(() => { Atomics.store(flags, 0, 3); Atomics.notify(flags, 0); });
+  const f = fixture(t, { createWorker(file, options) {
+    return new Worker(`
+      const fs = require('node:fs'), {workerData} = require('node:worker_threads');
+      const original = fs.realpathSync.native, gate = new Int32Array(workerData.gate);
+      fs.realpathSync.native = function(file, ...args) {
+        if (String(file) === workerData.library && Atomics.load(gate, 0) === 1) {
+          Atomics.store(gate, 0, 2);
+          while (Atomics.load(gate, 0) === 2) Atomics.wait(gate, 0, 2);
+        }
+        return original.call(fs.realpathSync, file, ...args);
+      };
+      require(workerData.file);
+    `, { eval: true, workerData: { ...options.workerData, file, gate } });
+  } });
+  const [first, second] = f.libraries;
+  f.install(first, "original"); f.install(second, "replacement");
+  const alias = path.join(f.root, "alias");
+  fs.symlinkSync(first, alias, process.platform === "win32" ? "junction" : "dir");
+  f.inventory.setLibraryPaths([alias]);
+  await until(() => f.inventory.packages.has("original"));
+  fs.unlinkSync(alias); fs.symlinkSync(second, alias, process.platform === "win32" ? "junction" : "dir");
+  await until(() => f.reviews.length && f.inventory.libraries[0].suspended);
+  const review = f.reviews.at(-1);
+  const { LibraryMonitoringNotices } = loadSource('src/Language/libraryMonitoringNotice.ts');
+  let followup = false, finishNotice, confirmations = 0;
+  const notices = new LibraryMonitoringNotices(async (message, detail, actions) => {
+    if (actions.includes('Trust and Resume')) {
+      if (++confirmations === 1) Atomics.store(flags, 0, 1);
+      return 'Trust and Resume';
+    }
+    if (detail?.includes('Monitoring remains suspended. Review the current location')) {
+      followup = true;
+      return await new Promise(resolve => { finishNotice = resolve; });
+    }
+    return 'Review New Location';
+  });
+  t.after(() => finishNotice?.('Stop Monitoring'));
+  notices.enqueue(review);
+  await until(() => followup, 'timeout notice shown');
+  assert.equal(Atomics.load(flags, 0), 2);
+  Atomics.store(flags, 0, 3); Atomics.notify(flags, 0);
+  await until(() => !f.inventory.slots.get(alias).request, 'late preparation returns');
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(f.inventory.packages.has('replacement'), false);
+  assert.ok(f.inventory.libraries[0].suspended);
+  assert.ok(review.isCurrent());
+  // The unanswered notice has not authorized resumption. A fresh decision can.
+  finishNotice('Review New Location');
+  await until(() => f.inventory.packages.has('replacement') && !f.inventory.libraries[0].suspended);
+  assert.equal(confirmations, 2);
+
+});
+
+test("the default worker budget is shared across consoles and includes workers awaiting exit", async t => {
+  const { EventEmitter } = require("node:events");
+  const workers = [];
+  const create = () => new PackageInventoryCoordinator(async () => {}, () => {}, () => {}, {
+    createWorker() {
+      const worker = new EventEmitter();
+      worker.postMessage = () => {};
+      worker.unref = () => {};
+      worker.terminate = () => new Promise(() => {});
+      workers.push(worker);
+      return worker;
+    },
+  });
+  const first = create(), second = create();
+  t.after(() => { first.dispose(); second.dispose(); workers.forEach(worker => worker.emit("exit", 0)); });
+  const limit = first.workerBudget.limit;
+  const paths = Array.from({ length: limit + 2 }, (_, i) => `/budget-${i}`);
+  first.setLibraryPaths(paths);
+  second.setLibraryPaths(["/other-console"]);
+  assert.equal(workers.length, limit);
+  assert.deepEqual(first.paths, paths, "resource limits preserve the complete search order");
+  first.dispose();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workers.length, limit, "termination requests do not release reservations");
+  workers[0].emit("exit", 0);
+  await until(() => workers.length === limit + 1, "another console resumes on actual exit");
+  assert.ok(second.slots.has("/other-console"));
+  assert.equal(first.slots.size, limit - 1, "disposed consoles never resume deferred work");
+});
+
+test("budget deferral publishes unavailable roots and starts them when capacity returns", async t => {
+  const { PackageInventoryWorkerBudget } = loadSource("src/Language/packageInventoryWorkerBudget.ts");
+  const budget = new PackageInventoryWorkerBudget(1);
+  const f = fixture(t, { workerBudget: budget, waitMs: 1000 });
+  const [first, second] = f.libraries;
+  f.install(first, "first"); f.install(second, "second");
+  f.inventory.setLibraryPaths(f.libraries);
+  await until(() => f.inventory.packages.has("first"));
+  assert.equal(f.workers.length, 1);
+  assert.ok(f.inventory.libraries.find(row => row.path === second).unavailable);
+  f.inventory.setLibraryPaths([second]);
+  await until(() => f.inventory.packages.has("second") && !f.inventory.libraries[0].unavailable);
+  assert.equal(f.workers.length, 2);
+  assert.deepEqual(f.inventory.libraries.map(row => row.path), [second]);
+});
+
+test("a quiet runtime pause does not create an outstanding filesystem observation", async t => {
+  const f = fixture(t, { waitMs: 1000 });
+  const [first] = f.libraries;
+  f.install(first, "existing");
+  f.inventory.setLibraryPaths([first]);
+  await until(() => f.inventory.packages.has("existing") && !f.inventory.pending && !f.inventory.timer);
+  f.inventory.setRuntimeBusy(true);
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  f.inventory.setRuntimeBusy(false);
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.ok(!f.inventory.libraries[0].unavailable);
+  assert.ok(!f.logs.some(line => line.includes("deadline exceeded")), f.logs.join("\n"));
+});
+
+test("an ancestor notification detects a stalled identity check before inventory invalidation", async t => {
+  const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
+  t.after(() => { Atomics.store(flags, 0, 3); Atomics.notify(flags, 0); });
+  const f = fixture(t, { createWorker(file, options) {
+    return new Worker(`
+      const fs = require('node:fs'), path = require('node:path'), {workerData, parentPort} = require('node:worker_threads');
+      let ancestorEvent;
+      const watch = fs.watch;
+      fs.watch = function(file, options, callback) {
+        if (String(file) === path.dirname(workerData.library)) ancestorEvent = callback;
+        return watch.call(fs, file, options, callback);
+      };
+      parentPort.on('message', message => {
+        if (message.type === 'testAncestorEvent') ancestorEvent('rename', path.basename(workerData.library));
+      });
+      const original = fs.lstatSync, gate = new Int32Array(workerData.gate);
+      fs.lstatSync = function(file, ...args) {
+        if (String(file) === workerData.library && file.endsWith('first') && Atomics.load(gate, 0) === 1) {
+          Atomics.store(gate, 0, 2);
+          while (Atomics.load(gate, 0) === 2) Atomics.wait(gate, 0, 2);
+        }
+        return original.call(fs, file, ...args);
+      };
+      require(workerData.file);
+    `, { eval: true, workerData: { ...options.workerData, file, gate } });
+  } });
+  const [slow] = f.libraries;
+  f.install(slow, "slow");
+  f.inventory.setLibraryPaths([slow]);
+  await until(() => f.inventory.packages.has("slow") && !f.inventory.pending && !f.inventory.timer);
+  const verified = f.inventory.packages.get("slow").identity;
+  Atomics.store(flags, 0, 1);
+  f.workers[0].postMessage({ type: "testAncestorEvent" });
+  await until(() => Atomics.load(flags, 0) === 2);
+  await until(() => f.inventory.libraries[0].unavailable, "ancestor identity check deadline");
+  const slot = f.inventory.slots.get(slow);
+  assert.equal(!!f.inventory.libraries[0].unavailable, true);
+  assert.equal(!!slot.unresponsive, true);
+  assert.equal(f.inventory.packages.get('slow').identity, verified);
+  assert.equal(f.workers.length, 1);
+  const outstanding = slot.request;
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(slot.request, outstanding, "deadlines do not queue repeated filesystem checks");
+  assert.equal(f.workers.length, 1);
+  Atomics.store(flags, 0, 3); Atomics.notify(flags, 0);
+  await until(() => !f.inventory.libraries[0].unavailable, "identity check returns and monitoring recovers");
+  assert.equal(f.inventory.packages.get("slow").identity, verified);
 });
