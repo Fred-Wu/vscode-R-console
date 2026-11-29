@@ -1858,44 +1858,40 @@ original ciphertext for retry; other sessions remain usable. Decrypted incompati
 records are retained for authenticated shutdown only, not for reattachment.
 Unreadable or malformed registry files are preserved and saving is disabled.
 
-Existing plaintext or credential-bearing legacy registries are preserved when
-runtime discovery cannot restore their sessions. They are never used as a
-credential fallback. Runtimes without the memory credential service require a
-new session. The extension does not create credential files or SecretStorage
-entries. Older sessions discovered through a compatible broker retain only
-non-secret shutdown identity in the extension; confirmed shutdown fetches the
-credential for that connection and clears it after authentication.
+Protocol incompatibility ends the old persistent-session lifecycle. Activation reads
+the existing registry, identifies incompatible records and checks PID liveness. It
+warns once per detected old session and offers **Close Old Session** and **Cancel**.
+With multiple old sessions, Close opens a picker for selecting which to shut down.
 
-Records are recognized as older sessions when their protocol version is lower
-than the current version and their runtime identity is valid. Records
-without both a version and an `authToken` use the v0.5.4 format and are treated as
-protocol 1. This fallback applies only to those historical records. Activation shows a notice once per detected old
-session, tracked in workspace state. The notice explains that the protocol has
-changed and old sessions must be closed and restarted. It offers only **Close Old
-Session** and **Cancel**. Clicking Close confirms shutdown, with a picker by PID
-only when multiple old sessions exist. The picker supports
-multiple selection with all old sessions preselected, including previously
-dismissed ones. Confirming closes the selected sessions; cancelling or clearing
-every selection closes none. A failure retains that session's non-secret shutdown identity and permits
-closing the other selected sessions. There is no details
-page or second confirmation. Cancel leaves the old R processes and any preserved registry untouched. The session manager also provides the authenticated
-close action after reload. Manually closing an identifiable surviving old
-console view offers confirmed shutdown; it cannot reattach the old session.
+Confirmed shutdown uses the saved port and session-specific credential for mutual
+authentication. The backend must report the recorded PID, protocol version,
+embedded-R identity and shutdown capability before receiving the sole command,
+`shutdown`. After process exit is confirmed, cleanup unlinks that session's
+bootstrap. The old registry is removed when all its recorded sessions have exited.
+Partial shutdown preserves the remaining old registry and live sessions' files.
+Authentication or shutdown failure is reported and never triggers process killing.
 
-`Runtime/legacySession.ts` implements this explicit cleanup path. Broker-enabled
-runtimes verify their connection identity through protected IPC. Historical runtimes
-use the saved connection-file verification path, which matches the
-saved PID and port to the session bootstrap file and checks the running backend:
-Windows checks its process name and start time against bootstrap creation;
-Linux/macOS check its executable and session bootstrap environment. These checks
-run after the user clicks Close. The connection must then report the old
-backend protocol and matching PID before receiving its sole command, `shutdown`.
-Protocol 2 and later authenticate with the saved token before checking the greeting
-and sending shutdown. Protocol 1 alone uses unauthenticated shutdown. Later
-protocol changes must retain the authentication, greeting, session PID, and shutdown
-messages used by this cleanup path, or retain a compatible reader for older sessions.
-No PID-based kill fallback is used. The record is removed only after the process exits; failed verification
-or shutdown retains it. Ordinary reconnection still requires authentication.
+Cancel leaves the old process and files untouched. The existing persistence
+heartbeat also runs while obsolete persistence remains, even with no current console.
+If an old R session subsequently exits, the heartbeat removes its bootstrap and
+removes the registry once the remaining sessions have exited.
+
+Creating a new R Console begins a new persistent-session lifecycle. After validating
+the R launch options and before starting the runtime, the extension discards the
+obsolete registry and known old bootstrap files, including those of old processes
+still running. Those processes continue independently. Current-protocol encrypted
+records sharing a registry remain intact; incompatible rows are discarded. The new
+console uses ordinary runtime-memory registration and encrypted replay saving.
+Reattachment does not reset persistence. File deletion failures report an error and
+prevent creation until cleanup can be retried.
+
+Old replay and credentials are never migrated or written to SecretStorage. Registry
+changes remain protected by the file lock and digest check. Bootstrap cleanup uses
+unlink with a validated session UUID, tolerates an absent file and leaves symlink
+targets untouched. Authenticated shutdown reads neither bootstrap metadata nor
+process environments. Broker-enabled sessions use the protected runtime-memory
+transport. Protocol 1 predates authentication and retains its historical checks;
+authentication failures never fall back to that protocol.
 
 ### 4.4 Creating A Console
 

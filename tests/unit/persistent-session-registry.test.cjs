@@ -178,16 +178,10 @@ function fixture(t, content, { plaintext = false } = {}) {
   if (typeof content === "string" || plaintext || content.format) {
     fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content));
   } else keys.seed(file, content);
-  const values = new Map();
-  const secrets = {
-    get: async key => values.get(key),
-    store: async (key, value) => { values.set(key, value); },
-    delete: async key => { values.delete(key); },
-  };
   const errors = [];
-  const registry = new PersistentSessionRegistry(file, keys.readKey, error => errors.push(error), secrets);
+  const registry = new PersistentSessionRegistry(file, keys.readKey, error => errors.push(error));
   t.after(() => registry.dispose());
-  return { file, registry, read: () => keys.read(file), keys, errors, secrets, values };
+  return { file, registry, read: () => keys.read(file), keys, errors };
 }
 
 test("workspace sessions keep their existing registry path", async () => {
@@ -243,85 +237,68 @@ function shutdownRecord(entry) {
     ...(authToken ? { authToken } : {}) } } };
 }
 
-test("protocol 4 deletes old plaintext after securing only shutdown credentials", async t => {
-  const old = session({ protocolVersion: 3 });
-  old.terminal.ui.inputText = "OLD_UNSUBMITTED_SECRET";
-  const { registry, file, keys, secrets, values } = fixture(t,
-    { sessions: [old], environment: "OLD_METADATA" }, { plaintext: true });
-  assert.deepEqual(await registry.load(), []);
-  assert.equal(fs.existsSync(file), false);
-  assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
-  assert.equal(keys.runtimes.size, 0, "migration never requests the old runtime key");
-  const secured = [...values.values()][0];
-  assert.deepEqual(JSON.parse(secured), [shutdownRecord(old)]);
-  assert.doesNotMatch(secured, /OLD_UNSUBMITTED_SECRET|OLD_METADATA|options|replay|location/);
-  assert.equal(await registry.save([session()]), true);
-  const reloaded = new PersistentSessionRegistry(file, keys.readKey, undefined, secrets);
-  t.after(() => reloaded.dispose());
-  assert.equal((await reloaded.load()).length, 1, "new session reattaches using encrypted replay");
-  assert.deepEqual(reloaded.legacySessions, [shutdownRecord(old)]);
-  assert.equal(await reloaded.forgetLegacySession(reloaded.legacySessions[0]), true);
-  assert.equal(values.size, 0, "shutdown credentials disappear after confirmed close");
-});
+for (const protocolVersion of [2, 3]) {
+  test(`protocol ${protocolVersion} plaintext stays available for shutdown without migration`, async t => {
+    const old = session({ protocolVersion });
+    const { registry, file, keys } = fixture(t, { sessions: [old] }, { plaintext: true });
+    const original = fs.readFileSync(file);
+    assert.deepEqual(await registry.load(), []);
+    assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
+    assert.equal(keys.runtimes.size, 0, "cleanup never requests the old runtime key");
+    assert.equal(await registry.save([session()]), false);
+    assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), false, "live sessions cannot be forgotten");
+    assert.deepEqual(fs.readFileSync(file), original);
+    const reload = new PersistentSessionRegistry(file, keys.readKey);
+    t.after(() => reload.dispose());
+    assert.deepEqual(await reload.load(), []);
+    assert.deepEqual(reload.legacySessions, [shutdownRecord(old)]);
+    assert.deepEqual(fs.readFileSync(file), original);
+  });
+}
 
-test("dismissal and reload preserve only minimal old shutdown records, not a plaintext file", async t => {
-  const old = session({ protocolVersion: 3 });
-  const { registry, file, secrets, keys } = fixture(t, { sessions: [old] }, { plaintext: true });
-  assert.deepEqual(await registry.load(), []);
-  assert.equal(fs.existsSync(file), false);
-  for (let n = 0; n < 3; n++) assert.equal(await registry.save([]), true);
-  const reload = new PersistentSessionRegistry(file, keys.readKey, undefined, secrets);
-  t.after(() => reload.dispose());
-  assert.deepEqual(await reload.load(), []);
-  assert.deepEqual(reload.legacySessions, [shutdownRecord(old)]);
-  assert.equal(await reload.forgetLegacySession(reload.legacySessions[0]), true);
-  assert.deepEqual(reload.legacySessions, []);
-});
-
-test("an encrypted older-protocol session is removed from replay but retained for shutdown", async t => {
+test("an encrypted older-protocol session keeps its original ciphertext for shutdown retry", async t => {
   const old = session({ protocolVersion: 3 }), current = session();
-  const { registry, file, keys, secrets } = fixture(t, { sessions: [old, current] });
+  const { registry, file, keys } = fixture(t, { sessions: [old, current] });
+  const ciphertext = JSON.parse(fs.readFileSync(file)).sessions[0];
   assert.deepEqual(await registry.load(), [current]);
   assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
-  assert.deepEqual(keys.read(file).sessions, [current]);
-  const reload = new PersistentSessionRegistry(file, keys.readKey, undefined, secrets);
+  assert.equal(await registry.save([current]), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).sessions.find(row => row.sessionId === old.terminal.runtime.sessionId), ciphertext);
+  const reload = new PersistentSessionRegistry(file, keys.readKey);
   t.after(() => reload.dispose());
   assert.deepEqual(await reload.load(), [current]);
   assert.deepEqual(reload.legacySessions, [shutdownRecord(old)]);
 });
 
-test("plaintext with live current-protocol reconnect information is never silently deleted", async t => {
-  const live = session();
-  const { registry, file } = fixture(t, { sessions: [live] }, { plaintext: true });
-  const original = fs.readFileSync(file, "utf8");
-  assert.deepEqual(await registry.load(), []);
-  assert.equal(fs.readFileSync(file, "utf8"), original);
-  assert.equal(await registry.save([live]), false);
-});
+for (const other of [session(), session({ protocolVersion: 99 }), null, session({ protocolVersion: 2, authToken: "bad" })]) {
+  test(`mixed plaintext preserves unclosed or unidentifiable records: ${other?.terminal.runtime.protocolVersion ?? "unknown"}`, async t => {
+    const old = session({ protocolVersion: 2 });
+    const { registry, file } = fixture(t, { sessions: [old, other] }, { plaintext: true });
+    const original = fs.readFileSync(file);
+    assert.deepEqual(await registry.load(), []);
+    assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
+    assert.equal(await registry.save([session()]), false);
+    assert.deepEqual(fs.readFileSync(file), original);
+  });
+}
 
-test("unsupported and damaged plaintext rows cannot become shutdown credentials", async t => {
-  const damaged = session({ protocolVersion: 3, authToken: "bad" });
-  const { registry, file, values } = fixture(t, { sessions: [damaged, null] }, { plaintext: true });
-  assert.deepEqual(await registry.load(), []);
-  assert.deepEqual(registry.legacySessions, []);
-  assert.equal(values.size, 0);
-  assert.equal(fs.existsSync(file), false);
-});
+for (const pid of [undefined, -1]) {
+  test(`an unidentifiable plaintext row prevents deletion (${pid})`, async t => {
+    const old = session({ protocolVersion: 2, pid });
+    if (pid === undefined) delete old.terminal.runtime.pid;
+    delete old.terminal.ui.backendChildPid;
+    const { registry, file } = fixture(t, { sessions: [old] }, { plaintext: true });
+    const original = fs.readFileSync(file);
+    assert.deepEqual(await registry.load(), []);
+    assert.deepEqual(registry.legacySessions, []);
+    assert.equal(await registry.save([]), false);
+    assert.deepEqual(fs.readFileSync(file), original);
+  });
+}
 
-test("failed secret storage preserves the original plaintext and disables writes", async t => {
-  const old = session({ protocolVersion: 3 });
-  const { registry, file, secrets } = fixture(t, { sessions: [old] }, { plaintext: true });
-  const original = fs.readFileSync(file, "utf8");
-  secrets.store = async () => { throw new Error("SecretStorage unavailable"); };
-  assert.deepEqual(await registry.load(), []);
-  assert.equal(fs.readFileSync(file, "utf8"), original);
-  assert.equal(await registry.save([session()]), false);
-});
-
-test("locked plaintext file is left intact until deletion can safely retry", async t => {
-  const old = session({ protocolVersion: 3 });
-  const { registry, file, values } = fixture(t, { sessions: [old] }, { plaintext: true });
-  const original = fs.readFileSync(file, "utf8");
+test("locked obsolete plaintext is left intact until deletion can safely retry", async t => {
+  const { registry, file } = fixture(t, { sessions: [] }, { plaintext: true });
+  const original = fs.readFileSync(file);
   const remove = fs.rmSync;
   fs.rmSync = (target, options) => {
     if (target === file) throw new Error("File locked");
@@ -329,9 +306,8 @@ test("locked plaintext file is left intact until deletion can safely retry", asy
   };
   try { assert.deepEqual(await registry.load(), []); }
   finally { fs.rmSync = remove; }
-  assert.equal(fs.readFileSync(file, "utf8"), original);
-  assert.equal(values.size, 1);
-  assert.deepEqual(await registry.load(), []);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.equal(await registry.save([]), true);
   assert.equal(fs.existsSync(file), false);
 });
 
