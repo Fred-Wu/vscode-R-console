@@ -1,9 +1,9 @@
+import { readSessionCredential, readSessionConnection, isSessionConnectionInfo, isSessionRegistryIdentity } from "./sessionRegistryKey";
 import { randomBytes, randomUUID } from "crypto";
 import { authenticateBackendSocket, BackendAuthenticationError } from "./backendAuthentication";
 import { ChildProcess, spawn, SpawnOptions } from "child_process";
 import * as fs from "fs";
 import * as net from "net";
-import * as os from "os";
 import * as path from "path";
 import { StringDecoder } from "string_decoder";
 import {
@@ -28,7 +28,9 @@ import {
   parseBackendFrames,
 } from "./backendProtocol";
 
-type RuntimeBackendStartOptions = Pick<SpawnOptions, "cwd" | "env">;
+type RuntimeBackendStartOptions = Pick<SpawnOptions, "cwd" | "env"> & {
+  registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>;
+};
 
 type RuntimeBackendHandlers = {
   onStdout?: (data: string) => void;
@@ -63,7 +65,6 @@ export type RuntimeSessionReconnectInfo = {
   protocolVersion: number;
   sessionId: string;
   port: number;
-  authToken: string;
   pid?: number;
 };
 
@@ -74,6 +75,7 @@ export type RuntimeSessionHandle = {
 type BackendSessionState = {
   capabilities: Set<BackendCapability>;
   hostConnected: boolean;
+  reconnectReady?: boolean;
   nextRequestId: number;
   pendingMemberRequests: Map<number, { resolve: (result: MemberInspectionResult) => void; timeout: NodeJS.Timeout }>;
   pendingParseRequests: Map<
@@ -86,8 +88,9 @@ type BackendSessionState = {
   >;
   child?: ChildProcess;
   childListenersAttached: boolean;
-  sessionFilePath?: string;
-  authToken?: string;
+  startup?: Promise<{ persistent: boolean; runtime: RuntimeSessionReconnectInfo }>;
+  registerRuntime?: RuntimeBackendStartOptions["registerRuntime"];
+  initialCredential?: Buffer;
   reconnectInfo: Partial<RuntimeSessionReconnectInfo> & Pick<RuntimeSessionReconnectInfo, "sessionId">;
   socket?: net.Socket;
   socketCarry: Buffer;
@@ -96,19 +99,13 @@ type BackendSessionState = {
   handlers?: RuntimeBackendHandlers;
 };
 
-type SessionBootstrapFile = {
-  protocolVersion?: number;
-  port?: number;
-  pid?: number;
-};
-
 const PARSE_STATUS_TIMEOUT_MS = 150;
 const MEMBER_NAMES_TIMEOUT_MS = 500;
-const SESSION_BOOTSTRAP_TIMEOUT_MS = 5000;
-const SESSION_BOOTSTRAP_POLL_MS = 40;
+const STARTUP_TIMEOUT_MS = 5000;
 const INITIAL_CONNECT_GRACE_MS = 60000;
 const PERSISTENT_RECONNECT_GRACE_MS = 0;
 const RECONNECT_SOCKET_RETRY_MS = 100;
+const MAX_CONNECTION_ATTEMPTS = 3;
 
 export interface RuntimeBackend {
   start(args: string[], options: RuntimeBackendStartOptions): RuntimeSessionHandle;
@@ -121,6 +118,7 @@ export interface RuntimeBackend {
   requestParseStatus(session: RuntimeSessionHandle | null, code: string): Promise<number> | undefined;
   inspectMemberNames(session: RuntimeSessionHandle | null, query: MemberInspectionQuery): Promise<MemberInspectionResult> | undefined;
   close(session: RuntimeSessionHandle): void;
+  closeAndWait(session: RuntimeSessionHandle): Promise<void>;
   isAlive(session: RuntimeSessionHandle | null): boolean;
   getPid(session: RuntimeSessionHandle | null): number | undefined;
   getReconnectInfo(session: RuntimeSessionHandle | null): RuntimeSessionReconnectInfo | undefined;
@@ -133,25 +131,18 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
 
   start(args: string[], options: RuntimeBackendStartOptions): RuntimeSessionHandle {
     const sessionId = randomUUID();
-    const sessionFilePath = getSessionBootstrapFilePath(sessionId);
     const authToken = randomBytes(32).toString("hex");
-    try {
-      fs.rmSync(sessionFilePath, { force: true });
-    } catch {
-    }
-
     const spawnOptions: SpawnOptions = {
       cwd: options.cwd,
       env: {
         ...options.env,
-        VSC_R_BACKEND_SESSION_FILE: sessionFilePath,
         VSC_R_BACKEND_SESSION_ID: sessionId,
         VSC_R_BACKEND_AUTH_TOKEN: authToken,
         VSC_R_BACKEND_INITIAL_CONNECT_GRACE_MS: String(INITIAL_CONNECT_GRACE_MS),
         VSC_R_BACKEND_RECONNECT_GRACE_MS: String(PERSISTENT_RECONNECT_GRACE_MS),
       },
       detached: true,
-      stdio: ["ignore", "ignore", "ignore"],
+      stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
     };
 
@@ -169,8 +160,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       pendingMemberRequests: new Map(),
       child,
       childListenersAttached: false,
-      sessionFilePath,
-      authToken,
+      startup: readStartupConnection(child, sessionId),
+      registerRuntime: options.registerRuntime,
+      initialCredential: Buffer.from(authToken, "ascii"),
       reconnectInfo: { sessionId },
       socketCarry: Buffer.alloc(0),
       explicitClose: false,
@@ -182,7 +174,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
 
   reconnect(info: RuntimeSessionReconnectInfo): RuntimeSessionHandle {
     assertBackendProtocolVersion(info.protocolVersion);
-    if (!/^[0-9a-f]{64}$/.test(info.authToken)) throw new Error("Session authentication unavailable.");
+    if (!isSessionRegistryIdentity(info)) throw new Error("Session authentication identity unavailable.");
     const handle: RuntimeSessionHandle = {
       sessionId: info.sessionId,
     };
@@ -194,9 +186,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       pendingParseRequests: new Map(),
       pendingMemberRequests: new Map(),
       childListenersAttached: false,
-      sessionFilePath: getSessionBootstrapFilePath(info.sessionId),
-      authToken: info.authToken,
-      reconnectInfo: { ...info },
+      reconnectInfo: { sessionId: info.sessionId, pid: info.pid, port: info.port, protocolVersion: info.protocolVersion },
       socketCarry: Buffer.alloc(0),
       explicitClose: false,
       attachGeneration: 0,
@@ -226,7 +216,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       });
 
       state.child.on("exit", (code) => {
-        this.refreshReconnectInfo(state);
+        if (process.platform === "win32" && code === 0) return;
         if (
           !state.explicitClose &&
           isRuntimeSessionPid(state.reconnectInfo.pid) &&
@@ -234,6 +224,8 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         ) {
           return;
         }
+        // Retire any socket-close check waiting for this process-exit event.
+        state.attachGeneration += 1;
         if (state.socket && !state.socket.destroyed) {
           state.socket.destroy();
         }
@@ -241,7 +233,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         state.hostConnected = false;
         this.resolvePendingParseRequests(state, 1);
         this.resolvePendingMemberRequests(state);
-        this.cleanupSessionBootstrapFile(state);
         state.handlers?.onExit?.(code ?? 0);
       });
 
@@ -253,7 +244,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         state.hostConnected = false;
         this.resolvePendingParseRequests(state, 1);
         this.resolvePendingMemberRequests(state);
-        this.cleanupSessionBootstrapFile(state);
         state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
       });
     }
@@ -267,6 +257,8 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       return;
     }
 
+    state.initialCredential?.fill(0);
+    state.initialCredential = undefined;
     state.attachGeneration += 1;
     state.handlers = undefined;
     state.hostConnected = false;
@@ -443,18 +435,20 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (!state) {
       return;
     }
+    state.initialCredential?.fill(0);
+    state.initialCredential = undefined;
     state.explicitClose = true;
     const shutdownSent = this.writeFrame(state, encodeShutdownFrame(), true);
     if (shutdownSent) {
       return;
     }
-    const reconnectInfo = this.readReconnectInfoFromBootstrapFile(state) ?? state.reconnectInfo;
+    const reconnectInfo = state.reconnectInfo;
     if (
       typeof reconnectInfo.port === "number" &&
       Number.isFinite(reconnectInfo.port) &&
       reconnectInfo.port > 0
     ) {
-      void this.shutdownDetachedSession(state);
+      void this.shutdownDetachedSession(state).catch(() => {});
       return;
     }
     if (state.child && state.child.exitCode === null && state.child.signalCode === null) {
@@ -473,7 +467,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (!state || state.explicitClose) {
       return false;
     }
-    this.refreshReconnectInfo(state);
     if (isRuntimeSessionPid(state.reconnectInfo.pid)) {
       return isRuntimeSessionPidAlive(state.reconnectInfo.pid);
     }
@@ -495,7 +488,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (!state) {
       return undefined;
     }
-    this.refreshReconnectInfo(state);
     if (isRuntimeSessionPidAlive(state.reconnectInfo.pid)) {
       return state.reconnectInfo.pid;
     }
@@ -510,24 +502,21 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       return undefined;
     }
     const state = this.sessionStates.get(session);
-    if (!state || !state.hostConnected || state.capabilities.has("ephemeral-session")) {
+    if (!state || (!state.hostConnected && !state.reconnectReady) || state.capabilities.has("ephemeral-session")) {
       return undefined;
     }
-    this.refreshReconnectInfo(state);
     const { sessionId, port, pid, protocolVersion } = state.reconnectInfo;
     if (protocolVersion !== BACKEND_PROTOCOL_VERSION) return undefined;
-    if (typeof port !== "number" || !Number.isFinite(port) || port <= 0 || !state.authToken) {
+    if (typeof port !== "number" || !Number.isFinite(port) || port <= 0) {
       return undefined;
     }
     if (isRuntimeSessionPid(pid) && !isRuntimeSessionPidAlive(pid)) {
-      cleanupRuntimeSessionBootstrapFile(sessionId);
       return undefined;
     }
     return {
       sessionId,
       port,
       pid,
-      authToken: state.authToken,
       protocolVersion,
     };
   }
@@ -537,14 +526,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     generation: number
   ): Promise<void> {
     try {
-      const info = await this.resolveReconnectInfo(state);
-      if (state.attachGeneration !== generation || state.explicitClose) {
-        return;
-      }
-
-      state.reconnectInfo = { ...state.reconnectInfo, ...info };
-
-      const socket = await this.connectSocketWithRetry(state, info, generation);
+      const socket = await this.connectSocketWithRetry(state, generation);
       if (state.attachGeneration !== generation || state.explicitClose) {
         socket.destroy();
         return;
@@ -627,7 +609,15 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         this.resolvePendingParseRequests(state, 1);
         this.resolvePendingMemberRequests(state);
         if (!state.explicitClose && wasHostConnected) {
-          state.handlers?.onExit?.(0);
+          const report = () => {
+            if (state.attachGeneration !== generation || state.explicitClose || state.socket) return;
+            if (!state.capabilities.has("ephemeral-session") && isRuntimeSessionPidAlive(state.reconnectInfo.pid)) {
+              state.handlers?.onError?.(new Error("The R runtime connection was lost. The R process is still running."));
+            } else state.handlers?.onExit?.(0);
+          };
+          // Normal process exit can close TCP just before its exit event arrives.
+          if (isRuntimeSessionPidAlive(state.reconnectInfo.pid)) setTimeout(report, RECONNECT_SOCKET_RETRY_MS);
+          else report();
         }
       });
       socket.resume();
@@ -636,113 +626,135 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         return;
       }
       state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
+    } finally {
+      state.initialCredential?.fill(0);
+      state.initialCredential = undefined;
     }
   }
 
-  private async resolveReconnectInfo(
-    state: BackendSessionState
-  ): Promise<RuntimeSessionReconnectInfo> {
-    const reconnectInfo = state.reconnectInfo;
-    if (
-      typeof reconnectInfo.port === "number" &&
-      Number.isFinite(reconnectInfo.port) &&
-      reconnectInfo.port > 0
-    ) {
-      assertBackendProtocolVersion(reconnectInfo.protocolVersion);
-      return reconnectInfo as RuntimeSessionReconnectInfo;
-    }
-
-    if (!state.sessionFilePath) {
-      throw new Error("backend session bootstrap file is unavailable");
-    }
-
-    const deadline = Date.now() + SESSION_BOOTSTRAP_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      try {
-        const raw = await fs.promises.readFile(state.sessionFilePath, "utf8");
-        const parsed = JSON.parse(raw) as SessionBootstrapFile;
-        if (
-          typeof parsed.port === "number" &&
-          Number.isFinite(parsed.port) &&
-          parsed.port > 0
-        ) {
-          if (!state.authToken) {
-            throw new Error("Session authentication unavailable.");
-          }
-          assertBackendProtocolVersion(parsed.protocolVersion);
-          return {
-            protocolVersion: parsed.protocolVersion!,
-            sessionId: reconnectInfo.sessionId,
-            port: parsed.port,
-            authToken: state.authToken,
-            pid:
-              typeof parsed.pid === "number" && Number.isFinite(parsed.pid) && parsed.pid > 0
-                ? parsed.pid
-                : undefined,
-          };
-        }
-      } catch (error) {
-        if (error instanceof BackendProtocolVersionError) throw error;
+  private async resolveReconnectInfo(state: BackendSessionState): Promise<RuntimeSessionReconnectInfo> {
+    if (state.startup) {
+      const startup = await state.startup;
+      state.reconnectInfo = startup.runtime;
+      if (!startup.persistent) {
+        assertBackendProtocolVersion(startup.runtime.protocolVersion);
+        return startup.runtime;
       }
-      await new Promise((resolve) => setTimeout(resolve, SESSION_BOOTSTRAP_POLL_MS));
+      // The first authenticated client enables unlimited reconnect lifetime.
+      // Register discovery first, while the host still has its startup deadline.
+      if (state.registerRuntime) {
+        assertBackendProtocolVersion(startup.runtime.protocolVersion);
+        await state.registerRuntime(startup.runtime);
+        state.registerRuntime = undefined;
+      }
     }
-
-    throw new Error(
-      `Timed out waiting for backend session bootstrap at ${state.sessionFilePath}`
-    );
-  }
-
-  private connectSocket(port: number, token: string): Promise<net.Socket> {
-    const socket = net.createConnection({ host: "127.0.0.1", port });
-    return authenticateBackendSocket(socket, token);
-  }
-
-  private async connectSocketWithRetry(
-    state: BackendSessionState,
-    info: RuntimeSessionReconnectInfo,
-    generation: number
-  ): Promise<net.Socket> {
+    const info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid);
     assertBackendProtocolVersion(info.protocolVersion);
-    while (true) {
-      if (state.attachGeneration !== generation || state.explicitClose) {
-        throw new Error("backend reconnect was cancelled");
-      }
+    return info;
+  }
 
-      // On Windows, the spawned child may be only a launcher. It exits after
-      // the real detached host writes the bootstrap file, so a child exit is
-      // not fatal while that bootstrapped host pid is alive.
-      const liveDetachedPid =
-        isRuntimeSessionPid(info.pid) &&
-        info.pid !== state.child?.pid &&
-        isRuntimeSessionPidAlive(info.pid);
+  private async connectSocket(info: RuntimeSessionReconnectInfo, initial?: Buffer, cancelled: () => boolean = () => false): Promise<net.Socket> {
+    let token = initial;
+    try {
+      if (!token) {
+        if (!isSessionRegistryIdentity(info)) throw new BackendAuthenticationError("Session authentication identity unavailable.");
+        try { token = await readSessionCredential(info, this.sidecarPath); }
+        catch (error) {
+          if (error instanceof BackendAuthenticationError && !error.retryable) throw error;
+          throw new BackendAuthenticationError("Runtime credentials temporarily unavailable. Try reattaching again.", true);
+        }
+      }
+      if (cancelled()) throw new BackendAuthenticationError("Backend reconnect was cancelled.");
+      const socket = net.createConnection({ host: "127.0.0.1", port: info.port });
+      return await authenticateBackendSocket(socket, token);
+    } finally { token?.fill(0); }
+  }
 
-      if (state.child && state.child.exitCode !== null && !liveDetachedPid) {
-        throw new Error(`R backend exited with code ${state.child.exitCode}`);
-      }
-      if (state.child && state.child.signalCode !== null && !liveDetachedPid) {
-        throw new Error(`R backend exited with signal ${state.child.signalCode}`);
-      }
-      if (state.child && !liveDetachedPid && !isRuntimeSessionPidAlive(state.child.pid)) {
-        this.cleanupSessionBootstrapFile(state);
-        throw new Error(`R backend process ${state.child.pid} is no longer running`);
-      }
-      if (!state.child && isRuntimeSessionPid(info.pid) && !isRuntimeSessionPidAlive(info.pid)) {
-        cleanupRuntimeSessionBootstrapFile(info.sessionId);
-        throw new Error(`R backend process ${info.pid} is no longer running`);
-      }
-
-      // Fail closed on legacy or missing credentials instead of retrying insecurely.
-      const token = state.authToken;
-      if (!token) throw new Error("Session authentication unavailable. Close legacy detached R Console sessions before upgrading.");
+  private async connectSocketWithRetry(state: BackendSessionState, generation: number): Promise<net.Socket> {
+    const cancelled = () => state.attachGeneration !== generation || state.explicitClose;
+    for (let attempt = 1; ; attempt++) {
+      if (cancelled()) throw new Error("Backend reconnect was cancelled.");
       try {
-        return await this.connectSocket(info.port, token);
-      } catch (error) {
-        // A wrong server or mismatched secret must not be retried indefinitely.
-        if (error instanceof BackendAuthenticationError && !error.retryable) throw error;
-      }
+        const info = await this.resolveReconnectInfo(state);
+        if (cancelled()) throw new Error("Backend reconnect was cancelled.");
+        state.reconnectInfo = info;
+        // On Windows, the spawned child may be only a launcher. It exits after
+        // the real detached host supplies its identity through the startup pipe.
+        // A launcher exit is not fatal while that runtime PID is alive.
+        const liveDetachedPid =
+          isRuntimeSessionPid(info.pid) &&
+          info.pid !== state.child?.pid &&
+          isRuntimeSessionPidAlive(info.pid);
 
-      await new Promise((resolve) => setTimeout(resolve, RECONNECT_SOCKET_RETRY_MS));
+        if (state.child && state.child.exitCode !== null && !liveDetachedPid) {
+          throw new Error(`R backend exited with code ${state.child.exitCode}`);
+        }
+        if (state.child && state.child.signalCode !== null && !liveDetachedPid) {
+          throw new Error(`R backend exited with signal ${state.child.signalCode}`);
+        }
+        if (state.child && !liveDetachedPid && !isRuntimeSessionPidAlive(state.child.pid)) {
+          throw new Error(`R backend process ${state.child.pid} is no longer running`);
+        }
+        if (!state.child && isRuntimeSessionPid(info.pid) && !isRuntimeSessionPidAlive(info.pid)) {
+          throw new Error(`R backend process ${info.pid} is no longer running`);
+        }
+        const initial = state.initialCredential && Buffer.from(state.initialCredential);
+        const socket = await this.waitForRuntimeState(await this.connectSocket(info, initial, cancelled), info.pid);
+        if (cancelled()) {
+          socket.destroy();
+          throw new Error("Backend reconnect was cancelled.");
+        }
+        return socket;
+      } catch (error) {
+        if (cancelled()) throw new Error("Backend reconnect was cancelled.");
+        if (error instanceof BackendProtocolVersionError ||
+            (error instanceof BackendAuthenticationError && !error.retryable) || attempt >= MAX_CONNECTION_ATTEMPTS) throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, RECONNECT_SOCKET_RETRY_MS));
     }
+  }
+
+  private waitForRuntimeState(socket: net.Socket, expectedPid?: number): Promise<net.Socket> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0, carry: Buffer = Buffer.alloc(0), versionReady = false, connected = false, settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.off("data", receive); socket.off("error", fail); socket.off("close", closed);
+        if (error) { socket.destroy(); reject(error); }
+        else { socket.pause(); socket.unshift(Buffer.concat(chunks)); resolve(socket); }
+      };
+      const fail = (error: Error) => finish(error);
+      const closed = () => finish(new BackendAuthenticationError("Runtime closed before sending its session state.", true));
+      const timer = setTimeout(() => finish(new BackendAuthenticationError("Runtime session-state confirmation timed out.", true)), 3000);
+      const receive = (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > 2 * MAX_BACKEND_FRAME_BYTES) return finish(new BackendAuthenticationError("Runtime greeting exceeds the size limit."));
+        chunks.push(chunk);
+        const parsed = parseBackendFrames(chunk, carry);
+        carry = parsed.carry;
+        if (parsed.error) return finish(new BackendAuthenticationError(parsed.error));
+        try {
+          for (const event of parsed.events) {
+            if (event.type === "backend-ready") { assertBackendProtocolVersion(event.protocolVersion); versionReady = true; }
+            if (event.type === "host-connected") {
+              if (!versionReady) throw new BackendAuthenticationError("Runtime connection preceded protocol validation.");
+              connected = true;
+            }
+            if (event.type === "session-state") {
+              if (!connected || (expectedPid !== undefined && event.pid !== expectedPid)) {
+                throw new BackendAuthenticationError("Runtime session identity mismatch.");
+              }
+              finish(); return;
+            }
+          }
+        } catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
+      };
+      socket.on("data", receive); socket.once("error", fail); socket.once("close", closed);
+      socket.resume();
+    });
   }
 
   private writeFrame(state: BackendSessionState, frame: Buffer, closing: boolean = false): boolean {
@@ -791,6 +803,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         return;
       case "host-connected":
         state.hostConnected = true;
+        state.reconnectReady = true;
         for (const capability of event.capabilities) {
           state.capabilities.add(capability);
         }
@@ -839,79 +852,40 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     state.pendingParseRequests.clear();
   }
 
-  private cleanupSessionBootstrapFile(state: BackendSessionState): void {
-    if (!state.sessionFilePath) {
-      return;
+  async closeAndWait(session: RuntimeSessionHandle): Promise<void> {
+    const state = this.sessionStates.get(session);
+    const pid = state?.reconnectInfo.pid;
+    if (!state || !isRuntimeSessionPid(pid)) throw new Error("Runtime identity unavailable; the session record has been kept.");
+    if (!isRuntimeSessionPidAlive(pid)) return;
+    state.explicitClose = true;
+    try {
+      if (!this.writeFrame(state, encodeShutdownFrame(), true)) await this.shutdownDetachedSession(state);
+      const deadline = Date.now() + 5000;
+      while (isRuntimeSessionPidAlive(pid)) {
+        if (Date.now() >= deadline) throw new Error("R is still running after shutdown; the session record has been kept.");
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    } catch (error) {
+      if (!isRuntimeSessionPidAlive(pid)) return;
+      state.explicitClose = false;
+      if (!state.socket || state.socket.destroyed) state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
+      throw error;
     }
-    void fs.promises.rm(state.sessionFilePath, { force: true }).catch(() => {});
-  }
-
-  private refreshReconnectInfo(state: BackendSessionState): void {
-    const resolvedInfo = this.readReconnectInfoFromBootstrapFile(state);
-    if (!resolvedInfo) {
-      return;
-    }
-    state.reconnectInfo = {
-      ...state.reconnectInfo,
-      ...resolvedInfo,
-    };
   }
 
   private async shutdownDetachedSession(state: BackendSessionState): Promise<void> {
-    const reconnectInfo = this.readReconnectInfoFromBootstrapFile(state) ?? state.reconnectInfo;
-    const port = reconnectInfo.port;
-    if (typeof port !== "number" || !Number.isFinite(port) || port <= 0) {
-      return;
-    }
-
-    const token = state.authToken;
-    if (!token || reconnectInfo.protocolVersion !== BACKEND_PROTOCOL_VERSION) return;
+    const info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid);
+    assertBackendProtocolVersion(info.protocolVersion);
+    const socket = await this.connectSocket(info);
     try {
-      const socket = await this.connectSocket(port, token);
-      await new Promise<void>((resolve) => {
+      await new Promise<void>(resolve => {
         socket.once("error", () => resolve());
         socket.once("close", () => resolve());
-        socket.setTimeout(2000, () => socket.destroy());
+        socket.setTimeout(2000, () => { socket.destroy(); resolve(); });
         socket.end(encodeShutdownFrame());
       });
-    } catch {
-      // A mismatched peer must never receive the shutdown frame.
-    }
+    } finally { socket.destroy(); }
   }
-
-  private readReconnectInfoFromBootstrapFile(
-    state: BackendSessionState
-  ): Partial<RuntimeSessionReconnectInfo> | undefined {
-    if (!state.sessionFilePath) {
-      return undefined;
-    }
-    try {
-      const raw = fs.readFileSync(state.sessionFilePath, "utf8");
-      const parsed = JSON.parse(raw) as SessionBootstrapFile;
-      const resolved: Partial<RuntimeSessionReconnectInfo> = { protocolVersion: parsed.protocolVersion };
-      if (
-        typeof parsed.port === "number" &&
-        Number.isFinite(parsed.port) &&
-        parsed.port > 0
-      ) {
-        resolved.port = parsed.port;
-      }
-      if (
-        typeof parsed.pid === "number" &&
-        Number.isFinite(parsed.pid) &&
-        parsed.pid > 0
-      ) {
-        resolved.pid = parsed.pid;
-      }
-      return Object.keys(resolved).length > 0 ? resolved : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-}
-
-function getSessionBootstrapFilePath(sessionId: string): string {
-  return path.join(os.tmpdir(), `r-console-session-${sessionId}.json`);
 }
 
 function getRustSidecarExecutableName(): string {
@@ -949,9 +923,31 @@ function isSocketDisconnectError(error: unknown): boolean {
   return code === "ECONNRESET" || code === "EPIPE";
 }
 
-function cleanupRuntimeSessionBootstrapFile(sessionId: string): void {
-  try {
-    fs.rmSync(getSessionBootstrapFilePath(sessionId), { force: true });
-  } catch {
-  }
+function readStartupConnection(child: ChildProcess, sessionId: string): Promise<{ persistent: boolean; runtime: RuntimeSessionReconnectInfo }> {
+  const pending = new Promise<{ persistent: boolean; runtime: RuntimeSessionReconnectInfo }>((resolve, reject) => {
+    let bytes = "", settled = false;
+    const finish = (error?: Error, value?: { persistent: boolean; runtime: RuntimeSessionReconnectInfo }) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      child.stdout?.off("data", receive);
+      child.stdout?.resume();
+      if (error) reject(error); else resolve(value!);
+    };
+    const timer = setTimeout(() => finish(new Error("Timed out waiting for runtime connection information")), STARTUP_TIMEOUT_MS);
+    const receive = (chunk: Buffer) => {
+      bytes += chunk.toString("utf8");
+      if (bytes.length > 4096) return finish(new Error("Invalid runtime startup response"));
+      if (!bytes.includes("\n")) return;
+      try {
+        const value = JSON.parse(bytes.trim());
+        if (typeof value.persistent !== "boolean" || !isSessionConnectionInfo(value.runtime) || value.runtime.sessionId !== sessionId) throw new Error();
+        finish(undefined, value);
+      } catch { finish(new Error("Invalid runtime startup response")); }
+    };
+    child.stdout?.on("data", receive);
+    child.stdout?.once("end", () => finish(new Error("Runtime exited before connection information was available")));
+    child.once("error", error => finish(error));
+  });
+  void pending.catch(() => {});
+  return pending;
 }

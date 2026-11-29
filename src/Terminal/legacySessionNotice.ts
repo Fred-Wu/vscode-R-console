@@ -1,6 +1,8 @@
 import * as vscode from "vscode";
 import { closeLegacySession } from "../Runtime/legacySession";
-import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type PersistentSessionRegistry } from "../Runtime/persistentSessionRegistry";
+import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type PersistentSessionStorage } from "../Runtime/persistentSessionRegistry";
+
+type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession"> & { readonly nativeHelper?: string };
 
 const NOTICE_KEY = "rConsole.legacySessionUpgradeNotice";
 const CLOSE = "Close Old Session";
@@ -15,7 +17,7 @@ function processDescription(entry: LegacyConsoleRecord): string {
   return pid ? `Recorded PID ${pid}: ${isProcessAlive(pid) ? "running" : "not running"}` : "No recorded PID";
 }
 
-export async function showLegacySessionNotice(state: vscode.Memento, registry: PersistentSessionRegistry): Promise<void> {
+export async function showLegacySessionNotice(state: vscode.Memento, registry: LegacySessionRegistry): Promise<void> {
   const seen = state.get<string[]>(NOTICE_KEY, []);
   const unseen = registry.legacySessions.filter((entry) => {
     const pid = getPersistedRuntimePid(entry.terminal);
@@ -28,7 +30,7 @@ export async function showLegacySessionNotice(state: vscode.Memento, registry: P
 }
 
 export async function manageLegacySessions(
-  registry: PersistentSessionRegistry,
+  registry: LegacySessionRegistry,
   entries: LegacyConsoleRecord[] = registry.legacySessions
 ): Promise<void> {
   if (!entries.length) return;
@@ -49,13 +51,13 @@ export async function manageLegacySessions(
 const closing = new Map<string, Promise<void>>();
 const confirming = new Set<string>();
 
-async function closeSelectedLegacySession(registry: PersistentSessionRegistry, entry: LegacyConsoleRecord): Promise<void> {
+async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry: LegacyConsoleRecord): Promise<void> {
   const id = entry.terminal.runtime.sessionId;
   const pending = closing.get(id);
   if (pending) return pending;
   const operation = (async () => {
     try {
-      await closeLegacySession(entry);
+      await closeLegacySession(entry, registry.nativeHelper);
       if (!await registry.forgetLegacySession(entry)) {
         throw new Error("The process has stopped, but its saved shutdown credentials could not be removed.");
       }
@@ -69,7 +71,7 @@ async function closeSelectedLegacySession(registry: PersistentSessionRegistry, e
 }
 
 /** A surviving old console view can request shutdown, never reattachment. */
-export async function closeLegacyConsoleView(registry: PersistentSessionRegistry, pid: number | undefined): Promise<void> {
+export async function closeLegacyConsoleView(registry: LegacySessionRegistry, pid: number | undefined): Promise<void> {
   if (pid === undefined) return;
   const matches = registry.legacySessions.filter(entry => getPersistedRuntimePid(entry.terminal) === pid);
   if (matches.length !== 1) return;

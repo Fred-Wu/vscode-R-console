@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
+import { readSessionCredential, readSessionConnection } from "./sessionRegistryKey";
 import { encodeShutdownFrame, parseBackendFrames } from "./backendProtocol";
 import { authenticateBackendSocket } from "./backendAuthentication";
 import { getPersistedRuntimePid, isLegacyConsoleRecord, isProcessAlive, type LegacyConsoleRecord } from "./persistentSessionRegistry";
@@ -18,7 +19,7 @@ export type LegacyProcessStatus = {
   reason?: string;
 };
 
-export async function inspectLegacySession(entry: LegacyConsoleRecord): Promise<LegacyProcessStatus> {
+export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<LegacyProcessStatus> {
   const pid = getPersistedRuntimePid(entry.terminal);
   const unverified = (reason: string): LegacyProcessStatus => ({ state: "unverified", pid, reason });
   if (!isLegacyConsoleRecord(entry)) return unverified("This is not a valid session using an older protocol version.");
@@ -26,6 +27,13 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord): Promise<
   if (!isProcessAlive(pid)) return { state: "stopped", pid };
   const { sessionId, port } = entry.terminal.runtime;
   if (!UUID.test(sessionId)) return unverified("The saved session ID is invalid.");
+  if (!entry.terminal.runtime.authToken && (entry.terminal.runtime.protocolVersion ?? 1) >= 2) {
+    try {
+      const info = await readSessionConnection(sessionId, nativeHelper, pid);
+      return info.port === port && info.protocolVersion === entry.terminal.runtime.protocolVersion
+        ? { state: "verified", pid } : unverified("The runtime connection identity has changed.");
+    } catch { return unverified("The runtime connection broker could not be verified."); }
+  }
   const bootstrap = path.join(os.tmpdir(), `r-console-session-${sessionId}.json`);
   let operation = "Reading the saved connection file";
   try {
@@ -86,17 +94,24 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord): Promise<
 }
 
 /** Explicit, confirmed cleanup only. Never used as an authentication fallback. */
-export async function closeLegacySession(entry: LegacyConsoleRecord): Promise<void> {
+export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<void> {
   // Verify identity after the user chooses Close, immediately before connecting.
-  const status = await inspectLegacySession(entry);
+  const status = await inspectLegacySession(entry, nativeHelper);
   if (status.state === "stopped") return;
   if (status.state !== "verified") throw new Error(status.reason);
   const pid = status.pid!;
   const { port, authToken, protocolVersion = 1 } = entry.terminal.runtime;
-  const socket = net.createConnection({ host: "127.0.0.1", port });
+  const credential = protocolVersion >= 2
+    ? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId: entry.terminal.runtime.sessionId, pid },
+      nativeHelper))
+    : undefined;
+  let socket: net.Socket;
+  try {
+    socket = net.createConnection({ host: "127.0.0.1", port });
+    if (credential) await authenticateBackendSocket(socket, credential);
+  } finally { credential?.fill(0); }
   // Authentication and shutdown remain compatible across later protocol upgrades.
   // Protocol 1 alone predates authentication; never retry without credentials.
-  if (protocolVersion >= 2) await authenticateBackendSocket(socket, authToken!);
   await new Promise<void>((resolve, reject) => {
     let carry: Buffer = Buffer.alloc(0);
     let bytes = 0;

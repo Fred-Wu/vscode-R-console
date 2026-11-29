@@ -287,23 +287,25 @@ Rust transport implementation:
 
 When a console starts, `RustSidecarRuntimeBackend.start(...)`:
 
-1. creates a UUID session id
-2. creates a per-session bootstrap file path
-3. spawns `R_CONSOLE_HOST`
-4. passes `VSC_R_BACKEND_SESSION_FILE` to the backend
-5. generates a session secret and passes it through `VSC_R_BACKEND_AUTH_TOKEN`
-6. passes initial connect and reconnect grace values
-7. detaches/unrefs the process from the VS Code extension host
+1. creates a UUID session id and a random session secret
+2. spawns `R_CONSOLE_HOST` with an anonymous startup pipe
+3. passes the session id, secret and connection grace values in the launch environment
+4. detaches/unrefs the process from the VS Code extension host
 
-The Rust host reads `VSC_R_BACKEND_SESSION_FILE`, binds a TCP listener on
-`127.0.0.1:0`, then writes JSON to the bootstrap file:
+The Rust host binds a TCP listener on `127.0.0.1:0` and publishes its connection
+information in the protected runtime broker. The `RCI1` request returns:
 
 ```json
-{"port":12345,"pid":67890,"protocolVersion":4}
+{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","port":12345,"pid":67890,"protocolVersion":4}
 ```
 
-The TypeScript side polls that file, requires protocol version 4, reads the port and pid, then connects to
-the loopback server. Before exchanging session traffic, both peers prove
+A bounded anonymous pipe reports startup identity and whether persistence is
+available, then closes. Persistent startup registers its workspace-scoped launch
+options in the broker, reads the live connection record, verifies the original PID,
+requires protocol version 4 and connects to
+the loopback server. A non-persistent runtime uses the initial connection record
+from its inherited pipe. Connection information remains in process memory.
+Before exchanging session traffic, both peers prove
 possession of the session secret using HMAC-SHA256 and fresh nonces. The
 authentication implementation is in
 [`src/Runtime/backendAuthentication.ts`](../src/Runtime/backendAuthentication.ts).
@@ -319,12 +321,32 @@ Reconnect uses `RuntimeSessionReconnectInfo`:
 
 - `sessionId`
 - `port`
-- `authToken`
+- `protocolVersion`
 - `pid`
 
 `RustSidecarRuntimeBackend.reconnect(...)` creates a new
 `RuntimeSessionHandle` around that information and authenticates a connection
-to the existing backend's loopback TCP server.
+to the existing backend's loopback TCP server. Each connection obtains its
+credential from the protected runtime broker and clears that operation's buffer
+when authentication completes or fails. Backend session state retains only
+non-secret connection identity. The initial connection uses the generated startup
+credential for its bounded authentication operation and releases it on completion
+or cancellation. Runtime reattachment permits three sequential attempts. Each
+attempt reads live connection metadata, validates its protocol and PID, retrieves
+the authentication credential, authenticates TCP, and waits for the ordered
+`backend-ready`, `host-connected`, and live `session-state` confirmation. Temporary
+failures wait 100 ms before the next attempt. Protocol incompatibility and invalid
+authentication fail immediately. Broker requests have a three-second timeout
+(3.5 seconds for the Windows helper); TCP authentication and live-state
+confirmation each have a three-second timeout. A failed socket is closed before
+the next attempt. Detach invalidates the operation generation so a late broker
+response or authenticated socket cannot reconnect a discarded console view.
+
+After a confirmed connection, runtime identity remains available when its socket
+is lost. A one-shot 100 ms check allows process-exit notification to arrive; if
+the persistent runtime is still alive, the backend reports a runtime connection
+failure. Detach, shutdown, and a newer attachment invalidate that check. A
+confirmed process exit follows normal terminal cleanup.
 
 The runtime checks process liveness before reconnecting:
 
@@ -442,8 +464,9 @@ begins after a request is sent to a ready R session.
 | Optional session data requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace/completion data when the request expires. |
 | Legacy HTTP session data | 1.2 seconds of inactivity; 16 MiB response | Progressing responses may take longer. Response abort/error/close events settle the request directly. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
-| Backend startup and reconnect | 5 seconds for the bootstrap file; 60-second initial connection grace; unlimited persistent reconnect grace | The 40/100 ms poll/retry intervals schedule connection checks. Detached shutdown uses a 2-second socket inactivity timeout. |
-| Manual session recovery | 1.5 seconds after R returns to its main prompt | Waits for attachment confirmation after the recovery command finishes. |
+| Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
+| Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
+| vscode-R session reattachment | 3 attempts; 1.5 seconds per attempt after R returns to its main prompt | Waits for vscode-R acceptance. Exhaustion shows a notification and keeps the console usable. |
 
 Terminal rendering and completion use debounces to schedule UI work. Native
 event polling drives R callbacks. Persistence heartbeats, history refreshes,
@@ -569,6 +592,21 @@ Inherited `SESS_DISCOVERY_FILE` values are cleared during environment preparatio
 After a window reload, the console obtains a new endpoint and reconnects when
 the restored console reaches an empty main prompt.
 Detached consoles in the same window reuse their existing proxy connection.
+
+Automatic and manual vscode-R reattachment each allow three sequential attempts.
+Each attempt discovers or resolves the session endpoint, obtains a managed
+attachment command from vscode-R, and submits it only at an empty main prompt.
+Preparation failures consume an attempt. After the command returns to R's main
+prompt, the console waits up to 1.5 seconds for vscode-R to confirm the attachment.
+A failed attempt retires its proxy before the next attempt, preventing delayed
+messages from confirming a newer attachment. An executing command finishes before
+another attachment command can be submitted. User input and busy R execution defer
+further attachment work. Managed reattachment continues for selected background
+consoles without requiring focus. Exhaustion leaves R input and output usable and
+records a vscode-R attachment failure for the persistent-session manager. A later
+focus transition, manual Attach R Session action, or persistent-manager Attach
+action can start another recovery cycle. Cancellation, UI disposal and runtime
+exit stop further attempts.
 
 The backend launch environment includes:
 
@@ -1657,20 +1695,30 @@ The extension saves the window ID in `context.workspaceState` and reuses it on r
 
 Each record contains:
 
-- runtime reconnect info: protocol version, session id, port, authentication token, pid
+- runtime reconnect info: protocol version, session id, port, pid
 - persisted terminal options: R path, R args, watcher settings, bracketed paste,
   cwd
 - UI replay state: replay buffer, dimensions, mode, prompt state, input text,
   cursor position, backend pid
 - terminal location: panel or editor column
 
-The session manager uses these records to reconnect the backend and reconstruct
-its console UI. Each record is encrypted separately with AES-256-GCM, a fresh
-96-bit nonce and a 128-bit authentication tag. The registry path, format version,
-session UUID and runtime PID form authenticated associated data. The cleartext
-JSON envelope contains only the format version, UUID, PID and encryption framing.
-Root metadata is included in each encrypted record. Replay, pending input, paths,
-terminal options and reconnect credentials are encrypted together.
+`PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
+socket directories or the Windows named-pipe namespace. Each candidate supplies
+its connection record through the same protected broker used for credentials.
+Discovery queries at most 256 candidates with four concurrent requests and a
+five-second scheduling budget; subsequent refreshes continue from the next candidate. The broker retains the original terminal options and session identity,
+bound to the SHA-256 digest of the absolute registry path. A live runtime can restore
+an empty console view when replay is missing, malformed or cannot be decrypted.
+Valid replay restores its saved UI state after matching a runtime in the same scope.
+Older runtimes without credential-broker support require a new R session.
+
+The single `persistent-sessions.json` stores encrypted replay/UI payloads and their
+non-secret identities. Each session uses its own AES-256-GCM key, fresh 96-bit nonces,
+and 128-bit authentication tags. The registry path, format version, session UUID and
+runtime PID form authenticated associated data. The cleartext JSON envelope contains
+the format version, UUID, PID and encryption framing. Terminal location, name, replay,
+pending input and metadata are encrypted. Connection credentials and encryption keys
+are held exclusively in process memory.
 
 Each persistent Rust runtime creates a random 256-bit key before R starts and
 retains it in memory for that process's lifetime. The extension obtains a copy
@@ -1698,17 +1746,30 @@ credentials and excludes ephemeral sessions from persistence and detachment. Dis
 their console closes the runtime; loss of the authenticated client starts a one-second
 shutdown grace period. Encryption keys and plaintext session records remain absent
 from disk.
-The broker returns its PID with
-the key; requests and replies have fixed lengths and bounded deadlines. The
+The broker returns its PID with each response. Encryption-key (`RCK1`) and
+connection-credential (`RCA1`) requests return independent session secrets. Record
+registration (`RCP3`) and retrieval (`RCG3`) bind immutable terminal options to one
+window scope and allow at most 64 KiB. Requests and responses have bounded deadlines. The
 Windows client acknowledges receipt before the server disconnects the pipe.
+Runtime initialization registers these options and the workspace scope before the
+first authenticated runtime connection. Registration uses the existing broker and
+runs independently of the replay save queue. A failed registration consumes a
+startup connection attempt; until it succeeds, reconnect state is unavailable and
+the host retains its bounded initial connection lifetime. Replay saving also checks
+registration before encrypting a session's display state.
 Windows key reads run through the bundled native helper, which holds the connected
 pipe while verifying `GetNamedPipeServerProcessId` against the expected runtime PID
 and comparing the server's process-token user SID with its own. It requests only
 identification-level pipe impersonation. The verified key reaches the extension
 through an anonymous stdout pipe with bounded output and a process timeout.
 
-The extension caches keys in memory while saving and clears its key buffers on
-disposal. Registry writes use exclusive mode-0600 temporary files followed by
+The extension retrieves a fresh key copy for each session encryption or decryption
+operation and clears it in a `finally` block, including authentication failures and
+cancellation. Connections similarly acquire and clear a credential copy per handshake.
+Subsequent saves, reconnects and detached shutdowns retrieve new operation copies.
+No key or credential is retained in the extension's session records or replay cache.
+Writable transport buffers are cleared; JavaScript garbage collection prevents a
+guarantee of immediate erasure of every internal copy. Registry writes use exclusive mode-0600 temporary files followed by
 atomic replacement, check for intervening changes on disk, and serialize saves.
 Queued saves coalesce to the latest UI snapshot; deactivation awaits the final
 save before detaching. Encryption failures are isolated per session: healthy records
@@ -1755,8 +1816,9 @@ and deletion command.
 
 ### 4.3 Registry Loading And Pruning
 
-On activation, `extension.ts` loads `persistent-sessions.json` through
-`Runtime/persistentSessionRegistry.ts`.
+On activation, `extension.ts` discovers its live sessions through
+`Runtime/sessionReconnectStore.ts`, then loads matching replay from
+`persistent-sessions.json` through `Runtime/persistentSessionRegistry.ts`.
 
 Records are validated individually before reconnecting. A record can reconnect only when:
 
@@ -1775,19 +1837,16 @@ original ciphertext for retry; other sessions remain usable. Decrypted incompati
 records are retained for authenticated shutdown only, not for reattachment.
 Unreadable or malformed registry files are preserved and saving is disabled.
 
-Plaintext registry files are never migrated or reattached. On protocol upgrade, the
-extension stores only the old session UUID, PID, port, protocol version, and
-authentication token in VS Code SecretStorage, scoped to the original registry
-location. It then deletes the obsolete plaintext registry even if the user
-declines immediate shutdown. If SecretStorage fails, the original plaintext file
-is preserved and new persistence is disabled to avoid losing the only shutdown
-credentials. A live plaintext record claiming the current or a newer protocol
-is likewise preserved rather than silently orphaned. An upgraded session creates
-a fresh encrypted registry; compatible sessions continue to reattach normally.
-The runtime key broker no longer implements plaintext migration or digest pinning.
+Existing plaintext or credential-bearing legacy registries are preserved when
+runtime discovery cannot restore their sessions. They are never used as a
+credential fallback. Runtimes without the memory credential service require a
+new session. The extension does not create credential files or SecretStorage
+entries. Older sessions discovered through a compatible broker retain only
+non-secret shutdown identity in the extension; confirmed shutdown fetches the
+credential for that connection and clears it after authentication.
 
 Records are recognized as older sessions when their protocol version is lower
-than the current version and their structure and credentials are valid. Records
+than the current version and their runtime identity is valid. Records
 without both a version and an `authToken` use the v0.5.4 format and are treated as
 protocol 1. This fallback applies only to those historical records. Activation shows a notice once per detected old
 session, tracked in workspace state. The notice explains that the protocol has
@@ -1796,14 +1855,15 @@ Session** and **Cancel**. Clicking Close confirms shutdown, with a picker by PID
 only when multiple old sessions exist. The picker supports
 multiple selection with all old sessions preselected, including previously
 dismissed ones. Confirming closes the selected sessions; cancelling or clearing
-every selection closes none. A failure retains that session's shutdown credentials and does
-not prevent closing the other selected sessions. There is no details
-page or second confirmation. Cancel leaves the old R processes untouched, not the
-obsolete plaintext registry. The session manager also provides the authenticated
+every selection closes none. A failure retains that session's non-secret shutdown identity and permits
+closing the other selected sessions. There is no details
+page or second confirmation. Cancel leaves the old R processes and any preserved registry untouched. The session manager also provides the authenticated
 close action after reload. Manually closing an identifiable surviving old
 console view offers confirmed shutdown; it cannot reattach the old session.
 
-`Runtime/legacySession.ts` implements this explicit cleanup path. It matches the
+`Runtime/legacySession.ts` implements this explicit cleanup path. Broker-enabled
+runtimes verify their connection identity through protected IPC. Historical runtimes
+use the saved connection-file verification path, which matches the
 saved PID and port to the session bootstrap file and checks the running backend:
 Windows checks its process name and start time against bootstrap creation;
 Linux/macOS check its executable and session bootstrap environment. These checks
@@ -1825,10 +1885,10 @@ Creating a console follows this implementation path:
 3. `attachTerminal(...)` creates a VS Code pseudoterminal
 4. `RTerminal` calls the runtime backend to start a session
 5. `runtimeBackend.ts` starts `R_CONSOLE_HOST`
-6. the backend writes the bootstrap file
-7. TypeScript connects to the loopback server
+6. the backend publishes connection details in memory and reports startup through its anonymous pipe
+7. TypeScript registers workspace-scoped reconnection information and connects to the loopback server
 8. backend events update terminal state
-9. the extension schedules persistence of the session record
+9. the extension schedules encrypted replay saving
 
 #### Clipboard Paste
 
@@ -1874,15 +1934,41 @@ continuation boundaries, including literal newlines and cursor positions.
 
 Attaching a detached console follows this implementation path:
 
-1. the session manager reads the persisted record
-2. `buildPersistentTerminalOptions(...)` combines current resolved options with
-   persisted options
-3. `new RTerminal(options, extensionPath, persistedState)` rebuilds the frontend
-4. the persisted runtime reconnect info is passed to `runtimeBackend.reconnect`
-5. TypeScript connects to the existing backend socket
-6. the terminal replay state is used to rebuild the visible terminal
+1. The existing persistent-session manager loads the selected runtime records and
+   combines current settings with persisted launch options.
+2. `RTerminal` rebuilds the frontend and terminal replay, then starts runtime IPC
+   reattachment with three sequential attempts. The terminal retains its restoration
+   mode throughout its lifetime, so opening its view can only use the original runtime.
+   An unavailable runtime at view opening settles the runtime attachment as failed.
+3. Successful authentication, protocol negotiation, and live session state enable
+   console input and output. Historical replay prompts cannot enable sess setup.
+4. The sess integration attaches R to vscode-R with three sequential attempts,
+   submitting its command only at an empty main prompt.
 
-The frontend resumes the running embedded R session through that connection.
+Input changes schedule one deferred readiness check after the complete edit.
+Clearing a restored draft resumes pending attachment when live prompt state and
+the existing submission guards permit it. Buffered paste, queued input, running
+commands, and nested prompts defer attachment. The check preserves the current
+attempt count and leaves an exhausted attempt sequence blocked until recovery
+is explicitly requested or the console is refocused.
+
+A runtime IPC failure leaves the surviving R process available for later recovery
+and stops the dependent vscode-R stage. A vscode-R attachment failure leaves the
+connected R console usable. Concurrent requests for the same session share one
+attachment operation.
+
+Completed attachment failures produce a standard VS Code failure notification
+without waiting for other selected sessions. Failures completed in the same turn
+share one notification; later failures produce their own notification. The message identifies
+sessions as `R Console (<PID>)`, groups them by failed connection stage, and offers
+shared **Retry** and **Close** buttons with recovery guidance. The existing review
+picker presents the failed sessions as individual preselected rows.
+Both buttons invoke the existing manager command with only the failed sessions
+from that notification. Its review picker preselects those rows. Successful and
+unrelated sessions remain excluded. The manager refreshes state after review;
+recovered sessions and attempts already in progress are excluded. Retry starts
+runtime IPC for disconnected sessions or only sess for consoles whose IPC works.
+The ordinary Attach Session action includes consoles awaiting vscode-R attachment.
 
 ### 4.6 Detaching Or Closing A Managed Console
 
@@ -1890,16 +1976,21 @@ Attached console detach persists the latest reconnect/UI state, disconnects the
 frontend socket, disposes the VS Code terminal UI, and leaves the backend session
 running for the next session-manager attach.
 
-Attached console close uses the active `RTerminal` and active runtime session.
+Close uses the manager's existing modal confirmation. Recovery-triggered Close
+rechecks failures after that confirmation to exclude sessions that recovered
+while the window was open.
 
-Detached console close uses the persisted reconnect info:
-
-1. create a runtime backend object
-2. call `reconnect(...)` with the persisted runtime info
-3. call `close(...)`
-4. remove the persistent registry record
-
-The close command sends a `shutdown` frame to the R Console backend socket.
+Permanent closure of an attached persistent console uses the same verified shutdown
+procedure for manager actions, terminal and editor-tab closure, and keyboard closure.
+Concurrent close requests share one operation. Runtime shutdown completes before
+frontend resources and saved replay are removed; a failed operation remains retryable.
+Attached close sends the shutdown frame through authenticated runtime IPC.
+Detached close retrieves live metadata and credentials from the protected broker,
+authenticates the runtime socket, and sends the same shutdown frame. Both paths
+wait for the known R process to exit before deleting its persistent record and
+cleaning up the console's sess proxy. Shutdown failure keeps the record and
+reports the failure. Process-exit verification runs programmatically within the
+existing confirmed action.
 
 ### 4.7 Persistence Updates
 

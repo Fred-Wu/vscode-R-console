@@ -1,3 +1,4 @@
+import { SessionAttachment, type AttachmentResult } from "../Runtime/sessionAttachment";
 import * as vscode from "vscode";
 import { Terminal as HeadlessTerminal, type IBufferCell, type IBufferLine } from "@xterm/headless";
 import { spawnSync } from "child_process";
@@ -45,6 +46,8 @@ import {
 } from "./rTerminal/view";
 import {
   createRuntimeBackend,
+  requestRuntimeSessionAttachment,
+  notifyRuntimeInputChanged,
   closeRuntimeVscodeRIntegration,
   enqueueRuntimeSubmission,
   reserveRuntimeSubmission,
@@ -184,7 +187,9 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   private syntax: ConsoleSyntax;
   private renderer: Renderer;
-  private inputState = new InputState();
+  private inputState = new InputState(() => this.onInputChanged());
+  private inputChangeScheduled = false;
+  private readonly restoringPersistentSession: boolean;
   private keyProcessor = new KeyProcessor();
 
   private rHistory: HistoryManager;
@@ -245,8 +250,11 @@ export class RTerminal implements vscode.Pseudoterminal {
     private extensionPath: string = "",
     restoreState?: PersistedRTerminalState,
     terminalName?: string,
-    private readonly historyStorage?: { folder: string; state: vscode.Memento }
+    private readonly historyStorage?: { folder: string; state: vscode.Memento },
+    readonly attachment = new SessionAttachment(),
+    private readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>
   ) {
+    this.restoringPersistentSession = Boolean(restoreState?.runtime);
     if (terminalName && !isDefaultRuntimeTerminalName(terminalName)) {
       this.customTerminalName = terminalName;
     }
@@ -499,6 +507,10 @@ export class RTerminal implements vscode.Pseudoterminal {
       set extensionPath(value) {
         self.extensionPath = value;
       },
+      get attachment() { return self.attachment; },
+      get registerRuntime() { return self.registerRuntime; },
+      hasPendingInput: () => self.inBracketPaste || Boolean(self.pendingProgrammaticInput) ||
+        self.pendingConsoleInputLines.length > 0 || self.submissionQueue.length > 0,
       get runtimeBackend() {
         return self.runtimeBackend;
       },
@@ -757,6 +769,14 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.writeEmitter.fire("\x1b[?2004h");
 
     const runtimeWasRunning = this.isRunning();
+    if (!runtimeWasRunning && this.restoringPersistentSession) {
+      if (this.attachment.state === "pending") {
+        if (this.rProcess) this.runtimeBackend?.detach(this.rProcess);
+        this.attachment.fail("runtime", "The original R runtime is no longer available for reattachment.");
+      }
+      return;
+    }
+    if (!runtimeWasRunning && this.attachment?.failure?.stage === "runtime") return;
     if (!runtimeWasRunning) {
       this.startR();
     }
@@ -853,6 +873,19 @@ export class RTerminal implements vscode.Pseudoterminal {
     }
   }
 
+  private onInputChanged(): void {
+    if (this.inputChangeScheduled) return;
+    this.inputChangeScheduled = true;
+    // Recheck after the complete edit, including reset-and-replace history edits.
+    queueMicrotask(() => {
+      this.inputChangeScheduled = false;
+      if (this.mode === "ready" && this.inputState.text.length === 0 &&
+          !this.runtimeHost().hasPendingInput?.()) {
+        notifyRuntimeInputChanged(this.runtimeHost());
+      }
+    });
+  }
+
   handleInput(data: string): void {
     if (this.consumeBufferedProgrammaticInput(data)) {
       return;
@@ -882,6 +915,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     for (const action of actions) {
       this.applyKeyAction(action);
     }
+    // Completing an empty paste can make input safe without changing its text.
+    if (this.inputState.text.length === 0) this.onInputChanged();
   }
 
   private consumeBufferedProgrammaticInput(data: string): boolean {
@@ -3008,14 +3043,19 @@ export class RTerminal implements vscode.Pseudoterminal {
       return;
     }
     this.writeEmitter.fire("\r\n");
-    await this.forceClose();
-    this.closeEmitter.fire(0);
+    try {
+      await this.forceClose();
+      this.closeEmitter.fire(0);
+    } catch (error) {
+      void vscode.window.showErrorMessage(`Could not close R Console: ${String(error)}. Its session record has been kept.`);
+    }
   }
 
   private releaseExtensionResources(): Promise<void> {
     if (this.extensionResourcesDisposePromise) {
       return this.extensionResourcesDisposePromise;
     }
+    this.attachment?.cancel();
     this.cancelPendingSubmissions();
     this.rHistory.dispose();
     disposeRuntimeVscodeRIntegrationUi(this.runtimeHost());
@@ -3029,7 +3069,23 @@ export class RTerminal implements vscode.Pseudoterminal {
     return this.extensionResourcesDisposePromise;
   }
 
+  private permanentClose: Promise<void> | undefined;
+
   forceClose(): Promise<void> {
+    if (this.permanentClose) return this.permanentClose;
+    const closing = this.forceCloseInternal();
+    this.permanentClose = closing;
+    void closing.catch(() => {
+      if (this.permanentClose === closing) this.permanentClose = undefined;
+    });
+    return closing;
+  }
+
+  private async forceCloseInternal(): Promise<void> {
+    if (this.rProcess && this.runtimeBackend &&
+        (this.restoringPersistentSession || this.runtimeBackend.getReconnectInfo(this.rProcess))) {
+      await this.closePersistentRuntime();
+    }
     const cleanup = this.releaseExtensionResources();
 
     if (this.rProcess) {
@@ -3074,6 +3130,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     }
 
     runtimeBackend.detach(runtimeSession);
+    this.attachment?.cancel();
     this.cancelPendingSubmissions();
     this.rProcess = null;
     this.backendChildPid = undefined;
@@ -3095,6 +3152,21 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.writeEmitter = this.createWriteEmitter();
     this.closeEmitter = new vscode.EventEmitter<number>();
     this.nameEmitter = new vscode.EventEmitter<string>();
+  }
+
+  retrySessionAttachment(): Promise<AttachmentResult> {
+    if (this.attachment.state === "pending") return this.attachment.result;
+    const result = this.attachment.begin("vscode-r");
+    requestRuntimeSessionAttachment(this.runtimeHost());
+    return result;
+  }
+
+  async closePersistentRuntime(): Promise<void> {
+    if (!this.rProcess || !this.runtimeBackend) throw new Error("Runtime connection unavailable.");
+    await this.runtimeBackend.closeAndWait(this.rProcess);
+    this.attachment.cancel();
+    closeRuntimeVscodeRIntegration(this.runtimeHost());
+    this.rProcess = null;
   }
 
   isRunning(): boolean {

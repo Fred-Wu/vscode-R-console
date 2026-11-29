@@ -1,6 +1,6 @@
 const loadSource = require("./load-source.cjs");
 const parser = loadSource("src/Language/parser.ts");
-const runtime = loadSource("src/Terminal/rTerminal/runtime.ts", { vscode: {}, "../../Language/parser": parser });
+const runtime = loadSource("src/Terminal/rTerminal/runtime.ts", { vscode: { window: { showErrorMessage() {} } }, "../../Language/parser": parser });
 const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
   "./rTerminal/lang": {},
   "./rTerminal/runtime": runtime,
@@ -33,7 +33,7 @@ function createTerminal() {
     submissionPending: false, awaitingExecutionStart: false,
     rProcess: {}, sessionHostConnected: true,
     nameEmitter: { fire() {} }, closeEmitter: { fire() {} }, notifyDisplayPidChanged() {},
-    inputState: new InputState(), keyProcessor: new KeyProcessor(),
+    inputState: new InputState(() => terminal.onInputChanged()), keyProcessor: new KeyProcessor(),
     dimensions: { columns: 80, rows: 24 }, lastWriteEndedWithNewline: true,
     lang: { refreshCompletionContextDocument: async () => {}, updateInput() {}, clearSessionState() {},
       updateRuntimeBusy(busy) { this.runtimeBusy = busy; },
@@ -43,6 +43,7 @@ function createTerminal() {
     syntax: { setSource() {}, highlightLines(lines) { return lines; } },
     runtimeBackend: {
       isAlive: () => true,
+      getReconnectInfo: () => undefined,
       hasCapability: () => false,
       canUseSessionCommands: () => true,
       sendSessionCommand(session, command) { commands.push(command); return true; },

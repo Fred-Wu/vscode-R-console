@@ -1,7 +1,4 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { test } = require("node:test");
 const { RustSidecarRuntimeBackend } = require("../helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts");
@@ -14,15 +11,12 @@ for (const protocolVersion of [undefined, 1, 2, 3, 5]) {
     }), /protocol version .* incompatible/);
   });
 
-  test(`rejects incompatible bootstrap protocol ${protocolVersion} without waiting for timeout`, async (t) => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-protocol-test-"));
-    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const sessionFilePath = path.join(directory, "bootstrap.json");
-    fs.writeFileSync(sessionFilePath, JSON.stringify({ port: 12345, pid: process.pid, protocolVersion }));
-    const backend = new RustSidecarRuntimeBackend("unused");
-    await assert.rejects(backend.resolveReconnectInfo({
-      reconnectInfo: { sessionId: "old" }, sessionFilePath, authToken: "a".repeat(64),
-    }), /protocol version .* incompatible/);
+  test(`rejects incompatible broker protocol ${protocolVersion}`, async () => {
+    const { RustSidecarRuntimeBackend: Backend } = require("../helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts", {
+      "./sessionRegistryKey": { readSessionConnection: async () => ({ protocolVersion }) },
+    });
+    await assert.rejects(new Backend("unused").resolveReconnectInfo({ reconnectInfo: { sessionId: "test" } }),
+      /protocol version .* incompatible/);
   });
 }
 
@@ -36,11 +30,12 @@ function frame(kind, payload) {
 
 test("ephemeral sessions accept commands but never export reconnect credentials", async () => {
   const backend = new RustSidecarRuntimeBackend("unused");
-  const session = backend.reconnect({ sessionId: "ephemeral", port: 12345,
+  const session = backend.reconnect({ sessionId: "11111111-1111-1111-1111-111111111111", port: 12345,
     pid: process.pid, protocolVersion: 4, authToken: "a".repeat(64) });
   const socket = Object.assign(new EventEmitter(), {
     destroyed: false, resume() {}, destroy() { this.destroyed = true; },
   });
+  backend.resolveReconnectInfo = async state => state.reconnectInfo;
   backend.connectSocketWithRetry = async () => socket;
   backend.attach(session, {});
   assert.equal(backend.getReconnectInfo(session), undefined, "wait for capability negotiation");
@@ -57,12 +52,13 @@ for (const protocolVersion of [1, 2, 3, 4, 5]) {
   test(`validates live protocol ${protocolVersion} before enabling session commands`, async () => {
     const backend = new RustSidecarRuntimeBackend("unused");
     const session = backend.reconnect({
-      sessionId: "version-check", port: 12345, protocolVersion: 4, authToken: "a".repeat(64),
+      sessionId: "22222222-2222-2222-2222-222222222222", pid: process.pid, port: 12345, protocolVersion: 4, authToken: "a".repeat(64),
     });
     const socket = Object.assign(new EventEmitter(), {
       destroyed: false, resume() {}, destroy() { this.destroyed = true; },
     });
-    backend.connectSocketWithRetry = async () => socket;
+    backend.resolveReconnectInfo = async state => state.reconnectInfo;
+  backend.connectSocketWithRetry = async () => socket;
     const errors = [];
     const controls = [];
     backend.attach(session, { onError: error => errors.push(error), onControl: event => controls.push(event) });
@@ -80,3 +76,52 @@ for (const protocolVersion of [1, 2, 3, 4, 5]) {
     backend.detach(session);
   });
 }
+
+test('losing an authenticated connection to a surviving runtime reports failure, not exit', async () => {
+  const backend = new RustSidecarRuntimeBackend('unused');
+  const session = backend.reconnect({ sessionId: '33333333-3333-3333-3333-333333333333',
+    pid: process.pid, port: 12345, protocolVersion: 4 });
+  const socket = Object.assign(new EventEmitter(), { destroyed: false, resume() {}, destroy() { this.destroyed = true; } });
+  backend.connectSocketWithRetry = async () => socket;
+  const errors = [], exits = [];
+  backend.attach(session, { onError: error => errors.push(error), onExit: code => exits.push(code) });
+  await new Promise(resolve => setImmediate(resolve));
+  const info = Buffer.concat([string('embedded-r-host'), u32(1), string('session-control')]);
+  socket.emit('data', Buffer.concat([frame(1, Buffer.concat([u32(4), info])), frame(2, info)]));
+  assert.ok(backend.getReconnectInfo(session));
+  socket.emit('close');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(errors.length, 1);
+  assert.deepEqual(exits, []);
+  assert.equal(backend.isAlive(session), true);
+  assert.equal(backend.getReconnectInfo(session)?.sessionId, session.sessionId);
+  assert.equal(backend.canUseSessionCommands(session), false);
+  backend.detach(session);
+});
+
+for (const outcome of ['exits', 'detach', 'reattach']) test(`a socket close followed by ${outcome} does not report a stale connection failure`, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  await once(child, 'spawn');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const backend = new RustSidecarRuntimeBackend('unused');
+  const session = backend.reconnect({ sessionId: '55555555-5555-5555-5555-555555555555',
+    pid: child.pid, port: 12345, protocolVersion: 4 });
+  const socket = Object.assign(new EventEmitter(), { resume() {}, destroy() {} });
+  backend.connectSocketWithRetry = async () => socket;
+  const errors = [], exits = [];
+  const handlers = { onError: error => errors.push(error), onExit: code => exits.push(code) };
+  backend.attach(session, handlers);
+  await new Promise(resolve => setImmediate(resolve));
+  backend.handleSessionControlEvent(backend.sessionStates.get(session), { type: 'host-connected', capabilities: ['session-control'] });
+  socket.emit('close');
+  if (outcome === 'exits') { const exited = once(child, 'exit'); child.kill(); await exited; }
+  if (outcome === 'detach') backend.detach(session);
+  if (outcome === 'reattach') backend.attach(session, handlers);
+  t.mock.timers.tick(100);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(exits, outcome === 'exits' ? [0] : []);
+  backend.detach(session);
+});

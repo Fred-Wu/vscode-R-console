@@ -19,7 +19,6 @@ mod unix_host {
     use std::collections::VecDeque;
     use std::error::Error;
     use std::ffi::{c_char, c_int, c_uchar, c_void, CStr, CString};
-    use std::fs;
     use std::io;
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -279,6 +278,7 @@ mod unix_host {
         }
         // Hold the encryption key for the lifetime of a persistent runtime.
         let _registry_key = registry_key.and_then(Result::ok);
+        let startup_writer = session_transport.then(crate::protocol::create_protocol_writer);
         if let Err(error) = output.capture_process_stdout() {
             let _ =
                 output.emit_host_error(&format!("backend stdout capture setup failed: {error}"));
@@ -297,7 +297,7 @@ mod unix_host {
                 cv: Condvar::new(),
             })
             .map_err(|_| "host runtime already initialized")?;
-        start_command_reader(_registry_key.is_some());
+        start_command_reader(_registry_key.is_some(), startup_writer);
 
         unsafe {
             api.initialize(&r_executable, r_args)?;
@@ -337,12 +337,12 @@ mod unix_host {
         Ok(())
     }
 
-    fn start_command_reader(persistent: bool) {
-        if let Some((session_file, initial_connect_grace, reconnect_grace)) =
+    fn start_command_reader(persistent: bool, startup_writer: Option<Box<dyn io::Write + Send>>) {
+        if let Some((session_id, initial_connect_grace, reconnect_grace)) =
             session_transport_config()
         {
             let reconnect_grace = if persistent { reconnect_grace } else { Some(Duration::from_secs(1)) };
-            start_session_command_reader(session_file, initial_connect_grace, reconnect_grace);
+            start_session_command_reader(session_id, initial_connect_grace, reconnect_grace, persistent, startup_writer);
             return;
         }
 
@@ -367,9 +367,11 @@ mod unix_host {
     }
 
     fn start_session_command_reader(
-        session_file: String,
+        session_id: String,
         initial_connect_grace: Duration,
         reconnect_grace: Option<Duration>,
+        persistent: bool,
+        startup_writer: Option<Box<dyn io::Write + Send>>,
     ) {
         thread::spawn(move || {
             let auth_token = match std::env::var("VSC_R_BACKEND_AUTH_TOKEN") {
@@ -402,10 +404,13 @@ mod unix_host {
                     return;
                 }
             };
-            if let Err(error) = write_session_bootstrap(&session_file, port, std::process::id()) {
-                emit_host_error(&format!("backend session bootstrap write failed: {error}"));
-                request_shutdown();
-                return;
+            crate::registry_key::publish_connection(port);
+            if let Some(mut writer) = startup_writer {
+                let connection = crate::registry_key::connection_json(&session_id, port);
+                if writeln!(writer, "{{\"persistent\":{persistent},\"runtime\":{connection}}}").is_err() {
+                    request_shutdown();
+                    return;
+                }
             }
 
             let (disconnect_tx, disconnect_rx) = mpsc::channel::<usize>();
@@ -541,13 +546,12 @@ mod unix_host {
                     }
                 }
             }
-            let _ = fs::remove_file(&session_file);
         });
     }
 
     fn session_transport_config() -> Option<(String, Duration, Option<Duration>)> {
-        let session_file = std::env::var("VSC_R_BACKEND_SESSION_FILE").ok()?;
-        if session_file.trim().is_empty() {
+        let session_id = std::env::var("VSC_R_BACKEND_SESSION_ID").ok()?;
+        if !crate::registry_key::valid_session_id(&session_id) {
             return None;
         }
         let initial_connect_grace_ms = std::env::var("VSC_R_BACKEND_INITIAL_CONNECT_GRACE_MS")
@@ -565,24 +569,10 @@ mod unix_host {
                 }
             });
         Some((
-            session_file,
+            session_id,
             Duration::from_millis(initial_connect_grace_ms),
             reconnect_grace,
         ))
-    }
-
-    fn write_session_bootstrap(session_file: &str, port: u16, pid: u32) -> io::Result<()> {
-        let version = crate::protocol::PROTOCOL_VERSION;
-        let payload = format!("{{\"port\":{port},\"pid\":{pid},\"protocolVersion\":{version}}}");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(session_file)?;
-        std::io::Write::write_all(&mut file, payload.as_bytes())
     }
 
     fn emit_attached_client_state(runtime: &HostRuntime) {
@@ -1953,7 +1943,6 @@ mod windows_host {
     use std::collections::VecDeque;
     use std::error::Error;
     use std::ffi::{c_char, c_int, c_uchar, c_void, CStr, CString};
-    use std::fs;
     use std::io;
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -2310,6 +2299,7 @@ mod windows_host {
         }
         // Hold the encryption key for the lifetime of a persistent runtime.
         let _registry_key = registry_key.and_then(Result::ok);
+        let startup_writer = session_transport.then(crate::protocol::create_protocol_writer);
         if let Err(error) = output.capture_process_stdout() {
             let _ =
                 output.emit_host_error(&format!("backend stdout capture setup failed: {error}"));
@@ -2328,7 +2318,7 @@ mod windows_host {
                 cv: Condvar::new(),
             })
             .map_err(|_| "host runtime already initialized")?;
-        start_command_reader(_registry_key.is_some());
+        start_command_reader(_registry_key.is_some(), startup_writer);
 
         unsafe {
             api.initialize(&r_executable, r_args)?;
@@ -2368,12 +2358,12 @@ mod windows_host {
         Ok(())
     }
 
-    fn start_command_reader(persistent: bool) {
-        if let Some((session_file, initial_connect_grace, reconnect_grace)) =
+    fn start_command_reader(persistent: bool, startup_writer: Option<Box<dyn io::Write + Send>>) {
+        if let Some((session_id, initial_connect_grace, reconnect_grace)) =
             session_transport_config()
         {
             let reconnect_grace = if persistent { reconnect_grace } else { Some(Duration::from_secs(1)) };
-            start_session_command_reader(session_file, initial_connect_grace, reconnect_grace);
+            start_session_command_reader(session_id, initial_connect_grace, reconnect_grace, persistent, startup_writer);
             return;
         }
 
@@ -2398,9 +2388,11 @@ mod windows_host {
     }
 
     fn start_session_command_reader(
-        session_file: String,
+        session_id: String,
         initial_connect_grace: Duration,
         reconnect_grace: Option<Duration>,
+        persistent: bool,
+        startup_writer: Option<Box<dyn io::Write + Send>>,
     ) {
         thread::spawn(move || {
             let auth_token = match std::env::var("VSC_R_BACKEND_AUTH_TOKEN") {
@@ -2433,10 +2425,13 @@ mod windows_host {
                     return;
                 }
             };
-            if let Err(error) = write_session_bootstrap(&session_file, port, std::process::id()) {
-                emit_host_error(&format!("backend session bootstrap write failed: {error}"));
-                request_shutdown();
-                return;
+            crate::registry_key::publish_connection(port);
+            if let Some(mut writer) = startup_writer {
+                let connection = crate::registry_key::connection_json(&session_id, port);
+                if writeln!(writer, "{{\"persistent\":{persistent},\"runtime\":{connection}}}").is_err() {
+                    request_shutdown();
+                    return;
+                }
             }
 
             let (disconnect_tx, disconnect_rx) = mpsc::channel::<usize>();
@@ -2572,13 +2567,12 @@ mod windows_host {
                     }
                 }
             }
-            let _ = fs::remove_file(&session_file);
         });
     }
 
     fn session_transport_config() -> Option<(String, Duration, Option<Duration>)> {
-        let session_file = std::env::var("VSC_R_BACKEND_SESSION_FILE").ok()?;
-        if session_file.trim().is_empty() {
+        let session_id = std::env::var("VSC_R_BACKEND_SESSION_ID").ok()?;
+        if !crate::registry_key::valid_session_id(&session_id) {
             return None;
         }
         let initial_connect_grace_ms = std::env::var("VSC_R_BACKEND_INITIAL_CONNECT_GRACE_MS")
@@ -2596,24 +2590,10 @@ mod windows_host {
                 }
             });
         Some((
-            session_file,
+            session_id,
             Duration::from_millis(initial_connect_grace_ms),
             reconnect_grace,
         ))
-    }
-
-    fn write_session_bootstrap(session_file: &str, port: u16, pid: u32) -> io::Result<()> {
-        let version = crate::protocol::PROTOCOL_VERSION;
-        let payload = format!("{{\"port\":{port},\"pid\":{pid},\"protocolVersion\":{version}}}");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(session_file)?;
-        std::io::Write::write_all(&mut file, payload.as_bytes())
     }
 
     fn emit_attached_client_state(runtime: &HostRuntime) {

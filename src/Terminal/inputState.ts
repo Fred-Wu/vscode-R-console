@@ -8,7 +8,15 @@ import {
 } from "./inputViewport";
 
 export class InputState {
-  private _text: string = "";
+  private value: string = "";
+  constructor(private readonly onDidChange?: () => void) {}
+
+  private get _text(): string { return this.value; }
+  private set _text(value: string) {
+    if (this.value === value) return;
+    this.value = value;
+    this.onDidChange?.();
+  }
   private _cursorPosition: number = 0;
 
   preferredColumn: number | null = null;

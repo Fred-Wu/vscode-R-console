@@ -26,14 +26,15 @@ function frame(kind: number, payload: Buffer): Buffer {
   return Buffer.concat([header, payload]);
 }
 
-function mac(secret: string, context: Buffer, serverNonce: Buffer, clientNonce: Buffer): Buffer {
-  return createHmac("sha256", Buffer.from(secret, "ascii"))
+function mac(secret: string | Buffer, context: Buffer, serverNonce: Buffer, clientNonce: Buffer): Buffer {
+  return createHmac("sha256", typeof secret === "string" ? Buffer.from(secret, "ascii") : secret)
     .update(context).update(serverNonce).update(clientNonce).digest();
 }
 
 /** Both peers prove the shared secret without transmitting it over TCP. */
-export function authenticateBackendSocket(socket: net.Socket, token: string, timeoutMs = BACKEND_AUTH_TIMEOUT_MS): Promise<net.Socket> {
-  if (!/^[0-9a-f]{64}$/.test(token)) {
+export function authenticateBackendSocket(socket: net.Socket, token: string | Buffer, timeoutMs = BACKEND_AUTH_TIMEOUT_MS): Promise<net.Socket> {
+  if (typeof token === "string" ? !/^[0-9a-f]{64}$/.test(token) :
+      token.length !== 64 || !token.every(byte => (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102))) {
     return Promise.reject(new BackendAuthenticationError("Invalid backend authentication credentials."));
   }
   return new Promise((resolve, reject) => {

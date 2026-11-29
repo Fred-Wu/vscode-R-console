@@ -123,14 +123,14 @@ function integrationFixture(t, info, overrides = {}) {
     ...overrides,
   };
   const extension = { isActive: false, activate: async () => ({ session }) };
-  const { SessVscodeRIntegration } = loadSource("src/Runtime/VSCR/sess/integration.ts", {
+  const { SessVscodeRIntegration, proxiesByRuntimeSession, preparationsByRuntimeSession } = loadSource("src/Runtime/VSCR/sess/integration.ts", {
     vscode: {
       extensions: { getExtension: () => extension },
       workspace: { getConfiguration: () => ({ get: (key) =>
         key === "session.emulateRStudioAPI" ? settings.emulateRStudioAPI : false }) },
       window: { showWarningMessage: (message) => warnings.push(message) },
     },
-  });
+  }, {}, ['proxiesByRuntimeSession', 'preparationsByRuntimeSession']);
   const host = {
     extensionPath: path.resolve(__dirname, "../.."),
     onSessionDataChanged: () => {},
@@ -151,9 +151,84 @@ function integrationFixture(t, info, overrides = {}) {
   };
   t.after(() => integrations.forEach((integration) => integration.handleRuntimeExit()));
   return { create, host, extension, settings, activations, activationOptions, warnings, commands, preparations,
-    terminalIntegrations,
+    terminalIntegrations, proxiesByRuntimeSession, preparationsByRuntimeSession,
     emitConnection: (change) => { for (const listener of connectionListeners) listener(change); },
     discoveries: () => discoveries };
+}
+
+for (const restored of [false, true]) {
+test(`verified permanent closure disposes the ${restored ? 'reattached' : 'original'} sess proxy only after shutdown succeeds`, async t => {
+  const { createTerminal, deferred } = require('../helpers/submission-terminal.cjs');
+  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { terminal } = createTerminal();
+  const upstreamServer = await upstream(t);
+  const fixture = integrationFixture(t, { endpoint: upstreamServer.endpoint });
+  terminal.extensionPath = path.resolve(__dirname, '../..');
+  const handle = { sessionId: randomUUID() };
+  terminal.rProcess = handle;
+  terminal.attachment = new SessionAttachment(false);
+  terminal.attachment.runtimeReady = true;
+  terminal.attachment.ready();
+  let integration = fixture.create(terminal.runtimeHostAdapter);
+  await integration.prepareStart({});
+  integration.afterRuntimeStarted();
+  const proxy = integration.proxy;
+  const server = proxy.server;
+  const endpoint = proxy.getPipePath();
+  const client = await connectR(t, endpoint, false);
+  send(client.socket, attach);
+  await waitFor(() => proxy.isConnected() && upstreamServer.messages.length > 0);
+  if (restored) {
+    integration.disposeUi();
+    integration = fixture.create(terminal.runtimeHostAdapter);
+    integration.primeAttach();
+    integration.attachRuntime();
+    integration.setActive(true);
+    await waitFor(() => integration.proxy === proxy);
+  }
+  const runtime = loadSource('src/Terminal/rTerminal/runtime.ts', {
+    vscode: {}, '../../Runtime/VSCR': { getVscodeRIntegration: () => integration },
+  });
+  const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+    vscode: { EventEmitter: class {} }, './rTerminal/lang': {}, './rTerminal/runtime': runtime,
+  });
+  Object.setPrototypeOf(terminal, RTerminal.prototype);
+  terminal.rHistory.dispose = () => {};
+  terminal.syntax.dispose = () => {};
+  terminal.lang.dispose = async () => {};
+  terminal.terminalState = { dispose() {} };
+
+  terminal.runtimeBackend.closeAndWait = async session => {
+    assert.equal(session, handle);
+    throw new Error('shutdown failed');
+  };
+  terminal.runtimeBackend.getReconnectInfo = () => ({ sessionId: handle.sessionId });
+  await assert.rejects(terminal.forceClose(), /shutdown failed/);
+  assert.equal(terminal.rProcess, handle);
+  assert.equal(terminal.attachment.state, 'ready');
+  assert.equal(fixture.proxiesByRuntimeSession.get(handle.sessionId), proxy);
+  assert.equal(server.listening, true);
+  assert.equal(client.socket.destroyed, false);
+  assert.equal(fixture.preparations[0].disposed, false);
+
+  const shutdown = deferred();
+  terminal.runtimeBackend.closeAndWait = () => shutdown.promise;
+  const closing = terminal.forceClose();
+  assert.equal(terminal.forceClose(), closing, 'concurrent closes share verification');
+  assert.equal(server.listening, true, 'retain the proxy until shutdown is verified');
+  shutdown.resolve(); // Explicit shutdown does not invoke the runtime exit callback.
+  await closing;
+  assert.equal(server.listening, false, 'close the actual listening socket');
+  await waitFor(() => client.socket.destroyed);
+  assert.equal(proxy.getPipePath(), undefined);
+  assert.equal(fixture.proxiesByRuntimeSession.has(handle.sessionId), false);
+  assert.equal(fixture.preparationsByRuntimeSession.has(handle.sessionId), false);
+  assert.equal(fixture.preparations[0].disposed, true);
+  assert.equal(terminal.rProcess, null);
+  assert.equal(terminal.attachment.state, 'cancelled');
+  await terminal.forceClose();
+  assert.equal(server.listening, false, 'subsequent UI cleanup is safe');
+});
 }
 
 test("Unix sess proxy is placed in a private directory before listening", { skip: process.platform === "win32" }, async (t) => {
@@ -331,15 +406,17 @@ test("restored runtime uses new preparation and waits for confirmed attach", asy
     `Sys.setenv(SESS_PLOT_BACKEND = "jgd", SESS_RSTUDIOAPI = "FALSE"); ${fixture.preparations[0].command}`);
   assert.equal(fixture.preparations[0].endpoint, integration.connection.pipePath);
   assert.equal(integration.reconnectPending, true);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   fixture.host.mode = "ready";
   integration.handleMainPrompt();
   assert.equal(fixture.preparations[0].disposed, true);
   assert.equal(integration.reconnectPending, true);
-  assert.equal(integration.reconnectRetryBlocked, true);
+  assert.equal(integration.reconnectRetryBlocked, false);
   assert.equal(fixture.commands.length, 1);
-  integration.setActive(false);
   fixture.settings.emulateRStudioAPI = true;
-  integration.setActive(true);
+  t.mock.timers.tick(1499);
+  assert.equal(fixture.commands.length, 1);
+  t.mock.timers.tick(1);
   await waitFor(() => fixture.commands.length === 2);
   assert.equal(fixture.commands[1].code,
     `Sys.setenv(SESS_PLOT_BACKEND = "jgd", SESS_RSTUDIOAPI = "TRUE"); ${fixture.preparations[1].command}`);
@@ -1054,3 +1131,247 @@ test("CI cancels superseded branch builds instead of retaining a queue", () => {
   }
 });
 
+
+for (const manual of [false, true]) {
+  test(`${manual ? 'manual' : 'automatic'} vscode-R attachment stops after three attempts and preserves the console`, async t => {
+    const fixture = integrationFixture(t, { endpoint: 'unavailable-upstream' });
+    const runtime = { sessionId: randomUUID() };
+    fixture.host.rProcess = runtime;
+    fixture.host.runtimeBackend.close = () => assert.fail('vscode-R failure must not close R');
+    const integration = fixture.create();
+    const terminal = { name: 'retry console' };
+    integration.setTerminal(terminal);
+    integration.handleMainPrompt();
+    await waitFor(() => fixture.terminalIntegrations.has(terminal));
+    let result;
+    if (manual) result = fixture.terminalIntegrations.get(terminal).attach({
+      isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }),
+    });
+    else integration.setActive(true);
+    await waitFor(() => fixture.commands.length === 1);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await waitFor(() => fixture.commands.length === attempt);
+      // A slow R command must finish before its confirmation timeout and retry.
+      t.mock.timers.tick(5000);
+      assert.equal(fixture.commands.length, attempt);
+      fixture.host.mode = 'ready';
+      integration.handleMainPrompt();
+      t.mock.timers.tick(1499);
+      assert.equal(fixture.commands.length, attempt);
+      t.mock.timers.tick(1);
+    }
+    await waitFor(() => fixture.warnings.length === 1);
+    if (manual) assert.equal(await result, false);
+    assert.match(fixture.warnings[0], /after 3 attempts.*console remains usable/);
+    assert.equal(fixture.commands.length, 3);
+    assert.equal(fixture.host.rProcess, runtime);
+    assert.equal(fixture.host.mode, 'ready');
+    assert.equal(integration.reconnectRetryBlocked, true);
+    assert.ok(fixture.preparations.every(preparation => preparation.disposed));
+    for (let i = 0; i < 4; i++) integration.handleMainPrompt();
+    t.mock.timers.tick(10000);
+    await delay(10);
+    assert.equal(fixture.commands.length, 3);
+    assert.equal(fixture.warnings.length, 1);
+    assert.equal(fixture.host.runtimeBackend.sendSessionCommand(runtime, { type: 'submit', code: '1 + 1' }), true);
+    assert.equal(fixture.commands.at(-1).code, '1 + 1');
+  });
+}
+
+test('third vscode-R attachment succeeds and ignores acceptance for an earlier attempt', async t => {
+  const server = await upstream(t);
+  let reference;
+  const fixture = integrationFixture(t, { endpoint: server.endpoint }, { getSessionReference: () => reference });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  const integration = fixture.create();
+  integration.setActive(true, { name: 'retry success' });
+  integration.handleMainPrompt();
+  await waitFor(() => fixture.commands.length === 1);
+  const endpoints = [integration.connection.pipePath];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (let attempt = 1; attempt < 3; attempt++) {
+    fixture.host.mode = 'ready'; integration.handleMainPrompt();
+    t.mock.timers.tick(1500);
+    await waitFor(() => fixture.commands.length === attempt + 1);
+    endpoints.push(integration.connection.pipePath);
+  }
+  assert.equal(new Set(endpoints).size, 3, 'each failed endpoint is retired');
+  const r = await connectR(t, endpoints[2]);
+  send(r.socket, attachV2);
+  await waitFor(() => integration.proxy.getSessionId());
+  fixture.emitConnection({ kind: 'connected', session: {
+    sessionId: attachV2.params.session_id, connectionId: 'stale', attachmentId: fixture.preparations[0].attachmentId,
+  } });
+  assert.equal(integration.reconnectPending, true);
+  reference = { sessionId: attachV2.params.session_id, connectionId: 'current', attachmentId: fixture.preparations[2].attachmentId };
+  fixture.emitConnection({ kind: 'connected', session: reference });
+  await waitFor(() => !integration.reconnectInFlight);
+  fixture.host.mode = 'ready'; integration.handleMainPrompt();
+  t.mock.timers.tick(10000);
+  await delay(10);
+  assert.equal(integration.reconnectPending, false);
+  assert.equal(fixture.commands.length, 3);
+  assert.deepEqual(fixture.warnings, []);
+  assert.equal(fixture.activationOptions.at(-1).connectionId, 'current');
+});
+
+test('preparation failures and confirmation timeout share the three-attempt limit', async t => {
+  let preparations = 0;
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {
+    prepareAttachment: async () => {
+      if (++preparations === 1) throw new Error('temporary failure');
+      if (preparations === 2) return undefined;
+      return { scriptPath: '/prepared.R', command: 'source("/prepared.R")', attachmentId: 'third', dispose() {} };
+    },
+  });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  const integration = fixture.create();
+  integration.handleMainPrompt(); integration.setActive(true);
+  await waitFor(() => fixture.commands.length === 1);
+  assert.equal(preparations, 3);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  fixture.host.mode = 'ready'; integration.handleMainPrompt(); t.mock.timers.tick(1500);
+  await waitFor(() => fixture.warnings.length === 1);
+  assert.equal(preparations, 3);
+  assert.equal(fixture.commands.length, 1);
+});
+
+test('user input defers remaining attempts without resetting the attempt count', async t => {
+  const fixture = integrationFixture(t, { endpoint: 'upstream' });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  const integration = fixture.create();
+  integration.handleMainPrompt(); integration.setActive(true);
+  await waitFor(() => fixture.commands.length === 1);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    fixture.host.mode = 'ready'; integration.handleMainPrompt();
+    fixture.host.inputState.text = 'unfinished';
+    t.mock.timers.tick(1500);
+    await waitFor(() => !integration.reconnectInFlight);
+    assert.equal(fixture.commands.length, attempt);
+    assert.equal(fixture.host.inputState.text, 'unfinished');
+    fixture.host.inputState.text = '';
+    integration.handleMainPrompt();
+    if (attempt < 3) await waitFor(() => fixture.commands.length === attempt + 1);
+  }
+  assert.equal(fixture.commands.length, 3);
+  assert.equal(fixture.warnings.length, 1);
+});
+
+for (const stop of ['UI detach', 'runtime exit', 'manual cancellation']) {
+  test(`${stop} stops retries while waiting for vscode-R confirmation`, async t => {
+    const fixture = integrationFixture(t, { endpoint: 'upstream' });
+    fixture.host.rProcess = { sessionId: randomUUID() };
+    const integration = fixture.create();
+    const terminal = { name: 'cancel retry' };
+    integration.setTerminal(terminal); integration.handleMainPrompt();
+    await waitFor(() => fixture.terminalIntegrations.has(terminal));
+    let onCancel;
+    const result = fixture.terminalIntegrations.get(terminal).attach({
+      isCancellationRequested: false,
+      onCancellationRequested: fn => { onCancel = fn; return { dispose() {} }; },
+    });
+    await waitFor(() => fixture.commands.length === 1);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    fixture.host.mode = 'ready'; integration.handleMainPrompt();
+    if (stop === 'UI detach') integration.disposeUi();
+    else if (stop === 'runtime exit') integration.handleRuntimeExit();
+    else onCancel();
+    assert.equal(await result, false);
+    t.mock.timers.tick(10000);
+    await waitFor(() => !integration.reconnectInFlight);
+    assert.equal(fixture.commands.length, 1);
+    assert.deepEqual(fixture.warnings, []);
+  });
+}
+
+test('managed background reattachment waits for live runtime state and retries without focus', async t => {
+  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const fixture = integrationFixture(t, { endpoint: 'unavailable-upstream' });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  fixture.host.attachment = new SessionAttachment(true);
+  const integration = fixture.create();
+  integration.handleMainPrompt(); // Replayed historical prompt is insufficient.
+  integration.setActive(true);
+  await delay(20);
+  assert.equal(fixture.commands.length, 0);
+  integration.setActive(false);
+  fixture.host.attachment.runtimeReady = true;
+  integration.handleRuntimeState();
+  integration.handleMainPrompt();
+  await waitFor(() => fixture.commands.length === 1);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await waitFor(() => fixture.commands.length === attempt);
+    t.mock.timers.tick(5000);
+    assert.equal(fixture.commands.length, attempt, 'no second command while R is executing');
+    fixture.host.mode = 'ready'; integration.handleMainPrompt();
+    t.mock.timers.tick(1500);
+  }
+  const result = await fixture.host.attachment.result;
+  assert.equal(result.status, 'failed'); assert.equal(result.stage, 'vscode-r');
+  assert.equal(fixture.commands.length, 3);
+  assert.deepEqual(fixture.warnings, [], 'manager owns the batch notification');
+  assert.equal(fixture.host.mode, 'ready');
+});
+
+for (const edit of ['Ctrl+C', 'Escape', 'Backspace', 'Delete', 'history']) {
+test(`clearing restored input with ${edit} resumes pending attachment without a prompt or refocus`, async t => {
+  const { createTerminal, runtime } = require('../helpers/submission-terminal.cjs');
+  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { terminal, commands } = createTerminal();
+  const fixture = integrationFixture(t, { endpoint: 'upstream' });
+  terminal.extensionPath = path.resolve(__dirname, '../..');
+  terminal.attachment = new SessionAttachment(true);
+  terminal.attachment.runtimeReady = true;
+  terminal.rProcess = { sessionId: randomUUID() };
+  terminal.inputState.insertText('unsent <- 42');
+  const integration = fixture.create(terminal.runtimeHostAdapter);
+  const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+    vscode: { EventEmitter: class {}, workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }) } },
+    './rTerminal/lang': {},
+    './rTerminal/runtime': { ...runtime, notifyRuntimeInputChanged: () => integration.handleInputChanged() },
+  });
+  Object.setPrototypeOf(terminal, RTerminal.prototype);
+  integration.handleRuntimeState(); integration.handleMainPrompt();
+  await delay(20);
+  assert.deepEqual(commands, []);
+  if (edit === 'Ctrl+C') terminal.handleInput('\x03');
+  if (edit === 'Escape') { terminal.handleInput('\x1b'); terminal.handleInput('\x1b'); }
+  if (edit === 'Backspace') terminal.handleInput('\x7f'.repeat(terminal.inputState.text.length));
+  if (edit === 'Delete') { terminal.inputState.cursorPosition = 0; terminal.handleInput('\x1b[3~'.repeat(terminal.inputState.text.length)); }
+  if (edit === 'history') terminal.inputState.applyHistoryEntry(null);
+  assert.equal(terminal.inputState.text, '');
+  await waitFor(() => commands.length === 1);
+  assert.equal(commands.length, 1, 'clearing the draft should wake the pending safe attachment');
+  assert.equal(commands[0].type, 'submit');
+  assert.equal(terminal.attachment.state, 'pending');
+});
+}
+
+test('input changes preserve attachment safety and the exhausted retry limit', async t => {
+  const fixture = integrationFixture(t, { endpoint: 'upstream' });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  const integration = fixture.create();
+  integration.handleMainPrompt();
+  integration.managedRequest = true;
+  for (const unsafe of [
+    { mode: 'executing' }, { mode: 'reply' }, { promptReady: false }, { promptKind: 'cont' },
+    { activeSubmission: {} }, { submissionPending: true }, { inputState: { text: 'still editing' } },
+    { hasPendingInput: () => true },
+  ]) {
+    const previous = Object.fromEntries(Object.keys(unsafe).map(key => [key, fixture.host[key]]));
+    Object.assign(fixture.host, unsafe);
+    integration.handleInputChanged();
+    await delay(5);
+    assert.equal(fixture.commands.length, 0);
+    Object.assign(fixture.host, previous);
+  }
+  integration.reconnectRetryBlocked = true;
+  integration.reconnectAttempts = 3;
+  integration.handleInputChanged();
+  await delay(10);
+  assert.equal(fixture.commands.length, 0);
+  assert.equal(integration.reconnectAttempts, 3);
+});
