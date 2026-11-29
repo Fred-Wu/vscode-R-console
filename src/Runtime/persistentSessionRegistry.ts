@@ -561,6 +561,7 @@ export class PersistentSessionStorage {
   private readonly scope: string;
   private readonly registered = new Set<string>();
   private readonly legacyRuntimeRecords = new Map<string, ShutdownRecord>();
+  private legacyReplayRequiresRestart = false;
   private reportedError: string | undefined;
   private runtimeRecords = new Map<string, PersistedConsoleRecord>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -572,7 +573,9 @@ export class PersistentSessionStorage {
     readonly nativeHelper = path.resolve(__dirname, "../../bundled/bin", process.platform === "win32" ? "R_CONSOLE_HOST.exe" : "R_CONSOLE_HOST"),
     private readonly reconnectStore: SessionReconnectStore = new RuntimeSessionReconnectStore(nativeHelper)) {
     this.scope = digest(path.resolve(filePath));
-    this.replay = new PersistentSessionRegistry(filePath, readKey, onError, undefined, nativeHelper, {
+    this.replay = new PersistentSessionRegistry(filePath, readKey, message => {
+      if (!this.legacyReplayRequiresRestart || !message.startsWith("Some saved R Console sessions could not be decrypted.")) onError(message);
+    }, undefined, nativeHelper, {
       encode: record => {
         if (!isPersistedConsoleRecord(record)) throw new Error("Invalid console replay");
         const identity = identityOf(record);
@@ -586,6 +589,11 @@ export class PersistentSessionStorage {
         if (entry && isObjectRecord(record) && isObjectRecord(record.terminal)) {
           return { terminal: { runtime: entry.terminal.runtime, options: entry.terminal.options, ui: record.terminal.ui },
             location: record.location, terminalName: record.terminalName };
+        }
+        if (isObjectRecord(record) && isObjectRecord(record.terminal) &&
+            isObjectRecord(record.terminal.runtime) && typeof record.terminal.runtime.authToken === "string") {
+          this.legacyReplayRequiresRestart = true;
+          this.report("This saved R session requires runtime credential retrieval. Start a new R Console to use persistent reattachment. Existing replay has been preserved.");
         }
         // Replay is restored only for a runtime discovered through this scope.
         throw new Error("Runtime discovery required for replay restoration");
@@ -614,6 +622,7 @@ export class PersistentSessionStorage {
     this.scheduledSave = undefined;
     const pending = this.queue.then(async () => {
       if (this.disposed) return [];
+      this.legacyReplayRequiresRestart = false;
       this.registered.clear();
       this.runtimeRecords.clear();
       for (const [id, entry] of this.legacyRuntimeRecords) {

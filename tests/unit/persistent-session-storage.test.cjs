@@ -83,12 +83,16 @@ for (const failure of ["missing", "malformed", "not a file", "bad authentication
 }
 
 test("old combined replay cannot substitute for runtime discovery", async t => {
-  const { file, keys, create, memory } = fixture(t);
+  const { file, keys, store, memory } = fixture(t);
+  const errors = [];
   const entry = session({ authToken: "a".repeat(64) });
   keys.seed(file, { sessions: [entry] });
   const original = fs.readFileSync(file);
-  const registry = create();
+  const registry = new PersistentSessionStorage(file, keys.readKey, message => errors.push(message), undefined, store);
+  t.after(() => registry.dispose());
   assert.deepEqual(await registry.load(), []);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /Start a new R Console/);
   assert.equal(memory.size, 0);
   await registry.save([]);
   assert.deepEqual(fs.readFileSync(file), original, "preserve unreadable legacy replay without copying credentials");
