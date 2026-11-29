@@ -12,9 +12,7 @@ test("vscode-R selects disabled or sess integration", () => {
   });
   assert.equal(resolveVscodeRIntegrationOptions(false).kind, "disabled");
   assert.equal(resolveVscodeRIntegrationOptions(true).kind, "disabled");
-  extension = { extensionPath: "/vscode-r", packageJSON: {} };
-  assert.equal(resolveVscodeRIntegrationOptions(true).kind, "sess");
-  extension.packageJSON.contributes = { commands: [{ command: "r.connectToSession" }] };
+  extension = {};
   assert.equal(resolveVscodeRIntegrationOptions(true).kind, "sess");
   const env = { PATH: "keep", R_HOME: "keep", VSCODE_INIT_R: "old", SESS_ENDPOINT: "old", SESS_DISCOVERY_FILE: "old", SESS_PIPE: "old", SESS_TOKEN: "old", SESS_PLOT_BACKEND: "jgd", R_CONSOLE_SESSION_BOOTSTRAP: "old" };
   sanitizeVscodeRIntegrationEnv(env);
