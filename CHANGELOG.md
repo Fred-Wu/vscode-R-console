@@ -7,24 +7,26 @@ All notable changes to R Console will be documented in this file.
 ### Breaking Changes
 
 - The console connection protocol has changed from version 2 to version 4. Save your work and close existing R consoles before upgrading; older sessions cannot reconnect. Starting a new console clears obsolete session records, so saved output and drafts from those sessions are not carried forward.
-- Completion now uses the running R session and installed packages by default. Enable `r.console.completion.staticAnalysis` to also infer suggestions from code you have not submitted.
 - Removed the older vscode-R session integration. Session features now require vscode-R's current session API; if it is unavailable, the console starts with a warning and without workspace, plot, help and viewer integration.
 
 ### Security Enhancements
 
 - Saved console output and drafts are encrypted. Connection credentials and encryption keys stay in memory for the lifetime of the R process. Command history remains separately stored and is not covered by this encryption.
 - Strengthened protection of local session connections and saved-session keys against access by other operating-system users. Closing an older session verifies its identity first; a failed check leaves it running and reports the problem.
-- Live member and argument completion reads stored information without running custom R code or triggering calculations to discover suggestions. Objects that require those operations may offer fewer suggestions; optional source analysis can help where supported.
+- Live-session completion avoids evaluation side effects: inspecting members and function arguments does not evaluate expressions, invoke custom accessors or force deferred values. When safe inspection is unavailable, suggestions are omitted or inferred from source when static analysis is enabled.
 - Package monitoring pauses when a library or one of its parent folders is replaced or redirected, and asks you to review the new location. It skips links inside package libraries. These protections apply to background monitoring; R code and package loading retain their normal filesystem access.
 
 ### Added
 
-- Suggestions for safely accessible nested members and stored function or method arguments in both Quick Pick and inline completion.
-- Automatic completion refresh after package installation, removal or update, with library status and recovery details in the **R Console Language Server** output channel.
+- Package monitoring in the **R Console Language Server** output channel. Open **View → Output** and select that channel to see package-library paths in search order, package counts, installations, updates and removals, completion refreshes, and monitoring warnings and recovery.
+- Live-session completion for stored nested members and function or method arguments in both Quick Pick and inline mode, using the current R objects without executing the expression being completed.
+- Optional source-based completion through `r.console.completion.staticAnalysis`, including suggestions inferred from code you have not submitted and supported function-call results without running those calls.
 - Recovery of a running persistent session even when its saved display state is missing or damaged. Connection failures offer **Retry** and **Close** actions; recovered sessions without saved display state open with an empty view.
 
 ### Changed
 
+- Completion uses the running R session and installed packages by default. Source analysis is available by enabling `r.console.completion.staticAnalysis`; Recent Input text suggestions remain available in both modes.
+- Package installation, removal and updates automatically refresh affected completions.
 - Pasted code, including multiline text and replies to R prompts, stays editable until you press Enter. Sending code from the editor continues to submit it.
 - Completion follows the active session's package-library search order. Package changes are collected while R is busy and applied after it returns to the main prompt.
 - The completion service restarts when needed to refresh changed packages, while the interactive R session keeps running. Each restart uses normal R startup files and the current library order.
