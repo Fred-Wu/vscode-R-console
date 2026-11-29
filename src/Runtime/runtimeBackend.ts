@@ -101,7 +101,7 @@ const STARTUP_TIMEOUT_MS = 5000;
 const INITIAL_CONNECT_GRACE_MS = 60000;
 const PERSISTENT_RECONNECT_GRACE_MS = 0;
 const RECONNECT_SOCKET_RETRY_MS = 100;
-const RECONNECT_ATTEMPT_TIMEOUT_MS = 5000;
+const MAX_CONNECTION_ATTEMPTS = 3;
 
 export interface RuntimeBackend {
   start(args: string[], options: RuntimeBackendStartOptions): RuntimeSessionHandle;
@@ -518,15 +518,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     generation: number
   ): Promise<void> {
     try {
-      const deadline = Date.now() + (state.startup ? INITIAL_CONNECT_GRACE_MS : RECONNECT_ATTEMPT_TIMEOUT_MS);
-      const info = await this.resolveReconnectInfo(state, deadline, generation);
-      if (state.attachGeneration !== generation || state.explicitClose) {
-        return;
-      }
-
-      state.reconnectInfo = { ...state.reconnectInfo, ...info };
-
-      const socket = await this.connectSocketWithRetry(state, info, generation, deadline);
+      const socket = await this.connectSocketWithRetry(state, generation);
       if (state.attachGeneration !== generation || state.explicitClose) {
         socket.destroy();
         return;
@@ -624,8 +616,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     }
   }
 
-  private async resolveReconnectInfo(state: BackendSessionState, deadline = Date.now() + RECONNECT_ATTEMPT_TIMEOUT_MS,
-    generation = state.attachGeneration): Promise<RuntimeSessionReconnectInfo> {
+  private async resolveReconnectInfo(state: BackendSessionState): Promise<RuntimeSessionReconnectInfo> {
     if (state.startup) {
       const startup = await state.startup;
       state.reconnectInfo = startup.runtime;
@@ -634,18 +625,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         return startup.runtime;
       }
     }
-    while (true) {
-      if (state.explicitClose || state.attachGeneration !== generation) throw new Error("Backend reconnect was cancelled.");
-      let info: RuntimeSessionReconnectInfo;
-      try { info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid); }
-      catch (error) {
-        if (Date.now() >= deadline || !isRuntimeSessionPidAlive(state.reconnectInfo.pid)) throw error;
-        await new Promise(resolve => setTimeout(resolve, RECONNECT_SOCKET_RETRY_MS));
-        continue;
-      }
-      assertBackendProtocolVersion(info.protocolVersion);
-      return info;
-    }
+    const info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid);
+    assertBackendProtocolVersion(info.protocolVersion);
+    return info;
   }
 
   private async connectSocket(info: RuntimeSessionReconnectInfo, initial?: Buffer, cancelled: () => boolean = () => false): Promise<net.Socket> {
@@ -662,49 +644,47 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     } finally { token?.fill(0); }
   }
 
-  private async connectSocketWithRetry(
-    state: BackendSessionState,
-    info: RuntimeSessionReconnectInfo,
-    generation: number,
-    deadline = Date.now() + RECONNECT_ATTEMPT_TIMEOUT_MS
-  ): Promise<net.Socket> {
-    assertBackendProtocolVersion(info.protocolVersion);
-    while (true) {
-      if (state.attachGeneration !== generation || state.explicitClose) {
-        throw new Error("backend reconnect was cancelled");
-      }
-
-      // On Windows, the spawned child may be only a launcher. It exits after
-      // the real detached host supplies its identity through the startup pipe.
-      // A launcher exit is not fatal while that runtime PID is alive.
-      const liveDetachedPid =
-        isRuntimeSessionPid(info.pid) &&
-        info.pid !== state.child?.pid &&
-        isRuntimeSessionPidAlive(info.pid);
-
-      if (state.child && state.child.exitCode !== null && !liveDetachedPid) {
-        throw new Error(`R backend exited with code ${state.child.exitCode}`);
-      }
-      if (state.child && state.child.signalCode !== null && !liveDetachedPid) {
-        throw new Error(`R backend exited with signal ${state.child.signalCode}`);
-      }
-      if (state.child && !liveDetachedPid && !isRuntimeSessionPidAlive(state.child.pid)) {
-        throw new Error(`R backend process ${state.child.pid} is no longer running`);
-      }
-      if (!state.child && isRuntimeSessionPid(info.pid) && !isRuntimeSessionPidAlive(info.pid)) {
-        throw new Error(`R backend process ${info.pid} is no longer running`);
-      }
-
-      // Fail closed on legacy or missing credentials instead of retrying insecurely.
-      const initial = state.initialCredential && Buffer.from(state.initialCredential);
+  private async connectSocketWithRetry(state: BackendSessionState, generation: number): Promise<net.Socket> {
+    const cancelled = () => state.attachGeneration !== generation || state.explicitClose;
+    for (let attempt = 1; ; attempt++) {
+      if (cancelled()) throw new Error("Backend reconnect was cancelled.");
       try {
-        return await this.connectSocket(info, initial, () => state.attachGeneration !== generation || state.explicitClose);
-      } catch (error) {
-        // A wrong server or mismatched secret must not be retried indefinitely.
-        if ((error instanceof BackendAuthenticationError && !error.retryable) || Date.now() >= deadline) throw error;
-      }
+        const info = await this.resolveReconnectInfo(state);
+        if (cancelled()) throw new Error("Backend reconnect was cancelled.");
+        state.reconnectInfo = info;
+        // On Windows, the spawned child may be only a launcher. It exits after
+        // the real detached host supplies its identity through the startup pipe.
+        // A launcher exit is not fatal while that runtime PID is alive.
+        const liveDetachedPid =
+          isRuntimeSessionPid(info.pid) &&
+          info.pid !== state.child?.pid &&
+          isRuntimeSessionPidAlive(info.pid);
 
-      await new Promise((resolve) => setTimeout(resolve, RECONNECT_SOCKET_RETRY_MS));
+        if (state.child && state.child.exitCode !== null && !liveDetachedPid) {
+          throw new Error(`R backend exited with code ${state.child.exitCode}`);
+        }
+        if (state.child && state.child.signalCode !== null && !liveDetachedPid) {
+          throw new Error(`R backend exited with signal ${state.child.signalCode}`);
+        }
+        if (state.child && !liveDetachedPid && !isRuntimeSessionPidAlive(state.child.pid)) {
+          throw new Error(`R backend process ${state.child.pid} is no longer running`);
+        }
+        if (!state.child && isRuntimeSessionPid(info.pid) && !isRuntimeSessionPidAlive(info.pid)) {
+          throw new Error(`R backend process ${info.pid} is no longer running`);
+        }
+        const initial = state.initialCredential && Buffer.from(state.initialCredential);
+        const socket = await this.connectSocket(info, initial, cancelled);
+        if (cancelled()) {
+          socket.destroy();
+          throw new Error("Backend reconnect was cancelled.");
+        }
+        return socket;
+      } catch (error) {
+        if (cancelled()) throw new Error("Backend reconnect was cancelled.");
+        if (error instanceof BackendProtocolVersionError ||
+            (error instanceof BackendAuthenticationError && !error.retryable) || attempt >= MAX_CONNECTION_ATTEMPTS) throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, RECONNECT_SOCKET_RETRY_MS));
     }
   }
 

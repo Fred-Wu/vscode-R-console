@@ -9,6 +9,12 @@ const loadSource = require("../helpers/load-source.cjs");
 const { authenticateBackendSocket, BackendAuthenticationError, BACKEND_AUTH_TIMEOUT_MS } =
   loadSource("src/Runtime/backendAuthentication.ts");
 
+function connectFixture(backend, state, info) {
+  state.reconnectInfo = info;
+  backend.resolveReconnectInfo = async () => info;
+  return backend.connectSocketWithRetry(state, 1);
+}
+
 const token = "0123456789abcdef".repeat(4);
 
 test("Rust and TypeScript use the same backend authentication deadline", () => {
@@ -122,7 +128,7 @@ test("runtime backend retries a transient closed handshake without trusting an i
   });
   const info = { sessionId: "transient", port, authToken: token, protocolVersion: 4 };
   const state = { child: undefined, attachGeneration: 1, explicitClose: false, authToken: token };
-  const socket = await backend.connectSocketWithRetry(state, info, 1);
+  const socket = await connectFixture(backend, state, info);
   assert.ok(credentials.every(copy => copy.every(byte => byte === 0)));
   assert.ok(connections >= 2, "a prematurely closed socket must not permanently prevent reconnection");
   socket.destroy();
@@ -169,7 +175,7 @@ test("cancelling during credential retrieval clears the late copy without openin
   });
   const backend = new RustSidecarRuntimeBackend("unused");
   const state = { attachGeneration: 1, explicitClose: false };
-  const connecting = backend.connectSocketWithRetry(state, { sessionId: "test", port: 12345, protocolVersion: 4 }, 1);
+  const connecting = connectFixture(backend, state, { sessionId: "test", port: 12345, protocolVersion: 4 });
   await pending;
   state.attachGeneration++;
   release(copy);
@@ -191,39 +197,116 @@ test('reattachment retries unavailable credentials and eventually authenticates'
     socket.once('data', proof => socket.write(frame(24, mac('rconsole-backend-server-v2', nonce, proof.subarray(12, 44)))));
   });
   const backend = new RustSidecarRuntimeBackend('unused');
-  const socket = await backend.connectSocketWithRetry({ attachGeneration: 1, explicitClose: false },
-    { sessionId: 'test', pid: process.pid, port, protocolVersion: 4 }, 1);
+  const socket = await connectFixture(backend, { attachGeneration: 1, explicitClose: false }, { sessionId: 'test', pid: process.pid, port, protocolVersion: 4 });
   socket.destroy(); assert.equal(reads, 3);
 });
 
-test('broker retries are bounded and cancellation stops metadata retries', async () => {
-  let reads = 0;
+test('three attempts cover metadata, credential and authentication failures together', async t => {
+  const order = [];
+  let metadataReads = 0;
+  let credentialReads = 0;
+  const port = await startServer(t, socket => { order.push('authenticate'); socket.destroy(); });
+  const info = { sessionId: 'test', pid: process.pid, port, protocolVersion: 4 };
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': { isSessionRegistryIdentity: () => true,
-      readSessionCredential: async () => { reads++; throw new Error('unavailable'); },
-      readSessionConnection: async () => { reads++; throw new Error('unavailable'); } },
+    './sessionRegistryKey': {
+      isSessionRegistryIdentity: () => true,
+      readSessionConnection: async () => {
+        order.push('metadata');
+        if (++metadataReads === 1) throw new Error('metadata unavailable');
+        return info;
+      },
+      readSessionCredential: async () => {
+        order.push('credential');
+        if (++credentialReads === 1) throw new Error('credential unavailable');
+        return Buffer.from(token);
+      },
+    },
   });
   const backend = new RustSidecarRuntimeBackend('unused');
-  const state = { attachGeneration: 1, explicitClose: false, reconnectInfo: { sessionId: 'test', pid: process.pid } };
-  await assert.rejects(backend.connectSocketWithRetry(state, { protocolVersion: 4 }, 1, Date.now() - 1), /temporarily unavailable/);
-  assert.equal(reads, 1);
-  const pending = backend.resolveReconnectInfo(state);
-  state.attachGeneration++;
-  await assert.rejects(pending, /cancelled/);
-  assert.equal(reads, 2);
+  await assert.rejects(backend.connectSocketWithRetry({ reconnectInfo: info, attachGeneration: 1 }, 1), /closed/);
+  assert.deepEqual(order, ['metadata', 'metadata', 'credential', 'metadata', 'credential', 'authenticate']);
 });
 
-test('connection metadata retrieval retries before surfacing an attach failure', async () => {
+test('unavailable metadata stops after exactly three attempts without reading credentials', async () => {
   let reads = 0;
-  const info = { sessionId: 'test', pid: process.pid, port: 12345, protocolVersion: 4 };
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
-    './sessionRegistryKey': { readSessionConnection: async () => {
-      if (++reads === 1) throw new Error('temporarily unavailable'); return info;
-    } },
+    './sessionRegistryKey': {
+      readSessionConnection: async () => { reads++; throw new Error('metadata unavailable'); },
+      readSessionCredential: async () => assert.fail('metadata must precede credentials'),
+    },
   });
+  await assert.rejects(new RustSidecarRuntimeBackend('unused').connectSocketWithRetry({
+    reconnectInfo: { sessionId: 'test', pid: process.pid }, attachGeneration: 1,
+  }, 1), /metadata unavailable/);
+  assert.equal(reads, 3);
+});
+
+for (const outcome of ['response', 'failure']) {
+  test(`cancellation during a delayed metadata ${outcome} prevents credentials and retries`, async () => {
+    let resolveMetadata, rejectMetadata, reads = 0;
+    const response = new Promise((resolve, reject) => { resolveMetadata = resolve; rejectMetadata = reject; });
+    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
+      './sessionRegistryKey': {
+        readSessionConnection: () => { reads++; return response; },
+        readSessionCredential: async () => assert.fail('cancelled attachment must not read credentials'),
+      },
+    });
+    const state = { reconnectInfo: { sessionId: 'test', pid: process.pid }, attachGeneration: 1 };
+    const pending = new RustSidecarRuntimeBackend('unused').connectSocketWithRetry(state, 1);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(reads, 1, 'a pending request must not overlap another attempt');
+    state.attachGeneration++;
+    if (outcome === 'response') resolveMetadata({ ...state.reconnectInfo, protocolVersion: 4 });
+    else rejectMetadata(new Error('metadata unavailable'));
+    await assert.rejects(pending, /cancelled/);
+    assert.equal(reads, 1);
+  });
+}
+
+test('authentication timeouts close each socket before retrying the full sequence', async t => {
+  const order = [], sockets = [], credentials = [];
+  const port = await startServer(t, () => {});
+  const info = { sessionId: 'test', pid: process.pid, port, protocolVersion: 4 };
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts', {
+    './sessionRegistryKey': {
+      isSessionRegistryIdentity: () => true,
+      readSessionConnection: async () => {
+        assert.ok(sockets.every(socket => socket.destroyed));
+        order.push('metadata'); return info;
+      },
+      readSessionCredential: async () => {
+        order.push('credential');
+        const copy = Buffer.from(token); credentials.push(copy); return copy;
+      },
+    },
+    './backendAuthentication': {
+      BackendAuthenticationError,
+      authenticateBackendSocket: (socket, credential) => {
+        sockets.push(socket); order.push('authenticate');
+        return authenticateBackendSocket(socket, credential, 50);
+      },
+    },
+  });
+  await assert.rejects(new RustSidecarRuntimeBackend('unused').connectSocketWithRetry({
+    reconnectInfo: info, attachGeneration: 1,
+  }, 1), /timed out/);
+  assert.deepEqual(order, Array(3).fill(['metadata', 'credential', 'authenticate']).flat());
+  assert.ok(sockets.every(socket => socket.destroyed));
+  assert.ok(credentials.every(copy => copy.every(byte => byte === 0)));
+});
+
+test('startup awaits the detached runtime identity before checking the exited launcher', async () => {
+  const info = { sessionId: 'test', pid: process.pid, port: 12345, protocolVersion: 4 };
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
   const backend = new RustSidecarRuntimeBackend('unused');
-  assert.deepEqual(await backend.resolveReconnectInfo({ reconnectInfo: info, attachGeneration: 1 }), info);
-  assert.equal(reads, 2);
+  const socket = { destroy() {} };
+  backend.connectSocket = async () => socket;
+  const state = {
+    reconnectInfo: { sessionId: 'test', pid: -1 },
+    startup: Promise.resolve({ persistent: false, runtime: info }),
+    child: { pid: -1, exitCode: 0, signalCode: null }, attachGeneration: 1,
+  };
+  assert.equal(await backend.connectSocketWithRetry(state, 1), socket);
 });
 
 test('an ephemeral startup retains its operation credential across a transient handshake failure', async t => {
@@ -241,7 +324,7 @@ test('an ephemeral startup retains its operation credential across a transient h
   const backend = new RustSidecarRuntimeBackend('unused');
   const credential = Buffer.from(token);
   const state = { attachGeneration: 1, explicitClose: false, initialCredential: credential };
-  const socket = await backend.connectSocketWithRetry(state, { port, protocolVersion: 4 }, 1);
+  const socket = await connectFixture(backend, state, { port, protocolVersion: 4 });
   socket.destroy(); credential.fill(0);
   assert.equal(connections, 2);
 });
@@ -257,7 +340,7 @@ test('an invalid authentication proof fails without another automatic connection
     socket.write(frame(22, Buffer.alloc(32, 23)));
     socket.once('data', () => socket.write(frame(24, Buffer.alloc(32, 99))));
   });
-  await assert.rejects(new RustSidecarRuntimeBackend('unused').connectSocketWithRetry(
-    { attachGeneration: 1, explicitClose: false }, { port, protocolVersion: 4 }, 1), /identity verification failed/);
+  await assert.rejects(connectFixture(new RustSidecarRuntimeBackend('unused'),
+    { attachGeneration: 1, explicitClose: false }, { port, protocolVersion: 4 }), /identity verification failed/);
   assert.equal(reads, 1); assert.equal(connections, 1);
 });

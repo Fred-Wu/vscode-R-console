@@ -330,10 +330,13 @@ credential from the protected runtime broker and clears that operation's buffer
 when authentication completes or fails. Backend session state retains only
 non-secret connection identity. The initial connection uses the generated startup
 credential for its bounded authentication operation and releases it on completion
-or cancellation. Reattachment retries broker and transport failures within a
-five-second scheduling budget; protocol mismatch and invalid authentication proofs
-fail immediately. Exhausted retries leave the original runtime alive for another
-attachment attempt.
+or cancellation. Startup and reattachment make at most three sequential connection
+attempts. Each attempt obtains connection details, validates the protocol, obtains
+credentials and authenticates TCP. Temporary failures restart that sequence after a 100 ms
+pause. Broker requests retain their three-second timeout (3.5 seconds for the
+Windows helper), and TCP authentication has a three-second timeout. Protocol
+mismatch and invalid authentication proofs fail immediately. Exhausted retries
+leave the original runtime alive for another attachment attempt.
 
 The runtime checks process liveness before reconnecting:
 
@@ -451,7 +454,7 @@ begins after a request is sent to a ready R session.
 | Optional session data requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace/completion data when the request expires. |
 | Legacy HTTP session data | 1.2 seconds of inactivity; 16 MiB response | Progressing responses may take longer. Response abort/error/close events settle the request directly. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
-| Backend startup and reconnect | 5 seconds for the startup pipe; 60-second initial connection grace; unlimited persistent reconnect grace | The 100 ms retry interval schedules connection attempts. Detached shutdown uses a 2-second socket inactivity timeout. |
+| Backend startup and reconnect | 5 seconds for the startup pipe; 60-second initial connection grace; unlimited persistent reconnect grace | At most three connection attempts, separated by 100 ms, each await their request and authentication timeouts. Detached shutdown uses a 2-second socket inactivity timeout. |
 | Manual session recovery | 1.5 seconds after R returns to its main prompt | Waits for attachment confirmation after the recovery command finishes. |
 
 Terminal rendering and completion use debounces to schedule UI work. Native

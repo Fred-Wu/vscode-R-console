@@ -79,7 +79,7 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
   }
   const request = Buffer.alloc(37);
   request.write(credential ? "RCA1" : "RCK1", "ascii");
-  return exchangeUnixBroker(identity, request);
+  return exchangeUnixBroker(identity, request, !credential);
 }
 
 async function exchangeUnixBroker(identity: { sessionId: string; pid?: number }, request: Buffer, retryUnavailable = true): Promise<Buffer> {
