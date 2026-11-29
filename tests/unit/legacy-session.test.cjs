@@ -16,14 +16,14 @@ function frame(kind, payload) {
   header.writeUInt32LE(payload.length); header.writeUInt16LE(kind, 4);
   return Buffer.concat([header, payload]);
 }
-function greeting(pid, protocolVersion = 1) {
+function greeting(pid, protocolVersion = 1, capabilities = ["shutdown"]) {
   return Buffer.concat([
-    frame(1, Buffer.concat([u32(protocolVersion), string("embedded-r-host"), u32(1), string("shutdown")])),
+    frame(1, Buffer.concat([u32(protocolVersion), string("embedded-r-host"), u32(capabilities.length), ...capabilities.map(string)])),
     frame(20, Buffer.concat([u32(pid), Buffer.from([0, 1])])),
   ]);
 }
 
-function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reusedPid = false, environmentMatches = true, currentVersion = 2, protocolVersion, windowsLookupError, windowsIdentity } = {}) {
+function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reusedPid = false, environmentMatches = true, currentVersion = 2, protocolVersion, windowsLookupError, windowsIdentity, forbidHistoricalReads = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-old-process-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const entry = session({ legacy: protocolVersion === undefined || protocolVersion === 1, pid: 4242,
@@ -35,26 +35,38 @@ function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reused
   const writeBootstrap = () => fs.writeFileSync(bootstrap, JSON.stringify({ pid: 4242, port: entry.terminal.runtime.port, protocolVersion }));
   writeBootstrap();
   let alive = true;
+  const historicalReads = [];
   const expectedEnvironment = `VSC_R_BACKEND_SESSION_FILE=${environmentMatches ? bootstrap : "/different-session.json"}`;
   const api = loadSource("src/Runtime/sessions/legacySession.ts", {
     os: { tmpdir: () => directory },
     fs: { ...fs, promises: { ...fs.promises,
       readlink: async () => `/bin/${processName}`,
-      readFile: async (file, encoding) => file === "/proc/4242/environ" ? expectedEnvironment + "\0" : fs.promises.readFile(file, encoding),
+      readFile: async (file, encoding) => {
+        historicalReads.push(file);
+        if (forbidHistoricalReads) throw new Error("Historical metadata must not be read");
+        return file === "/proc/4242/environ" ? expectedEnvironment + "\0" : fs.promises.readFile(file, encoding);
+      },
+      stat: async file => {
+        historicalReads.push(file);
+        if (forbidHistoricalReads) throw new Error("Bootstrap metadata must not be inspected");
+        return fs.promises.stat(file);
+      },
     } },
     child_process: { execFile: (_file, args, options, callback) => {
       if (platform === "win32") {
+        if (forbidHistoricalReads && args.some(arg => arg.includes('StartTime'))) historicalReads.push('process creation time');
         assert.equal(options.windowsHide, true);
         assert.ok(options.signal instanceof AbortSignal);
         if (windowsLookupError) return callback(windowsLookupError);
         callback(null, { stdout: JSON.stringify(windowsIdentity ?? { name: processName, startedMs: reusedPid ? Date.now() + 10000 : 1 }) });
       } else {
+        if (args.includes('eww')) historicalReads.push('process environment');
         callback(null, { stdout: args.includes("comm=") ? `/bin/${processName}\n` : `${processName} ${expectedEnvironment}\n` });
       }
     } },
     "./persistentSessionRegistry": { ...registry, isProcessAlive: () => alive },
   }, { "process.platform": JSON.stringify(platform) });
-  return { ...api, entry, bootstrap, writeBootstrap, stop: () => { alive = false; } };
+  return { ...api, entry, bootstrap, writeBootstrap, historicalReads, stop: () => { alive = false; } };
 }
 
 for (const platform of ["win32", "linux", "darwin"]) {
@@ -188,7 +200,7 @@ test("process identity is rechecked after confirmation, before connecting", asyn
   await assert.rejects(f.closeLegacySession(f.entry), /no longer matches/);
 });
 
-async function authenticatedEndpoint(t, f, { forgedProof = false, liveVersion = f.entry.terminal.runtime.protocolVersion, livePid = 4242 } = {}) {
+async function authenticatedEndpoint(t, f, { forgedProof = false, liveVersion = f.entry.terminal.runtime.protocolVersion, livePid = 4242, liveCapabilities } = {}) {
   const commands = [];
   const sockets = new Set();
   const token = f.entry.terminal.runtime.authToken;
@@ -216,7 +228,7 @@ async function authenticatedEndpoint(t, f, { forgedProof = false, liveVersion = 
       authenticated = true;
       socket.write(Buffer.concat([
         frame(24, forgedProof ? Buffer.alloc(32, 99) : mac("rconsole-backend-server-v2", clientNonce)),
-        greeting(livePid, liveVersion),
+        greeting(livePid, liveVersion, liveCapabilities),
       ]));
     });
     socket.write(frame(22, nonce));
@@ -248,12 +260,15 @@ test("protocol 3 cleanup after upgrade to 4 accepts only minimal shutdown creden
   assert.deepEqual(Buffer.concat(commands), frame(17, Buffer.alloc(0)));
 });
 
-for (const options of [{ forgedProof: true }, { liveVersion: 1 }, { livePid: 4243 }]) {
+for (const options of [{ forgedProof: true }, { liveVersion: 1 }, { livePid: 4243 }, { liveCapabilities: [] }]) {
   test(`authenticated cleanup rejects mismatched identity: ${JSON.stringify(options)}`, async t => {
-    const f = fixture(t, { protocolVersion: 2, currentVersion: 3 });
+    const f = fixture(t, { protocolVersion: 2, currentVersion: 3, forbidHistoricalReads: true });
     const commands = await authenticatedEndpoint(t, f, options);
+    const original = fs.readFileSync(f.bootstrap);
     await assert.rejects(f.closeLegacySession(f.entry));
     assert.deepEqual(commands, []);
+    assert.deepEqual(f.historicalReads, []);
+    assert.deepEqual(fs.readFileSync(f.bootstrap), original);
   });
 }
 
@@ -262,4 +277,39 @@ test("an authenticated old session never falls back to unauthenticated shutdown"
   const received = await endpoint(t, f, greeting(4242));
   await assert.rejects(f.closeLegacySession(f.entry));
   assert.deepEqual(received, []);
+});
+
+for (const platform of ['win32', 'linux', 'darwin']) {
+  for (const bootstrapState of ['missing', 'malformed']) {
+    test(`authenticated shutdown ignores ${bootstrapState} bootstrap and environment (${platform})`, async t => {
+      const f = fixture(t, { platform, protocolVersion: 2, currentVersion: 4,
+        environmentMatches: false, reusedPid: true, forbidHistoricalReads: true });
+      const commands = await authenticatedEndpoint(t, f);
+      if (bootstrapState === 'missing') fs.rmSync(f.bootstrap);
+      else fs.writeFileSync(f.bootstrap, '{broken');
+      await f.closeLegacySession(f.entry);
+      assert.deepEqual(Buffer.concat(commands), frame(17, Buffer.alloc(0)));
+      assert.deepEqual(f.historicalReads, [], 'neither content, timestamps nor environment participate in authentication');
+    });
+  }
+}
+
+test('mutual authentication and matching backend identity allow shutdown when OS inspection is unavailable', async t => {
+  const f = fixture(t, { protocolVersion: 2, currentVersion: 4, forbidHistoricalReads: true,
+    windowsLookupError: Object.assign(new Error('lookup denied'), { code: 'EACCES' }) });
+  const commands = await authenticatedEndpoint(t, f);
+  await f.closeLegacySession(f.entry);
+  assert.deepEqual(Buffer.concat(commands), frame(17, Buffer.alloc(0)));
+  assert.deepEqual(f.historicalReads, []);
+});
+
+test('unavailable OS inspection never permits shutdown without a valid mutual-authentication proof', async t => {
+  const f = fixture(t, { protocolVersion: 2, currentVersion: 4, forbidHistoricalReads: true,
+    windowsLookupError: Object.assign(new Error('lookup denied'), { code: 'EACCES' }) });
+  const commands = await authenticatedEndpoint(t, f, { forgedProof: true });
+  const original = fs.readFileSync(f.bootstrap);
+  await assert.rejects(f.closeLegacySession(f.entry), /identity verification failed/);
+  assert.deepEqual(commands, []);
+  assert.deepEqual(f.historicalReads, []);
+  assert.deepEqual(fs.readFileSync(f.bootstrap), original);
 });

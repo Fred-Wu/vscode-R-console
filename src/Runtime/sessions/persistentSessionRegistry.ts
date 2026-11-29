@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import * as fs from "fs";
 import { spawn } from "child_process";
 import * as path from "path";
+import * as os from "os";
 import type * as vscode from "vscode";
 import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../../Terminal/rTerminal";
 import type { RuntimeSessionReconnectInfo } from "../backend/runtimeBackend";
@@ -252,14 +253,7 @@ export class PersistentSessionRegistry {
         if (Object.hasOwn(parsed, "format")) throw new Error("Unsupported registry format");
         records = parsed.sessions;
       }
-      this.legacyRecords = records.map(shutdownRecord).filter((entry): entry is ShutdownRecord =>
-        entry !== undefined && isProcessAlive(entry.terminal.runtime.pid));
-      // Inspect old process identities on activation/explicit refresh, with the
-      // same concurrency and scheduling budget as registry key reads.
-      const deadline = Date.now() + KEY_READ_BUDGET_MS;
-      await mapRegistryEntries(this.legacyRecords, async entry => {
-        if (!this.disposed && Date.now() < deadline) await this.retireLegacySession(entry);
-      });
+      this.legacyRecords = records.map(shutdownRecord).filter((entry): entry is ShutdownRecord => entry !== undefined);
       if (this.disposed) return [];
       if (plaintext) {
         // The original file is the retry source. Keep it byte-for-byte until
@@ -314,7 +308,7 @@ export class PersistentSessionRegistry {
           return false;
         }
       } catch {
-        this.reportError("R Console could not remove its old session registry. The original file has been preserved for retry.");
+        this.reportError("R Console could not remove its old session files. The original registry has been preserved for retry.");
         return false;
       }
       return this.saveInternal(batch.records);
@@ -338,6 +332,15 @@ export class PersistentSessionRegistry {
     return false;
   }
 
+  private removeLegacyBootstrap(entry: ShutdownRecord): void {
+    // Protocol 4 introduced memory-only discovery. Historical paths are derived
+    // from validated UUIDs; unlink never reads or follows a bootstrap symlink.
+    if (entry.terminal.runtime.protocolVersion >= 4) return;
+    const file = path.join(os.tmpdir(), `r-console-session-${entry.terminal.runtime.sessionId}.json`);
+    try { fs.unlinkSync(file); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+
   private async cleanupPlaintext(): Promise<boolean> {
     if (!this.plaintextIdentities) return this.writable;
     const stopped = () => this.plaintextIdentities!.every(identity => identity !== undefined &&
@@ -346,6 +349,7 @@ export class PersistentSessionRegistry {
     await this.withFileLock(() => {
       this.assertRegistryUnchanged();
       if (!stopped()) throw new Error("An old session process is still running");
+      for (const entry of this.legacyRecords) this.removeLegacyBootstrap(entry);
       fs.rmSync(this.filePath, { force: true });
       this.originalDigest = undefined;
     });
@@ -365,12 +369,14 @@ export class PersistentSessionRegistry {
       if (!this.legacyRecords.some(item => identityKey(item.terminal.runtime) === id)) return true;
       if (isProcessAlive(selected.terminal.runtime.pid) && !await this.retireLegacySession(selected)) return false;
       try {
+        this.retiredLegacyIdentities.add(id);
+        this.removeLegacyBootstrap(selected);
         // Other live or unidentifiable rows keep the original file available.
         await this.cleanupPlaintext();
         this.legacyRecords = this.legacyRecords.filter(item => identityKey(item.terminal.runtime) !== id);
         return true;
       } catch {
-        this.reportError("R Console could not remove its old session registry. The original file has been preserved for retry.");
+        this.reportError("R Console could not remove its old session files. The original registry has been preserved for retry.");
         return false;
       }
     });

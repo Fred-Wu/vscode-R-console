@@ -27,6 +27,7 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
   if (!pid) return unverified("The saved session does not identify its process.");
   if (!isProcessAlive(pid)) return { state: "stopped", pid };
   const { sessionId, port } = entry.terminal.runtime;
+  const authenticated = (entry.terminal.runtime.protocolVersion ?? 1) >= 2;
   if (!UUID.test(sessionId)) return unverified("The saved session ID is invalid.");
   if (!entry.terminal.runtime.authToken && (entry.terminal.runtime.protocolVersion ?? 1) >= 2) {
     try {
@@ -43,37 +44,39 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
       operation = "Looking up the backend process with PowerShell";
       // Numeric PID only; no user-controlled path or shell text is interpolated.
       const script = `$p = Get-Process -Id ${pid} -ErrorAction Stop; ` +
-        `[pscustomobject]@{name=$p.ProcessName; startedMs=([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress`;
+        (authenticated ? `[pscustomobject]@{name=$p.ProcessName}` :
+          `[pscustomobject]@{name=$p.ProcessName; startedMs=([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()}`) +
+        ` | ConvertTo-Json -Compress`;
       const { stdout } = await execute("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
         windowsHide: true, signal: AbortSignal.timeout(WINDOWS_PROCESS_LOOKUP_MS), maxBuffer: 65536,
       });
       operation = "Reading the PowerShell process identity";
       const identity = JSON.parse(stdout.trim());
-      if (typeof identity.name !== "string" || !identity.name.trim() ||
-          !Number.isFinite(identity.startedMs) || identity.startedMs <= 0) {
+      if (typeof identity.name !== "string" || !identity.name.trim()) {
         return unverified("The backend process identity is incomplete.");
       }
       if (identity.name !== "R_CONSOLE_HOST") return replaced();
+      if (authenticated) return { state: "verified", pid };
+      if (!Number.isFinite(identity.startedMs) || identity.startedMs <= 0) return unverified("The backend process identity is incomplete.");
       startedMs = identity.startedMs;
     } else if (process.platform === "linux") {
       operation = "Reading the backend process identity from /proc";
-      const [executable, environment] = await Promise.all([
-        fs.promises.readlink(`/proc/${pid}/exe`), fs.promises.readFile(`/proc/${pid}/environ`, "utf8"),
-      ]);
+      const executable = await fs.promises.readlink(`/proc/${pid}/exe`);
       if (!executable) return unverified("The backend executable could not be identified.");
       if (path.basename(executable.replace(/ \(deleted\)$/, "")) !== "R_CONSOLE_HOST") return replaced();
+      if (authenticated) return { state: "verified", pid };
+      const environment = await fs.promises.readFile(`/proc/${pid}/environ`, "utf8");
       if (!environment.split("\0").includes(`VSC_R_BACKEND_SESSION_FILE=${bootstrap}`)) {
         return unverified("The recorded PID belongs to a different process or session.");
       }
     } else if (process.platform === "darwin") {
       operation = "Reading the backend process identity with ps";
-      const [command, environment] = await Promise.all([
-        execute("/bin/ps", ["-p", String(pid), "-o", "comm="], { timeout: 5000 }),
-        execute("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], { timeout: 5000, maxBuffer: 1024 * 1024 }),
-      ]);
-      const marker = `VSC_R_BACKEND_SESSION_FILE=${bootstrap}`;
+      const command = await execute("/bin/ps", ["-p", String(pid), "-o", "comm="], { timeout: 5000 });
       if (!command.stdout.trim()) return unverified("The backend executable could not be identified.");
       if (path.basename(command.stdout.trim()) !== "R_CONSOLE_HOST") return replaced();
+      if (authenticated) return { state: "verified", pid };
+      const environment = await execute("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], { timeout: 5000, maxBuffer: 1024 * 1024 });
+      const marker = `VSC_R_BACKEND_SESSION_FILE=${bootstrap}`;
       if (!(`${environment.stdout.trim()} `).includes(`${marker} `)) {
         return unverified("The recorded PID belongs to a different process or session.");
       }
@@ -109,9 +112,13 @@ export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelpe
   // Verify identity after the user chooses Close, immediately before connecting.
   const status = await inspectLegacySession(entry, nativeHelper);
   if (status.state === "stopped" || status.state === "replaced") return;
-  if (status.state !== "verified") throw new Error(status.reason);
-  const pid = status.pid!;
   const { port, authToken, protocolVersion = 1 } = entry.terminal.runtime;
+  // A saved authenticated credential and the mutually authenticated backend
+  // greeting establish session identity even if OS inspection is unavailable.
+  if (status.state !== "verified" && !(isLegacyConsoleRecord(entry) && protocolVersion >= 2 && authToken)) {
+    throw new Error(status.reason);
+  }
+  const pid = status.pid!;
   const credential = protocolVersion >= 2
     ? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId: entry.terminal.runtime.sessionId, pid },
       nativeHelper))
