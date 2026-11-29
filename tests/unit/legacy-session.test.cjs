@@ -23,7 +23,7 @@ function greeting(pid, protocolVersion = 1) {
   ]);
 }
 
-function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reusedPid = false, environmentMatches = true, currentVersion = 2, protocolVersion, windowsLookupError } = {}) {
+function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reusedPid = false, environmentMatches = true, currentVersion = 2, protocolVersion, windowsLookupError, windowsIdentity } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-old-process-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const entry = session({ legacy: protocolVersion === undefined || protocolVersion === 1, pid: 4242,
@@ -47,7 +47,7 @@ function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reused
         assert.equal(options.windowsHide, true);
         assert.ok(options.signal instanceof AbortSignal);
         if (windowsLookupError) return callback(windowsLookupError);
-        callback(null, { stdout: JSON.stringify({ name: processName, startedMs: reusedPid ? Date.now() + 10000 : 1 }) });
+        callback(null, { stdout: JSON.stringify(windowsIdentity ?? { name: processName, startedMs: reusedPid ? Date.now() + 10000 : 1 }) });
       } else {
         callback(null, { stdout: args.includes("comm=") ? `/bin/${processName}\n` : `${processName} ${expectedEnvironment}\n` });
       }
@@ -65,11 +65,34 @@ for (const platform of ["win32", "linux", "darwin"]) {
 }
 
 for (const options of [
-  { processName: "unrelated-app" }, { reusedPid: true },
   { platform: "linux", environmentMatches: false }, { platform: "darwin", environmentMatches: false },
 ]) {
   test(`refuses a reused PID or different process/session: ${JSON.stringify(options)}`, async (t) => {
     const f = fixture(t, options);
+    assert.equal((await f.inspectLegacySession(f.entry)).state, "unverified");
+    await assert.rejects(f.closeLegacySession(f.entry));
+  });
+}
+
+for (const options of [
+  { processName: "unrelated-app" }, { reusedPid: true },
+  { platform: "linux", processName: "unrelated-app" }, { platform: "darwin", processName: "unrelated-app" },
+]) {
+  test(`identifies a replaced process without contacting it: ${JSON.stringify(options)}`, async t => {
+    const f = fixture(t, options);
+    assert.equal((await f.inspectLegacySession(f.entry)).state, "replaced");
+    await f.closeLegacySession(f.entry);
+    if (!options.reusedPid) {
+      fs.rmSync(f.bootstrap);
+      assert.equal((await f.inspectLegacySession(f.entry)).state, "replaced", "reboot may remove bootstrap files");
+      await f.closeLegacySession(f.entry);
+    }
+  });
+}
+
+for (const windowsIdentity of [{}, { name: "" }, { name: "R_CONSOLE_HOST", startedMs: null }]) {
+  test(`incomplete process metadata cannot prove replacement: ${JSON.stringify(windowsIdentity)}`, async t => {
+    const f = fixture(t, { windowsIdentity });
     assert.equal((await f.inspectLegacySession(f.entry)).state, "unverified");
     await assert.rejects(f.closeLegacySession(f.entry));
   });

@@ -14,7 +14,7 @@ const WINDOWS_PROCESS_LOOKUP_MS = 15_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type LegacyProcessStatus = {
-  state: "verified" | "stopped" | "unverified";
+  state: "verified" | "stopped" | "replaced" | "unverified";
   pid?: number;
   reason?: string;
 };
@@ -22,6 +22,7 @@ export type LegacyProcessStatus = {
 export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<LegacyProcessStatus> {
   const pid = getPersistedRuntimePid(entry.terminal);
   const unverified = (reason: string): LegacyProcessStatus => ({ state: "unverified", pid, reason });
+  const replaced = (): LegacyProcessStatus => ({ state: "replaced", pid, reason: "The recorded PID belongs to a different process." });
   if (!isLegacyConsoleRecord(entry)) return unverified("This is not a valid session using an older protocol version.");
   if (!pid) return unverified("The saved session does not identify its process.");
   if (!isProcessAlive(pid)) return { state: "stopped", pid };
@@ -35,14 +36,9 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
     } catch { return unverified("The runtime connection broker could not be verified."); }
   }
   const bootstrap = path.join(os.tmpdir(), `r-console-session-${sessionId}.json`);
-  let operation = "Reading the saved connection file";
+  let operation = "Reading the backend process identity";
   try {
-    const info = JSON.parse(await fs.promises.readFile(bootstrap, "utf8"));
-    const stat = await fs.promises.stat(bootstrap);
-    if (info.pid !== pid || info.port !== port ||
-        (info.protocolVersion ?? 1) !== (entry.terminal.runtime.protocolVersion ?? 1)) {
-      return unverified("The session's connection file no longer matches its saved PID, port, and protocol version.");
-    }
+    let startedMs: number | undefined;
     if (process.platform === "win32") {
       operation = "Looking up the backend process with PowerShell";
       // Numeric PID only; no user-controlled path or shell text is interpolated.
@@ -53,18 +49,20 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
       });
       operation = "Reading the PowerShell process identity";
       const identity = JSON.parse(stdout.trim());
-      // A reused PID starts after the original bootstrap file was created.
-      if (identity.name !== "R_CONSOLE_HOST" || !Number.isFinite(identity.startedMs) ||
-          stat.birthtimeMs <= 0 || identity.startedMs > stat.birthtimeMs) {
-        return unverified("The recorded PID no longer identifies the original R Console backend.");
+      if (typeof identity.name !== "string" || !identity.name.trim() ||
+          !Number.isFinite(identity.startedMs) || identity.startedMs <= 0) {
+        return unverified("The backend process identity is incomplete.");
       }
+      if (identity.name !== "R_CONSOLE_HOST") return replaced();
+      startedMs = identity.startedMs;
     } else if (process.platform === "linux") {
       operation = "Reading the backend process identity from /proc";
       const [executable, environment] = await Promise.all([
         fs.promises.readlink(`/proc/${pid}/exe`), fs.promises.readFile(`/proc/${pid}/environ`, "utf8"),
       ]);
-      if (path.basename(executable.replace(/ \(deleted\)$/, "")) !== "R_CONSOLE_HOST" ||
-          !environment.split("\0").includes(`VSC_R_BACKEND_SESSION_FILE=${bootstrap}`)) {
+      if (!executable) return unverified("The backend executable could not be identified.");
+      if (path.basename(executable.replace(/ \(deleted\)$/, "")) !== "R_CONSOLE_HOST") return replaced();
+      if (!environment.split("\0").includes(`VSC_R_BACKEND_SESSION_FILE=${bootstrap}`)) {
         return unverified("The recorded PID belongs to a different process or session.");
       }
     } else if (process.platform === "darwin") {
@@ -74,12 +72,25 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
         execute("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], { timeout: 5000, maxBuffer: 1024 * 1024 }),
       ]);
       const marker = `VSC_R_BACKEND_SESSION_FILE=${bootstrap}`;
-      if (path.basename(command.stdout.trim()) !== "R_CONSOLE_HOST" ||
-          !(`${environment.stdout.trim()} `).includes(`${marker} `)) {
+      if (!command.stdout.trim()) return unverified("The backend executable could not be identified.");
+      if (path.basename(command.stdout.trim()) !== "R_CONSOLE_HOST") return replaced();
+      if (!(`${environment.stdout.trim()} `).includes(`${marker} `)) {
         return unverified("The recorded PID belongs to a different process or session.");
       }
     } else {
       return unverified("Process verification is unavailable on this platform.");
+    }
+    operation = "Reading the saved connection file";
+    const info = JSON.parse(await fs.promises.readFile(bootstrap, "utf8"));
+    const stat = await fs.promises.stat(bootstrap);
+    if (info.pid !== pid || info.port !== port ||
+        (info.protocolVersion ?? 1) !== (entry.terminal.runtime.protocolVersion ?? 1)) {
+      return unverified("The session's connection file no longer matches its saved PID, port, and protocol version.");
+    }
+    if (startedMs !== undefined) {
+      if (!Number.isFinite(stat.birthtimeMs) || stat.birthtimeMs <= 0) return unverified("The connection file's creation time is unavailable.");
+      // Positive evidence of a new process using the recorded PID.
+      if (startedMs > stat.birthtimeMs) return replaced();
     }
     return { state: "verified", pid };
   } catch (error) {
@@ -97,7 +108,7 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
 export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<void> {
   // Verify identity after the user chooses Close, immediately before connecting.
   const status = await inspectLegacySession(entry, nativeHelper);
-  if (status.state === "stopped") return;
+  if (status.state === "stopped" || status.state === "replaced") return;
   if (status.state !== "verified") throw new Error(status.reason);
   const pid = status.pid!;
   const { port, authToken, protocolVersion = 1 } = entry.terminal.runtime;

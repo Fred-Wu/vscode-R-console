@@ -6,7 +6,10 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { registryKeys } = require("../helpers/registry-keys.cjs");
 const { session } = require("../helpers/persistent-session.cjs");
-const { PersistentSessionRegistry, getPersistentSessionRegistryPath } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
+const { PersistentSessionRegistry, getPersistentSessionRegistryPath } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
+  // These fixtures use Node PIDs to represent surviving R runtimes.
+  "./legacySession": { inspectLegacySession: async () => ({ state: "verified" }) },
+});
 
 test("loading and saving bound simultaneous key reads and preserve session order", async t => {
   const sessions = Array.from({ length: 24 }, () => session());

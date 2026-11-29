@@ -6,6 +6,7 @@ import type * as vscode from "vscode";
 import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../../Terminal/rTerminal";
 import type { RuntimeSessionReconnectInfo } from "../backend/runtimeBackend";
 import { RuntimeSessionReconnectStore, type SessionReconnectStore } from "./sessionReconnectStore";
+import { inspectLegacySession } from "./legacySession";
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 
@@ -134,6 +135,8 @@ export function isLegacyConsoleRecord(value: unknown): value is LegacyConsoleRec
 export class PersistentSessionRegistry {
   private legacyRecords: ShutdownRecord[] = [];
   private plaintextIdentities: (SessionRegistryIdentity | undefined)[] | undefined;
+  private readonly retiredLegacyIdentities = new Set<string>();
+  private reportedReplayUnavailable = false;
   private metadata: Record<string, unknown> = {};
   private readonly recordMetadata = new Map<string, Record<string, unknown>>();
   private writable = false;
@@ -158,7 +161,8 @@ export class PersistentSessionRegistry {
   }
 
   get legacySessions(): LegacyConsoleRecord[] {
-    return this.legacyRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
+    return this.legacyRecords.filter(entry => !this.retiredLegacyIdentities.has(identityKey(entry.terminal.runtime)) &&
+      isProcessAlive(entry.terminal.runtime.pid));
   }
 
   load(): Promise<PersistedConsoleRecord[]> {
@@ -181,7 +185,9 @@ export class PersistentSessionRegistry {
     this.encryptedRecords.clear();
     try {
       const original = await readRegistryFile(this.filePath);
-      this.originalDigest = original === undefined ? undefined : digest(original);
+      const originalDigest = original === undefined ? undefined : digest(original);
+      if (originalDigest !== this.originalDigest) this.retiredLegacyIdentities.clear();
+      this.originalDigest = originalDigest;
       const parsed: unknown = original === undefined ? { format: REGISTRY_FORMAT, version: 1, sessions: [] } : JSON.parse(original);
       if (!isObjectRecord(parsed) || !Array.isArray(parsed.sessions)) throw new Error("Invalid registry schema");
       if (parsed.sessions.length > MAX_REGISTRY_SESSIONS) throw new RegistryLimitError();
@@ -248,16 +254,22 @@ export class PersistentSessionRegistry {
       }
       this.legacyRecords = records.map(shutdownRecord).filter((entry): entry is ShutdownRecord =>
         entry !== undefined && isProcessAlive(entry.terminal.runtime.pid));
+      // Inspect old process identities on activation/explicit refresh, with the
+      // same concurrency and scheduling budget as registry key reads.
+      const deadline = Date.now() + KEY_READ_BUDGET_MS;
+      await mapRegistryEntries(this.legacyRecords, async entry => {
+        if (!this.disposed && Date.now() < deadline) await this.retireLegacySession(entry);
+      });
       if (this.disposed) return [];
       if (plaintext) {
         // The original file is the retry source. Keep it byte-for-byte until
-        // every recorded process is known to have stopped, including mixed versions.
+        // every recorded session is known to have ended, including mixed versions.
         this.plaintextIdentities = records.map(identityOf);
         await this.cleanupPlaintext();
         return [];
       }
       // Keep old encrypted records in their original ciphertext until shutdown.
-      const legacyIds = new Set(this.legacyRecords.map(entry => identityKey(entry.terminal.runtime)));
+      const legacyIds = new Set(this.legacySessions.map(entry => identityKey(entry.terminal.runtime as SessionRegistryIdentity)));
       for (const [id, row] of this.encryptedRecords) {
         if (legacyIds.has(id)) this.opaque.push(row);
       }
@@ -293,8 +305,15 @@ export class PersistentSessionRegistry {
     const pending = this.queue.then(async () => {
       if (this.scheduledSave === batch) this.scheduledSave = undefined;
       if (generation !== this.generation) return false;
-      try { if (!await this.cleanupPlaintext()) return false; }
-      catch {
+      try {
+        if (!await this.cleanupPlaintext()) {
+          if (batch.records.length && !this.reportedReplayUnavailable) {
+            this.reportedReplayUnavailable = true;
+            this.reportError("R Console is not saving console output or unsent input while the old session registry awaits safe cleanup. Live sessions can still reconnect after reload. Use Manage Persistent Sessions to retry cleanup.");
+          }
+          return false;
+        }
+      } catch {
         this.reportError("R Console could not remove its old session registry. The original file has been preserved for retry.");
         return false;
       }
@@ -306,9 +325,23 @@ export class PersistentSessionRegistry {
     return pending;
   }
 
+  private async retireLegacySession(entry: ShutdownRecord): Promise<boolean> {
+    const id = identityKey(entry.terminal.runtime);
+    if (this.retiredLegacyIdentities.has(id)) return true;
+    try {
+      const status = await inspectLegacySession(entry, this.nativeHelper);
+      if (!this.disposed && (status.state === "stopped" || status.state === "replaced")) {
+        this.retiredLegacyIdentities.add(id);
+        return true;
+      }
+    } catch { /* An uncertain process identity keeps its original record. */ }
+    return false;
+  }
+
   private async cleanupPlaintext(): Promise<boolean> {
     if (!this.plaintextIdentities) return this.writable;
-    const stopped = () => this.plaintextIdentities!.every(identity => identity !== undefined && !isProcessAlive(identity.pid));
+    const stopped = () => this.plaintextIdentities!.every(identity => identity !== undefined &&
+      (this.retiredLegacyIdentities.has(identityKey(identity)) || !isProcessAlive(identity.pid)));
     if (!stopped()) return false;
     await this.withFileLock(() => {
       this.assertRegistryUnchanged();
@@ -318,6 +351,7 @@ export class PersistentSessionRegistry {
     });
     this.plaintextIdentities = undefined;
     this.legacyRecords = [];
+    this.reportedReplayUnavailable = false;
     this.writable = true;
     return true;
   }
@@ -329,7 +363,7 @@ export class PersistentSessionRegistry {
       if (!selected) return false;
       const id = identityKey(selected.terminal.runtime);
       if (!this.legacyRecords.some(item => identityKey(item.terminal.runtime) === id)) return true;
-      if (isProcessAlive(selected.terminal.runtime.pid)) return false;
+      if (isProcessAlive(selected.terminal.runtime.pid) && !await this.retireLegacySession(selected)) return false;
       try {
         // Other live or unidentifiable rows keep the original file available.
         await this.cleanupPlaintext();

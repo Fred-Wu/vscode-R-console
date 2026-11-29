@@ -1860,9 +1860,10 @@ Unreadable or malformed registry files are preserved and saving is disabled.
 
 Plaintext registries from older releases supply minimal in-memory shutdown records
 for incompatible runtimes. The original file remains byte-for-byte intact while
-any recorded process is alive or cannot be identified. Dismissing the upgrade
+any recorded session may still be alive or cannot be identified. Dismissing the upgrade
 notice or failing shutdown leaves it available for retry through Manage Persistent
-Sessions and after reload. Once every recorded process has exited, cleanup checks
+Sessions and after reload. Once every recorded session has exited or its PID is
+positively identified as belonging to a replacement process, cleanup checks
 the file digest under the registry lock and deletes it. Activation, confirmed
 shutdown and heartbeat saves can perform this cleanup; encrypted replay saving
 then resumes. Mixed current or newer protocol records remain protected until their
@@ -1870,10 +1871,14 @@ processes exit. Malformed records without a valid process identity prevent delet
 Old replay and credentials are never migrated or written to SecretStorage.
 
 New sessions register independently through runtime memory while cleanup is pending.
+The first blocked save containing new replay reports that console output and unsent
+input are not being saved, that live sessions can still reconnect, and that Manage
+Persistent Sessions retries cleanup. This notice is shown once per pending-cleanup
+period in the extension host; heartbeat saves and manager refreshes do not repeat it.
 Older sessions discovered through a compatible broker retain only non-secret
 shutdown identity in the extension; confirmed shutdown fetches the credential for
 that connection and clears it after authentication. Decryptable older encrypted
-records retain their original ciphertext until their processes exit.
+records retain their original ciphertext until their sessions are confirmed ended.
 
 Records are recognized as older sessions when their protocol version is lower
 than the current version and their runtime identity is valid. Records
@@ -1891,20 +1896,28 @@ page or second confirmation. Cancel leaves the old R processes and any preserved
 close action after reload. Manually closing an identifiable surviving old
 console view offers confirmed shutdown; it cannot reattach the old session.
 
-`Runtime/legacySession.ts` implements this explicit cleanup path. Broker-enabled
+`Runtime/sessions/legacySession.ts` implements this explicit cleanup path. Broker-enabled
 runtimes verify their connection identity through protected IPC. Historical runtimes
 use the saved connection-file verification path, which matches the
 saved PID and port to the session bootstrap file and checks the running backend:
 Windows checks its process name and start time against bootstrap creation;
 Linux/macOS check its executable and session bootstrap environment. These checks
-run after the user clicks Close. The connection must then report the old
+run after the user clicks Close. Registry loading also inspects old sessions with
+at most four concurrent inspections and a five-second scheduling budget. Activation
+and manager refresh can retire positively replaced PIDs; heartbeat saves reuse that
+result while the registry file is unchanged. Confirmed replacements do not consume
+the inspection budget again on refresh. A different executable, or a Windows process created after the matching
+bootstrap file, establishes replacement. Missing identity data, lookup failures,
+and ambiguous environment or bootstrap mismatches preserve the record. Replacement
+cleanup sends no command to the unrelated process. The connection must then report the old
 backend protocol and matching PID before receiving its sole command, `shutdown`.
 Protocol 2 and later authenticate with the saved token before checking the greeting
 and sending shutdown. Protocol 1 alone uses unauthenticated shutdown. Later
 protocol changes must retain the authentication, greeting, session PID, and shutdown
 messages used by this cleanup path, or retain a compatible reader for older sessions.
-No PID-based kill fallback is used. The record is removed only after the process exits; failed verification
-or shutdown retains it. Ordinary reconnection still requires authentication.
+No PID-based kill fallback is used. A record is removed after process exit or positive
+identification of process replacement; uncertain verification or failed shutdown
+retains it. Ordinary reconnection still requires authentication.
 
 ### 4.4 Creating A Console
 
