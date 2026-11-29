@@ -76,7 +76,10 @@ function holdLibraryWorker(t) {
   return { release, delay(client, library) {
     client.packageInventory.options.createWorker = (file, options) => new (require("node:worker_threads").Worker)(`
       const {workerData} = require('node:worker_threads');
-      if (require('node:path').resolve(workerData.library) === require('node:path').resolve(workerData.delayed)) {
+      // R may canonicalize /var or a Windows short path in its library list.
+      // Hold every spelling of the delayed physical library.
+      const realpath = require('node:fs').realpathSync.native;
+      if (realpath(workerData.library) === realpath(workerData.delayed)) {
         const gate = new Int32Array(workerData.gate);
         while (!Atomics.load(gate, 0)) Atomics.wait(gate, 0, 0);
       }
@@ -934,6 +937,7 @@ test("unrelated abandoned locks do not retain removed namespace metadata", { tim
 });
 
 test("linked startup packages remain tracked and usable without monitoring their external cache", { timeout: 90000 }, async t => {
+  const { release, delay } = holdLibraryWorker(t);
   const { first, second: cache, pkg, install, defaults, createClient } = lifecycleFixture(t);
   install(cache, "originalExport");
   const target = path.join(cache, pkg);
@@ -941,13 +945,21 @@ test("linked startup packages remain tracked and usable without monitoring their
   const env = { ...process.env, R_LIBS_USER: [first, ...defaults].join(path.delimiter),
     R_DEFAULT_PACKAGES: `datasets,utils,grDevices,graphics,stats,methods,${pkg}` };
   const { client, instances, complete, logs } = createClient({ env, libraries: [first] });
+  delay(client, first);
   await client.start();
+  await waitFor(() => instances[0].requests.some(request => request.method === "rConsole/refreshPackages"),
+    "partial discovery is sent before the linked library finishes");
+  const initialRequest = instances[0].requests.find(request => request.method === "rConsole/refreshPackages");
+  assert.ok(initialRequest.params.unknownRoots.includes(first));
+  assert.ok(initialRequest.params.unmonitoredRoots.includes(first));
+  assert.equal(Object.hasOwn(initialRequest.params.installations, pkg), false);
+  release();
   await waitForVerifiedInventory(client);
   assert.equal(client.packageInventory.packages.get(pkg)?.linked, true,
     "linked package entries remain visible to lifecycle reconciliation");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
   assert.equal(instances.length, 1, "an unchanged loaded linked package must not restart the server");
-  const request = instances[0].requests.find(request => request.method === "rConsole/refreshPackages");
+  const request = instances[0].requests.filter(request => request.method === "rConsole/refreshPackages").at(-1);
   assert.deepEqual(request.params.installations[pkg], [path.join(fs.realpathSync.native(first), pkg)],
     "the linked entry is anchored to the configured library's pinned real path");
   assert.ok(!request.params.unmonitored.includes(pkg),

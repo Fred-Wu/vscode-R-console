@@ -30,7 +30,8 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Leave time for Windows runtime and packaging checks after the R/UI suites.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -51,10 +52,10 @@ jobs:
       - name: Audit npm dependencies
         if: runner.os == 'Linux'
         run: npm run audit:dependencies
-      - name: Build and stage runtime
-        run: |
-          npm run build:sidecar
-          npm run stage:sidecar
+      - name: Build runtime
+        run: npm run build:sidecar
+      - name: Stage runtime
+        run: npm run stage:sidecar
       - name: Type-check and bundle
         run: npm run package:extension
       - name: Unit tests
@@ -80,7 +81,7 @@ jobs:
         run: cargo test --locked --manifest-path sidecar/pty-host/Cargo.toml
       - name: Real R runtime, native callback safety, and frontend submission tests
         run: npm run test:runtime
-      - name: Package and verify VSIX
-        run: |
-          npm run package:vsix
-          npm run test:package
+      - name: Package VSIX
+        run: npm run package:vsix
+      - name: Verify VSIX
+        run: npm run test:package

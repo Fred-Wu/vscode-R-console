@@ -518,10 +518,10 @@ test("an isolated library detects a post-discovery stall and recovers its retain
   t.after(() => { Atomics.store(flags, 0, 3); Atomics.notify(flags, 0); });
   const f = fixture(t, { createWorker(file, options) {
     return new Worker(`
-      const fs = require('node:fs'), {workerData} = require('node:worker_threads');
+      const fs = require('node:fs'), path = require('node:path'), {workerData} = require('node:worker_threads');
       const original = fs.lstatSync, gate = new Int32Array(workerData.gate);
       fs.lstatSync = function(file, ...args) {
-        if (String(file) === workerData.library && file.endsWith('first') && Atomics.load(gate, 0) === 1) {
+        if (String(file) === path.join(workerData.library, 'slow', 'DESCRIPTION') && Atomics.load(gate, 0) === 1) {
           Atomics.store(gate, 0, 2);
           while (Atomics.load(gate, 0) === 2) Atomics.wait(gate, 0, 2);
         }
@@ -533,14 +533,24 @@ test("an isolated library detects a post-discovery stall and recovers its retain
   const [slow] = f.libraries;
   const original = f.install(slow, "slow");
   f.inventory.setLibraryPaths([slow]);
-  await until(() => f.inventory.packages.has("slow") && !f.inventory.pending && !f.inventory.timer);
+  await until(() => {
+    const library = f.inventory.libraries.find(row => row.path === slow);
+    const slot = f.inventory.slots.get(slow);
+    return f.inventory.packages.has("slow") && library && !library.initializing && !library.unavailable &&
+      !library.suspended && slot?.active && !slot.exited && !slot.stopped && !slot.unresponsive &&
+      !slot.observationPending && !slot.workPending && !slot.request &&
+      !f.inventory.pending && !f.inventory.timer;
+  }, "worker is available with a verified baseline and no pending observation before the stall");
   const verified = f.inventory.packages.get("slow").identity;
+  const slot = f.inventory.slots.get(slow);
+  const verifiedEpoch = slot.epoch;
+  // Metadata inspection follows invalidation. Blocking a root identity check
+  // can instead intercept watcher maintenance before any invalidation exists.
   Atomics.store(flags, 0, 1);
   fs.appendFileSync(path.join(original, "DESCRIPTION"), "Title: updated\n");
   await until(() => Atomics.load(flags, 0) === 2);
   await until(() => f.inventory.libraries[0].unavailable, "isolated stall is published");
-  const slot = f.inventory.slots.get(slow);
-  assert.ok(slot.epoch > slot.offer.epoch, 'invalidation reached coordinator');
+  assert.ok(slot.epoch > verifiedEpoch, 'invalidation reached coordinator');
   assert.equal(!!f.inventory.libraries[0].unavailable, true);
   assert.equal(!!slot.unresponsive, true);
 
