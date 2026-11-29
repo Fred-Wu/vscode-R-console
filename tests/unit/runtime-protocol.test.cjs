@@ -12,13 +12,11 @@ for (const protocolVersion of [undefined, 1, 2, 3, 5]) {
   });
 
   test(`rejects incompatible broker protocol ${protocolVersion}`, async () => {
-    let reads = 0;
     const { RustSidecarRuntimeBackend: Backend } = require("../helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts", {
-      "./sessionRegistryKey": { readSessionConnection: async () => { reads++; return { protocolVersion }; } },
+      "./sessionRegistryKey": { readSessionConnection: async () => ({ protocolVersion }) },
     });
-    await assert.rejects(new Backend("unused").connectSocketWithRetry({ reconnectInfo: { sessionId: "test" }, attachGeneration: 1 }, 1),
+    await assert.rejects(new Backend("unused").resolveReconnectInfo({ reconnectInfo: { sessionId: "test" } }),
       /protocol version .* incompatible/);
-    assert.equal(reads, 1);
   });
 }
 

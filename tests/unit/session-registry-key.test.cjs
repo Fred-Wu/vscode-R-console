@@ -331,29 +331,3 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
     } else await assert.rejects(readSessionConnection(identity.sessionId));
   });
 }
-
-for (const operation of ['credential', 'connection']) {
-  test(`${operation} retrieval does not retry a missing broker inside one attachment attempt`,
-    { skip: process.platform === 'win32' }, async t => {
-      const base = fs.realpathSync.native(fs.mkdtempSync('/tmp/rck-'));
-      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-      let lookups = 0;
-      const api = loadSource('src/Runtime/sessionRegistryKey.ts', {
-        os: { userInfo: () => ({ homedir: base }) },
-        fs: { ...fs,
-          realpathSync: { ...fs.realpathSync, native: file => {
-            if (file.startsWith('/run/user/')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-            return fs.realpathSync.native(file);
-          } },
-          lstatSync: file => {
-            if (file === path.join(base, '.r-console')) lookups++;
-            return fs.lstatSync(file);
-          },
-        },
-      }, { 'process.platform': '"linux"' });
-      const identity = { sessionId: randomUUID(), pid: process.pid };
-      await assert.rejects(operation === 'credential' ? api.readSessionCredential(identity)
-        : api.readSessionConnection(identity.sessionId, undefined, identity.pid), { code: 'ENOENT' });
-      assert.equal(lookups, 1);
-    });
-}

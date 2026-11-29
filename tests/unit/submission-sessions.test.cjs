@@ -248,12 +248,3 @@ test("losing parser availability uses the local fallback, not a fabricated nativ
   assert.deepEqual(a.commands, []);
   assert.equal(a.terminal.inputState.text, "if\n");
 });
-
-for (const freshStart of [false, true]) test(`attach failure ${freshStart ? 'cleans up a fresh process' : 'preserves the existing R process'}`, () => {
-  const f = consoleSession();
-  runtime.attachRuntimeSession(f.terminal.runtimeHostAdapter, false, freshStart);
-  f.handlers.onError(new Error('broker temporarily unavailable'));
-  assert.equal(f.detached.length, 1);
-  assert.equal(f.closed.length, freshStart ? 1 : 0);
-  assert.equal(f.terminal.mode, 'closed');
-});

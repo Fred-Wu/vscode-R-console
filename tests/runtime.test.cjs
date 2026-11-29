@@ -450,3 +450,76 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   assert.equal(fs.existsSync(registryFile), false, "the last ended session must remove the registry file");
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "the last ended session must remove the credential file");
 });
+
+test('exhausted vscode-R attachment leaves real R evaluation available', { timeout: 30000 }, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-sess-retry-'));
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const runtime = backend.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env: { ...process.env, R_HOME: rHome } });
+  const warnings = [];
+  let attempts = 0, output = '', failure, integration, pid;
+  // Model an upstream attachment command which finishes in R but never gets accepted by vscode-R.
+  const session = {
+    getConnectionInfo: async () => ({ endpoint: 'unavailable-vscode-r' }),
+    prepareAttachment: async () => ({
+      attachmentId: `attempt-${++attempts}`, scriptPath: '/unused',
+      command: `cat("ATTACHMENT_ATTEMPT_${attempts}\\n")`, dispose() {},
+    }),
+    getSessionReference: () => undefined,
+    onDidChangeSessionConnection: () => ({ dispose() {} }),
+    registerTerminalIntegration: () => ({ dispose() {} }),
+    activate: async () => false,
+  };
+  const { SessVscodeRIntegration } = loadSource('src/Runtime/VSCR/sess/integration.ts', {
+    vscode: {
+      extensions: { getExtension: () => ({ isActive: true, exports: { session } }) },
+      workspace: { getConfiguration: () => ({ get: () => false }) },
+      window: { showWarningMessage: message => warnings.push(message) },
+    },
+  });
+  const host = {
+    extensionPath: path.resolve(__dirname, '..'), rProcess: runtime, runtimeBackend: backend,
+    mode: 'starting', promptReady: false, promptKind: 'main', activeSubmission: null,
+    submissionPending: false, inputState: { text: '' }, onSessionDataChanged() {},
+    clearPromptRenderTimer() {}, clearInputRender() {},
+  };
+  t.after(async () => {
+    integration?.handleRuntimeExit();
+    pid ??= backend.getPid(runtime);
+    backend.close(runtime); backend.detach(runtime);
+    if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  backend.attach(runtime, {
+    onStdout: text => { output += text; }, onError: error => { failure = error; },
+    onControl: event => {
+      if ((event.type === 'prompt' && event.kind === 'main') ||
+          (event.type === 'session-state' && event.wait.kind === 'top-level')) {
+        host.mode = 'ready'; host.promptReady = true;
+        integration?.handleMainPrompt();
+      }
+    },
+  });
+  async function waitFor(check) {
+    const deadline = Date.now() + 15000;
+    while (!check()) {
+      if (failure) throw failure;
+      assert.ok(Date.now() < deadline, 'R runtime and attachment attempts must make progress');
+      await delay(20, undefined, { signal: t.signal });
+    }
+  }
+  await waitFor(() => host.promptReady && backend.canUseSessionCommands(runtime));
+  pid = backend.getPid(runtime);
+  integration = new SessVscodeRIntegration(host);
+  integration.handleMainPrompt(); integration.setActive(true);
+  await waitFor(() => warnings.length === 1);
+  assert.equal(attempts, 3);
+  assert.match(warnings[0], /after 3 attempts.*console remains usable/);
+  assert.equal(host.mode, 'ready');
+  for (let attempt = 1; attempt <= 3; attempt++) assert.ok(output.includes(`ATTACHMENT_ATTEMPT_${attempt}`));
+  assert.equal(backend.sendSessionCommand(runtime, { type: 'submit', code: 'cat("STILL_USABLE:", 6 * 7, "\\n")' }), true);
+  await waitFor(() => output.includes('STILL_USABLE: 42'));
+  assert.equal(backend.getPid(runtime), pid);
+});

@@ -330,13 +330,11 @@ credential from the protected runtime broker and clears that operation's buffer
 when authentication completes or fails. Backend session state retains only
 non-secret connection identity. The initial connection uses the generated startup
 credential for its bounded authentication operation and releases it on completion
-or cancellation. Startup and reattachment make at most three sequential connection
-attempts. Each attempt obtains connection details, validates the protocol, obtains
-credentials and authenticates TCP. Temporary failures restart that sequence after a 100 ms
-pause. Broker requests retain their three-second timeout (3.5 seconds for the
-Windows helper), and TCP authentication has a three-second timeout. Protocol
-mismatch and invalid authentication proofs fail immediately. Exhausted retries
-leave the original runtime alive for another attachment attempt.
+or cancellation. The runtime transport retries temporary socket failures at
+100 ms intervals while the runtime remains alive. Protocol incompatibility and
+invalid authentication proofs fail immediately. Broker requests have a
+three-second timeout (3.5 seconds for the Windows helper), and TCP authentication
+has a three-second timeout.
 
 The runtime checks process liveness before reconnecting:
 
@@ -454,8 +452,8 @@ begins after a request is sent to a ready R session.
 | Optional session data requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace/completion data when the request expires. |
 | Legacy HTTP session data | 1.2 seconds of inactivity; 16 MiB response | Progressing responses may take longer. Response abort/error/close events settle the request directly. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
-| Backend startup and reconnect | 5 seconds for the startup pipe; 60-second initial connection grace; unlimited persistent reconnect grace | At most three connection attempts, separated by 100 ms, each await their request and authentication timeouts. Detached shutdown uses a 2-second socket inactivity timeout. |
-| Manual session recovery | 1.5 seconds after R returns to its main prompt | Waits for attachment confirmation after the recovery command finishes. |
+| Backend startup and reconnect | 5 seconds for the startup pipe; 60-second initial connection grace; unlimited persistent reconnect grace | The 100 ms retry interval schedules runtime transport connection attempts. Detached shutdown uses a 2-second socket inactivity timeout. |
+| vscode-R session reattachment | 3 attempts; 1.5 seconds per attempt after R returns to its main prompt | Waits for vscode-R acceptance. Exhaustion shows a notification and keeps the console usable. |
 
 Terminal rendering and completion use debounces to schedule UI work. Native
 event polling drives R callbacks. Persistence heartbeats, history refreshes,
@@ -581,6 +579,19 @@ Inherited `SESS_DISCOVERY_FILE` values are cleared during environment preparatio
 After a window reload, the console obtains a new endpoint and reconnects when
 the restored console reaches an empty main prompt.
 Detached consoles in the same window reuse their existing proxy connection.
+
+Automatic and manual vscode-R reattachment each allow three sequential attempts.
+Each attempt discovers or resolves the session endpoint, obtains a managed
+attachment command from vscode-R, and submits it only at an empty main prompt.
+Preparation failures consume an attempt. After the command returns to R's main
+prompt, the console waits up to 1.5 seconds for vscode-R to confirm the attachment.
+A failed attempt retires its proxy before the next attempt, preventing delayed
+messages from confirming a newer attachment. An executing command finishes before
+another attachment command can be submitted. User input and busy R execution defer
+further attachment work. Exhaustion shows a VS Code warning and leaves R input and
+output usable. A later focus transition or manual Attach R Session action can
+start another recovery cycle. Cancellation, UI disposal and runtime exit stop
+further attempts.
 
 The backend launch environment includes:
 

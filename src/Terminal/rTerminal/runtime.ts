@@ -294,7 +294,7 @@ export async function startRuntime(host: RuntimeHost): Promise<void> {
     });
     integration.afterRuntimeStarted();
     primeRuntimeAttach(host);
-    attachRuntimeSession(host, true, true);
+    attachRuntimeSession(host, true);
 
     updateRuntimeTerminalName(host);
   } catch (err) {
@@ -313,7 +313,7 @@ export function primeRuntimeAttach(
   vscodeRIntegration(host).primeAttach();
 }
 
-export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boolean = false, closeOnError: boolean = false): void {
+export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boolean = false): void {
   if (!host.runtimeBackend || !host.rProcess) {
     return;
   }
@@ -346,7 +346,7 @@ export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boole
         );
       }
       backend.detach(session);
-      if (closeOnError) backend.close(session);
+      backend.close(session);
       handleRuntimeExit(host, 1);
     },
   });
