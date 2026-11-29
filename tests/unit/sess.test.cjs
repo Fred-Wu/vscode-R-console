@@ -181,7 +181,6 @@ test(`verified permanent closure disposes the ${restored ? 'reattached' : 'origi
   if (restored) {
     integration.disposeUi();
     integration = fixture.create(terminal.runtimeHostAdapter);
-    integration.primeAttach();
     integration.attachRuntime();
     integration.setActive(true);
     await waitFor(() => integration.proxy === proxy);

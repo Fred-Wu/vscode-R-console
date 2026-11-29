@@ -18,7 +18,7 @@ runtime dependencies and the local components associated with each reference.
 
 | Project | What is referenced or used | Where it appears here |
 | --- | --- | --- |
-| [`vscode-R`](https://github.com/REditorSupport/vscode-R) | Used for R executable settings, the vscode-R 3.x `sess` JSON-RPC 2.0 protocol, and deprecated pre-3.0 session-watcher compatibility. | `src/Terminal/options.ts`, `src/Runtime/VSCR/`, `resources/r/VSCR/` |
+| [`vscode-R`](https://github.com/REditorSupport/vscode-R) | Used for R executable settings and the vscode-R 3.x `sess` JSON-RPC 2.0 protocol. | `src/Terminal/options.ts`, `src/Runtime/VSCR/` |
 | [`arf`](https://github.com/eitsupi/arf) | Reference for Rust embedded-R host structure, dynamic R loading, platform-specific R initialization, callback wiring, generic event/input-handler pumping, and interrupt state handling. | `sidecar/pty-host/src/host.rs` |
 | [Ark](https://github.com/posit-dev/ark) | Reference for native R frontend concepts, `ReadConsole` recovery after interrupts/nested input, nested-input separation, and generic R event/finalizer pumping while waiting for input. | `sidecar/pty-host/src/host.rs` |
 | [`rchitect`](https://github.com/randy3k/rchitect) | Reference for embedding R from a non-R host process, R home/shared-library discovery, and callback/FFI boundary patterns. | `sidecar/pty-host/src/host.rs`, `src/Terminal/options.ts` |
@@ -462,7 +462,6 @@ begins after a request is sent to a ready R session.
 | Session proxy admission | 8 pending clients; 3 seconds to send attach | Bounds incomplete attachments. Active sessions are replaced only after an attach message, independently of these resource guards. |
 | Session proxy messages | 16 MiB per JSON line | Bounds a complete message. Forwarding follows writable stream backpressure. |
 | Optional session data requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace/completion data when the request expires. |
-| Legacy HTTP session data | 1.2 seconds of inactivity; 16 MiB response | Progressing responses may take longer. Response abort/error/close events settle the request directly. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
 | Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
 | Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
@@ -485,22 +484,15 @@ Implementation files:
 - [`src/Runtime/VSCR/index.ts`](../src/Runtime/VSCR/index.ts)
 - [`src/Runtime/VSCR/integration.ts`](../src/Runtime/VSCR/integration.ts)
 - [`src/Runtime/VSCR/types.ts`](../src/Runtime/VSCR/types.ts)
-- [`src/Runtime/VSCR/legacy/integration.ts`](../src/Runtime/VSCR/legacy/integration.ts)
-- [`src/Runtime/VSCR/legacy/sessionWatcher.ts`](../src/Runtime/VSCR/legacy/sessionWatcher.ts)
 - [`src/Runtime/VSCR/sess/integration.ts`](../src/Runtime/VSCR/sess/integration.ts)
 - [`src/Runtime/VSCR/sess/sessProxy.ts`](../src/Runtime/VSCR/sess/sessProxy.ts)
 - [`resources/r/console-profile.R`](../resources/r/console-profile.R)
-- [`resources/r/VSCR/legacy.R`](../resources/r/VSCR/legacy.R)
 
 The terminal and shared runtime depend only on `VscodeRSessionIntegration`.
-`src/Runtime/VSCR/index.ts` is the factory boundary that selects the disabled,
-legacy, or `sess` implementation. Transport-specific state, startup, completion,
+`src/Runtime/VSCR/index.ts` is the factory boundary that selects the disabled
+or `sess` implementation. Transport-specific state, startup, completion,
 activation, reconnect, output filtering, and disposal stay inside the selected
 implementation directory.
-
-The deprecated pre-3.0 integration is contained in the legacy directories, its
-configuration variant, and the factory selection branch. Terminal, language,
-and persistence components access session services through the shared interface.
 
 ### 3.1 Startup Settings From `vscode-R`
 
@@ -529,17 +521,15 @@ The same selected R executable is used for:
 
 ### 3.2 Startup Bootstrap
 
-When `r.sessionWatcher` is enabled, startup chooses one vscode-R session
-integration:
+When `r.sessionWatcher` is enabled, startup uses vscode-R's public `sess`
+session API. `src/Runtime/VSCR/sess/integration.ts` obtains the IPC endpoint through
+`session.getConnectionInfo()`, starts a console-owned `SessProxy`, then calls
+`session.prepareAttachment()` with the proxy endpoint. The resulting managed
+bootstrap script is sourced by the embedded R launch; vscode-R owns `sess`
+installation, plot-backend configuration, and attachment preparation.
 
-- `sess`: vscode-R 3.x architecture exposed by vscode-R's public session API.
-  `src/Runtime/VSCR/sess/integration.ts` obtains the IPC endpoint through
-  `session.getConnectionInfo()`, starts a console-owned `SessProxy`, then calls
-  `session.prepareAttachment()` with the proxy endpoint. The resulting managed
-  bootstrap script is sourced by the embedded R launch; vscode-R owns `sess`
-  installation, plot-backend configuration, and attachment preparation.
-- `legacy`: deprecated pre-3.0 file-based watcher architecture. `R Console`
-  sources vscode-R's `R/session/init.R` and uses `VSCODE_WATCHER_DIR`.
+If the installed vscode-R lacks a compatible session API, R Console displays a
+warning and starts without session integration.
 
 In `sess` mode, vscode-R owns the IPC server and package installation/update
 policy. R Console selects the integration through vscode-R's public session API.
@@ -618,8 +608,6 @@ Depending on the selected session integration, it also includes:
 - `R_CONSOLE_SESSION_BOOTSTRAP`
 - `SESS_PLOT_BACKEND` (managed sess mode)
 - `SESS_RSTUDIOAPI` (managed sess mode)
-- `VSCODE_WATCHER_DIR`
-- `VSCODE_INIT_R`
 
 At launch time, `rTerminal/runtime.ts` also sets:
 
@@ -637,17 +625,9 @@ At launch time, `rTerminal/runtime.ts` also sets:
 3. installs the console pager
 4. locks the prompt options used by the embedded console contract
 
-vscode-R prepares the `sess` bootstrap. The legacy implementation sources
-`resources/r/VSCR/legacy.R`, which runs vscode-R's legacy `init.R`.
+vscode-R prepares the `sess` bootstrap.
 
 ### 3.3 Session Metadata
-
-In `legacy` mode, `SessionWatcher` reads the file-based `request.log`,
-`workspace.lock`, and `workspace.json` files.
-Its loopback HTTP requests use a 1.2-second inactivity timeout and a 16 MiB
-response limit. Responses can take longer while data continues to arrive.
-Truncated, aborted, failed, or oversized responses close the request and resolve
-as unavailable data.
 
 In `sess` mode, session metadata flows through the proxy between R and vscode-R.
 The R side sends JSON-RPC notifications such as `attach` and
@@ -684,14 +664,6 @@ public session API and reconnects at an empty main prompt. A console detached
 within the same window reuses its existing proxy connection.
 
 ### 3.4 Metadata Consumers
-
-In `legacy` mode, the console consumes watcher metadata for:
-
-- display pid selection
-- search-path aware completion
-- global-environment completion
-- `$` and `@` member completion from cached workspace metadata
-- attached-package synchronization with the console-owned language server
 
 In `sess` mode, R Console caches workspace metadata passing through its proxy.
 Automatic completion does not issue `sess` `completion`, `hover`, or `workspace_children`
@@ -1289,7 +1261,7 @@ and asks the user to reopen the console. Successful synchronization resets the
 recovery budget. Disposal cancels an outstanding synchronization immediately.
 
 A reconnect receives the last completed prompt snapshot without evaluating R on the socket
-thread. No library-path requests go through sess or the legacy session integration.
+thread. No library-path requests go through sess.
 Directory additions, removal and reordering reach the language server independently
 of filesystem inventory publication. Package installation, removal or update inside
 an unchanged directory remains an inventory event. Applying `.libPaths()` and loading
@@ -2110,14 +2082,13 @@ may replay a delayed submission with its original timestamp.
 5. [`src/Terminal/rTerminal/runtime.ts`](../src/Terminal/rTerminal/runtime.ts)
 6. [`src/Terminal/options.ts`](../src/Terminal/options.ts)
 7. [`src/Runtime/VSCR/index.ts`](../src/Runtime/VSCR/index.ts)
-8. [`src/Runtime/VSCR/legacy/integration.ts`](../src/Runtime/VSCR/legacy/integration.ts)
-9. [`src/Runtime/VSCR/sess/integration.ts`](../src/Runtime/VSCR/sess/integration.ts)
-10. [`resources/r/console-profile.R`](../resources/r/console-profile.R)
-11. [`sidecar/pty-host/src/host.rs`](../sidecar/pty-host/src/host.rs)
-12. [`sidecar/pty-host/src/protocol.rs`](../sidecar/pty-host/src/protocol.rs)
-13. [`sidecar/pty-host/src/main.rs`](../sidecar/pty-host/src/main.rs)
-14. [`src/Terminal/rTerminal/lang.ts`](../src/Terminal/rTerminal/lang.ts)
-15. [`src/Language/completion.ts`](../src/Language/completion.ts)
-16. [`src/Language/consoleLspClient.ts`](../src/Language/consoleLspClient.ts)
-17. [`src/Language/virtualRDocument.ts`](../src/Language/virtualRDocument.ts)
-18. [`resources/r/console-language-server.R`](../resources/r/console-language-server.R)
+8. [`src/Runtime/VSCR/sess/integration.ts`](../src/Runtime/VSCR/sess/integration.ts)
+9. [`resources/r/console-profile.R`](../resources/r/console-profile.R)
+10. [`sidecar/pty-host/src/host.rs`](../sidecar/pty-host/src/host.rs)
+11. [`sidecar/pty-host/src/protocol.rs`](../sidecar/pty-host/src/protocol.rs)
+12. [`sidecar/pty-host/src/main.rs`](../sidecar/pty-host/src/main.rs)
+13. [`src/Terminal/rTerminal/lang.ts`](../src/Terminal/rTerminal/lang.ts)
+14. [`src/Language/completion.ts`](../src/Language/completion.ts)
+15. [`src/Language/consoleLspClient.ts`](../src/Language/consoleLspClient.ts)
+16. [`src/Language/virtualRDocument.ts`](../src/Language/virtualRDocument.ts)
+17. [`resources/r/console-language-server.R`](../resources/r/console-language-server.R)
