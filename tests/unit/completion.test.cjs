@@ -113,7 +113,7 @@ test("native nested completion reaches Rust without awaiting the language server
     },
     "../../Language/completion": completion,
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   for (const [outcome, expected] of [
     [{ status: "suppressed", reason: "deferred-binding" }, []],
@@ -155,7 +155,7 @@ test("unavailable nested inspection retries after typing instead of caching empt
     },
     "../../Language/completion": completion,
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   let requests = 0;
   const lang = new RTermLang({
@@ -205,7 +205,7 @@ test("bracket names publish before LSP startup and then merge its parameters", a
     },
     "../../Language/completion": completion,
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "", rPath: "R", env: {},
@@ -249,7 +249,7 @@ test("default bracket completion preserves method parameters alongside prefetche
     },
     "../../Language/completion": completion,
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   let nativeRequests = 0;
   let lspRequests = 0;
@@ -693,7 +693,7 @@ test("unquoted subscripts retain variable indices while quoted subscripts sugges
 class Position {
   constructor(line, character) { Object.assign(this, { line, character }); }
 }
-const { VirtualRDocument } = loadSource("src/Language/virtualRDocument.ts", {
+const { VirtualRDocument } = loadSource("src/Language/consoleLspClient/virtualRDocument.ts", {
   vscode: { Position, Uri: { parse: (value) => ({ toString: () => value }) } },
 });
 
@@ -1046,7 +1046,7 @@ test("language-server completion starts from cached session data", async () => {
       toCompletionQuickPickItems: () => [],
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "",
@@ -1111,7 +1111,7 @@ test("namespace completion does not wait for library or workspace probes", async
       toCompletionQuickPickItems: () => [],
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const events = [];
   const lang = new RTermLang({
@@ -1199,7 +1199,7 @@ test("F7 refinement starts from cached session data", async () => {
       toCompletionQuickPickItems: () => [],
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "",
@@ -1291,7 +1291,7 @@ test("package completion filters locally without repeated language-server reques
       toCompletionQuickPickItems: (entries) => entries,
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "",
@@ -1548,7 +1548,7 @@ test("namespace-only session changes do not resync the language server", () => {
       getCompletionContext: () => undefined,
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "",
@@ -1674,7 +1674,7 @@ test("incomplete package completion re-queries until a complete result arrives",
       toCompletionQuickPickItems: (entries) => entries,
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "",
@@ -1838,7 +1838,7 @@ test("fuzzy ranking keeps exact, prefix, and contiguous matches ahead of abbrevi
 });
 
 test("match highlighting uses original UTF-16 offsets after case conversion", () => {
-  const { completionMatch } = loadSource("src/Language/completionMatch.ts");
+  const { completionMatch } = loadSource("src/Language/completion/presentation/completionMatch.ts");
   assert.deepEqual(completionMatch("İx", "x"), [1]);
   assert.deepEqual(completionMatch("İx", "i\u0307"), [0]);
   assert.deepEqual(completionMatch("read.csv", "rdcsv"), [0, 3, 5, 6, 7]);
@@ -1857,7 +1857,7 @@ test("inline cache rebases safe prefix refinements and refuses changed replaceme
       ],
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const snapshot = (text, cursor = text.length) => {
     const before = text.slice(0, cursor);
@@ -1919,7 +1919,7 @@ test("inline refresh, cached filtering and Quick Pick preserve semantic order", 
       "../../Language/completion": { ...completion,
         collectCompletionEntries: async () => entries },
       "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-      "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+      "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
     });
     const lang = new RTermLang({ extensionPath: "", rPath: "R", env: {} });
     const snapshot = value => ({ text: value, currentLine: value, lines: [value], cursorRow: 0,
@@ -1980,7 +1980,7 @@ test("function argument completion awaits parameters before offering runtime var
       toCompletionQuickPickItems: entries => entries,
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "", rPath: "R", env: {},
@@ -2013,7 +2013,7 @@ test("session updates synchronize attached packages without supplying library pa
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
     vscode: {}, "../../Language/completion": {},
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({ extensionPath: "", rPath: "R", env: {} });
   const states = [];
@@ -2059,7 +2059,7 @@ test("language-server state sync failures do not reject terminal workspace updat
     vscode: {},
     "../../Language/completion": {},
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({
     extensionPath: "", rPath: "R", env: {},
@@ -2098,7 +2098,7 @@ test("native member snippets preserve escaped dollars, braces and backslashes", 
 });
 
 test("cached native replacement ends move with the typed prefix", () => {
-  const { refineCompletionEntries } = loadSource('src/Language/completion/refinement.ts');
+  const { refineCompletionEntries } = loadSource('src/Language/completion/presentation/refinement.ts');
   const before = 'obj$alpha';
   const after = 'obj$allpha';
   const context = completion.getCompletionContext(before, 5);

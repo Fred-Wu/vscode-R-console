@@ -141,12 +141,12 @@ if (!is.null(port)) {
     flush(server$outputcon)
     socketTimeout(server$inputcon, previous_socket_timeout)
 }
-# Source dedicated completion adapters beside this entry point.
+# Source the completion adapters owned by this entry point.
 console_script <- if (sys.nframe() > 0L) sys.frame(1)$ofile else NULL
 if (is.null(console_script)) {
     console_script <- sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[[1L]])
 }
-console_resource_dir <- dirname(console_script)
+console_resource_dir <- file.path(dirname(console_script), "console-language-server")
 for (resource in c("completion-runtime.R", "completion-static.R", "completion-arguments.R", "completion-provider.R")) {
     source(file.path(console_resource_dir, resource), local = TRUE)
 }

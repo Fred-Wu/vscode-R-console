@@ -1,12 +1,12 @@
 import * as vscode from "vscode";
 import type { CompletionAnalysisMode, CompletionContext, CompletionEntry, CompletionEntries, CompletionProvider, StaticCompletionAccess, RuntimeMemberCompletionRequester, WorkspaceData } from "./types";
-import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions } from "./runtime";
-import { getConsoleBufferCompletions } from "./buffer";
-import { getLanguageServerCompletions } from "./languageServer";
-import { parseRuntimeMemberQuery } from "./runtimeMembers";
-import type { MemberInspectionResult } from "../../Runtime/backendProtocol";
+import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions } from "./sources/runtime";
+import { getConsoleBufferCompletions } from "./sources/buffer";
+import { getLanguageServerCompletions } from "./sources/languageServer";
+import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
+import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
-import { bracketFieldMode, getFieldInsertText, filterCompletionEntries, filterShadowedBufferEntries, filterShadowedWorkspaceEntries, dedupeCompletionEntries, isGlobalSymbolContext, isArgumentCompletionEntry } from "./candidates";
+import { bracketFieldMode, getFieldInsertText, filterCompletionEntries, filterShadowedBufferEntries, filterShadowedWorkspaceEntries, dedupeCompletionEntries, isGlobalSymbolContext, isArgumentCompletionEntry } from "./presentation/candidates";
 
 export async function collectCompletionEntries(
   context: CompletionContext,

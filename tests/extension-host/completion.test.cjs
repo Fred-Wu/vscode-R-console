@@ -249,7 +249,7 @@ suite("Completion in the VS Code extension host", () => {
         assert.ok(cached.some(item => item.insertText === 'setattr()'));
       }
       const { Terminal } = require('@xterm/headless');
-      const { InlineCompletion } = loadSource('src/Terminal/inlineCompletion.ts');
+      const { InlineCompletion } = loadSource('src/Terminal/completion/inlineCompletion.ts');
       const screen = new Terminal({ cols: 80, rows: 24 });
       try {
         const panel = new InlineCompletion(screen._core.unicodeService);

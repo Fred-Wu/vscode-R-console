@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
 
 function fixture() {
   const errors = [], picks = [], confirmations = [], commands = [], starts = [], retries = [], closed = [];
@@ -60,9 +60,9 @@ function fixture() {
     vscode,
     './Terminal/rTerminal': { RTerminal: Terminal, resolveRTerminalOptions: () => ({ rPath: '/R', rArgs: [] }) },
     './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: shutdown }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
-    './Runtime/persistentSessionRegistry': { hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid },
-    './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/options': {},
-    './Terminal/legacySessionNotice': {}, './Runtime/sessionRegistryKey': {}, './Runtime/runtimeBackend': {},
+    './Runtime/sessions/persistentSessionRegistry': { hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid },
+    './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': {},
+    './Terminal/rTerminal/legacySessionNotice': {}, './Runtime/sessions/sessionRegistryKey': {}, './Runtime/backend/runtimeBackend': {},
     './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
   }, {}, ['handleRunningConsoleClose', 'closeConsoleRecordPermanently', 'managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
   function add(id, outcome) {

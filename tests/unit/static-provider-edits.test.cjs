@@ -8,10 +8,10 @@ const vscode = {
   CompletionItemKind: { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Value: 11, Snippet: 14 },
   QuickPickItemKind: { Separator: -1 },
 };
-const { InputState } = loadSource('src/Terminal/inputState.ts');
+const { InputState } = loadSource('src/Terminal/input/inputState.ts');
 const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', { vscode, './rTerminal/lang': {} });
-const { provideNativeStaticCompletion } = loadSource('src/Language/completion/nativeStaticProvider.ts');
-const { STATIC_COMPLETION_REQUEST_TIMEOUT_MS } = loadSource('src/Language/completion/staticProvider.ts');
+const { provideNativeStaticCompletion } = loadSource('src/Language/completion/static/nativeStaticProvider.ts');
+const { STATIC_COMPLETION_REQUEST_TIMEOUT_MS } = loadSource('src/Language/completion/static/staticProvider.ts');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const pending = () => ({ status: 'pending', reason: 'analysis-pending' });
 const resolved = items => ({ status: 'resolved', completion: { items } });
@@ -39,7 +39,7 @@ async function openStaticPicker(t, marked, provide, options = {}) {
       },
     } },
     '../../Language/consoleLspClient': { ConsoleLspClient: class {} },
-    '../../Language/virtualRDocument': { VirtualRDocument: class {} },
+    '../../Language/consoleLspClient/virtualRDocument': { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({ extensionPath: '', rPath: 'R', env: {},
     getStaticAnalysisEnabled: () => true, requestRuntimeFunctionSource: options.requestSource });

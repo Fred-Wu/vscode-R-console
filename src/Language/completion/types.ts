@@ -1,8 +1,8 @@
 import type * as vscode from "vscode";
-import type { CallCompletionContext } from "./contextParser";
-import type { MemberInspectionResult } from "../../Runtime/backendProtocol";
+import type { CallCompletionContext } from "./context/contextParser";
+import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import type { WorkspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
-import type { CompletionSuppressionReason, StaticCompletionUnavailableReason } from "./diagnostics";
+import type { CompletionSuppressionReason, StaticCompletionUnavailableReason } from "./diagnostics/diagnostics";
 export type CompletionContext = {
   kind: "member" | "package" | "bracket" | "argument" | "default" | "static";
   prefix: string;

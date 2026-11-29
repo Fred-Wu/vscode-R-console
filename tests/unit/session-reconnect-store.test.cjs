@@ -7,7 +7,7 @@ const loadSource = require('../helpers/load-source.cjs');
 function fixture(ids, exchange, { windows = false, privateDirectory = true, readConnection } = {}) {
   const connection = id => ({ sessionId: id, pid: process.pid, port: 12345, protocolVersion: 4 });
   const calls = [];
-  const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessionReconnectStore.ts', {
+  const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessions/sessionReconnectStore.ts', {
     fs: { promises: {
       lstat: async () => ({ isDirectory: () => true, uid: 123, mode: privateDirectory ? 0o700 : 0o755 }),
       readdir: async (directory) => {

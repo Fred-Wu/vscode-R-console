@@ -6,7 +6,7 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { registryKeys } = require("../helpers/registry-keys.cjs");
 const { session } = require("../helpers/persistent-session.cjs");
-const { PersistentSessionRegistry, getPersistentSessionRegistryPath } = loadSource("src/Runtime/persistentSessionRegistry.ts");
+const { PersistentSessionRegistry, getPersistentSessionRegistryPath } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
 
 test("loading and saving bound simultaneous key reads and preserve session order", async t => {
   const sessions = Array.from({ length: 24 }, () => session());
@@ -58,7 +58,7 @@ test("a growing file is bounded even when its initial stat is below the size lim
   const { file } = fixture(t, { sessions: [] });
   fs.truncateSync(file, 64 * 1024 * 1024 + 1);
   let closed = false, readBytes = 0;
-  const { PersistentSessionRegistry: Registry } = loadSource("src/Runtime/persistentSessionRegistry.ts", {
+  const { PersistentSessionRegistry: Registry } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
     fs: { ...fs, promises: { ...fs.promises, open: async (...args) => {
       const handle = await fs.promises.open(...args);
       return {

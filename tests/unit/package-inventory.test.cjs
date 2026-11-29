@@ -29,7 +29,7 @@ function fixture(t, notificationDelay = 0, overrides = {}) {
   const changes = [], logs = [], reviews = [];
   const notifications = new Set();
   const watches = [], entryWatches = [];
-  const Inventory = loadSource("src/Language/packageInventory.ts", { fs: {
+  const Inventory = loadSource("src/Language/packageInventory/inventory.ts", { fs: {
     ...fs,
     readdirSync: () => { throw new Error("Monitoring must not enumerate synchronously"); },
     ...overrides,

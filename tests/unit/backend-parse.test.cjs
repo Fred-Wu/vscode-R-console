@@ -1,8 +1,8 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/runtimeBackend.ts");
-const parser = loadSource("src/Language/parser.ts");
+const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts");
+const parser = loadSource("src/Language/syntax/parser.ts");
 
 test("native parse timeout settles the request, permits fallback, and ignores late replies", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

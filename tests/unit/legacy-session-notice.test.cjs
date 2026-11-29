@@ -26,9 +26,9 @@ function fixture({ answer, selection, failClose = false } = {}) {
       createTerminal: () => { throw new Error("must not create a replacement console"); },
     },
   };
-  const api = loadSource("src/Terminal/legacySessionNotice.ts", {
+  const api = loadSource("src/Terminal/rTerminal/legacySessionNotice.ts", {
     vscode,
-    "../Runtime/legacySession": {
+    "../../Runtime/sessions/legacySession": {
       closeLegacySession: async (entry) => {
         calls.push(["close", entry]);
         if (typeof failClose === "function" ? failClose(entry, old) : failClose) throw new Error("not stopped");

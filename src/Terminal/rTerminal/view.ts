@@ -1,14 +1,14 @@
-import { ANSI } from "../ansi";
-import { ConsoleSyntax } from "../consoleSyntax";
-import { InputState } from "../inputState";
+import { ANSI } from "../rendering/ansi";
+import { ConsoleSyntax } from "../rendering/consoleSyntax";
+import { InputState } from "../input/inputState";
 import {
   buildCollapsedRenderPlan,
   buildWindowedRenderPlan,
   getContinuationPromptLength,
   getRenderedRowCount,
   shouldRenderCollapsed,
-} from "../inputViewport";
-import { Renderer } from "../renderer";
+} from "../rendering/inputViewport";
+import { Renderer } from "../rendering/renderer";
 
 type Dimensions = {
   columns: number;

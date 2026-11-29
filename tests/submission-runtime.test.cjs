@@ -7,7 +7,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { createTerminal, runtime } = require("./helpers/submission-terminal.cjs");
-const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/runtimeBackend.ts");
+const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/backend/runtimeBackend.ts");
 
 test("frontend continuations execute in order with real R parsing and evaluation", { timeout: 60000 }, async t => {
   const root = path.resolve(__dirname, "..");
@@ -18,7 +18,7 @@ test("frontend continuations execute in order with real R parsing and evaluation
     executablePath: rPath, sessionWatcher: false,
     consoleArgs: ["--quiet", "--no-save", "--no-restore", "--no-site-file", "--no-environ"],
   };
-  const { resolveRTerminalOptions } = loadSource("src/Terminal/options.ts", {
+  const { resolveRTerminalOptions } = loadSource("src/Terminal/rTerminal/options.ts", {
     vscode: {
       extensions: { getExtension: () => undefined },
       workspace: {
@@ -318,7 +318,7 @@ test("two real R consoles parse and execute independently across busy, reply, de
     executablePath: rPath, sessionWatcher: false,
     consoleArgs: ["--quiet", "--no-save", "--no-restore", "--no-site-file", "--no-environ"],
   };
-  const { resolveRTerminalOptions } = loadSource("src/Terminal/options.ts", {
+  const { resolveRTerminalOptions } = loadSource("src/Terminal/rTerminal/options.ts", {
     vscode: {
       extensions: { getExtension: () => undefined },
       workspace: {

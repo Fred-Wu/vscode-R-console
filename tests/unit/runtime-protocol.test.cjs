@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const { test } = require("node:test");
-const { RustSidecarRuntimeBackend } = require("../helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts");
+const { RustSidecarRuntimeBackend } = require("../helpers/load-source.cjs")("src/Runtime/backend/runtimeBackend.ts");
 
 for (const protocolVersion of [undefined, 1, 2, 3, 5]) {
   test(`rejects incompatible saved protocol ${protocolVersion} before connecting`, () => {
@@ -12,8 +12,8 @@ for (const protocolVersion of [undefined, 1, 2, 3, 5]) {
   });
 
   test(`rejects incompatible broker protocol ${protocolVersion}`, async () => {
-    const { RustSidecarRuntimeBackend: Backend } = require("../helpers/load-source.cjs")("src/Runtime/runtimeBackend.ts", {
-      "./sessionRegistryKey": { readSessionConnection: async () => ({ protocolVersion }) },
+    const { RustSidecarRuntimeBackend: Backend } = require("../helpers/load-source.cjs")("src/Runtime/backend/runtimeBackend.ts", {
+      "../sessions/sessionRegistryKey": { readSessionConnection: async () => ({ protocolVersion }) },
     });
     await assert.rejects(new Backend("unused").resolveReconnectInfo({ reconnectInfo: { sessionId: "test" } }),
       /protocol version .* incompatible/);

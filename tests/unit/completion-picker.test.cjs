@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 const vscode = { QuickPickItemKind: { Separator: -1 }, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Variable: 5 } };
 const completion = loadSource('src/Language/completion.ts', { vscode });
-const { getStaticFallbackContext } = loadSource('src/Language/completion/syntax.ts');
+const { getStaticFallbackContext } = loadSource('src/Language/completion/context/syntax.ts');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const entries = (labels, incomplete = false) => Object.assign(labels.map(label => ({
   label, insertText: label, source: 'lsp', kind: 5,
@@ -14,7 +14,7 @@ async function openPicker(t, text, initialEntries, collect, delayedEntries, curs
   const pick = { items: [], value: '', activeItems: [],
     onDidChangeValue(fn) { change = fn; }, onDidAccept() {}, onDidHide(fn) { hide = fn; },
     show() {}, hide() { hide(); }, dispose() {} };
-  const { pickCompletion } = loadSource('src/Terminal/rTerminal/completionPicker.ts', {
+  const { pickCompletion } = loadSource('src/Terminal/completion/completionPicker.ts', {
     vscode: { ...vscode, window: { createQuickPick: () => pick } },
   });
   const context = (staticAnalysis ? completion.getStaticCompletionContext(text, cursor) : undefined) ??
@@ -124,7 +124,7 @@ test('package invalidation closes Quick Pick and discards delayed suggestions', 
     onDidChangeValue() {}, onDidAccept() {}, onDidHide(fn) { onHide = fn; },
     show() {}, hide() { onHide(); }, dispose() { disposed = true; },
   };
-  const { pickCompletion } = loadSource('src/Terminal/rTerminal/completionPicker.ts', {
+  const { pickCompletion } = loadSource('src/Terminal/completion/completionPicker.ts', {
     vscode: { ...vscode, window: { createQuickPick: () => pick } },
   });
   const text = 'pkg::';
@@ -155,7 +155,7 @@ test('typing in a pending bracket picker publishes native columns before LSP sta
     vscode: { ...vscode, window: { createQuickPick: () => pick },
       Position: class { constructor(line, character) { Object.assign(this, { line, character }); } } },
     '../../Language/consoleLspClient': { ConsoleLspClient: class {} },
-    '../../Language/virtualRDocument': { VirtualRDocument: class {} },
+    '../../Language/consoleLspClient/virtualRDocument': { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({ extensionPath: '', rPath: 'R', env: {},
     getStaticAnalysisEnabled: () => false,
@@ -298,7 +298,7 @@ test('Quick Pick rejects acceptance after another input line changes', async () 
       window: { createQuickPick: () => pick } },
     '../../Language/completion': { ...completion, collectCompletionEntries: async () => entries(['alpha']) },
     '../../Language/consoleLspClient': { ConsoleLspClient: class {} },
-    '../../Language/virtualRDocument': { VirtualRDocument: class {} },
+    '../../Language/consoleLspClient/virtualRDocument': { VirtualRDocument: class {} },
   });
   const lang = new RTermLang({ extensionPath: '', rPath: '', env: {} });
   const text = 'obj <- first\nobj$';
@@ -326,7 +326,7 @@ test('Tab and F7 open bracket Quick Pick while native and LSP results are pendin
       vscode: { ...vscode, Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
         window: { createQuickPick: () => pick } },
       '../../Language/consoleLspClient': { ConsoleLspClient: class {} },
-      '../../Language/virtualRDocument': { VirtualRDocument: class {} },
+      '../../Language/consoleLspClient/virtualRDocument': { VirtualRDocument: class {} },
     });
     const lang = new RTermLang({ extensionPath: '', rPath: '', env: {},
       getStaticAnalysisEnabled: () => false,

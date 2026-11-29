@@ -1,12 +1,12 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { createGuardedBindingResolver } = loadSource('src/Language/completion/bindings.ts');
+const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
 const query = (name, lookup = 'function', extra = {}) => ({ name, lookup, ...extra });
 
 test('provider deadlines retain retryability and reject late candidates', async () => {
   const { requestStaticCompletion, STATIC_COMPLETION_REQUEST_TIMEOUT_MS } =
-    loadSource('src/Language/completion/staticProvider.ts');
+    loadSource('src/Language/completion/static/staticProvider.ts');
   assert.equal(STATIC_COMPLETION_REQUEST_TIMEOUT_MS, 20_000);
   let finish, capability;
   const result = requestStaticCompletion({ provideStaticCompletion: request => {
@@ -116,7 +116,7 @@ test('queued binding reads snapshot query identity before callers can reuse the 
 });
 
 test('provider lifetime closes pending reads and invalidates stale document responses', async () => {
-  const { requestStaticCompletion } = loadSource('src/Language/completion/staticProvider.ts');
+  const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
   let release, pendingRead, capability;
   const document = { version: 1, getText: () => 'factory()$' };
   const bindings = createGuardedBindingResolver(() => new Promise(resolve => { release = resolve; }));
@@ -150,7 +150,7 @@ test('provider lifetime closes pending reads and invalidates stale document resp
 });
 
 test('failed and cancelled providers immediately settle their outstanding binding reads', async () => {
-  const { requestStaticCompletion } = loadSource('src/Language/completion/staticProvider.ts');
+  const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
   for (const end of ['failure', 'cancellation']) {
     const controller = new AbortController();
     const input = 'factory()$';
@@ -176,7 +176,7 @@ test('failed and cancelled providers immediately settle their outstanding bindin
 });
 
 test('runtime-only providers cannot silently supply static completion', async () => {
-  const { requestStaticCompletion } = loadSource('src/Language/completion/staticProvider.ts');
+  const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
   const input = 'factory()$';
   const position = { line: 0, character: input.length };
   const result = await requestStaticCompletion({
@@ -208,7 +208,7 @@ test('settled binding snapshots survive the lookup deadline while new reads and 
 });
 
 test('provider outcomes preserve evidence without publishing refused candidates or mutating provider lists', async () => {
-  const { requestStaticCompletion } = loadSource('src/Language/completion/staticProvider.ts');
+  const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
   const input = 'factory()$';
   const completion = Object.freeze({ items: Object.freeze([{ label: 'alpha', role: 'member' }]),
     isIncomplete: true, rConsoleArgumentsResolved: false });

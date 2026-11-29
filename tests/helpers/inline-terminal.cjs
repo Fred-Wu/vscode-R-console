@@ -5,10 +5,10 @@ const loadSource = require("./load-source.cjs");
 // a headless terminal in place of the VS Code UI.
 function createTerminal(t, columns = 80, rows = 24, trigger = "typing", settings = {}) {
   const scrollCommands = [];
-  const { InputState } = loadSource("src/Terminal/inputState.ts");
-  const { Renderer } = loadSource("src/Terminal/renderer.ts");
-  const { KeyProcessor } = loadSource("src/Terminal/keyProcessor.ts");
-  const { InlineCompletion } = loadSource("src/Terminal/inlineCompletion.ts");
+  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
+  const { Renderer } = loadSource("src/Terminal/rendering/renderer.ts");
+  const { KeyProcessor } = loadSource("src/Terminal/input/keyProcessor.ts");
+  const { InlineCompletion } = loadSource("src/Terminal/completion/inlineCompletion.ts");
   const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
     "./rTerminal/lang": {},
     vscode: {

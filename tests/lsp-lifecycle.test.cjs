@@ -155,7 +155,7 @@ test("late discovery preserves static completion catalogs for unchanged loaded p
   assert.deepEqual(result.restart, [], 'unchanged loaded installations retain the server');
   assert.ok((await complete(query)).some(item => item.label === 'Sepal.Length'));
   assert.equal(instances.length, 1);
-  const { packageInventoryPublication } = loadSource('src/Language/packageInventory.ts');
+  const { packageInventoryPublication } = loadSource('src/Language/packageInventory/inventory.ts');
   const libraries = libraryRoots.map(root => ({ path: root, root, packages: new Map() }));
   for (const [name, copies] of Object.entries(installations)) {
     for (const target of copies) {
@@ -449,7 +449,7 @@ test("real console library-path IPC updates completion without filesystem monito
   install(second, "fromSecondLibrary");
 
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } =
-    loadSource("src/Runtime/runtimeBackend.ts");
+    loadSource("src/Runtime/backend/runtimeBackend.ts");
   let loseSyncReply = true;
   const { client, instances, complete, logs } = createConsoleLsp(t, { cwd: root,
     afterResponse: method => {

@@ -5,7 +5,7 @@ const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { LibraryMonitoringNotices } = loadSource("src/Language/libraryMonitoringNotice.ts");
+const { LibraryMonitoringNotices } = loadSource("src/Language/packageInventory/monitoring/libraryMonitoringNotice.ts");
 const linkKind = process.platform === "win32" ? "junction" : "dir";
 
 // Compare the observed installation with the fixture's physical metadata.
@@ -32,7 +32,7 @@ function fixture(t, overrides = {}) {
   const realpathSync = Object.assign((...args) => fs.realpathSync(...args), {
     native: (file, ...args) => { resolutions.push(file); return fs.realpathSync.native(file, ...args); },
   });
-  const { PackageInventory } = loadSource("src/Language/packageInventory.ts", { fs: {
+  const { PackageInventory } = loadSource("src/Language/packageInventory/inventory.ts", { fs: {
     ...fs, realpathSync,
     promises: { ...fs.promises, opendir: async (file, ...args) => {
       scans.push(file); return fs.promises.opendir(file, ...args);

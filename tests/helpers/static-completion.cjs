@@ -1,6 +1,6 @@
 const loadSource = require('./load-source.cjs');
-const { createGuardedBindingResolver } = loadSource('src/Language/completion/bindings.ts');
-const { requestStaticCompletion } = loadSource('src/Language/completion/staticProvider.ts');
+const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
+const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
 
 // A cold native metadata task can outlive one bounded provider invocation.
 // Model a later user request; permanent inference failures still fail assertions.

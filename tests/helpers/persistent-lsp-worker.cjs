@@ -2,7 +2,7 @@
 // through Node's inherited IPC channel, never command-line arguments or files.
 const loadSource = require("./load-source.cjs");
 const { createConsoleLsp } = require("./console-lsp.cjs");
-const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/runtimeBackend.ts");
+const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts");
 
 process.once("message", async ({ runtime, cwd, profile, sidecar }) => {
   const backend = new RustSidecarRuntimeBackend(sidecar);

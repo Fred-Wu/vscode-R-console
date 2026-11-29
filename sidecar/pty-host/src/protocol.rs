@@ -84,7 +84,7 @@ pub(crate) enum IncomingCommand {
     ReplyInput(String),
     DialogResult(DialogResult),
     ParseStatus { request_id: u32, code: String },
-    MemberNames { request_id: u32, query: crate::member_inspection::MemberQuery },
+    MemberNames { request_id: u32, query: crate::runtime::member_inspection::MemberQuery },
     Interrupt,
     SetWidth { columns: u16 },
     Shutdown,
@@ -233,9 +233,9 @@ impl OutputSink {
     }
 
     pub(crate) fn emit_member_names_result(
-        &self, request_id: u32, result: &crate::member_inspection::Inspection
+        &self, request_id: u32, result: &crate::runtime::member_inspection::Inspection
     ) -> io::Result<()> {
-        use crate::member_inspection::{Inspection, Suppression};
+        use crate::runtime::member_inspection::{Inspection, Suppression};
         let mut payload = Vec::new();
         match result {
             Inspection::Unavailable => payload.push(0),
@@ -797,7 +797,7 @@ pub(crate) fn read_next_command<R: Read>(reader: &mut R) -> io::Result<Option<In
         },
         FRAME_MEMBER_NAMES_REQUEST => IncomingCommand::MemberNames {
             request_id,
-            query: crate::member_inspection::MemberQuery::decode(&payload).ok_or_else(||
+            query: crate::runtime::member_inspection::MemberQuery::decode(&payload).ok_or_else(||
                 io::Error::new(io::ErrorKind::InvalidData, "invalid member-inspection request"))?,
         },
         FRAME_INTERRUPT => IncomingCommand::Interrupt,

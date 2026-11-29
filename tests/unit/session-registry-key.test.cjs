@@ -6,7 +6,7 @@ const os = require("node:os");
 const { randomUUID } = require("node:crypto");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { readSessionRegistryKey, sessionRegistryKeyEndpoints } = loadSource("src/Runtime/sessionRegistryKey.ts");
+const { readSessionRegistryKey, sessionRegistryKeyEndpoints } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
 
 async function broker(t, respond, { api = { sessionRegistryKeyEndpoints }, index = 0,
   identity = { sessionId: randomUUID(), pid: process.pid } } = {}) {
@@ -40,7 +40,7 @@ function linuxKeyLocations(t) {
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   const home = path.join(parent, "home"), runtime = path.join(parent, "runtime");
   for (const base of [home, runtime]) fs.mkdirSync(base, { mode: 0o700 });
-  const api = loadSource("src/Runtime/sessionRegistryKey.ts", {
+  const api = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
     os: { userInfo: () => ({ homedir: home }) },
     fs: { ...fs, realpathSync: { ...fs.realpathSync, native: file =>
       file === `/run/user/${process.getuid()}` ? runtime : fs.realpathSync.native(file) } },
@@ -64,7 +64,7 @@ for (const scenario of ["runtime with unavailable home", "unsafe runtime", "miss
     for (const base of [home, runtime]) fs.mkdirSync(path.join(base, ".r-console"), { recursive: true, mode: 0o700 });
     if (scenario === "unsafe runtime") fs.chmodSync(runtime, 0o777);
     if (scenario === "unsafe runtime child") fs.chmodSync(path.join(runtime, ".r-console"), 0o755);
-    const api = loadSource("src/Runtime/sessionRegistryKey.ts", {
+    const api = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
       os: { userInfo: () => {
         if (scenario === "runtime with unavailable home") throw new Error("account home unavailable");
         return { homedir: home };
@@ -106,7 +106,7 @@ test("session identities cannot choose arbitrary local or network endpoints", ()
 test("Unix key discovery uses the protected account location and ignores the public UID directory", { skip: process.platform === "win32" }, t => {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "key-home-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const { sessionRegistryKeyEndpoints: endpoint } = loadSource("src/Runtime/sessionRegistryKey.ts", {
+  const { sessionRegistryKeyEndpoints: endpoint } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
     os: { userInfo: () => ({ homedir: home }) },
     fs: { ...fs, realpathSync: { ...fs.realpathSync, native: file => {
       if (String(file).startsWith("/run/user/")) throw Object.assign(new Error("no runtime directory"), { code: "ENOENT" });
@@ -125,7 +125,7 @@ test("Unix key discovery uses the protected account location and ignores the pub
 
 test("Unix key discovery rejects a foreign-owned account location", { skip: process.platform === "win32" }, () => {
   const home = fs.realpathSync.native(os.userInfo().homedir);
-  const { sessionRegistryKeyEndpoints: endpoint } = loadSource("src/Runtime/sessionRegistryKey.ts", {
+  const { sessionRegistryKeyEndpoints: endpoint } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
     os: { userInfo: () => ({ homedir: home }) },
     fs: { ...fs, realpathSync: { ...fs.realpathSync, native: file => {
       if (String(file).startsWith("/run/user/")) throw Object.assign(new Error("no runtime directory"), { code: "ENOENT" });
@@ -152,7 +152,7 @@ for (const homeName of ["x".repeat(90), "界".repeat(30)]) {
       assert.ok(Buffer.byteLength(endpoint) >= 108);
       if (homeName[0] === "界") assert.ok(endpoint.length < 108, "the limit counts bytes, not characters");
       let heldFd, changedDirectory = false, connections = 0;
-      const { readSessionRegistryKey: read } = loadSource("src/Runtime/sessionRegistryKey.ts", {
+      const { readSessionRegistryKey: read } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
         os: { userInfo: () => ({ homedir: home }) },
         fs: { ...fs,
           realpathSync: { ...fs.realpathSync, native: file => {
@@ -198,7 +198,7 @@ for (const endpointBytes of [107, 108, "multibyte"]) {
       : "x".repeat(endpointBytes - Buffer.byteLength(parent) - 45));
     const directory = path.join(home, ".r-console");
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const api = loadSource("src/Runtime/sessionRegistryKey.ts", {
+    const api = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
       os: { userInfo: () => ({ homedir: home }) },
     });
     const identity = { sessionId: randomUUID(), pid: process.pid };
@@ -226,7 +226,7 @@ test("Windows key reads require the native verifier and clear rejected output", 
   const identity = { sessionId: randomUUID(), pid: process.pid };
   let fail = false, output;
   const calls = [];
-  const { readSessionRegistryKey: read } = loadSource("src/Runtime/sessionRegistryKey.ts", {
+  const { readSessionRegistryKey: read } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
     child_process: { execFile: (file, args, options, callback) => {
       calls.push({ file, args, options });
       output = Buffer.alloc(32, 42);
@@ -313,7 +313,7 @@ test("Linux key discovery retries missing endpoints until a broker appears", { s
 
 for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) {
   test(`connection metadata uses the protected broker: ${scenario}`, { skip: process.platform === 'win32' }, async t => {
-    const { readSessionConnection } = loadSource('src/Runtime/sessionRegistryKey.ts');
+    const { readSessionConnection } = loadSource('src/Runtime/sessions/sessionRegistryKey.ts');
     const identity = { sessionId: randomUUID(), pid: process.pid };
     await broker(t, (socket, request) => {
       assert.equal(request.subarray(0, 4).toString(), 'RCI1');
@@ -336,7 +336,7 @@ for (const method of ['readSessionCredential', 'readSessionConnection']) {
   for (const reason of ['session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out']) {
     test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
       const output = Buffer.alloc(32, 42), diagnostics = Buffer.from(reason);
-      const api = loadSource('src/Runtime/sessionRegistryKey.ts', {
+      const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
         child_process: { execFile: (_file, _args, _options, callback) => callback(new Error('helper failed'), output, diagnostics) },
       }, { 'process.platform': '"win32"' });
       const identity = { sessionId: randomUUID(), pid: process.pid };

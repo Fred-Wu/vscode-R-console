@@ -1,14 +1,14 @@
-import type { SessionAttachment } from "../../Runtime/sessionAttachment";
+import type { SessionAttachment } from "../../Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
-import { stripCommentLines } from "../../Language/parser";
+import { stripCommentLines } from "../../Language/syntax/parser";
 import {
   type BackendControlEvent,
   type BackendDialogRequest,
   BackendFrameSizeError,
   MAX_BACKEND_FRAME_BYTES,
-} from "../../Runtime/backendProtocol";
+} from "../../Runtime/backend/backendProtocol";
 import {
   getBundledRustSidecarPath,
   resolveRustSidecarPath,
@@ -16,7 +16,7 @@ import {
   type RuntimeSessionHandle,
   RustSidecarRuntimeBackend,
   type RuntimeSessionReconnectInfo,
-} from "../../Runtime/runtimeBackend";
+} from "../../Runtime/backend/runtimeBackend";
 import {
   getVscodeRIntegration,
   type WorkspaceData,
@@ -24,17 +24,17 @@ import {
 import type {
   VscodeRSessionIntegration,
 } from "../../Runtime/VSCR";
-import { ANSI, stripBracketedPasteMarkers } from "../ansi";
-import { ConsoleSyntax } from "../consoleSyntax";
-import { InputState } from "../inputState";
+import { ANSI, stripBracketedPasteMarkers } from "../rendering/ansi";
+import { ConsoleSyntax } from "../rendering/consoleSyntax";
+import { InputState } from "../input/inputState";
 import {
   buildSubmissionRenderPlan,
   getContinuationPromptLength,
-} from "../inputViewport";
+} from "../rendering/inputViewport";
 import {
   type RTerminalOptions,
-} from "../options";
-import { Renderer } from "../renderer";
+} from "./options";
+import { Renderer } from "../rendering/renderer";
 import { RTermLang } from "./lang";
 import {
   configureMainPrompt,

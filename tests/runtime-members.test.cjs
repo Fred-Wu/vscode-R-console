@@ -6,9 +6,9 @@ const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
-const { createGuardedBindingResolver } = loadSource("src/Language/completion/bindings.ts");
-const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/runtimeBackend.ts");
-const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/runtimeMembers.ts");
+const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
+const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/backend/runtimeBackend.ts");
+const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/context/runtimeMembers.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
   SnippetString: class {},
@@ -270,7 +270,7 @@ test("real embedded R completion inspects nested storage without running user co
   // missing compilers or callback support fail the safety test, never skip it.
   const fixture = `member_safety${process.platform === "win32" ? ".dll" : ".so"}`;
   fs.copyFileSync(path.join(__dirname, "fixtures", "member_safety.c"), path.join(cwd, "member_safety.c"));
-  fs.copyFileSync(path.join(root, "sidecar", "pty-host", "src", "member_guard.c"), path.join(cwd, "member_guard.c"));
+  fs.copyFileSync(path.join(root, "sidecar", "pty-host", "src", "runtime", "member_guard.c"), path.join(cwd, "member_guard.c"));
   execFileSync(rPath, ["CMD", "SHLIB", "-o", fixture, "member_safety.c"],
     { cwd, env, encoding: "utf8", timeout: 60000 });
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);
@@ -382,7 +382,7 @@ test("real embedded R completion inspects nested storage without running user co
       window: { createQuickPick: () => currentPick },
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/virtualRDocument": { VirtualRDocument: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
   for (const inline of [true, false]) {
     for (const [text, expected] of [
@@ -700,7 +700,7 @@ test("real embedded R completion inspects nested storage without running user co
   // Test the native response and frontend logging together for the exact
   // nested delayed-value scenario that previously produced no log.
   const logLines = [];
-  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/outputChannel.ts", {
+  const { logConsoleCompletionDecision } = loadSource("src/Language/completion/diagnostics/outputChannel.ts", {
     vscode: { window: { createOutputChannel: () => ({
       appendLine: line => logLines.push(line), dispose() {},
     }) } },
@@ -1053,7 +1053,7 @@ test("real embedded R completion inspects nested storage without running user co
   // Feed the actual insertion spelling back through the parser and native
   // inspector. Test both UI insertion paths, nested roots, and R's locale at
   // request time; never infer a legacy encoding from UTF-8-looking bytes.
-  const { backtickRName, quoteCompletionValue } = loadSource("src/Language/completion/rText.ts");
+  const { backtickRName, quoteCompletionValue } = loadSource("src/Language/completion/context/rText.ts");
   await submit('escaped_names <- c("line\\u2028name", "para\\u2029name", "bidi\\u202ename", "c1\\u0085name"); escaped_holder <- setNames(rep(list(list(child=1)), length(escaped_names)), escaped_names); escaped_index <- escaped_names[[1]]; assign(escaped_index, list(child=1), .GlobalEnv); assign("selector\\u2028key", escaped_index, .GlobalEnv); saved_ctype <- Sys.getlocale("LC_CTYPE"); stopifnot(l10n_info()[["UTF-8"]])');
   const escapedEntries = await completion.collectCompletionEntries(
     completion.getCompletionContext("escaped_holder$", 15), undefined, undefined, undefined, [], [], undefined,
@@ -1107,7 +1107,7 @@ test("static routing preserves search-path identity, opaque callables and stored
   } }) } };
   const completion = loadSource("src/Language/completion.ts", { vscode });
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", { vscode, "../../Language/consoleLspClient": { ConsoleLspClient: class {
-  } }, "../../Language/virtualRDocument": { VirtualRDocument: class {
+  } }, "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {
   } } });
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-static-routing-"));
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || "R", ["RHOME"], { encoding: "utf8" }).trim();

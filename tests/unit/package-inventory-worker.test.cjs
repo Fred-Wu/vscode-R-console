@@ -5,7 +5,7 @@ const path = require("node:path");
 const { Worker } = require("node:worker_threads");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { PackageInventoryCoordinator } = loadSource("src/Language/packageInventoryCoordinator.ts");
+const { PackageInventoryCoordinator } = loadSource("src/Language/packageInventory/coordinator.ts");
 
 async function until(check, description = "condition") {
   const deadline = Date.now() + 10000;
@@ -440,7 +440,7 @@ test("a superseded worker publication resumes normally without claiming failure 
 });
 
 test("combined reports keep routine verification silent and retain genuine package deltas", () => {
-  const { packageInventoryPublication, reportPackageInventory } = loadSource("src/Language/packageInventory.ts");
+  const { packageInventoryPublication, reportPackageInventory } = loadSource("src/Language/packageInventory/inventory.ts");
   const library = path.resolve("sandbox"), renv = path.resolve("renv");
   const pkg = { name: "existing", path: path.join(library, "existing"), target: path.join(library, "existing"), identity: "one" };
   const pending = { path: library, packages: new Map([[pkg.name, pkg]]), unavailable: true, revalidating: true };
@@ -486,7 +486,7 @@ test("combined reports keep routine verification silent and retain genuine packa
 });
 
 test("late baselines preserve completion while concurrent installs and later updates invalidate it", () => {
-  const { packageInventoryPublication } = loadSource("src/Language/packageInventory.ts");
+  const { packageInventoryPublication } = loadSource("src/Language/packageInventory/inventory.ts");
   const installed = (root, identity) => ({ name: "example", path: `${root}/example`, target: `${root}/example`, identity });
   const existing = installed("/late", "existing"), added = installed("/ready", "added");
   const ready = { path: "/ready", packages: new Map() };
@@ -502,7 +502,7 @@ test("late baselines preserve completion while concurrent installs and later upd
 });
 
 test("late higher-priority discovery preserves the baseline of an already observed later library", () => {
-  const { packageInventoryPublication } = loadSource("src/Language/packageInventory.ts");
+  const { packageInventoryPublication } = loadSource("src/Language/packageInventory/inventory.ts");
   const item = { name: "existing", path: "/later/existing", target: "/later/existing", identity: "verified" };
   const later = { path: "/later", root: "/later", packages: new Map([[item.name, item]]) };
   const pending = { path: "/first", packages: new Map(), unavailable: true, initializing: true };
@@ -580,7 +580,7 @@ test("a timed-out approval stays suspended until a fresh confirmation", async t 
   fs.unlinkSync(alias); fs.symlinkSync(second, alias, process.platform === "win32" ? "junction" : "dir");
   await until(() => f.reviews.length && f.inventory.libraries[0].suspended);
   const review = f.reviews.at(-1);
-  const { LibraryMonitoringNotices } = loadSource('src/Language/libraryMonitoringNotice.ts');
+  const { LibraryMonitoringNotices } = loadSource('src/Language/packageInventory/monitoring/libraryMonitoringNotice.ts');
   let followup = false, finishNotice, confirmations = 0;
   const notices = new LibraryMonitoringNotices(async (message, detail, actions) => {
     if (actions.includes('Trust and Resume')) {
@@ -641,7 +641,7 @@ test("the default worker budget is shared across consoles and includes workers a
 });
 
 test("budget deferral publishes unavailable roots and starts them when capacity returns", async t => {
-  const { PackageInventoryWorkerBudget } = loadSource("src/Language/packageInventoryWorkerBudget.ts");
+  const { PackageInventoryWorkerBudget } = loadSource("src/Language/packageInventory/workers/workerBudget.ts");
   const budget = new PackageInventoryWorkerBudget(1);
   const f = fixture(t, { workerBudget: budget, waitMs: 1000 });
   const [first, second] = f.libraries;

@@ -159,7 +159,7 @@ function integrationFixture(t, info, overrides = {}) {
 for (const restored of [false, true]) {
 test(`verified permanent closure disposes the ${restored ? 'reattached' : 'original'} sess proxy only after shutdown succeeds`, async t => {
   const { createTerminal, deferred } = require('../helpers/submission-terminal.cjs');
-  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const { terminal } = createTerminal();
   const upstreamServer = await upstream(t);
   const fixture = integrationFixture(t, { endpoint: upstreamServer.endpoint });
@@ -1286,7 +1286,7 @@ for (const stop of ['UI detach', 'runtime exit', 'manual cancellation']) {
 }
 
 test('managed background reattachment waits for live runtime state and retries without focus', async t => {
-  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const fixture = integrationFixture(t, { endpoint: 'unavailable-upstream' });
   fixture.host.rProcess = { sessionId: randomUUID() };
   fixture.host.attachment = new SessionAttachment(true);
@@ -1318,7 +1318,7 @@ test('managed background reattachment waits for live runtime state and retries w
 for (const edit of ['Ctrl+C', 'Escape', 'Backspace', 'Delete', 'history']) {
 test(`clearing restored input with ${edit} resumes pending attachment without a prompt or refocus`, async t => {
   const { createTerminal, runtime } = require('../helpers/submission-terminal.cjs');
-  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const { terminal, commands } = createTerminal();
   const fixture = integrationFixture(t, { endpoint: 'upstream' });
   terminal.extensionPath = path.resolve(__dirname, '../..');

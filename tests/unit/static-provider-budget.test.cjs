@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { requestStaticCompletion, STATIC_COMPLETION_REQUEST_TIMEOUT_MS } =
-  loadSource("src/Language/completion/staticProvider.ts");
+  loadSource("src/Language/completion/static/staticProvider.ts");
 
 function request(signal) {
   const document = { version: 1, getText: () => "iris$" };

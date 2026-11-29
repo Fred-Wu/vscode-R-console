@@ -10,7 +10,7 @@ test('a restored terminal never starts a replacement when R dies before open', (
     vscode: { EventEmitter: class { fire() {} }, window: { onDidChangeActiveColorTheme() {} },
       workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }), onDidChangeConfiguration() {} } },
     './history': { HistoryManager: class { load() {} setSearchNoDuplicates() {} } },
-    './inlineCompletion': { InlineCompletion: class {} },
+    './completion/inlineCompletion': { InlineCompletion: class {} },
     './rTerminal/lang': { RTermLang: class {} },
     './rTerminal/runtime': { createRuntimeBackend: () => backend,
       primeRuntimeAttach() {}, attachRuntimeSession() {}, updateRuntimeTerminalName() {} },
@@ -48,8 +48,8 @@ test('a restored terminal never starts a replacement when R dies before open', (
 for (const attachmentState of ['pending', 'ready']) test(`socket loss settles ${attachmentState} attachment as a recoverable runtime failure`, async () => {
   const { EventEmitter } = require('node:events');
   const loadSource = require('../helpers/load-source.cjs');
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
-  const { SessionAttachment } = loadSource('src/Runtime/sessionAttachment.ts');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const f = consoleSession(), backend = new RustSidecarRuntimeBackend('unused');
   const info = { sessionId: '44444444-4444-4444-4444-444444444444', pid: process.pid, port: 12345, protocolVersion: 4 };
   const session = backend.reconnect(info), socket = Object.assign(new EventEmitter(), { resume() {}, destroy() {} });
@@ -336,7 +336,7 @@ test("losing parser availability uses the local fallback, not a fabricated nativ
 });
 
 test('failed runtime reattachment preserves the process and settles its managed failure', async () => {
-  const { SessionAttachment } = require('../helpers/load-source.cjs')('src/Runtime/sessionAttachment.ts');
+  const { SessionAttachment } = require('../helpers/load-source.cjs')('src/Runtime/sessions/sessionAttachment.ts');
   const fixture = consoleSession();
   fixture.terminal.attachment = new SessionAttachment(true);
   const session = fixture.terminal.rProcess;
@@ -350,7 +350,7 @@ test('failed runtime reattachment preserves the process and settles its managed 
 });
 
 test('closing a console settles the manager while a connection attempt is pending', async () => {
-  const { SessionAttachment } = require('../helpers/load-source.cjs')('src/Runtime/sessionAttachment.ts');
+  const { SessionAttachment } = require('../helpers/load-source.cjs')('src/Runtime/sessions/sessionAttachment.ts');
   const fixture = consoleSession();
   fixture.terminal.attachment = new SessionAttachment(true);
   const result = fixture.terminal.attachment.result;

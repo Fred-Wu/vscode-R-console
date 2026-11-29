@@ -1,8 +1,8 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
-const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/runtimeMembers.ts");
-const { encodeMemberNamesRequestFrame, parseBackendFrames } = loadSource("src/Runtime/backendProtocol.ts");
+const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/context/runtimeMembers.ts");
+const { encodeMemberNamesRequestFrame, parseBackendFrames } = loadSource("src/Runtime/backend/backendProtocol.ts");
 
 test("structured receiver parsing supports safe literal and existing scalar indices", () => {
   assert.deepEqual(parseRuntimeMemberQuery('obj$inner[["a b"]]$leaf'), {
@@ -95,7 +95,7 @@ test("stored argument snapshots validate bounded names and preserve zero-argumen
 });
 
 test("stored argument requests require the negotiated capability on persistent backends", async () => {
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const backend = new RustSidecarRuntimeBackend('unused');
   const session = { sessionId: 'method-arguments' };
   const state = { hostConnected: true, capabilities: new Set(['member-inspection']),
@@ -114,7 +114,7 @@ test("stored argument requests require the negotiated capability on persistent b
 });
 
 test("search-path outcomes are negotiated and older absence results remain unknown", async () => {
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const backend = new RustSidecarRuntimeBackend('unused');
   const session = { sessionId: 'search-path' };
   const state = { hostConnected: true, capabilities: new Set(['member-inspection', 'function-source']),
@@ -148,7 +148,7 @@ test("search-path outcomes are negotiated and older absence results remain unkno
 });
 
 test("value-source requests negotiate distinct guarded lookup semantics", async () => {
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const backend = new RustSidecarRuntimeBackend('unused');
   const session = { sessionId: 'source-value' };
   const state = { hostConnected: true, capabilities: new Set(['member-inspection', 'function-source', 'member-inspection-search-path']),
@@ -251,7 +251,7 @@ test("native results distinguish silent empty from unavailable and unsafe access
 
 
 test("emitted UTF-8 byte escapes round-trip without aliasing malformed names", () => {
-  const { backtickRName, quoteCompletionValue } = loadSource("src/Language/completion/rText.ts");
+  const { backtickRName, quoteCompletionValue } = loadSource("src/Language/completion/context/rText.ts");
   for (const name of ["line\u2028name", "para\u2029name", "bidi\u202ename", "c1\u0085name", "\ufeff", "🙂", "`\\'\"\n"]) {
     for (const [spelling, steps] of [
       [backtickRName(name), []],
@@ -277,7 +277,7 @@ test("emitted UTF-8 byte escapes round-trip without aliasing malformed names", (
 });
 
 test("UTF-8 escape requests never reach an older persistent backend", async () => {
-  const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/runtimeBackend.ts");
+  const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts");
   const backend = new RustSidecarRuntimeBackend("unused");
   const session = {sessionId: "escaped-names"};
   const state = {hostConnected: true, capabilities: new Set(["member-inspection"]),

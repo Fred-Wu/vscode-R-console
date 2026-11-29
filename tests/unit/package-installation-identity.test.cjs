@@ -24,7 +24,7 @@ function fixture(t, overrides = {}) {
     calls.push(file);
     return (overrides.lstat ?? fs.promises.lstat)(file, ...args);
   };
-  const { inspectInstallation } = loadSource("src/Language/packageInstallationIdentity.ts", { fs: {
+  const { inspectInstallation } = loadSource("src/Language/packageInventory/filesystem/packageInstallationIdentity.ts", { fs: {
     ...fs, promises, openSync: forbidden("openSync"), readFileSync: forbidden("readFileSync"),
     realpathSync: forbidden("realpathSync"), statSync: forbidden("statSync"), readlinkSync: forbidden("readlinkSync"),
   } });

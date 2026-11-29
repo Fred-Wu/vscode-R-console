@@ -7,7 +7,7 @@ const net = require("node:net");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
-const { BACKEND_PROTOCOL_VERSION } = loadSource("src/Runtime/backendProtocol.ts");
+const { BACKEND_PROTOCOL_VERSION } = loadSource("src/Runtime/backend/backendProtocol.ts");
 
 // Runtime discovery scans a bounded page; previous runs may leave exited broker sockets.
 async function discoverSession(storage, sessionId) {
@@ -20,8 +20,8 @@ async function discoverSession(storage, sessionId) {
 }
 
 test('runtime initialization registers discovery before authentication and any replay save', { timeout: 30000 }, async t => {
-  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
-  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/persistentSessionRegistry.ts');
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-initial-registration-'));
   const file = path.join(directory, 'persistent-sessions.json');
   const binary = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
@@ -73,8 +73,8 @@ test("a denied key broker leaves R usable, disables persistence, and exits on di
   skip: process.platform !== "darwin", timeout: 30000,
 }, async t => {
   const childProcess = require("node:child_process");
-  const { sessionRegistryKeyEndpoints } = loadSource("src/Runtime/sessionRegistryKey.ts");
-  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/runtimeBackend.ts", {
+  const { sessionRegistryKeyEndpoints } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/backend/runtimeBackend.ts", {
     child_process: { ...childProcess, spawn: (file, args, options) => {
       const [endpoint] = sessionRegistryKeyEndpoints({ sessionId: options.env.VSC_R_BACKEND_SESSION_ID, pid: process.pid });
       // Deny only this session's socket creation; all R and authenticated IPC operations remain available.
@@ -125,11 +125,11 @@ test("a denied key broker leaves R usable, disables persistence, and exits on di
 });
 
 test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_PROTOCOL_VERSION} session`, { timeout: process.platform === "win32" ? 45000 : 30000 }, async t => {
-  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/runtimeBackend.ts");
-  const registry = loadSource("src/Runtime/persistentSessionRegistry.ts", {
-    "./backendProtocol": { BACKEND_PROTOCOL_VERSION: BACKEND_PROTOCOL_VERSION + 1 },
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/backend/runtimeBackend.ts");
+  const registry = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
+    "../backend/backendProtocol": { BACKEND_PROTOCOL_VERSION: BACKEND_PROTOCOL_VERSION + 1 },
   });
-  const { closeLegacySession } = loadSource("src/Runtime/legacySession.ts", { "./persistentSessionRegistry": registry });
+  const { closeLegacySession } = loadSource("src/Runtime/sessions/legacySession.ts", { "./persistentSessionRegistry": registry });
   const { session: savedSession } = require("./helpers/persistent-session.cjs");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-protocol-upgrade-"));
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || "R", ["RHOME"], { encoding: "utf8" }).trim();
@@ -181,9 +181,9 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   const entry = savedSession({ ...runtime, cwd: directory });
   assert.equal(registry.isLegacyConsoleRecord(entry), true);
   const binary = getBundledRustSidecarPath(path.resolve(__dirname, ".."));
-  const { readSessionRegistryKey } = loadSource("src/Runtime/sessionRegistryKey.ts");
+  const { readSessionRegistryKey } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
-  const { PersistentSessionStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts");
+  const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
   const file = path.join(directory, "persistent-sessions.json");
   const current = new PersistentSessionStorage(file, keyReader, undefined, binary);
   t.after(() => current.dispose());
@@ -232,7 +232,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     sessionWatcher: false,
     consoleArgs: ["--quiet", "--no-save", "--no-restore", "--no-site-file", "--no-environ"],
   };
-  const { resolveRTerminalOptions } = loadSource("src/Terminal/options.ts", {
+  const { resolveRTerminalOptions } = loadSource("src/Terminal/rTerminal/options.ts", {
     vscode: {
       extensions: { getExtension: () => undefined },
       workspace: {
@@ -244,7 +244,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   });
   const options = resolveRTerminalOptions();
   assert.ok(options);
-  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/runtimeBackend.ts");
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/backend/runtimeBackend.ts");
   const binary = getBundledRustSidecarPath(root);
   assert.ok(fs.existsSync(binary), "Build and stage the sidecar before running test:runtime");
   backend = new RustSidecarRuntimeBackend(binary);
@@ -306,7 +306,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   stage = "invalid-client rejection";
   const bootstrap = path.join(os.tmpdir(), `r-console-session-${session.sessionId}.json`);
   assert.equal(fs.existsSync(bootstrap), false, "runtime connection information must never be written to a bootstrap file");
-  const { readSessionConnection } = loadSource("src/Runtime/sessionRegistryKey.ts");
+  const { readSessionConnection } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
   const sessionData = await readSessionConnection(session.sessionId, binary, pid);
   assert.equal(sessionData.authToken, undefined);
   assert.equal(sessionData.protocolVersion, BACKEND_PROTOCOL_VERSION);
@@ -446,10 +446,10 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   stage = "reconnect";
   const reconnect = backend.getReconnectInfo(session);
   assert.ok(reconnect);
-  const { PersistentSessionStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts");
+  const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
   const { session: savedSession } = require("./helpers/persistent-session.cjs");
   const registryFile = path.join(dir, "persistent-sessions.json");
-  const { readSessionRegistryKey } = loadSource("src/Runtime/sessionRegistryKey.ts");
+  const { readSessionRegistryKey } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
   const registry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   assert.deepEqual(await registry.load(), []);
@@ -514,7 +514,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
 });
 
 test('exhausted vscode-R attachment leaves real R evaluation available', { timeout: 30000 }, async t => {
-  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-sess-retry-'));
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
   const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
@@ -587,7 +587,7 @@ test('exhausted vscode-R attachment leaves real R evaluation available', { timeo
 });
 
 test('runtime connection loss and three failed IPC attempts preserve R for a later reconnect and verified close', { timeout: 30000 }, async t => {
-  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-ipc-retry-'));
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
   const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
@@ -658,8 +658,8 @@ test('runtime connection loss and three failed IPC attempts preserve R for a lat
 test('ordinary persistent close preserves replay when shutdown is unavailable and verifies a later retry', {
   skip: process.platform === 'win32', timeout: 30000,
 }, async t => {
-  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/runtimeBackend.ts');
-  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/persistentSessionRegistry.ts');
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
   const { createTerminal } = require('./helpers/submission-terminal.cjs');
   const { session: savedSession } = require('./helpers/persistent-session.cjs');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-ordinary-close-'));
@@ -695,7 +695,7 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
   await storage.save([entry]);
   const { terminal } = createTerminal();
   terminal.runtimeBackend = backend; terminal.rProcess = handle;
-  terminal.attachment = new (loadSource('src/Runtime/sessionAttachment.ts').SessionAttachment)();
+  terminal.attachment = new (loadSource('src/Runtime/sessions/sessionAttachment.ts').SessionAttachment)();
   let released = false;
   terminal.releaseExtensionResources = async () => { released = true; };
   terminal.terminalState = { dispose() {} };
