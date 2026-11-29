@@ -177,13 +177,18 @@ server$request_handlers[["rConsole/libraryPaths"]] <- function(self, id, params)
 library_paths_changed <- FALSE
 server$request_handlers[["rConsole/syncLibraryPaths"]] <- function(self, id, params) {
     previous <- .libPaths()
-    .libPaths(normalize_character(params$libraryPaths), include.site = FALSE)
+    requested <- normalize_character(params$libraryPaths)
+    .libPaths(requested, include.site = FALSE)
+    # Preserve unavailable entries in the comparison. R canonicalizes existing
+    # aliases and native Windows separators when applying library paths.
+    expected <- unique(normalizePath(path.expand(requested), winslash = "/", mustWork = FALSE))
     # The client replaces this process when the effective order changes. The
     # latest paths initialize fresh namespace caches.
     # Keep the replacement requirement across retries if a reply is lost.
     library_paths_changed <<- library_paths_changed || !identical(previous, .libPaths())
     self$deliver(languageserver:::Response$new(id,
-        result = list(changed = library_paths_changed)))
+        result = list(changed = library_paths_changed, libraryPaths = as.list(.libPaths()),
+            synchronized = identical(.libPaths(), expected))))
 }
 pending_package_changes <- character()
 server$request_handlers[["rConsole/refreshPackages"]] <- function(self, id, params) {
@@ -198,7 +203,7 @@ server$request_handlers[["rConsole/refreshPackages"]] <- function(self, id, para
     pending_package_changes <<- union(pending_package_changes,
         chartr("\\", "/", normalize_character(params$changedInstallationPaths)))
     changed_paths <- pending_package_changes
-    excluded <- union(unmonitored, basename(deferred))
+    excluded <- unmonitored
     excluded <- union(excluded, Filter(function(pkgname) {
         dirname(chartr("\\", "/", getNamespaceInfo(pkgname, "path"))) %in% unmonitored_roots
     }, setdiff(loaded, "base")))
@@ -210,6 +215,10 @@ server$request_handlers[["rConsole/refreshPackages"]] <- function(self, id, para
         candidates <- chartr("\\", "/", normalize_character(params$installations[[pkgname]]))
         library_roots <- chartr("\\", "/", normalize_character(params$libraryRoots))
         unknown_roots <- union(chartr("\\", "/", normalize_character(params$unknownRoots)), locked_roots)
+        # A named lock is a search-order barrier even before its installation
+        # exists. Healthy earlier copies remain eligible for reconciliation.
+        deferred_roots <- dirname(deferred[basename(deferred) == pkgname])
+        unknown_roots <- union(unknown_roots, deferred_roots)
         unknown_position <- match(TRUE, library_roots %in% unknown_roots)
         # An unobserved root occupies its search-order position for every name,
         # including namespaces that have no entries in the observed inventory.
@@ -247,7 +256,10 @@ server$request_handlers[["rConsole/refreshPackages"]] <- function(self, id, para
         # Initial discovery can encounter a package that was already loaded
         # while its installation is locked. Reconcile it after the lock clears.
         current <- chartr("\\", "/", getNamespaceInfo(pkgname, "path"))
-        if (current %in% deferred) return(FALSE)
+        if (current %in% deferred) {
+            excluded <<- union(excluded, pkgname)
+            return(FALSE)
+        }
         installation <- selected_installation(pkgname)
         if (is.null(installation)) return(FALSE)
         if (!length(installation)) return(TRUE)

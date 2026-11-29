@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { libraryLstat, yieldLibraryWork } from "./libraryFilesystem";
 
 type EntryState = "directory" | "link" | "missing" | "other";
 type PinEntry = { path: string; state: "directory" | "link"; identity: string };
@@ -135,13 +136,15 @@ export function checkLibraryPin(pin: LibraryPin): LibraryPinChange | undefined {
 /** Check pinned ancestors in order without blocking the extension host.
  * Stop on cancellation or the first mismatch before inspecting descendants. */
 export async function checkLibraryPinAsync(pin: LibraryPin, isCurrent: () => boolean): Promise<LibraryPinChange | undefined> {
+  let checked = 0;
   for (const [kind, chains] of [["physical", [pin.physical]], ["configured", pin.configured]] as const) {
     for (const chain of chains) {
       for (const entry of chain) {
+        if (++checked % 32 === 0) await yieldLibraryWork();
         if (!isCurrent()) return;
         let state: EntryState, identity = "";
         try {
-          const stat = await fs.promises.lstat(entry.path, { bigint: true });
+          const stat = await libraryLstat(entry.path, { bigint: true });
           state = stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "directory" : "other";
           identity = pinEntryIdentity(stat);
         } catch (error) {

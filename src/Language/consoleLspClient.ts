@@ -137,6 +137,11 @@ export class ConsoleLspClient implements CompletionProvider {
   private libraryPathsSyncPromise: Promise<void> | undefined;
   private libraryPathsRetry: NodeJS.Timeout | undefined;
   private libraryPathsRetryDelay = 1000;
+  private libraryPathsDeadlineMs = 20_000;
+  private libraryPathsTimeout?: Error;
+  private libraryPathsTimedOutClient?: ConsoleLanguageClient;
+  private libraryPathsTimeoutRestarts = 0;
+  private cancelLibraryPathsSync?: () => void;
   private packageRefreshPromise: Promise<void> | undefined;
   private failedPackageRefresh: { client: ConsoleLanguageClient; key: string; error: Error } | undefined;
   private packageRefreshDeadlineMs = 20_000;
@@ -298,6 +303,7 @@ export class ConsoleLspClient implements CompletionProvider {
     }
 
     this.disposed = true;
+    this.cancelLibraryPathsSync?.();
     this.cancelPackageRefresh?.();
     this.failedPackageRefresh = undefined;
     clearTimeout(this.libraryPathsRetry);
@@ -574,11 +580,57 @@ export class ConsoleLspClient implements CompletionProvider {
   private syncLibraryPaths(): Promise<void> {
     if (this.libraryPathsSyncPromise) return this.libraryPathsSyncPromise;
     if (this.disposed || !(this.runtimeLibraryPaths ?? this.serverLibraryPaths)) return Promise.resolve();
+    // Another lifecycle operation may already have replaced the stalled server.
+    if (this.libraryPathsTimeout && this.client?.isRunning() && this.client !== this.libraryPathsTimedOutClient) {
+      this.libraryPathsTimeout = undefined;
+      this.libraryPathsTimeoutRestarts = 0;
+    }
+    if (this.libraryPathsTimeout && this.libraryPathsTimeoutRestarts >= 1) return Promise.reject(this.libraryPathsTimeout);
     if (this.libraryPathsRetry) return Promise.reject(new Error("Library synchronization is waiting for retry"));
-    const sync = (async () => {
-      await this.startPromise;
-      await this.restartPromise;
-      if (!this.disposed && !this.client?.isRunning()) await this.startClient();
+    const cancellation = new CancellationTokenSource();
+    let expired: Error | undefined;
+    let rejectDeadline!: (error: Error) => void;
+    const deadline = new Promise<never>((_, reject) => { rejectDeadline = reject; });
+    const cancel = () => {
+      expired = new Error("Library synchronization cancelled");
+      cancellation.cancel();
+      rejectDeadline(expired);
+    };
+    this.cancelLibraryPathsSync = cancel;
+    const timer = setTimeout(() => {
+      expired = new Error("Library synchronization exceeded its 20-second deadline. " +
+        (this.libraryPathsTimeoutRestarts ? "Automatic recovery exhausted; reopen the console to retry." : "Retrying with a replacement language server."));
+      this.libraryPathsTimeout = expired;
+      this.libraryPathsTimedOutClient = this.client;
+      cancellation.cancel();
+      lifecycleOutputChannel.appendLine(`[${formatLogTimestamp()}] [Libraries] ${expired.message}`);
+      rejectDeadline(expired);
+    }, this.libraryPathsDeadlineMs);
+    const step = async <T>(pending: PromiseLike<T> | T): Promise<T> => {
+      const value = await pending;
+      if (expired || this.disposed) throw expired ?? new Error("Console disposed during library synchronization");
+      return value;
+    };
+    const work = (async () => {
+      if (this.libraryPathsTimeout) {
+        this.libraryPathsTimeoutRestarts++;
+        const stale = this.client;
+        if (this.spawnedServer) this.plannedRestarts.set(this.spawnedServer, "library synchronization deadline");
+        try {
+          if (!await step(this.terminateSpawnedServer())) throw new Error("Timed-out language server could not be terminated");
+          if (stale) await step(this.restartClient(stale, "library synchronization deadline"));
+          this.libraryPathsTimeout = undefined;
+        } catch (error) {
+          if (!expired) {
+            this.libraryPathsTimeout = new Error(`Automatic library synchronization recovery failed: ${String(error)}. Reopen the console to retry.`);
+            this.libraryPathsTimedOutClient = this.client;
+          }
+          throw expired ?? this.libraryPathsTimeout;
+        }
+      }
+      await step(this.startPromise);
+      await step(this.restartPromise);
+      if (!this.disposed && !this.client?.isRunning()) await step(this.startClient());
       let replaced = false;
       while (!this.disposed && this.client?.isRunning()) {
         const client = this.client;
@@ -586,12 +638,18 @@ export class ConsoleLspClient implements CompletionProvider {
         if (!paths) return;
         const key = JSON.stringify(paths);
         if (this.syncedLibraryPaths?.client === client && this.syncedLibraryPaths.key === key) break;
-        await this.closeCompletionDocuments(client);
+        await step(this.closeCompletionDocuments(client));
         this.preparedPackages = undefined;
-        const reply = await client.sendRequest<{ changed: boolean }>("rConsole/syncLibraryPaths", { libraryPaths: paths });
+        const reply = await step(client.sendRequest<{ changed: boolean; libraryPaths: string[]; synchronized: boolean }>(
+          "rConsole/syncLibraryPaths", { libraryPaths: paths }, cancellation.token));
         if (this.disposed) return;
         if (this.client !== client) continue;
-        if (typeof reply?.changed !== "boolean") throw new Error("Invalid library synchronization response");
+        if (typeof reply?.changed !== "boolean" || typeof reply.synchronized !== "boolean" || !Array.isArray(reply.libraryPaths) ||
+            !reply.libraryPaths.every(entry => typeof entry === "string")) throw new Error("Invalid library synchronization response");
+        if (!reply.synchronized) {
+          if (JSON.stringify(this.runtimeLibraryPaths ?? this.serverLibraryPaths) !== key) continue;
+          throw new Error("Library search order differs from the console snapshot; a requested library may be unavailable");
+        }
         if (reply.changed) {
           if (replaced) throw new Error("Library search order still differs after server replacement");
           replaced = true;
@@ -600,7 +658,7 @@ export class ConsoleLspClient implements CompletionProvider {
           this.packageRevision++;
           this.options.onPackagesChanged?.();
           lifecycleOutputChannel.appendLine(`[${formatLogTimestamp()}] [Libraries] Library search order synchronized; refreshing language server.`);
-          await this.restartClient(client, "library search order changed");
+          await step(this.restartClient(client, "library search order changed"));
         } else {
           this.syncedLibraryPaths = { client, key };
         }
@@ -609,8 +667,12 @@ export class ConsoleLspClient implements CompletionProvider {
       clearTimeout(this.libraryPathsRetry);
       this.libraryPathsRetry = undefined;
       this.libraryPathsRetryDelay = 1000;
-    })().catch(error => {
-      if (!this.disposed && !this.libraryPathsRetry) {
+      this.libraryPathsTimeout = undefined;
+      this.libraryPathsTimedOutClient = undefined;
+      this.libraryPathsTimeoutRestarts = 0;
+    })();
+    const sync = Promise.race([work, deadline]).catch(error => {
+      if (!this.disposed && !this.libraryPathsRetry && !(this.libraryPathsTimeout && this.libraryPathsTimeoutRestarts >= 1)) {
         lifecycleOutputChannel.appendLine(`[${formatLogTimestamp()}] [Libraries] Library search order synchronization failed; retrying.`);
         this.libraryPathsRetry = setTimeout(() => {
           this.libraryPathsRetry = undefined;
@@ -621,6 +683,9 @@ export class ConsoleLspClient implements CompletionProvider {
       }
       throw error;
     }).finally(() => {
+      clearTimeout(timer);
+      cancellation.dispose();
+      if (this.cancelLibraryPathsSync === cancel) this.cancelLibraryPathsSync = undefined;
       if (this.libraryPathsSyncPromise === sync) this.libraryPathsSyncPromise = undefined;
     });
     this.libraryPathsSyncPromise = sync;
@@ -1041,6 +1106,7 @@ export class ConsoleLspClient implements CompletionProvider {
       clientOptions
     );
     this.client = client;
+    this.documentSyncPromise = Promise.resolve();
     this.syncedSessionStateKey = undefined;
     this.sessionStateSyncPromise = undefined;
     await client.start();
@@ -1249,6 +1315,9 @@ export class ConsoleLspClient implements CompletionProvider {
   private syncDocument(client: LanguageClient, document: vscode.TextDocument, signal?: AbortSignal): Promise<void> {
     const syncPromise = this.documentSyncPromise.then(async () => {
       if (signal?.aborted) return;
+      if (this.client !== client || !client.isRunning()) {
+        throw new Error("Console language server changed during document synchronization.");
+      }
       const key = document.uri.toString();
       const existing = this.syncedDocuments.get(key);
       if (!existing) {

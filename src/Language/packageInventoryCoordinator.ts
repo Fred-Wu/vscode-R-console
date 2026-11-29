@@ -168,6 +168,7 @@ export class PackageInventoryCoordinator {
     if (slot.unresponsive) return;
     slot.unresponsive = true;
     this.log(`[Libraries] Monitoring temporarily unavailable: ${slot.library} - filesystem worker deadline exceeded; waiting for the outstanding operation to finish before retrying`);
+    this.schedule(0);
   }
 
   private locationReview(library: string, slot: Slot, message: { id: number; previousRoot?: string; entry: string; reason: string }): void {
@@ -296,9 +297,14 @@ export class PackageInventoryCoordinator {
     let accepted = false, failed = false;
     try {
       // Do not publish an empty initial inventory just because workers are starting.
-      if (!this.initialized && this.paths.length && ![...offered.values()].some(Boolean)) return;
+      if (!this.initialized && this.paths.length && ![...offered.values()].some(Boolean) &&
+          this.paths.some(library => {
+            const slot = this.slots.get(library);
+            return slot && !slot.unresponsive && !slot.exited && !slot.stopped;
+          })) return;
       const candidate = await revalidate(false);
-      const changed = candidate.libraries.some(library => (validated.has(library.path) || this.slots.get(library.path)?.exited || this.slots.get(library.path)?.stopped) &&
+      const changed = candidate.libraries.some(library => (validated.has(library.path) || this.slots.get(library.path)?.exited ||
+        this.slots.get(library.path)?.stopped || this.slots.get(library.path)?.unresponsive) &&
         librarySignature(library) !== librarySignature(this.libraries.find(previous => previous.path === library.path) ?? this.retained(library.path)));
       // A quiet sibling finishing first must not reconcile an older snapshot
       // while changed libraries are still confirming their observations.

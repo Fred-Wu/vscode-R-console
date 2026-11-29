@@ -44,16 +44,18 @@ function fixture(t, options = {}) {
   return { root, libraries, inventory, changes, logs, reviews, workers, install };
 }
 
-for (const operation of ["lstatSync", "watch"]) {
+for (const operation of ["lstatSync", "watch", "opendirSync", "metadata"]) {
   test(`a blocked ${operation} keeps the extension thread and healthy library responsive`, async t => {
     const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
     // Real synchronous worker call, not a delayed promise on the host thread.
     const f = fixture(t, { createWorker(file, options) {
       return new Worker(`
         const fs = require('node:fs'), { workerData } = require('node:worker_threads');
-        const original = fs[workerData.operation];
-        fs[workerData.operation] = function(file, ...args) {
-          if (String(file) === workerData.library && file.endsWith('first')) {
+        const method = workerData.operation === 'metadata' ? 'lstatSync' : workerData.operation;
+        const original = fs[method];
+        fs[method] = function(file, ...args) {
+          const target = workerData.operation === 'metadata' ? require('path').join(workerData.library, 'blocked', 'DESCRIPTION') : workerData.library;
+          if (String(file) === target && workerData.library.endsWith('first')) {
             const gate = new Int32Array(workerData.gate);
             if (Atomics.load(gate, 0) === 0) Atomics.store(gate, 0, 1);
             while (Atomics.load(gate, 0) === 1) Atomics.wait(gate, 0, 1);
@@ -65,6 +67,7 @@ for (const operation of ["lstatSync", "watch"]) {
     } });
     t.after(() => { Atomics.store(flags, 0, 2); Atomics.notify(flags, 0); });
     const [slow, healthy] = f.libraries;
+    f.install(slow, "blocked");
     f.install(healthy, "healthy");
     f.inventory.setLibraryPaths([healthy, slow]);
     await until(() => Atomics.load(flags, 0) === 1, "synchronous operation started");
@@ -72,6 +75,7 @@ for (const operation of ["lstatSync", "watch"]) {
     let ticks = 0;
     const timer = setInterval(() => ticks++, 5);
     try {
+      await fs.promises.stat(healthy); // The host's async filesystem pool remains usable.
       f.install(healthy, "newPackage");
       await until(() => f.inventory.packages.has("newPackage"), "healthy worker updates while sibling is blocked");
       assert.ok(ticks > 5, "host event loop continues running");
@@ -81,6 +85,47 @@ for (const operation of ["lstatSync", "watch"]) {
     await until(() => f.inventory.libraries.some(row => row.path === slow && !row.unavailable), "blocked library recovers");
   });
 }
+
+test("worker enumeration and metadata inspection never use the shared async filesystem pool", async t => {
+  const f = fixture(t, { createWorker(file, options) {
+    return new Worker(`
+      const fs = require('node:fs'), {workerData} = require('node:worker_threads');
+      for (const method of ['lstat', 'stat', 'opendir', 'readdir', 'open']) {
+        fs.promises[method] = () => { throw new Error('Shared filesystem pool used: ' + method); };
+      }
+      require(workerData.file);
+    `, { eval: true, workerData: { ...options.workerData, file } });
+  } });
+  const [first] = f.libraries;
+  f.install(first, "existing");
+  f.inventory.setLibraryPaths([first]);
+  await until(() => f.inventory.packages.has("existing"));
+  f.install(first, "added");
+  await until(() => f.inventory.packages.has("added"));
+  assert.ok(!f.logs.some(line => line.includes("Shared filesystem pool used")), f.logs.join("\n"));
+});
+
+test("a failed initial scan reports its unknown count and later recovery", async t => {
+  const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
+  t.after(() => { Atomics.store(flags, 0, 1); Atomics.notify(flags, 0); });
+  const f = fixture(t, { createWorker(file, options) {
+    return new Worker(`
+      const {workerData} = require('node:worker_threads');
+      const flags = new Int32Array(workerData.gate);
+      while (!Atomics.load(flags, 0)) Atomics.wait(flags, 0, 0);
+      require(workerData.file);
+    `, { eval: true, workerData: { ...options.workerData, file, gate } });
+  } });
+  const [first] = f.libraries; f.install(first, "existing");
+  f.inventory.setLibraryPaths([first]);
+  await until(() => f.logs.some(line => line.includes("package count unknown (monitoring unavailable)")));
+  const failures = f.logs.filter(line => line.includes("[Libraries] Search order:")).length;
+  assert.equal(failures, 1);
+  Atomics.store(flags, 0, 1); Atomics.notify(flags, 0);
+  await until(() => f.inventory.packages.has("existing") && f.logs.some(line => line.includes(first + " - 1 package")));
+  assert.equal(f.logs.filter(line => line.includes("[Libraries] Search order:")).length, 2);
+  assert.ok(!f.logs.some(line => line.includes("[Packages] Added:")));
+});
 
 test("worker inventories preserve search order, removal, and runtime pause", async t => {
   const f = fixture(t), [first, second] = f.libraries;
@@ -252,7 +297,7 @@ for (const layout of ["ordinary", "linked"]) {
   test(`late initial discovery reports ${layout} package counts without logging existing packages as additions`, async t => {
     const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
     t.after(() => { Atomics.store(flags, 0, 1); Atomics.notify(flags, 0); });
-    const f = fixture(t, { createWorker(file, options) {
+    const f = fixture(t, { waitMs: 10000, createWorker(file, options) {
       return new Worker(`
         const {workerData} = require('node:worker_threads');
         if (workerData.library.endsWith('first')) {
@@ -398,4 +443,11 @@ test("combined reports keep routine verification silent and retain genuine packa
   publish([healthy, { ...pending, revalidating: false }], [], false);
   assert.ok(logs.some(line => line.includes(library) && line.includes("monitoring unavailable")));
   assert.ok(logs.some(line => line.includes("some libraries are not currently monitored")));
+  logs.length = 0;
+  publish([healthy, verified], [healthy, { ...pending, revalidating: false }], true);
+  assert.ok(logs.some(line => line.includes(library) && !line.includes("monitoring unavailable")));
+  assert.ok(logs.includes("[Libraries] 1 installations; 1 unique package names"));
+  logs.length = 0;
+  publish([healthy, verified], [healthy, verified], true);
+  assert.deepEqual(logs, [], "unchanged healthy status stays quiet");
 });

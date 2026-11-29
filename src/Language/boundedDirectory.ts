@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import { openLibraryDirectory, yieldLibraryWork } from "./libraryFilesystem";
 
 export const MAX_DIRECTORY_ENTRIES = 4096;
 const READ_BATCH_SIZE = 32;
@@ -19,7 +20,7 @@ export async function readBoundedDirectory(
 ): Promise<fs.Dirent[] | undefined> {
   const valid = async () => isCurrent() && await validate() && isCurrent();
   if (!await valid()) return;
-  const handle = await fs.promises.opendir(directory, { bufferSize: READ_BATCH_SIZE });
+  const handle = await openLibraryDirectory(directory, READ_BATCH_SIZE);
   try {
     const entries: fs.Dirent[] = [];
     if (!await valid()) return;
@@ -33,6 +34,7 @@ export async function readBoundedDirectory(
         if (entries.length === MAX_DIRECTORY_ENTRIES) { overflow = true; break; }
         entries.push(entry);
       }
+      await yieldLibraryWork();
       if (!await valid()) return;
       if (overflow) throw new DirectoryEntryLimitError(directory);
       if (done) return entries;

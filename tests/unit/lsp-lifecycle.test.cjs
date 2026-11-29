@@ -44,7 +44,11 @@ function createClient(t, { reply, completion, packageChanges, librarySync, start
       assert.notEqual(method, "rConsole/takeStartupState", "startup credentials never travel over LSP");
       if (method === "rConsole/syncSessionState") return await reply?.(this, params) ?? { libraryPaths: libraries };
       if (method === "rConsole/libraryPaths") return libraries;
-      if (method === "rConsole/syncLibraryPaths") return await librarySync?.(this, params) ?? { changed: false };
+      if (method === "rConsole/syncLibraryPaths") {
+        const result = await librarySync?.(this, params, token) ?? { changed: false };
+        return { libraryPaths: params.libraryPaths,
+          synchronized: JSON.stringify(result.libraryPaths ?? params.libraryPaths) === JSON.stringify(params.libraryPaths), ...result };
+      }
       if (method === "rConsole/refreshPackages") return { restart: await packageChanges?.(this) ?? [] };
       assert.equal(method, "completion");
       return await completion?.(this, params, token) ?? [{ label: "lm" }];
@@ -983,6 +987,89 @@ test("persistent library mismatches allow one replacement per retry and gate com
   assert.equal(client.libraryPathsRetry, undefined);
   assert.equal(client.syncedLibraryPaths.key, JSON.stringify(["/requested"]));
   assert.equal(instances.length, 2);
+});
+
+test("unchanged effective paths cannot acknowledge a missing requested library", async t => {
+  let available = false;
+  const { client, instances } = createClient(t, { libraries: ["/base"],
+    librarySync: (_instance, params) => ({ changed: false, libraryPaths: available ? params.libraryPaths : ["/base"] }),
+  });
+  await client.start();
+  client.updateRuntimeLibraryPaths(["/missing", "/base"]);
+  await assert.rejects(client.libraryPathsSyncPromise, /differs from the console snapshot/);
+  assert.equal(client.syncedLibraryPaths.key, JSON.stringify(["/base"]));
+  assert.equal(instances.length, 1, "a missing directory does not cause restart loops");
+  assert.equal(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)), undefined);
+  available = true;
+  const retry = client.libraryPathsRetry, runRetry = retry._onTimeout;
+  clearTimeout(retry); runRetry();
+  await client.libraryPathsSyncPromise;
+  assert.equal(client.syncedLibraryPaths.key, JSON.stringify(["/missing", "/base"]));
+});
+
+test("a synchronization deadline cancels the request, recovers once and ignores its late reply", async t => {
+  let release, token;
+  const { client, instances } = createClient(t, { libraries: ["/base"],
+    librarySync: (server, _params, cancellation) => {
+      if (server !== instances[0]) return { changed: false };
+      token = cancellation;
+      return new Promise(resolve => { release = resolve; });
+    },
+  });
+  await client.start(); client.libraryPathsDeadlineMs = 35;
+  client.updateRuntimeLibraryPaths(["/new", "/base"]);
+  await assert.rejects(client.libraryPathsSyncPromise, /deadline/);
+  assert.equal(token.isCancellationRequested, true);
+  assert.equal(client.libraryPathsSyncPromise, undefined);
+  client.libraryPathsDeadlineMs = 1000;
+  const retry = client.libraryPathsRetry, runRetry = retry._onTimeout;
+  clearTimeout(retry); runRetry(); await client.libraryPathsSyncPromise;
+  assert.equal(instances.length, 2);
+  assert.equal(client.libraryPathsTimeout, undefined);
+  release({ changed: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instances.length, 2);
+  assert.equal(client.syncedLibraryPaths.key, JSON.stringify(["/new", "/base"]));
+});
+
+test("repeated synchronization deadlines stop automatic replacements", async t => {
+  const { client, instances } = createClient(t, { libraries: ["/base"], librarySync: () => new Promise(() => {}) });
+  await client.start(); client.libraryPathsDeadlineMs = 35;
+  client.updateRuntimeLibraryPaths(["/new", "/base"]);
+  await assert.rejects(client.libraryPathsSyncPromise, /deadline/);
+  const retry = client.libraryPathsRetry, runRetry = retry._onTimeout;
+  clearTimeout(retry); runRetry();
+  await assert.rejects(client.libraryPathsSyncPromise, /recovery exhausted/);
+  assert.equal(client.libraryPathsRetry, undefined);
+  for (let n = 0; n < 3; n++) await assert.rejects(client.syncLibraryPaths(), /recovery exhausted/);
+  assert.equal(instances.length, 2);
+});
+
+test("disposing cancels standalone synchronization promptly", async t => {
+  const { client } = createClient(t, { libraries: ["/base"], librarySync: () => new Promise(() => {}) });
+  await client.start(); client.updateRuntimeLibraryPaths(["/new", "/base"]);
+  const rejected = assert.rejects(client.libraryPathsSyncPromise, /cancelled/);
+  await new Promise(resolve => setImmediate(resolve));
+  await client.dispose(); await rejected;
+  assert.equal(client.libraryPathsSyncPromise, undefined);
+});
+
+test("a stalled document queue is retired during synchronization timeout recovery", async t => {
+  const { client, instances } = createClient(t, { libraries: ["/base"] });
+  await client.start(); client.libraryPathsDeadlineMs = 35;
+  let release;
+  client.documentSyncPromise = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const stale = assert.rejects(client.syncDocument(instances[0], client.inputDocument), /changed during document synchronization/);
+  client.updateRuntimeLibraryPaths(["/new", "/base"]);
+  await assert.rejects(client.libraryPathsSyncPromise, /deadline/);
+  client.libraryPathsDeadlineMs = 1000;
+  const retry = client.libraryPathsRetry, runRetry = retry._onTimeout;
+  clearTimeout(retry); runRetry(); await client.libraryPathsSyncPromise;
+  assert.equal(instances.length, 2);
+  assert.ok(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)));
+  release(); await stale;
+  assert.deepEqual(instances[0].documents, [], "obsolete queued work cannot send documents after replacement");
 });
 
 test("startup library variables preserve arbitrary path characters, order and explicit emptiness", t => {

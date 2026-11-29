@@ -128,6 +128,48 @@ for (const stop of ["dispose", "budget"]) {
   });
 }
 
+for (const persist of [false, true]) {
+  test(`unattempted keys take priority on the next ${persist ? "saved registry reopen" : "load"}`, async t => {
+    const sessions = Array.from({ length: 12 }, () => session());
+    const { file, keys } = fixture(t, { sessions });
+    const calls = [];
+    let release, entered, slow = true;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    const reader = async identity => {
+      calls.push(identity.sessionId);
+      if (slow) {
+        if (calls.length === 4) entered();
+        await gate;
+        throw new Error("unavailable broker");
+      }
+      return keys.readKey(identity);
+    };
+    let registry = new PersistentSessionRegistry(file, reader);
+    t.after(() => registry.dispose());
+    const realNow = Date.now;
+    let now = realNow(); Date.now = () => now;
+    try {
+      const loading = registry.load(); await started;
+      now += 5000; release();
+      assert.deepEqual(await loading, []);
+      assert.equal(calls.length, 4);
+      if (persist) {
+        assert.equal(await registry.save([]), true);
+        assert.deepEqual(keys.read(file).sessions.map(row => row.terminal.runtime.sessionId).sort(),
+          sessions.map(row => row.terminal.runtime.sessionId).sort(), "ciphertext for every unread record survives");
+        registry.dispose(); registry = new PersistentSessionRegistry(file, reader);
+      }
+      const diskOrder = JSON.parse(fs.readFileSync(file, "utf8")).sessions.map(row => row.sessionId);
+      slow = false; calls.length = 0;
+      const restored = await registry.load();
+      assert.deepEqual(calls.slice(0, 8), sessions.slice(4).map(row => row.terminal.runtime.sessionId));
+      assert.deepEqual(restored.map(row => row.terminal.runtime.sessionId), diskOrder,
+        "retrieval priority does not change returned registry order");
+    } finally { Date.now = realNow; release(); }
+  });
+}
+
 function fixture(t, content, { plaintext = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-upgrade-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

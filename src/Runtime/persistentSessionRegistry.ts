@@ -136,6 +136,7 @@ export class PersistentSessionRegistry {
   private readonly keys = new Map<string, Buffer>();
   private readonly pendingKeys = new Map<string, Promise<Buffer>>();
   private readonly failedKeys = new Map<string, { error: unknown; retryAfter: number }>();
+  private deferredKeyReads = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
   private scheduledSave: { records: unknown[]; generation: number; result: Promise<boolean> } | undefined;
   private originalDigest: string | undefined;
@@ -193,12 +194,18 @@ export class PersistentSessionRegistry {
           return row;
         });
         this.encryptedRecords = new Map(entries.map(row => [identityKey(row), row]));
+        const deferred = this.deferredKeyReads;
+        this.deferredKeyReads = new Set();
+        const scheduled = [...entries].sort((a, b) => Number(deferred.has(identityKey(b))) - Number(deferred.has(identityKey(a))));
         const deadline = Date.now() + KEY_READ_BUDGET_MS;
-        const decoded = await mapRegistryEntries(entries, async row => {
+        const decoded = await mapRegistryEntries(scheduled, async row => {
           if (this.disposed) return;
           if (!isProcessAlive(row.pid)) return;
           try {
-            if (Date.now() >= deadline) throw new Error("Registry key retrieval budget exhausted");
+            if (Date.now() >= deadline) {
+              this.deferredKeyReads.add(identityKey(row));
+              throw new Error("Registry key retrieval budget exhausted");
+            }
             const key = await this.keyFor(row);
             const decipher = createDecipheriv("aes-256-gcm", key, base64(row.iv, 12));
             decipher.setAAD(this.associatedData(row));
@@ -222,8 +229,10 @@ export class PersistentSessionRegistry {
             return;
           }
         });
-        records = decoded.filter(value => value !== undefined).map(value => value.record);
-        this.metadata = decoded.find(value => value && isPersistedConsoleRecord(value.record))?.metadata ?? {};
+        const restored = new Map(decoded.map((value, index) => [identityKey(scheduled[index]), value] as const));
+        const ordered = entries.map(row => restored.get(identityKey(row))).filter(value => value !== undefined);
+        records = ordered.map(value => value.record);
+        this.metadata = ordered.find(value => isPersistedConsoleRecord(value.record))?.metadata ?? {};
         if (this.opaque.length) this.reportError("Some saved R Console sessions could not be decrypted. Their encrypted records have been retained for retry.");
       } else {
         if (Object.hasOwn(parsed, "format")) throw new Error("Unsupported registry format");
@@ -466,7 +475,8 @@ export class PersistentSessionRegistry {
     if (this.disposed || !this.writable) return false;
     const temporary = `${this.filePath}.${randomUUID()}.tmp`;
     try {
-      const opaque = this.opaque.filter(row => isProcessAlive(row.pid));
+      const opaque = this.opaque.filter(row => isProcessAlive(row.pid))
+        .sort((a, b) => Number(this.deferredKeyReads.has(identityKey(b))) - Number(this.deferredKeyReads.has(identityKey(a))));
       const blocked = new Set(opaque.map(identityKey));
       const owned = records.map(record => ({ record, identity: identityOf(record) }));
       if (owned.some(item => !item.identity)) throw new Error("Saved record has no session key owner");

@@ -7,6 +7,7 @@ import { captureLibraryPin, checkLibraryPin, checkLibraryPinAsync, describeLibra
 import type { LibraryMonitoringReview } from "./libraryMonitoringNotice";
 import { inspectInstallation, verifyDirectoryAsync, type InstallationIdentity } from "./packageInstallationIdentity";
 import { DirectoryEntryLimitError, MAX_DIRECTORY_ENTRIES, readBoundedDirectory } from "./boundedDirectory";
+import { libraryLstat, yieldLibraryWork } from "./libraryFilesystem";
 
 // A library may be on a slow network drive; bound watcher fanout per root.
 const MAX_PACKAGE_WATCHES_PER_LIBRARY = 128;
@@ -76,7 +77,7 @@ export type PackageInventoryChange = {
   revalidate?: (validatePins?: boolean) => PackageInventoryChange | Promise<PackageInventoryChange>;
 };
 
-export type PackageInventoryReportState = { paths?: string[]; totalsPending?: boolean };
+export type PackageInventoryReportState = { paths?: string[]; monitoring?: string[]; totalsPending?: boolean };
 
 export class PackageInventory {
   private readonly reportState: PackageInventoryReportState = {};
@@ -373,7 +374,7 @@ export class PackageInventory {
             if (!await validate() || !isCurrent()) break;
             if (lockStat) await verifyDirectoryAsync(lockPath, lockStat);
             if (!isCurrent()) break;
-            const stat = await fs.promises.lstat(folder);
+            const stat = await libraryLstat(folder);
             if (!await validate() || !isCurrent()) break;
             if (lockStat) await verifyDirectoryAsync(lockPath, lockStat);
             if (!isCurrent()) break;
@@ -599,8 +600,10 @@ export class PackageInventory {
       if (names.length !== previous.packages.size + (previous.unmonitored?.size ?? 0)) return true;
       // lstat observes a linked package entry without reading its destination.
       // A link replacement changes its own identity and invalidates metadata.
-      for (const name of names) {
+      for (let index = 0; index < names.length; index++) {
+        if (index % 8 === 0) await yieldLibraryWork();
         if (!isCurrent()) return true;
+        const name = names[index];
         const installed = previous.packages.get(name);
         const current = await this.inspectPackage(library, name, isCurrent);
         if (previous.unmonitored?.has(name)) {
@@ -690,6 +693,7 @@ export class PackageInventory {
       const orderedNames = [...names].sort();
       const packages = new Map<string, PackageInstallation>();
       for (let offset = 0; offset < orderedNames.length; offset += 8) {
+        await yieldLibraryWork();
         if (!isCurrent()) return;
         const batch = await Promise.all(orderedNames.slice(offset, offset + 8).map(async name => {
           const old = previous?.packages.get(name);
@@ -1336,23 +1340,28 @@ export function reportPackageInventory(change: PackageInventoryChange, previousL
       if (!changed.length && changedInstallationPaths.size) log("[Libraries] First library copies unchanged");
     }
     state.totalsPending ||= changedInstallationPaths.size > 0;
-    // Worker progress stays internal. Publish the startup listing only when
-    // every library has a verified baseline; failure warnings remain independent.
-    if (libraries.some(library => library.initializing || library.revalidating)) return;
+    // Routine worker progress stays internal. A failed initial scan is a
+    // settled unavailable state and can be reported alongside healthy roots.
+    if (libraries.some(library => library.revalidating ||
+        (library.initializing && !library.suspended && !library.unavailable))) return;
     const describe = (library: LibraryInventory): string => {
       const count = `${library.packages.size} ${library.packages.size === 1 ? "package" : "packages"}`;
+      if (library.initializing) return `package count unknown (monitoring ${library.suspended ? "suspended" : "unavailable"})`;
       if (library.suspended) return `${count} (last verified; monitoring suspended)`;
       if (library.unavailable) return `${count} (last verified; monitoring unavailable)`;
       return count;
     };
     const paths = libraries.map(library => library.path);
-    const listingChanged = JSON.stringify(paths) !== JSON.stringify(state.paths);
+    const monitoring = libraries.map(library => library.suspended ? "suspended" : library.unavailable ? "unavailable" : "active");
+    const listingChanged = JSON.stringify(paths) !== JSON.stringify(state.paths) ||
+      JSON.stringify(monitoring) !== JSON.stringify(state.monitoring);
     if (listingChanged) {
       log("[Libraries] Search order:");
       libraries.forEach((library, index) => log(
         `  ${index + 1}. ${library.path} - ${describe(library)}`));
     }
     state.paths = paths;
+    state.monitoring = monitoring;
     if (listingChanged || state.totalsPending) {
       const total = libraries.reduce((sum, library) => sum + library.packages.size, 0);
       const unavailable = libraries.some(library => library.unavailable || library.suspended);

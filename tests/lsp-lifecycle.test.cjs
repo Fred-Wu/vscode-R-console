@@ -83,6 +83,27 @@ for (const useStdio of [false, true]) {
     });
 }
 
+test("a temporarily missing library retries the unchanged live snapshot until R can apply it", { timeout: 60000 }, async t => {
+  const { session, configured, createClient } = temporaryLibraries(t);
+  const missing = fs.realpathSync.native(session);
+  const { client, instances } = createClient({ libraries: [configured] });
+  client.packageInventory.dispose(); client.packageInventory.setLibraryPaths = () => {};
+  await client.start();
+  const original = await instances[0].sendRequest("rConsole/libraryPaths", {});
+  const originalKey = client.syncedLibraryPaths.key;
+  const requested = [missing, ...original];
+  fs.rmdirSync(missing);
+  client.updateRuntimeLibraryPaths(requested);
+  await assert.rejects(client.libraryPathsSyncPromise, /differs from the console snapshot/);
+  assert.equal(client.syncedLibraryPaths.key, originalKey);
+  assert.deepEqual(await instances[0].sendRequest("rConsole/libraryPaths", {}), original);
+  assert.equal(instances.length, 1, "unavailable roots do not cause server churn");
+  fs.mkdirSync(missing);
+  await waitFor(() => client.syncedLibraryPaths?.key === JSON.stringify(requested), "unchanged snapshot retried after recovery");
+  assert.deepEqual(await instances.at(-1).sendRequest("rConsole/libraryPaths", {}), requested);
+  assert.equal(instances.length, 2, "effective order change refreshes the server once");
+});
+
 test("R startup distinguishes absent, empty and incomplete library snapshots", t => {
   const { client } = createConsoleLsp(t);
   const config = { get: () => undefined };
@@ -782,6 +803,38 @@ for (const lockName of ["00LOCK-rconsolelifecycleprobe", "00LOCK"]) {
     assert.ok(!(await complete(pkg + "::")).some(item => item.label === "startupExport"));
   });
 }
+
+test("a lower-priority package lock permits refreshing the healthy selected installation", { timeout: 90000 }, async t => {
+  const { first, second, pkg, install, createClient } = lifecycleFixture(t);
+  install(first, "originalExport"); install(second, "laterExport");
+  const { client, instances, complete } = createClient({ libraries: [first, second] });
+  await client.start(); await waitFor(() => client.packageInventory.initialized, "initial inventory");
+  assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
+  fs.mkdirSync(path.join(second, "00LOCK-" + pkg));
+  await waitFor(() => client.packageInventory.libraries[1]?.deferred?.has(pkg), "lower-priority lock observed");
+  client.setRuntimeBusy(true); install(first, "updatedExport"); client.setRuntimeBusy(false);
+  await waitFor(() => instances.length === 2 && !client.packageRefreshPromise, "healthy earlier copy refreshed under later lock");
+  const items = await complete(pkg + "::");
+  assert.ok(items.some(item => item.label === "updatedExport"));
+  assert.ok(!items.some(item => item.label === "originalExport" || item.label === "laterExport"));
+});
+
+test("a higher-priority lock without an installed entry still defers a later copy", { timeout: 90000 }, async t => {
+  const { first, second, pkg, install, createClient } = lifecycleFixture(t);
+  install(second, "originalExport");
+  const lock = path.join(first, "00LOCK-" + pkg); fs.mkdirSync(lock);
+  const { client, instances, complete } = createClient({ libraries: [first, second] });
+  await client.start(); await waitFor(() => client.packageInventory.initialized, "initial locked inventory");
+  assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
+  const old = client.packageInventory.libraries[1].packages.get(pkg).identity;
+  client.setRuntimeBusy(true); install(second, "updatedExport"); client.setRuntimeBusy(false);
+  await waitFor(() => client.packageInventory.libraries[1]?.packages.get(pkg)?.identity !== old && !client.packageRefreshPromise,
+    "later update observed while earlier installation is locked");
+  assert.equal(instances.length, 1);
+  fs.rmdirSync(lock);
+  await waitFor(() => instances.length === 2 && !client.packageRefreshPromise, "deferred update reconciles when earlier lock clears");
+  assert.ok((await complete(pkg + "::")).some(item => item.label === "updatedExport"));
+});
 
 test("unrelated abandoned locks do not retain removed namespace metadata", { timeout: 90000 }, async t => {
   const { first, pkg, install, createClient } = lifecycleFixture(t);

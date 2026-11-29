@@ -1220,7 +1220,10 @@ ordered snapshot only when the effective search order changes. The console's
 completion client gives that snapshot priority over the LSP's own startup paths
 and sends the ordered directory list over the authenticated LSP connection using
 `rConsole/syncLibraryPaths`. The server applies R's `.libPaths()` rules with
-`include.site = FALSE` and reports whether the effective order changed. A change
+`include.site = FALSE` and reports the effective paths, whether the order changed,
+and whether it matches the requested order after R path normalization. Unavailable
+requested directories remain in that comparison; a mismatch keeps synchronization
+pending for retry. A change
 refreshes the separate language-server process, initializing namespace and completion
 caches with the latest library order. The interactive R session retains its loaded
 packages. Each language-server launch performs normal R startup with the configured
@@ -1239,6 +1242,13 @@ from 1 second to 30 seconds, stopping on success or disposal. Synchronization al
 runs after startup, and unchanged snapshots reuse the existing server.
 Each synchronization attempt permits one server replacement. A further mismatch
 uses the same retry backoff, and completion requests cannot bypass that delay.
+Standalone synchronization has a twenty-second deadline covering preparation,
+the request and replacement. Expiry cancels the request and releases waiting
+callers; late replies cannot acknowledge a newer state. Recovery uses the shared
+server replacement lifecycle, terminating the stalled process before launching
+one replacement. A second timeout or failed recovery stops automatic replacements
+and asks the user to reopen the console. Successful synchronization resets the
+recovery budget. Disposal cancels an outstanding synchronization immediately.
 
 A reconnect receives the last completed prompt snapshot without evaluating R on the socket
 thread. No library-path requests go through sess or the legacy session integration.
@@ -1266,7 +1276,7 @@ events schedule a scan of the changed library after 250 ms; a notification-drive
 inventories have no periodic filesystem poller. Delivery of changes on a network
 filesystem depends on its support for filesystem notifications.
 
-Directory enumeration uses asynchronous `opendir`/`read` operations with a
+Directory enumeration uses worker-local synchronous `opendir`/`read` operations with a
 32-entry read-ahead buffer. Library discovery, change detection, watcher
 reconciliation and installation-lock backup discovery each retain at most 4,096
 entries per directory. Observing the 4,097th entry ends that enumeration and
@@ -1277,7 +1287,7 @@ across current entries, lock backups and deferred records from earlier scans.
 Exceeding this combined budget suspends that library and preserves its last
 verified inventory. The lifecycle log identifies the directory or retained-record
 budget that exceeded the limit. Other libraries continue reconciliation.
-Pinned paths are validated with asynchronous, ordered `lstat` calls before and
+Pinned paths are validated with ordered worker-local `lstat` calls before and
 after opening and after batches of at most 32 entries. Each check stops at the
 first changed ancestor, without resolving its replacement. Enumeration reads only
 from its held directory handle and never follows child paths. Results are used
@@ -1288,8 +1298,11 @@ close the directory handle. A full 4,096-entry listing needs 131 path validation
 Each configured library has a dedicated Node worker thread. Pin capture,
 validation, metadata inspection and watcher registration run in that worker;
 the extension-host thread combines inventories in configured search order and
-owns language-server requests and location-approval prompts. A synchronous
-filesystem call blocked inside one worker leaves the host and other library
+owns language-server requests and location-approval prompts. Filesystem calls run
+synchronously on the library's own worker thread, preserving the extension host's
+shared asynchronous filesystem pool. Enumeration yields between 32-entry batches
+and metadata scans yield between eight-package batches to process control messages
+and filesystem notifications. A blocked call leaves the host and other library
 workers responsive. Workers exchange structured snapshots with offer identifiers
 and invalidation epochs. A publication acknowledges only current snapshots;
 failed or superseded publications retain changes for retry. Quiet-library
@@ -1364,11 +1377,13 @@ is logged once per library until the lock clears. Initial discovery establishes
 each library's baseline silently at the package level, including workers that
 finish after another library has published. Only subsequent package additions,
 removals and updates produce package-level change logs. The initial search-order
-listing and totals wait for every library's verified baseline. Routine startup
+listing and totals wait for every library's verified baseline or a reported
+monitoring failure. A failed initial scan has an explicitly unknown package count.
+Routine startup
 and revalidation progress stay internal. Retained snapshots awaiting verification
 remain excluded from reconciliation. Genuine package deltas in healthy libraries
 continue to be logged while totals wait for verification to finish. The listing
-updates when the verified library paths change. Actual failures and suspensions
+updates when the verified library paths or monitoring status change. Actual failures and suspensions
 retain their monitoring status in the listing and qualify retained totals.
 Superseded worker publications and event-invalidated observations use normal
 rescheduling. Failure recovery messages identify the affected library; successful
@@ -1471,7 +1486,7 @@ inspection. Node's path-based filesystem operations cannot make validation
 atomic with every concurrent filesystem mutation. No package-file content is
 accessed, and no new physical library location is authorised automatically.
 
-Scans use bounded asynchronous file operations. Ordinary named installation locks
+Scans use bounded worker-local file operations. Ordinary named installation locks
 defer their package; an ordinary `00LOCK` directory defers the whole library. Lock
 backup discovery checks directory components before descending, and linked lock
 entries are excluded. Deferred paths use logical and canonical library roots and
@@ -1500,7 +1515,9 @@ excluded installation. A library with no verified inventory supplies an ordered
 root barrier for every package name, including loaded namespaces absent from the
 observed inventory. Verified absence becomes available after a successful scan.
 Valid earlier copies continue to receive updates.
-Installation locks defer the affected package. Whole-library `00LOCK` state is
+Named installation locks create a barrier at the affected library's search-order
+position, including when the package entry is absent. Healthy earlier copies
+remain eligible for refresh. Whole-library `00LOCK` state is
 published explicitly and participates in inventory signatures. Its root is a
 selection barrier for every package name, including a loaded namespace whose
 installation and backup directories were absent at initial discovery. Lock release
@@ -1699,6 +1716,10 @@ new key requests for five seconds; already-started requests retain their transpo
 timeouts (three seconds on Unix and 3.5 seconds for the Windows helper). Unread records
 retain their ciphertext, failed saves retain previous ciphertext where available,
 and disposal stops queued key requests. These limits apply before ciphertext authentication.
+Records skipped when the retrieval budget expires receive priority on the next
+load. Saves place those unread records before previously attempted unread records,
+preserving that priority across registry reopen. Decrypted records are returned in
+registry order, independently of key retrieval order.
 
 Ctrl+L clears captured console output from the in-memory replay. The next
 successful registry save records that cleared replay, normally within the

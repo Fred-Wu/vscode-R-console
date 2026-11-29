@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { libraryLstat } from "./libraryFilesystem";
 
 export type InstallationIdentity = { directory: string; identity: string; linked?: boolean };
 
@@ -27,7 +28,7 @@ export function verifyDirectory(directory: string, expected: fs.Stats): void {
 
 export async function verifyDirectoryAsync(directory: string, expected: fs.Stats): Promise<void> {
   let actual: fs.Stats;
-  try { actual = await fs.promises.lstat(directory); }
+  try { actual = await libraryLstat(directory); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") throw changedDirectory(directory);
@@ -45,7 +46,7 @@ export async function inspectInstallation(directory: string, rootIsCurrent: () =
   Promise<InstallationIdentity | null | undefined> {
   if (!rootIsCurrent()) return undefined;
   try {
-    const stat = await fs.promises.lstat(directory);
+    const stat = await libraryLstat(directory);
     if (!rootIsCurrent()) return undefined;
     if (stat.isSymbolicLink()) {
       // The link entry is the installation signal; its target is never read.
@@ -60,16 +61,16 @@ export async function inspectInstallation(directory: string, rootIsCurrent: () =
       return true;
     };
     if (!check()) return undefined;
-    const meta = await fs.promises.lstat(metaPath);
+    const meta = await libraryLstat(metaPath);
     if (!check()) return undefined;
     if (meta.isSymbolicLink()) return null;
     if (!meta.isDirectory()) return undefined;
     if (!check(meta)) return undefined;
-    const metadata = await fs.promises.lstat(path.join(metaPath, "package.rds"));
+    const metadata = await libraryLstat(path.join(metaPath, "package.rds"));
     if (!check(meta)) return undefined;
     if (metadata.isSymbolicLink()) return null;
     if (!metadata.isFile()) return undefined;
-    const description = await fs.promises.lstat(path.join(directory, "DESCRIPTION"));
+    const description = await libraryLstat(path.join(directory, "DESCRIPTION"));
     if (!check(meta)) return undefined;
     if (description.isSymbolicLink()) return null;
     if (!description.isFile()) return undefined;

@@ -38,6 +38,23 @@ for (const count of [0, 4096, 4097, 1000000]) {
   });
 }
 
+test("worker enumeration yields to cancellation between batches and closes its synchronous handle", async () => {
+  let reads = 0, closes = 0, current = true;
+  const { readBoundedDirectory } = loadSource("src/Language/boundedDirectory.ts", {
+    worker_threads: { isMainThread: false },
+    fs: { opendirSync: () => ({
+      readSync: () => {
+        if (++reads === 1) setImmediate(() => { current = false; });
+        return { name: "entry" + reads };
+      },
+      closeSync: () => { closes++; },
+    }) },
+  });
+  assert.equal(await readBoundedDirectory("library", () => current), undefined);
+  assert.equal(reads, 32);
+  assert.equal(closes, 1);
+});
+
 test("cancelled enumeration does not open a directory", async () => {
   const f = fixture();
   assert.equal(await f.readBoundedDirectory("library", () => false), undefined);
