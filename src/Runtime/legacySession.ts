@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
+import { readSessionCredential } from "./sessionRegistryKey";
 import { encodeShutdownFrame, parseBackendFrames } from "./backendProtocol";
 import { authenticateBackendSocket } from "./backendAuthentication";
 import { getPersistedRuntimePid, isLegacyConsoleRecord, isProcessAlive, type LegacyConsoleRecord } from "./persistentSessionRegistry";
@@ -86,17 +87,24 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord): Promise<
 }
 
 /** Explicit, confirmed cleanup only. Never used as an authentication fallback. */
-export async function closeLegacySession(entry: LegacyConsoleRecord): Promise<void> {
+export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<void> {
   // Verify identity after the user chooses Close, immediately before connecting.
   const status = await inspectLegacySession(entry);
   if (status.state === "stopped") return;
   if (status.state !== "verified") throw new Error(status.reason);
   const pid = status.pid!;
   const { port, authToken, protocolVersion = 1 } = entry.terminal.runtime;
-  const socket = net.createConnection({ host: "127.0.0.1", port });
+  const credential = protocolVersion >= 2
+    ? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId: entry.terminal.runtime.sessionId, pid },
+      nativeHelper))
+    : undefined;
+  let socket: net.Socket;
+  try {
+    socket = net.createConnection({ host: "127.0.0.1", port });
+    if (credential) await authenticateBackendSocket(socket, credential);
+  } finally { credential?.fill(0); }
   // Authentication and shutdown remain compatible across later protocol upgrades.
   // Protocol 1 alone predates authentication; never retry without credentials.
-  if (protocolVersion >= 2) await authenticateBackendSocket(socket, authToken!);
   await new Promise<void>((resolve, reject) => {
     let carry: Buffer = Buffer.alloc(0);
     let bytes = 0;

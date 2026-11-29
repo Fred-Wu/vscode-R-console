@@ -36,7 +36,7 @@ function frame(kind, payload) {
 
 test("ephemeral sessions accept commands but never export reconnect credentials", async () => {
   const backend = new RustSidecarRuntimeBackend("unused");
-  const session = backend.reconnect({ sessionId: "ephemeral", port: 12345,
+  const session = backend.reconnect({ sessionId: "11111111-1111-1111-1111-111111111111", port: 12345,
     pid: process.pid, protocolVersion: 4, authToken: "a".repeat(64) });
   const socket = Object.assign(new EventEmitter(), {
     destroyed: false, resume() {}, destroy() { this.destroyed = true; },
@@ -57,7 +57,7 @@ for (const protocolVersion of [1, 2, 3, 4, 5]) {
   test(`validates live protocol ${protocolVersion} before enabling session commands`, async () => {
     const backend = new RustSidecarRuntimeBackend("unused");
     const session = backend.reconnect({
-      sessionId: "version-check", port: 12345, protocolVersion: 4, authToken: "a".repeat(64),
+      sessionId: "22222222-2222-2222-2222-222222222222", pid: process.pid, port: 12345, protocolVersion: 4, authToken: "a".repeat(64),
     });
     const socket = Object.assign(new EventEmitter(), {
       destroyed: false, resume() {}, destroy() { this.destroyed = true; },

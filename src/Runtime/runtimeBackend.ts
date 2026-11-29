@@ -1,3 +1,4 @@
+import { readSessionCredential, isSessionRegistryIdentity } from "./sessionRegistryKey";
 import { randomBytes, randomUUID } from "crypto";
 import { authenticateBackendSocket, BackendAuthenticationError } from "./backendAuthentication";
 import { ChildProcess, spawn, SpawnOptions } from "child_process";
@@ -63,7 +64,6 @@ export type RuntimeSessionReconnectInfo = {
   protocolVersion: number;
   sessionId: string;
   port: number;
-  authToken: string;
   pid?: number;
 };
 
@@ -87,7 +87,7 @@ type BackendSessionState = {
   child?: ChildProcess;
   childListenersAttached: boolean;
   sessionFilePath?: string;
-  authToken?: string;
+  initialCredential?: Buffer;
   reconnectInfo: Partial<RuntimeSessionReconnectInfo> & Pick<RuntimeSessionReconnectInfo, "sessionId">;
   socket?: net.Socket;
   socketCarry: Buffer;
@@ -170,7 +170,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       child,
       childListenersAttached: false,
       sessionFilePath,
-      authToken,
+      initialCredential: Buffer.from(authToken, "ascii"),
       reconnectInfo: { sessionId },
       socketCarry: Buffer.alloc(0),
       explicitClose: false,
@@ -182,7 +182,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
 
   reconnect(info: RuntimeSessionReconnectInfo): RuntimeSessionHandle {
     assertBackendProtocolVersion(info.protocolVersion);
-    if (!/^[0-9a-f]{64}$/.test(info.authToken)) throw new Error("Session authentication unavailable.");
+    if (!isSessionRegistryIdentity(info)) throw new Error("Session authentication identity unavailable.");
     const handle: RuntimeSessionHandle = {
       sessionId: info.sessionId,
     };
@@ -195,8 +195,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       pendingMemberRequests: new Map(),
       childListenersAttached: false,
       sessionFilePath: getSessionBootstrapFilePath(info.sessionId),
-      authToken: info.authToken,
-      reconnectInfo: { ...info },
+      reconnectInfo: { sessionId: info.sessionId, pid: info.pid, port: info.port, protocolVersion: info.protocolVersion },
       socketCarry: Buffer.alloc(0),
       explicitClose: false,
       attachGeneration: 0,
@@ -267,6 +266,8 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       return;
     }
 
+    state.initialCredential?.fill(0);
+    state.initialCredential = undefined;
     state.attachGeneration += 1;
     state.handlers = undefined;
     state.hostConnected = false;
@@ -443,6 +444,8 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (!state) {
       return;
     }
+    state.initialCredential?.fill(0);
+    state.initialCredential = undefined;
     state.explicitClose = true;
     const shutdownSent = this.writeFrame(state, encodeShutdownFrame(), true);
     if (shutdownSent) {
@@ -516,7 +519,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     this.refreshReconnectInfo(state);
     const { sessionId, port, pid, protocolVersion } = state.reconnectInfo;
     if (protocolVersion !== BACKEND_PROTOCOL_VERSION) return undefined;
-    if (typeof port !== "number" || !Number.isFinite(port) || port <= 0 || !state.authToken) {
+    if (typeof port !== "number" || !Number.isFinite(port) || port <= 0) {
       return undefined;
     }
     if (isRuntimeSessionPid(pid) && !isRuntimeSessionPidAlive(pid)) {
@@ -527,7 +530,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       sessionId,
       port,
       pid,
-      authToken: state.authToken,
       protocolVersion,
     };
   }
@@ -636,6 +638,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         return;
       }
       state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
+    } finally {
+      state.initialCredential?.fill(0);
+      state.initialCredential = undefined;
     }
   }
 
@@ -666,15 +671,11 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
           Number.isFinite(parsed.port) &&
           parsed.port > 0
         ) {
-          if (!state.authToken) {
-            throw new Error("Session authentication unavailable.");
-          }
           assertBackendProtocolVersion(parsed.protocolVersion);
           return {
             protocolVersion: parsed.protocolVersion!,
             sessionId: reconnectInfo.sessionId,
             port: parsed.port,
-            authToken: state.authToken,
             pid:
               typeof parsed.pid === "number" && Number.isFinite(parsed.pid) && parsed.pid > 0
                 ? parsed.pid
@@ -692,9 +693,18 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     );
   }
 
-  private connectSocket(port: number, token: string): Promise<net.Socket> {
-    const socket = net.createConnection({ host: "127.0.0.1", port });
-    return authenticateBackendSocket(socket, token);
+  private async connectSocket(info: RuntimeSessionReconnectInfo, initial?: Buffer, cancelled: () => boolean = () => false): Promise<net.Socket> {
+    let token = initial;
+    try {
+      if (!token) {
+        if (!isSessionRegistryIdentity(info)) throw new BackendAuthenticationError("Session authentication identity unavailable.");
+        try { token = await readSessionCredential(info, this.sidecarPath); }
+        catch { throw new BackendAuthenticationError("Runtime credentials unavailable. Restart this R session."); }
+      }
+      if (cancelled()) throw new BackendAuthenticationError("Backend reconnect was cancelled.");
+      const socket = net.createConnection({ host: "127.0.0.1", port: info.port });
+      return await authenticateBackendSocket(socket, token);
+    } finally { token?.fill(0); }
   }
 
   private async connectSocketWithRetry(
@@ -732,10 +742,10 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       }
 
       // Fail closed on legacy or missing credentials instead of retrying insecurely.
-      const token = state.authToken;
-      if (!token) throw new Error("Session authentication unavailable. Close legacy detached R Console sessions before upgrading.");
+      const initial = state.initialCredential;
+      state.initialCredential = undefined;
       try {
-        return await this.connectSocket(info.port, token);
+        return await this.connectSocket(info, initial, () => state.attachGeneration !== generation || state.explicitClose);
       } catch (error) {
         // A wrong server or mismatched secret must not be retried indefinitely.
         if (error instanceof BackendAuthenticationError && !error.retryable) throw error;
@@ -864,10 +874,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       return;
     }
 
-    const token = state.authToken;
-    if (!token || reconnectInfo.protocolVersion !== BACKEND_PROTOCOL_VERSION) return;
+    if (reconnectInfo.protocolVersion !== BACKEND_PROTOCOL_VERSION) return;
     try {
-      const socket = await this.connectSocket(port, token);
+      const socket = await this.connectSocket({ ...reconnectInfo, port } as RuntimeSessionReconnectInfo);
       await new Promise<void>((resolve) => {
         socket.once("error", () => resolve());
         socket.once("close", () => resolve());

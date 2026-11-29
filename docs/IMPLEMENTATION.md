@@ -319,12 +319,16 @@ Reconnect uses `RuntimeSessionReconnectInfo`:
 
 - `sessionId`
 - `port`
-- `authToken`
+- `protocolVersion`
 - `pid`
 
 `RustSidecarRuntimeBackend.reconnect(...)` creates a new
 `RuntimeSessionHandle` around that information and authenticates a connection
-to the existing backend's loopback TCP server.
+to the existing backend's loopback TCP server. Each connection obtains its
+credential from the protected runtime broker and clears that operation's buffer
+when authentication completes or fails. Backend session state retains only
+non-secret connection identity. The initial connection uses the generated startup
+credential and releases it after the handshake.
 
 The runtime checks process liveness before reconnecting:
 
@@ -1657,20 +1661,28 @@ The extension saves the window ID in `context.workspaceState` and reuses it on r
 
 Each record contains:
 
-- runtime reconnect info: protocol version, session id, port, authentication token, pid
+- runtime reconnect info: protocol version, session id, port, pid
 - persisted terminal options: R path, R args, watcher settings, bracketed paste,
   cwd
 - UI replay state: replay buffer, dimensions, mode, prompt state, input text,
   cursor position, backend pid
 - terminal location: panel or editor column
 
-The session manager uses these records to reconnect the backend and reconstruct
-its console UI. Each record is encrypted separately with AES-256-GCM, a fresh
-96-bit nonce and a 128-bit authentication tag. The registry path, format version,
-session UUID and runtime PID form authenticated associated data. The cleartext
-JSON envelope contains only the format version, UUID, PID and encryption framing.
-Root metadata is included in each encrypted record. Replay, pending input, paths,
-terminal options and reconnect credentials are encrypted together.
+`PersistentSessionStorage` discovers live runtimes using the existing temporary
+bootstrap files as non-secret hints. Each candidate is verified through its protected
+runtime broker. The broker retains the original terminal options and session identity,
+bound to the SHA-256 digest of the absolute registry path. A live runtime can restore
+an empty console view when replay is missing, malformed or cannot be decrypted.
+Valid replay restores its saved UI state after matching a runtime in the same scope.
+Older runtimes without credential-broker support require a new R session.
+
+The single `persistent-sessions.json` stores encrypted replay/UI payloads and their
+non-secret identities. Each session uses its own AES-256-GCM key, fresh 96-bit nonces,
+and 128-bit authentication tags. The registry path, format version, session UUID and
+runtime PID form authenticated associated data. The cleartext JSON envelope contains
+the format version, UUID, PID and encryption framing. Terminal location, name, replay,
+pending input and metadata are encrypted. Connection credentials and encryption keys
+are held exclusively in process memory.
 
 Each persistent Rust runtime creates a random 256-bit key before R starts and
 retains it in memory for that process's lifetime. The extension obtains a copy
@@ -1698,8 +1710,10 @@ credentials and excludes ephemeral sessions from persistence and detachment. Dis
 their console closes the runtime; loss of the authenticated client starts a one-second
 shutdown grace period. Encryption keys and plaintext session records remain absent
 from disk.
-The broker returns its PID with
-the key; requests and replies have fixed lengths and bounded deadlines. The
+The broker returns its PID with each response. Encryption-key (`RCK1`) and
+connection-credential (`RCA1`) requests return independent session secrets. Record
+registration (`RCP3`) and retrieval (`RCG3`) bind immutable terminal options to one
+window scope and allow at most 64 KiB. Requests and responses have bounded deadlines. The
 Windows client acknowledges receipt before the server disconnects the pipe.
 Windows key reads run through the bundled native helper, which holds the connected
 pipe while verifying `GetNamedPipeServerProcessId` against the expected runtime PID
@@ -1707,8 +1721,13 @@ and comparing the server's process-token user SID with its own. It requests only
 identification-level pipe impersonation. The verified key reaches the extension
 through an anonymous stdout pipe with bounded output and a process timeout.
 
-The extension caches keys in memory while saving and clears its key buffers on
-disposal. Registry writes use exclusive mode-0600 temporary files followed by
+The extension retrieves a fresh key copy for each session encryption or decryption
+operation and clears it in a `finally` block, including authentication failures and
+cancellation. Connections similarly acquire and clear a credential copy per handshake.
+Subsequent saves, reconnects and detached shutdowns retrieve new operation copies.
+No key or credential is retained in the extension's session records or replay cache.
+Writable transport buffers are cleared; JavaScript garbage collection prevents a
+guarantee of immediate erasure of every internal copy. Registry writes use exclusive mode-0600 temporary files followed by
 atomic replacement, check for intervening changes on disk, and serialize saves.
 Queued saves coalesce to the latest UI snapshot; deactivation awaits the final
 save before detaching. Encryption failures are isolated per session: healthy records
@@ -1755,8 +1774,9 @@ and deletion command.
 
 ### 4.3 Registry Loading And Pruning
 
-On activation, `extension.ts` loads `persistent-sessions.json` through
-`Runtime/persistentSessionRegistry.ts`.
+On activation, `extension.ts` discovers its live sessions through
+`Runtime/sessionReconnectStore.ts`, then loads matching replay from
+`persistent-sessions.json` through `Runtime/persistentSessionRegistry.ts`.
 
 Records are validated individually before reconnecting. A record can reconnect only when:
 
@@ -1775,19 +1795,16 @@ original ciphertext for retry; other sessions remain usable. Decrypted incompati
 records are retained for authenticated shutdown only, not for reattachment.
 Unreadable or malformed registry files are preserved and saving is disabled.
 
-Plaintext registry files are never migrated or reattached. On protocol upgrade, the
-extension stores only the old session UUID, PID, port, protocol version, and
-authentication token in VS Code SecretStorage, scoped to the original registry
-location. It then deletes the obsolete plaintext registry even if the user
-declines immediate shutdown. If SecretStorage fails, the original plaintext file
-is preserved and new persistence is disabled to avoid losing the only shutdown
-credentials. A live plaintext record claiming the current or a newer protocol
-is likewise preserved rather than silently orphaned. An upgraded session creates
-a fresh encrypted registry; compatible sessions continue to reattach normally.
-The runtime key broker no longer implements plaintext migration or digest pinning.
+Existing plaintext or credential-bearing legacy registries are preserved when
+runtime discovery cannot restore their sessions. They are never used as a
+credential fallback. Runtimes without the memory credential service require a
+new session. The extension does not create credential files or SecretStorage
+entries. Older sessions discovered through a compatible broker retain only
+non-secret shutdown identity in the extension; confirmed shutdown fetches the
+credential for that connection and clears it after authentication.
 
 Records are recognized as older sessions when their protocol version is lower
-than the current version and their structure and credentials are valid. Records
+than the current version and their runtime identity is valid. Records
 without both a version and an `authToken` use the v0.5.4 format and are treated as
 protocol 1. This fallback applies only to those historical records. Activation shows a notice once per detected old
 session, tracked in workspace state. The notice explains that the protocol has
@@ -1796,10 +1813,9 @@ Session** and **Cancel**. Clicking Close confirms shutdown, with a picker by PID
 only when multiple old sessions exist. The picker supports
 multiple selection with all old sessions preselected, including previously
 dismissed ones. Confirming closes the selected sessions; cancelling or clearing
-every selection closes none. A failure retains that session's shutdown credentials and does
-not prevent closing the other selected sessions. There is no details
-page or second confirmation. Cancel leaves the old R processes untouched, not the
-obsolete plaintext registry. The session manager also provides the authenticated
+every selection closes none. A failure retains that session's non-secret shutdown identity and permits
+closing the other selected sessions. There is no details
+page or second confirmation. Cancel leaves the old R processes and any preserved registry untouched. The session manager also provides the authenticated
 close action after reload. Manually closing an identifiable surviving old
 console view offers confirmed shutdown; it cannot reattach the old session.
 

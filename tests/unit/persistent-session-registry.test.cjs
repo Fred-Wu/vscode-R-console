@@ -26,7 +26,7 @@ test("loading and saving bound simultaneous key reads and preserve session order
   const added = Array.from({ length: 24 }, () => session());
   assert.equal(await registry.save([...sessions, ...added]), true);
   assert.equal(peak, 4);
-  assert.equal(calls, sessions.length + added.length);
+  assert.equal(calls, sessions.length * 2 + added.length);
   assert.deepEqual(keys.read(file).sessions, [...sessions, ...added]);
 });
 
@@ -344,14 +344,14 @@ for (const content of ['{"sessions":', '{"futureSchema":true}']) {
   });
 }
 
-test("replay, typed input, reconnect credentials and metadata are encrypted with fresh nonces", async t => {
+test("replay, typed input and metadata are encrypted with fresh nonces", async t => {
   const entry = session();
   entry.terminal.ui.replay.lines.push("PRINTED_SECRET_123");
   entry.terminal.ui.inputText = "TYPED_SECRET_456";
   const { registry, file, keys, read } = fixture(t, { sessions: [entry], environment: "METADATA_SECRET_789" });
   assert.deepEqual(await registry.load(), [entry]);
   const first = fs.readFileSync(file, "utf8");
-  for (const secret of ["PRINTED_SECRET_123", "TYPED_SECRET_456", "METADATA_SECRET_789", entry.terminal.runtime.authToken, entry.terminal.options.cwd]) {
+  for (const secret of ["PRINTED_SECRET_123", "TYPED_SECRET_456", "METADATA_SECRET_789", entry.terminal.options.cwd]) {
     assert.equal(first.includes(secret), false);
   }
   assert.equal(read().environment, "METADATA_SECRET_789");
@@ -466,7 +466,7 @@ test("queued snapshots coalesce while one runtime key request is in flight", asy
   let requests = 0;
   const registry = new PersistentSessionRegistry(file, async identity => {
     requests++;
-    await new Promise(resolve => { release = resolve; });
+    if (requests === 1) await new Promise(resolve => { release = resolve; });
     return keys.readKey(identity);
   });
   t.after(() => registry.dispose());
@@ -483,7 +483,7 @@ test("queued snapshots coalesce while one runtime key request is in flight", asy
   release();
   assert.equal(await first, true);
   assert.ok((await Promise.all(pending)).every(Boolean));
-  assert.equal(requests, 1);
+  assert.equal(requests, 2);
   assert.equal(keys.read(file).sessions[0].terminal.ui.inputText, "snapshot 49");
 });
 
@@ -521,7 +521,6 @@ test("a failed re-encryption retains the last ciphertext while other records adv
   const { registry, file, keys, read } = fixture(t, { sessions: [healthy, unavailable] });
   await registry.load();
   const original = JSON.parse(fs.readFileSync(file, "utf8")).sessions[1];
-  registry.clearKeys();
   keys.runtimes.get(`${unavailable.terminal.runtime.sessionId}:${process.pid}`).unavailable = true;
   healthy.terminal.ui.inputText = "healthy update";
   const newer = structuredClone(unavailable);
