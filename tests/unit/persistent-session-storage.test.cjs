@@ -6,10 +6,7 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { registryKeys } = require("../helpers/registry-keys.cjs");
 const { session } = require("../helpers/persistent-session.cjs");
-const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
-  // These fixtures use Node PIDs to represent surviving R runtimes.
-  "./legacySession": { inspectLegacySession: async () => ({ state: "verified" }) },
-});
+const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-memory-session-"));
@@ -416,142 +413,6 @@ test('production storage exposes decryptable older encrypted sessions without co
   assert.deepEqual(await create().load(), [current]);
 });
 
-test('a stale old-session PID belonging to another executable permits cleanup without terminating that process', async t => {
-  const { file, keys, store } = fixture(t);
-  const { PersistentSessionStorage: NativeStorage, isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
-  const old = session({ protocolVersion: 2 });
-  // Model PID reuse after reboot: this PID belongs to Node and the old bootstrap is absent.
-  fs.writeFileSync(file, JSON.stringify({ sessions: [old] }));
-  const registry = new NativeStorage(file, keys.readKey, undefined, undefined, store);
-  t.after(() => registry.dispose());
-  assert.deepEqual(await registry.load(), []);
-  assert.equal(registry.legacySessions.length, 1, 'activation only checks PID liveness');
-  assert.equal(fs.existsSync(file), true);
-  assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), true, 'explicit cleanup inspects process identity');
-  assert.equal(fs.existsSync(file), false);
-  assert.equal(isProcessAlive(old.terminal.runtime.pid), true, 'the unrelated process survives cleanup');
-  assert.equal(keys.runtimes.size, 0, 'cleanup does not request the old credential or encryption key');
-  assert.equal(await registry.save([session()]), true);
-});
-
-for (const state of ['verified', 'unverified', 'lookup failure', 'unidentifiable']) {
-  test(`blocked replay reports once and preserves runtime-only recovery (${state})`, async t => {
-    const { file, keys, store } = fixture(t);
-    let inspections = 0;
-    const { PersistentSessionStorage: Storage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
-      './legacySession': { inspectLegacySession: async () => {
-        inspections++;
-        if (state === 'lookup failure') throw new Error('lookup denied');
-        return { state };
-      } },
-    });
-    const original = JSON.stringify({ sessions: [state === 'unidentifiable' ? null : session({ protocolVersion: 2 })] });
-    fs.writeFileSync(file, original);
-    const messages = [], registry = new Storage(file, keys.readKey, message => messages.push(message), undefined, store);
-    t.after(() => registry.dispose());
-    await registry.load();
-    assert.equal(await registry.save([]), false);
-    assert.deepEqual(messages, [], 'no new replay has been requested yet');
-    const current = session();
-    current.terminal.ui.inputText = 'unsent <- 42';
-    for (let n = 0; n < 3; n++) assert.equal(await registry.save([current]), false);
-    assert.equal(inspections, 0, 'activation and heartbeats do not inspect old processes or contact them');
-    assert.equal(messages.length, 1);
-    assert.match(messages[0], /not saving console output or unsent input/);
-    assert.match(messages[0], /Live sessions can still reconnect/);
-    assert.match(messages[0], /Manage Persistent Sessions/);
-    assert.equal(fs.readFileSync(file, 'utf8'), original);
-    assertRuntimeOnly((await registry.load())[0], current);
-    assert.equal(await registry.save([current]), false);
-    assert.equal(messages.length, 1, 'refresh does not repeat the pending-cleanup notification');
-  });
-}
-
-test('explicit cleanup retires only confirmed replaced sessions and restores replay saving once safe', async t => {
-  const { file, keys, store } = fixture(t);
-  const first = session({ protocolVersion: 2 }), second = session({ protocolVersion: 3 });
-  const original = JSON.stringify({ sessions: [first, second] });
-  fs.writeFileSync(file, original);
-  let replaced = false;
-  const { PersistentSessionStorage: Storage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
-    './legacySession': { inspectLegacySession: async entry => ({ state:
-      entry.terminal.runtime.sessionId === first.terminal.runtime.sessionId || replaced ? 'replaced' : 'unverified' }) },
-  });
-  const messages = [], registry = new Storage(file, keys.readKey, message => messages.push(message), undefined, store);
-  t.after(() => registry.dispose());
-  await registry.load();
-  assert.equal(registry.legacySessions.length, 2);
-  assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), true);
-  assert.deepEqual(registry.legacySessions.map(entry => entry.terminal.runtime.sessionId), [second.terminal.runtime.sessionId]);
-  const current = session();
-  assert.equal(await registry.save([current]), false);
-  assert.equal(messages.length, 1);
-  assert.equal(fs.readFileSync(file, 'utf8'), original);
-  replaced = true;
-  assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), true);
-  assert.deepEqual(registry.legacySessions, []);
-  assert.equal(fs.existsSync(file), false);
-  assert.equal(await registry.save([current]), true);
-  assert.deepEqual(await registry.load(), [current]);
-});
-
-test('replacement detected during a close request permits forgetting without requiring the unrelated PID to exit', async t => {
-  const { file, keys, store } = fixture(t);
-  fs.writeFileSync(file, JSON.stringify({ sessions: [session({ protocolVersion: 2 })] }));
-  let state = 'verified';
-  const { PersistentSessionStorage: Storage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
-    './legacySession': { inspectLegacySession: async () => ({ state }) },
-  });
-  const registry = new Storage(file, keys.readKey, undefined, undefined, store);
-  t.after(() => registry.dispose());
-  await registry.load();
-  const selected = registry.legacySessions[0];
-  state = 'replaced';
-  assert.equal(await registry.forgetLegacySession(selected), true);
-  assert.equal(fs.existsSync(file), false);
-  assert.equal(await registry.save([session()]), true);
-});
-
-test('replacement evidence cannot discard live current-protocol records sharing the same PID', async t => {
-  const { file, keys, store } = fixture(t);
-  const { PersistentSessionStorage: NativeStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
-  const original = JSON.stringify({ sessions: [session({ protocolVersion: 2 }), session()] });
-  fs.writeFileSync(file, original);
-  const registry = new NativeStorage(file, keys.readKey, undefined, undefined, store);
-  t.after(() => registry.dispose());
-  await registry.load();
-  assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), true);
-  assert.deepEqual(registry.legacySessions, []);
-  assert.equal(await registry.save([]), false);
-  assert.equal(fs.readFileSync(file, 'utf8'), original);
-});
-
-test('changed registry content invalidates cached replacement evidence', async t => {
-  const { file, keys, store } = fixture(t);
-  const old = session({ protocolVersion: 2 });
-  const original = JSON.stringify({ sessions: [old, null] });
-  fs.writeFileSync(file, original);
-  let state = 'replaced', calls = 0;
-  const { PersistentSessionStorage: Storage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
-    './legacySession': { inspectLegacySession: async () => { calls++; return { state }; } },
-  });
-  const registry = new Storage(file, keys.readKey, undefined, undefined, store);
-  t.after(() => registry.dispose());
-  await registry.load();
-  assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), true);
-  assert.deepEqual(registry.legacySessions, []);
-  assert.equal(fs.readFileSync(file, 'utf8'), original, 'unknown rows still prevent cleanup');
-  state = 'unverified';
-  fs.writeFileSync(file, JSON.stringify({ sessions: [old] }));
-  await registry.load();
-  assert.equal(calls, 1, 'refresh performs no inspection');
-  assert.equal(registry.legacySessions.length, 1);
-  assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), false);
-  assert.equal(calls, 2);
-  assert.equal(await registry.save([]), false);
-  assert.equal(fs.existsSync(file), true);
-});
-
 function historicalBootstrap(t, entry, contents = '{obsolete') {
   const file = path.join(os.tmpdir(), `r-console-session-${entry.terminal.runtime.sessionId}.json`);
   fs.writeFileSync(file, contents);
@@ -625,4 +486,112 @@ test('bootstrap cleanup unlinks a symlink without reading or deleting its target
   assert.equal(fs.existsSync(bootstrap), false);
   assert.equal(fs.readFileSync(target, 'utf8'), 'preserved');
   assert.equal(fs.existsSync(file), false);
+});
+
+for (const protocolVersion of [2, 3]) {
+  test(`starting a new console discards protocol ${protocolVersion} persistence while the old process continues`, async t => {
+    const { file, create, keys } = fixture(t);
+    const process = await oldProcess(t), old = session({ protocolVersion, pid: process.pid });
+    const bootstrap = historicalBootstrap(t, old), original = JSON.stringify({ sessions: [old] });
+    fs.writeFileSync(file, original);
+    const registry = create(); await registry.load();
+    assert.equal(fs.readFileSync(file, 'utf8'), original, 'declining closure preserves the old lifecycle');
+    assert.equal(fs.existsSync(bootstrap), true);
+    assert.equal(await registry.beginNewSession(), true);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(fs.existsSync(bootstrap), false);
+    assert.deepEqual(registry.legacySessions, []);
+    assert.equal(registry.hasLegacyPersistence, false);
+    assert.doesNotThrow(() => global.process.kill(process.pid, 0), 'discarding persistence does not terminate R');
+    const current = session(); current.terminal.ui.inputText = 'new lifecycle';
+    assert.equal(await registry.save([current]), true);
+    assert.deepEqual(await create().load(), [current]);
+    assert.equal(keys.read(file).sessions.length, 1);
+  });
+}
+
+test('new lifecycle discards remaining old sessions after a partial shutdown and clears unidentifiable old rows', async t => {
+  const { file, create } = fixture(t);
+  const first = await oldProcess(t), second = await oldProcess(t);
+  const old = [session({ protocolVersion: 2, pid: first.pid }), session({ protocolVersion: 2, pid: second.pid })];
+  const bootstraps = old.map(entry => historicalBootstrap(t, entry));
+  const original = JSON.stringify({ sessions: [...old, null] }); fs.writeFileSync(file, original);
+  const registry = create(); await registry.load();
+  await first.stop(); assert.equal(await registry.forgetLegacySession(old[0]), true);
+  assert.equal(fs.existsSync(bootstraps[0]), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  assert.equal(await registry.beginNewSession(), true);
+  assert.equal(fs.existsSync(bootstraps[1]), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.doesNotThrow(() => process.kill(second.pid, 0));
+  assert.equal(await registry.save([session()]), true);
+});
+
+test('ordinary persistence heartbeat cleans up an old session that exits after shutdown was declined', async t => {
+  const { file, create } = fixture(t);
+  const oldProcessHandle = await oldProcess(t), old = session({ protocolVersion: 2, pid: oldProcessHandle.pid });
+  const bootstrap = historicalBootstrap(t, old); fs.writeFileSync(file, JSON.stringify({ sessions: [old] }));
+  const registry = create(); await registry.load();
+  assert.equal(registry.hasLegacyPersistence, true);
+  await oldProcessHandle.stop();
+  assert.equal(registry.legacySessions.length, 0);
+  assert.equal(registry.hasLegacyPersistence, true, 'exited old sessions still request cleanup');
+  assert.equal(await registry.save([]), true);
+  assert.equal(fs.existsSync(bootstrap), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(registry.hasLegacyPersistence, false);
+});
+
+test('a new console preserves current encrypted sessions while discarding incompatible ciphertext', async t => {
+  const { file, keys, create } = fixture(t);
+  const current = session(), registry = create();
+  await registry.load(); await registry.save([current]);
+  const replay = keys.read(file).sessions[0];
+  const old = session({ protocolVersion: 3 }); const bootstrap = historicalBootstrap(t, old);
+  keys.seed(file, { sessions: [replay, old] });
+  const retained = JSON.parse(fs.readFileSync(file)).sessions[0];
+  assert.deepEqual(await registry.load(), [current]);
+  assert.equal(await registry.beginNewSession(), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).sessions, [retained], 'current replay remains byte-for-byte encrypted');
+  assert.equal(fs.existsSync(bootstrap), false);
+  const next = session();
+  assert.equal(await registry.save([current, next]), true);
+  assert.deepEqual(await create().load(), [current, next]);
+});
+
+test('new-lifecycle cleanup fails safely when obsolete files are locked or the registry changed externally', async t => {
+  const { file, create } = fixture(t);
+  const old = session({ protocolVersion: 2 }), bootstrap = historicalBootstrap(t, old);
+  const original = JSON.stringify({ sessions: [old] }); fs.writeFileSync(file, original);
+  const registry = create(); await registry.load();
+  fs.writeFileSync(file, original + '\n');
+  assert.equal(await registry.beginNewSession(), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), original + '\n');
+  assert.equal(fs.existsSync(bootstrap), true);
+  await registry.load();
+  const unlink = fs.unlinkSync;
+  fs.unlinkSync = target => { if (target === bootstrap) throw new Error('locked'); return unlink(target); };
+  try { assert.equal(await registry.beginNewSession(), false); }
+  finally { fs.unlinkSync = unlink; }
+  assert.equal(fs.readFileSync(file, 'utf8'), original + '\n');
+  assert.equal(await registry.beginNewSession(), true);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a new lifecycle discards replay identified by an incompatible runtime-memory session', async t => {
+  const { file, keys, store, create } = fixture(t);
+  const old = session(), original = create();
+  await original.load(); await original.save([old]); original.dispose();
+  const { PersistentSessionStorage: UpgradedStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    '../backend/backendProtocol': { BACKEND_PROTOCOL_VERSION: 5 },
+  });
+  const registry = new UpgradedStorage(file, keys.readKey, undefined, undefined, store);
+  t.after(() => registry.dispose());
+  await registry.load();
+  assert.equal(registry.legacySessions.length, 1);
+  assert.equal(await registry.beginNewSession(), true);
+  assert.equal(fs.existsSync(file), false);
+  const current = session({ protocolVersion: 5 });
+  assert.equal(await registry.save([current]), true);
+  assert.equal(JSON.parse(fs.readFileSync(file)).sessions.length, 1);
 });

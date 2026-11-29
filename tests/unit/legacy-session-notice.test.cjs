@@ -120,7 +120,7 @@ test("a single old session needs only the protocol-change popup with Close and C
   await f.showLegacySessionNotice(f.state, f.registry);
   const warnings = f.calls.filter(([kind]) => kind === "warning");
   assert.equal(warnings.length, 1);
-  assert.equal(warnings[0][1], "The R Console connection protocol has changed. Sessions started with an older version cannot reconnect. Close the old session and start a new R Console.");
+  assert.equal(warnings[0][1], "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or start a new R Console to discard their saved session files.");
   assert.deepEqual(warnings[0].slice(2), ["Close Old Session", "Cancel"]);
   assert.equal(f.calls.some(([kind]) => kind === "pick"), false);
   assert.deepEqual(f.calls.filter(([kind]) => kind === "close" || kind === "forget"), [["close", f.old[0]], ["forget", f.old[0]]]);

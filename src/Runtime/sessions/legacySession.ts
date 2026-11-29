@@ -14,28 +14,19 @@ const WINDOWS_PROCESS_LOOKUP_MS = 15_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type LegacyProcessStatus = {
-  state: "verified" | "stopped" | "replaced" | "unverified";
+  state: "verified" | "stopped" | "unverified";
   pid?: number;
   reason?: string;
 };
 
-export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<LegacyProcessStatus> {
+export async function inspectUnauthenticatedSession(entry: LegacyConsoleRecord): Promise<LegacyProcessStatus> {
   const pid = getPersistedRuntimePid(entry.terminal);
   const unverified = (reason: string): LegacyProcessStatus => ({ state: "unverified", pid, reason });
-  const replaced = (): LegacyProcessStatus => ({ state: "replaced", pid, reason: "The recorded PID belongs to a different process." });
   if (!isLegacyConsoleRecord(entry)) return unverified("This is not a valid session using an older protocol version.");
   if (!pid) return unverified("The saved session does not identify its process.");
   if (!isProcessAlive(pid)) return { state: "stopped", pid };
   const { sessionId, port } = entry.terminal.runtime;
-  const authenticated = (entry.terminal.runtime.protocolVersion ?? 1) >= 2;
   if (!UUID.test(sessionId)) return unverified("The saved session ID is invalid.");
-  if (!entry.terminal.runtime.authToken && (entry.terminal.runtime.protocolVersion ?? 1) >= 2) {
-    try {
-      const info = await readSessionConnection(sessionId, nativeHelper, pid);
-      return info.port === port && info.protocolVersion === entry.terminal.runtime.protocolVersion
-        ? { state: "verified", pid } : unverified("The runtime connection identity has changed.");
-    } catch { return unverified("The runtime connection broker could not be verified."); }
-  }
   const bootstrap = path.join(os.tmpdir(), `r-console-session-${sessionId}.json`);
   let operation = "Reading the backend process identity";
   try {
@@ -44,9 +35,7 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
       operation = "Looking up the backend process with PowerShell";
       // Numeric PID only; no user-controlled path or shell text is interpolated.
       const script = `$p = Get-Process -Id ${pid} -ErrorAction Stop; ` +
-        (authenticated ? `[pscustomobject]@{name=$p.ProcessName}` :
-          `[pscustomobject]@{name=$p.ProcessName; startedMs=([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()}`) +
-        ` | ConvertTo-Json -Compress`;
+        `[pscustomobject]@{name=$p.ProcessName; startedMs=([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress`;
       const { stdout } = await execute("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
         windowsHide: true, signal: AbortSignal.timeout(WINDOWS_PROCESS_LOOKUP_MS), maxBuffer: 65536,
       });
@@ -55,16 +44,14 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
       if (typeof identity.name !== "string" || !identity.name.trim()) {
         return unverified("The backend process identity is incomplete.");
       }
-      if (identity.name !== "R_CONSOLE_HOST") return replaced();
-      if (authenticated) return { state: "verified", pid };
+      if (identity.name !== "R_CONSOLE_HOST") return unverified("The recorded PID belongs to a different process.");
       if (!Number.isFinite(identity.startedMs) || identity.startedMs <= 0) return unverified("The backend process identity is incomplete.");
       startedMs = identity.startedMs;
     } else if (process.platform === "linux") {
       operation = "Reading the backend process identity from /proc";
       const executable = await fs.promises.readlink(`/proc/${pid}/exe`);
       if (!executable) return unverified("The backend executable could not be identified.");
-      if (path.basename(executable.replace(/ \(deleted\)$/, "")) !== "R_CONSOLE_HOST") return replaced();
-      if (authenticated) return { state: "verified", pid };
+      if (path.basename(executable.replace(/ \(deleted\)$/, "")) !== "R_CONSOLE_HOST") return unverified("The recorded PID belongs to a different process.");
       const environment = await fs.promises.readFile(`/proc/${pid}/environ`, "utf8");
       if (!environment.split("\0").includes(`VSC_R_BACKEND_SESSION_FILE=${bootstrap}`)) {
         return unverified("The recorded PID belongs to a different process or session.");
@@ -73,8 +60,7 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
       operation = "Reading the backend process identity with ps";
       const command = await execute("/bin/ps", ["-p", String(pid), "-o", "comm="], { timeout: 5000 });
       if (!command.stdout.trim()) return unverified("The backend executable could not be identified.");
-      if (path.basename(command.stdout.trim()) !== "R_CONSOLE_HOST") return replaced();
-      if (authenticated) return { state: "verified", pid };
+      if (path.basename(command.stdout.trim()) !== "R_CONSOLE_HOST") return unverified("The recorded PID belongs to a different process.");
       const environment = await execute("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], { timeout: 5000, maxBuffer: 1024 * 1024 });
       const marker = `VSC_R_BACKEND_SESSION_FILE=${bootstrap}`;
       if (!(`${environment.stdout.trim()} `).includes(`${marker} `)) {
@@ -93,7 +79,7 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
     if (startedMs !== undefined) {
       if (!Number.isFinite(stat.birthtimeMs) || stat.birthtimeMs <= 0) return unverified("The connection file's creation time is unavailable.");
       // Positive evidence of a new process using the recorded PID.
-      if (startedMs > stat.birthtimeMs) return replaced();
+      if (startedMs > stat.birthtimeMs) return unverified("The recorded PID belongs to a different process.");
     }
     return { state: "verified", pid };
   } catch (error) {
@@ -109,16 +95,18 @@ export async function inspectLegacySession(entry: LegacyConsoleRecord, nativeHel
 
 /** Explicit, confirmed cleanup only. Never used as an authentication fallback. */
 export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<void> {
-  // Verify identity after the user chooses Close, immediately before connecting.
-  const status = await inspectLegacySession(entry, nativeHelper);
-  if (status.state === "stopped" || status.state === "replaced") return;
-  const { port, authToken, protocolVersion = 1 } = entry.terminal.runtime;
-  // A saved authenticated credential and the mutually authenticated backend
-  // greeting establish session identity even if OS inspection is unavailable.
-  if (status.state !== "verified" && !(isLegacyConsoleRecord(entry) && protocolVersion >= 2 && authToken)) {
-    throw new Error(status.reason);
+  if (!isLegacyConsoleRecord(entry)) throw new Error("This is not a valid session using an older protocol version.");
+  const pid = getPersistedRuntimePid(entry.terminal)!;
+  if (!isProcessAlive(pid)) return;
+  const { sessionId, port, authToken, protocolVersion = 1 } = entry.terminal.runtime;
+  if (protocolVersion === 1) {
+    const status = await inspectUnauthenticatedSession(entry);
+    if (status.state === "stopped") return;
+    if (status.state !== "verified") throw new Error(status.reason);
+  } else if (!authToken) {
+    const info = await readSessionConnection(sessionId, nativeHelper, pid);
+    if (info.port !== port || info.protocolVersion !== protocolVersion) throw new Error("The runtime connection identity has changed.");
   }
-  const pid = status.pid!;
   const credential = protocolVersion >= 2
     ? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId: entry.terminal.runtime.sessionId, pid },
       nativeHelper))

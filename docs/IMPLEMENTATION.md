@@ -1858,72 +1858,40 @@ original ciphertext for retry; other sessions remain usable. Decrypted incompati
 records are retained for authenticated shutdown only, not for reattachment.
 Unreadable or malformed registry files are preserved and saving is disabled.
 
-Plaintext registries from older releases supply minimal in-memory shutdown records
-for incompatible runtimes. The original file remains byte-for-byte intact while
-any recorded session may still be alive or cannot be identified. Dismissing the upgrade
-notice or failing shutdown leaves it available for retry through Manage Persistent
-Sessions and after reload. Once every recorded session has exited or its PID is
-positively identified as belonging to a replacement process, cleanup checks
-the file digest under the registry lock, unlinks the ended historical sessions'
-bootstrap files, and deletes the registry. Partial shutdown removes only the ended
-session's bootstrap and retains the complete original registry. An absent bootstrap
-is already clean; another unlink failure preserves the registry for retry. Unlinking
-never reads a bootstrap or follows its final symlink. Activation and heartbeat saves
-can clean up already exited sessions; encrypted replay saving then resumes. Mixed current or newer protocol records remain protected until their
-processes exit. Malformed records without a valid process identity prevent deletion.
-Old replay and credentials are never migrated or written to SecretStorage.
+Protocol incompatibility ends the old persistent-session lifecycle. Activation reads
+the existing registry, identifies incompatible records and checks PID liveness. It
+warns once per detected old session and offers **Close Old Session** and **Cancel**.
+With multiple old sessions, Close opens a picker for selecting which to shut down.
 
-New sessions register independently through runtime memory while cleanup is pending.
-The first blocked save containing new replay reports that console output and unsent
-input are not being saved, that live sessions can still reconnect, and that Manage
-Persistent Sessions retries cleanup. This notice is shown once per pending-cleanup
-period in the extension host; heartbeat saves and manager refreshes do not repeat it.
-Older sessions discovered through a compatible broker retain only non-secret
-shutdown identity in the extension; confirmed shutdown fetches the credential for
-that connection and clears it after authentication. Decryptable older encrypted
-records retain their original ciphertext until their sessions are confirmed ended.
+Confirmed shutdown uses the saved port and session-specific credential for mutual
+authentication. The backend must report the recorded PID, protocol version,
+embedded-R identity and shutdown capability before receiving the sole command,
+`shutdown`. After process exit is confirmed, cleanup unlinks that session's
+bootstrap. The old registry is removed when all its recorded sessions have exited.
+Partial shutdown preserves the remaining old registry and live sessions' files.
+Authentication or shutdown failure is reported and never triggers process killing.
 
-Records are recognized as older sessions when their protocol version is lower
-than the current version and their runtime identity is valid. Records
-without both a version and an `authToken` use the v0.5.4 format and are treated as
-protocol 1. This fallback applies only to those historical records. Activation shows a notice once per detected old
-session, tracked in workspace state. The notice explains that the protocol has
-changed and old sessions must be closed and restarted. It offers only **Close Old
-Session** and **Cancel**. Clicking Close confirms shutdown, with a picker by PID
-only when multiple old sessions exist. The picker supports
-multiple selection with all old sessions preselected, including previously
-dismissed ones. Confirming closes the selected sessions; cancelling or clearing
-every selection closes none. A failure retains that session's shutdown record and permits
-closing the other selected sessions. There is no details
-page or second confirmation. Cancel leaves the old R processes and any preserved registry untouched. The session manager also provides the authenticated
-close action after reload. Manually closing an identifiable surviving old
-console view offers confirmed shutdown; it cannot reattach the old session.
+Cancel leaves the old process and files untouched. The existing persistence
+heartbeat also runs while obsolete persistence remains, even with no current console.
+If an old R session subsequently exits, the heartbeat removes its bootstrap and
+removes the registry once the remaining sessions have exited.
 
-`Runtime/sessions/legacySession.ts` implements explicit shutdown. Activation and
-registry refresh read the saved records and check PID liveness. Old-session process
-inspection and runtime connections occur only in the confirmed cleanup path.
+Creating a new R Console begins a new persistent-session lifecycle. After validating
+the R launch options and before starting the runtime, the extension discards the
+obsolete registry and known old bootstrap files, including those of old processes
+still running. Those processes continue independently. Current-protocol encrypted
+records sharing a registry remain intact; incompatible rows are discarded. The new
+console uses ordinary runtime-memory registration and encrypted replay saving.
+Reattachment does not reset persistence. File deletion failures report an error and
+prevent creation until cleanup can be retried.
 
-Authenticated historical sessions use the saved port and session-specific credential
-for mutual authentication. The authenticated backend must report the recorded PID,
-protocol version, embedded-R backend identity and shutdown capability before the
-extension sends its sole command, `shutdown`. Process termination is then confirmed.
-This path does not read the bootstrap file, compare bootstrap timestamps, or inspect
-process environment variables. A missing or malformed bootstrap does not affect
-session authentication. Broker-enabled sessions retrieve their connection identity
-and credentials through the protected runtime-memory transport.
-
-An explicit cleanup request can independently identify a reused PID by its OS
-executable name. A positive replacement finding leaves the unrelated process alone
-and permits removal of the ended session's artifacts. Uncertain OS metadata alone
-never permits deletion; mutual authentication, matching backend identity and
-confirmed process exit can still establish successful shutdown. Confirmed ended
-identities remain valid for partial cleanup while the registry file is unchanged.
-
-Protocol 1 predates authentication and retains its historical bootstrap, process
-start-time and environment checks for explicit shutdown. Authentication failures
-never fall back to this path. All protocol versions require the matching backend
-greeting and PID before shutdown, and there is no PID-based kill fallback. Failed
-authentication, shutdown or artifact removal preserves the registry for retry.
+Old replay and credentials are never migrated or written to SecretStorage. Registry
+changes remain protected by the file lock and digest check. Bootstrap cleanup uses
+unlink with a validated session UUID, tolerates an absent file and leaves symlink
+targets untouched. Authenticated shutdown reads neither bootstrap metadata nor
+process environments. Broker-enabled sessions use the protected runtime-memory
+transport. Protocol 1 predates authentication and retains its historical checks;
+authentication failures never fall back to that protocol.
 
 ### 4.4 Creating A Console
 

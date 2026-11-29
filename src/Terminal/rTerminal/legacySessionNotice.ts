@@ -6,7 +6,7 @@ type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "
 
 const NOTICE_KEY = "rConsole.legacySessionUpgradeNotice";
 const CLOSE = "Close Old Session";
-const MESSAGE = "The R Console connection protocol has changed. Sessions started with an older version cannot reconnect. Close the old session and start a new R Console.";
+const MESSAGE = "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or start a new R Console to discard their saved session files.";
 
 function label(entry: LegacyConsoleRecord): string {
   return `R Console (${getPersistedRuntimePid(entry.terminal) ?? "unknown PID"})`;

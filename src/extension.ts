@@ -261,6 +261,8 @@ async function createRTerminal(
     return;
   }
 
+  if (persistentRegistry && !await persistentRegistry.beginNewSession()) return;
+
   const rTerminal = new RTerminal(options, context.extensionPath, undefined, undefined, {
     folder: context.globalStorageUri.fsPath,
     state: context.globalState,
@@ -1357,7 +1359,7 @@ export async function deactivate(): Promise<void> {
 
 function startPersistentSessionRegistry(context: vscode.ExtensionContext): void {
   persistHeartbeatTimer = setInterval(() => {
-    if (!extensionHostDeactivating && (rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0)) {
+    if (!extensionHostDeactivating && (rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0 || persistentRegistry?.hasLegacyPersistence)) {
       void persistPersistentSessions();
     }
   }, PERSIST_HEARTBEAT_MS);

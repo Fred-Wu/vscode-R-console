@@ -72,7 +72,7 @@ function fixture(t, { platform = "win32", processName = "R_CONSOLE_HOST", reused
 for (const platform of ["win32", "linux", "darwin"]) {
   test(`checks the old backend's process identity (${platform})`, async (t) => {
     const f = fixture(t, { platform });
-    assert.equal((await f.inspectLegacySession(f.entry)).state, "verified");
+    assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "verified");
   });
 }
 
@@ -81,7 +81,7 @@ for (const options of [
 ]) {
   test(`refuses a reused PID or different process/session: ${JSON.stringify(options)}`, async (t) => {
     const f = fixture(t, options);
-    assert.equal((await f.inspectLegacySession(f.entry)).state, "unverified");
+    assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "unverified");
     await assert.rejects(f.closeLegacySession(f.entry));
   });
 }
@@ -92,12 +92,12 @@ for (const options of [
 ]) {
   test(`identifies a replaced process without contacting it: ${JSON.stringify(options)}`, async t => {
     const f = fixture(t, options);
-    assert.equal((await f.inspectLegacySession(f.entry)).state, "replaced");
-    await f.closeLegacySession(f.entry);
+    assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "unverified");
+    await assert.rejects(f.closeLegacySession(f.entry));
     if (!options.reusedPid) {
       fs.rmSync(f.bootstrap);
-      assert.equal((await f.inspectLegacySession(f.entry)).state, "replaced", "reboot may remove bootstrap files");
-      await f.closeLegacySession(f.entry);
+      assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "unverified", "reboot may remove bootstrap files");
+      await assert.rejects(f.closeLegacySession(f.entry));
     }
   });
 }
@@ -105,7 +105,7 @@ for (const options of [
 for (const windowsIdentity of [{}, { name: "" }, { name: "R_CONSOLE_HOST", startedMs: null }]) {
   test(`incomplete process metadata cannot prove replacement: ${JSON.stringify(windowsIdentity)}`, async t => {
     const f = fixture(t, { windowsIdentity });
-    assert.equal((await f.inspectLegacySession(f.entry)).state, "unverified");
+    assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "unverified");
     await assert.rejects(f.closeLegacySession(f.entry));
   });
 }
@@ -116,7 +116,7 @@ test("Windows cleanup distinguishes a lookup timeout from a PowerShell launch fa
     ["ENOENT", /PowerShell failed \(ENOENT\)/],
   ]) {
     const f = fixture(t, { windowsLookupError: Object.assign(new Error(), { code }) });
-    const status = await f.inspectLegacySession(f.entry);
+    const status = await f.inspectUnauthenticatedSession(f.entry);
     assert.equal(status.state, "unverified");
     assert.match(status.reason, reason);
     await assert.rejects(f.closeLegacySession(f.entry), reason);
@@ -126,12 +126,12 @@ test("Windows cleanup distinguishes a lookup timeout from a PowerShell launch fa
 test("missing or mismatched bootstrap information never triggers shutdown", async (t) => {
   const f = fixture(t);
   fs.writeFileSync(f.bootstrap, JSON.stringify({ pid: 4242, port: 54321 }));
-  assert.equal((await f.inspectLegacySession(f.entry)).state, "unverified");
+  assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "unverified");
   await assert.rejects(f.closeLegacySession(f.entry));
   fs.rmSync(f.bootstrap);
-  assert.equal((await f.inspectLegacySession(f.entry)).state, "unverified");
+  assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "unverified");
   f.stop();
-  assert.equal((await f.inspectLegacySession(f.entry)).state, "stopped");
+  assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "stopped");
   await f.closeLegacySession(f.entry);
 });
 
@@ -195,7 +195,7 @@ for (const [name, bytes] of [
 
 test("process identity is rechecked after confirmation, before connecting", async (t) => {
   const f = fixture(t);
-  assert.equal((await f.inspectLegacySession(f.entry)).state, "verified");
+  assert.equal((await f.inspectUnauthenticatedSession(f.entry)).state, "verified");
   fs.writeFileSync(f.bootstrap, JSON.stringify({ pid: 9999, port: 12345 }));
   await assert.rejects(f.closeLegacySession(f.entry), /no longer matches/);
 });
@@ -255,7 +255,6 @@ test("protocol 3 cleanup after upgrade to 4 accepts only minimal shutdown creden
   const commands = await authenticatedEndpoint(t, f);
   const { sessionId, pid, port, protocolVersion, authToken } = f.entry.terminal.runtime;
   const minimal = { terminal: { runtime: { sessionId, pid, port, protocolVersion, authToken } } };
-  assert.equal(f.inspectLegacySession !== undefined, true);
   await f.closeLegacySession(minimal);
   assert.deepEqual(Buffer.concat(commands), frame(17, Buffer.alloc(0)));
 });
