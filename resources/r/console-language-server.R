@@ -282,6 +282,10 @@ server$request_handlers[["rConsole/refreshPackages"]] <- function(self, id, para
     }, unique(basename(changed_paths))))
     changed <- setdiff(changed, excluded)
     changed <- Filter(function(pkgname) !is.null(selected_installation(pkgname)), changed)
+    # Loaded namespaces with changed installations or selection already require
+    # replacement above. Discovery of an unchanged loaded copy preserves its
+    # startup catalogs, including when its library finishes scanning later.
+    changed <- setdiff(changed, loaded)
     for (workspace in self$workspaces$values()) {
         affected <- changed
         if (length(changed) && is.function(workspace$s3_metadata$keys)) {

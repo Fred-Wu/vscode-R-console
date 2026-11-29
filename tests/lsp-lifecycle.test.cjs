@@ -104,6 +104,29 @@ test("a temporarily missing library retries the unchanged live snapshot until R 
   assert.equal(instances.length, 2, "effective order change refreshes the server once");
 });
 
+test("late discovery preserves static completion catalogs for unchanged loaded packages", { timeout: 60000 }, async t => {
+  const { client, instances, complete } = createConsoleLsp(t);
+  client.packageInventory.dispose();
+  await client.start();
+  const query = 'iris[1,,drop=FALSE]$';
+  assert.ok((await complete(query)).some(item => item.label === 'Sepal.Length'));
+  const libraryRoots = await instances[0].sendRequest('rConsole/libraryPaths', {});
+  const installations = Object.create(null);
+  for (const library of libraryRoots) {
+    for (const name of fs.readdirSync(library)) {
+      (installations[name] ??= []).push(path.join(library, name).replace(/\\/g, '/'));
+    }
+  }
+  // A library finishing its first scan introduces selected package names
+  // without an installation change. Existing startup metadata stays usable.
+  const result = await instances[0].sendRequest('rConsole/refreshPackages', {
+    libraryRoots, installations, changed: Object.keys(installations), changedInstallationPaths: [],
+  });
+  assert.deepEqual(result.restart, [], 'unchanged loaded installations retain the server');
+  assert.ok((await complete(query)).some(item => item.label === 'Sepal.Length'));
+  assert.equal(instances.length, 1);
+});
+
 test("R startup distinguishes absent, empty and incomplete library snapshots", t => {
   const { client } = createConsoleLsp(t);
   const config = { get: () => undefined };

@@ -1515,6 +1515,10 @@ excluded installation. A library with no verified inventory supplies an ordered
 root barrier for every package name, including loaded namespaces absent from the
 observed inventory. Verified absence becomes available after a successful scan.
 Valid earlier copies continue to receive updates.
+Loaded namespaces whose installation and selection remain unchanged retain their
+startup completion catalogs when a library finishes initial discovery. Changes to
+loaded installations or selection replace the language-server process before
+metadata reconciliation.
 Named installation locks create a barrier at the affected library's search-order
 position, including when the package entry is absent. Healthy earlier copies
 remain eligible for refresh. Whole-library `00LOCK` state is
