@@ -17,7 +17,7 @@ const uri = (value) => ({ toString: () => value });
 // Existing static-inference integration fixtures request it explicitly via
 // this helper's default. The extension setting and production default are off.
 function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--vanilla"], env = process.env,
-  staticAnalysis = true, requestRuntimeFunctionArguments } = {}) {
+  staticAnalysis = true, requestRuntimeFunctionArguments, useStdio = false } = {}) {
   const instances = [];
   const logs = [];
   const runtimeSignatures = new Map();
@@ -53,6 +53,7 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
       this.transport = await this.serverOptions();
       this.connection = rpc.createMessageConnection(this.transport.reader, this.transport.writer);
       this.connection.onError((error) => logs.push("JSON-RPC: " + String(error)));
+      this.connection.onClose(() => { this.running = false; });
       this.connection.listen();
       const rootUri = this.options.workspaceFolder.uri.toString();
       await this.connection.sendRequest("initialize", {
@@ -108,6 +109,7 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
       },
       workspace: { getConfiguration: () => ({ get: (key) => {
         if (key === "lsp.args") return args;
+        if (key === "lsp.use_stdio") return useStdio;
         if (key === "libPaths" || key === "useRenvLibPath") {
           throw new Error("R Console must not read vscode-R library settings");
         }

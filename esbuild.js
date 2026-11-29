@@ -8,7 +8,7 @@ async function main() {
   fs.rmSync("dist", { recursive: true, force: true });
 
   const ctx = await esbuild.context({
-    entryPoints: { extension: "src/extension.ts", historyWorker: "src/Terminal/historyWorker.ts" },
+    entryPoints: { extension: "src/extension.ts", historyWorker: "src/Terminal/historyWorker.ts", packageInventoryWorker: "src/Language/packageInventoryWorker.ts" },
     bundle: true,
     format: "cjs",
     platform: "node",
