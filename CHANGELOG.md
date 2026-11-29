@@ -2,15 +2,41 @@
 
 All notable changes to R Console will be documented in this file.
 
-## Unreleased
+## [0.6.0] - 2026-11-30
+
+### Breaking Changes
+
+- The console connection protocol has changed from version 2 to version 4. Save your work and close existing R consoles before upgrading; older sessions cannot reconnect. Starting a new console clears obsolete session records, so saved output and drafts from those sessions are not carried forward.
+- Completion now uses the running R session and installed packages by default. Enable `r.console.completion.staticAnalysis` to also infer suggestions from code you have not submitted.
+- Removed the older vscode-R session integration. Session features now require vscode-R's current session API; if it is unavailable, the console starts with a warning and without workspace, plot, help and viewer integration.
+
+### Security Enhancements
+
+- Saved console output and drafts are encrypted. Connection credentials and encryption keys stay in memory for the lifetime of the R process. Command history remains separately stored and is not covered by this encryption.
+- Strengthened protection of local session connections and saved-session keys against access by other operating-system users. Closing an older session verifies its identity first; a failed check leaves it running and reports the problem.
+- Live member and argument completion reads stored information without running custom R code or triggering calculations to discover suggestions. Objects that require those operations may offer fewer suggestions; optional source analysis can help where supported.
+- Package monitoring pauses when a library or one of its parent folders is replaced or redirected, and asks you to review the new location. It skips links inside package libraries. These protections apply to background monitoring; R code and package loading retain their normal filesystem access.
+
+### Added
+
+- Suggestions for safely accessible nested members and stored function or method arguments in both Quick Pick and inline completion.
+- Automatic completion refresh after package installation, removal or update, with library status and recovery details in the **R Console Language Server** output channel.
+- Recovery of a running persistent session even when its saved display state is missing or damaged. Connection failures offer **Retry** and **Close** actions; recovered sessions without saved display state open with an empty view.
 
 ### Changed
 
-- Existing consoles using the previous backend protocol must be restarted after upgrading R Console.
+- Pasted code, including multiline text and replies to R prompts, stays editable until you press Enter. Sending code from the editor continues to submit it.
+- Completion follows the active session's package-library search order. Package changes are collected while R is busy and applied after it returns to the main prompt.
+- The completion service restarts when needed to refresh changed packages, while the interactive R session keeps running. Each restart uses normal R startup files and the current library order.
+- The bundled runtime has been updated from 0.2.6 to 0.2.11 and recompiled for all supported platforms.
 
 ### Fixed
 
-- Console autocompletion now follows library paths added, removed or reordered during an active R session.
+- Missing or stale suggestions after adding, removing or reordering package libraries, replacing a package, or finishing a package installation.
+- Incorrect suggestions from similarly named functions or objects, and completion insertion around quoted names, multiline input and nested expressions.
+- Stale Quick Pick results after changing or clearing a search, and suggestions arriving after the input or session has changed.
+- Persistent-session attachment and shutdown failures, including recovery after a VS Code reload and closing detached consoles. A failed connection no longer prevents retrying a surviving R session.
+- Recovery from stalled package monitoring and completion refresh. Healthy libraries can continue updating while unavailable libraries retain their last verified information, with limited automatic retries.
 
 ## [0.5.6] - 2026-11-19
 

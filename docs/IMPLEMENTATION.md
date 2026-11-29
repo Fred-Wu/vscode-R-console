@@ -358,10 +358,12 @@ possession of the session secret using HMAC-SHA256 and fresh nonces. The
 authentication implementation is in
 [`src/Runtime/backend/backendAuthentication.ts`](../src/Runtime/backend/backendAuthentication.ts).
 
-The current backend uses protocol version 4, including library-path notifications and encrypted persistence.
-Protocol 2 introduced authentication; v0.5.4 used version 1 without
-authentication. The extension also checks the live `backend-ready` version.
-This version is independent of vscode-R's `sess` integration protocol.
+The current backend uses protocol version 4 for authenticated session control,
+library-path notifications, native inspection and persistent reconnection. The
+extension also checks the live `backend-ready` version. This version is independent
+of vscode-R's `sess` integration protocol. Runtime release versions are tracked
+separately in `sidecar/pty-host/runtime-versions.json`; all supported targets use
+0.2.11. The release workflow rebuilds changed runtime versions or Rust inputs.
 
 ### 2.2 Reconnect Transport
 
@@ -509,7 +511,7 @@ begins after a request is sent to a ready R session.
 | Detached backend output | 1,000,000 bytes or 4,096 frames | Retains a rolling backlog until a frontend connects. |
 | Session proxy admission | 8 pending clients; 3 seconds to send attach | Bounds incomplete attachments. Active sessions are replaced only after an attach message, independently of these resource guards. |
 | Session proxy messages | 16 MiB per JSON line | Bounds a complete message. Forwarding follows writable stream backpressure. |
-| Optional session data requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace/completion data when the request expires. |
+| Optional workspace requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace data when the request expires. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
 | Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
 | Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
@@ -521,8 +523,8 @@ lock retries, and close waits coordinate storage and shutdown.
 
 ## 3. `vscode-R` Integration
 
-R Console uses vscode-R's public session APIs to attach its embedded R session,
-obtain workspace metadata. vscode-R manages
+R Console uses vscode-R's public session APIs to attach its embedded R session
+and obtain workspace metadata. vscode-R manages
 the shared session services, including plots, data viewers, help, and addins.
 
 Implementation files:
@@ -608,7 +610,7 @@ On Unix the socket resides in a private directory with owner-only permissions.
 Forwarding follows Node's [stream backpressure contract](https://nodejs.org/api/stream.html#event-drain):
 after a write returns false, the proxy pauses the source and retains the
 unprocessed remainder of the current batch. On drain, it forwards that remainder
-before resuming reads. Optional local workspace/completion requests resolve as
+before resuming reads. Optional local workspace requests resolve as
 unavailable while the destination is blocked. Each JSON line is limited to
 16 MiB, and stream drain events govern forwarding to slow receivers.
 
@@ -677,990 +679,235 @@ vscode-R prepares the `sess` bootstrap.
 
 ### 3.3 Session Metadata
 
-In `sess` mode, session metadata flows through the proxy between R and vscode-R.
-The R side sends JSON-RPC notifications such as `attach` and
-`workspace_updated`; vscode-R sends JSON-RPC requests such as `workspace` and
-`completion`. R Console may also inject `workspace` and `completion` requests
-to the R-side socket and consumes the matching responses itself.
+The `SessProxy` forwards the JSON-RPC session connection between R and vscode-R.
+It observes attachment, detachment and workspace updates, caches forwarded
+workspace responses, and requests a fresh workspace snapshot after attachment
+or a workspace-update notification. The snapshot contains the search path,
+loaded namespaces and global-environment summary. Disconnecting the R socket
+clears its cached identity and workspace state.
 
-Notifications consumed from R:
-
-- `attach`
-- `detach`
-- `workspace_updated`
-
-Requests sent to R:
-
-- `workspace`
-- `completion`
-
-The `workspace` response provides:
-
-- search path
-- loaded namespaces
-- global environment summary
-
-The `completion` response provides runtime `$` and `@` members for names and
-chains such as `obj$data`. It does not accept arbitrary R expressions.
-Data-frame bracket completion uses column names from workspace data.
-That data does not include row names or subscript-method arguments, so those
-suggestions depend on what the language server can infer from source.
-The separate language-server process obtains its own library paths.
-
-In `sess` mode, a restored console obtains the current endpoint through vscode-R's
+After a window reload, the console obtains a new endpoint through vscode-R's
 public session API and reconnects at an empty main prompt. A console detached
-within the same window reuses its existing proxy connection.
+within the same window reuses its proxy connection.
 
 ### 3.4 Metadata Consumers
 
-In `sess` mode, R Console caches workspace metadata passing through its proxy.
-Automatic completion does not issue `sess` `completion`, `hover`, or `workspace_children`
-requests. Workspace snapshots supply search-path synchronization, workspace symbols,
-column names, and available function signatures.
+Cached workspace snapshots supply search-path synchronization, workspace symbols,
+column names and available function signatures. Console completion uses the
+native guarded inspector for stored members and formals; it does not issue `sess`
+`completion`, `hover` or `workspace_children` requests while typing.
 
-vscode-R manages plot, data, help, browser, httpgd, and addin session lifecycles.
+vscode-R manages plot, data, help, browser, httpgd and addin session lifecycles.
 
 ### 3.5 Completion And Language Server
 
-Implementation files:
+`RTermLang` coordinates completion for Quick Pick and the inline terminal list.
+The shared service combines live-session information, installed package metadata
+and recent-input text. The console owns routing, safety checks, cancellation and
+edit validation; the installed `languageserver` owns source inference and package
+metadata generation.
 
-- [`src/Terminal/rTerminal/lang.ts`](../src/Terminal/rTerminal/lang.ts)
-- [`src/Language/completion/service.ts`](../src/Language/completion/service.ts) combines language-server, runtime and recent-input candidates. [`contextParser.ts`](../src/Language/completion/context/contextParser.ts) identifies the expression at the cursor.
-- [`src/Language/completion/static/bindings.ts`](../src/Language/completion/static/bindings.ts) supplies guarded binding snapshots.
-- [`src/Language/completion/static/staticProvider.ts`](../src/Language/completion/static/staticProvider.ts) bounds provider invocations and manages their capability lifetime.
-- [`src/Language/completion/static/nativeStaticProvider.ts`](../src/Language/completion/static/nativeStaticProvider.ts) adapts the provider contract to the installed language server.
-- [`src/Language/consoleLspClient.ts`](../src/Language/consoleLspClient.ts) exposes the client implemented in [`consoleLspClient/client.ts`](../src/Language/consoleLspClient/client.ts).
-- [`src/Language/packageInventory.ts`](../src/Language/packageInventory.ts) exposes monitoring coordination and notices from [`packageInventory/`](../src/Language/packageInventory/).
-- [`src/Language/consoleLspClient/virtualRDocument.ts`](../src/Language/consoleLspClient/virtualRDocument.ts)
-- [`resources/r/console-language-server.R`](../resources/r/console-language-server.R)
-- [`resources/r/console-language-server/completion-provider.R`](../resources/r/console-language-server/completion-provider.R) supplements native language-server completion with console argument handling.
-- [`resources/r/console-language-server/completion-runtime.R`](../resources/r/console-language-server/completion-runtime.R) parses cached runtime function signatures.
-- [`resources/r/console-language-server/completion-static.R`](../resources/r/console-language-server/completion-static.R) adapts native source inference to console binding-safety rules.
-
-#### Completion Sources And Modes
-
-The `r.console.completion.staticAnalysis` setting defaults to `false`.
-In runtime mode, completions use the active R session and installed package
-metadata. Unsubmitted statements are masked in the LSP-only virtual document,
-preserving cursor positions while preventing pending definitions from taking
-precedence. Recent Input remains a text-completion source in both modes.
-
-Enable `r.console.completion.staticAnalysis` to retain editor-style
-source inference, including function arguments and members inferred from
-unsubmitted input. Session-backed signature handling is implemented in
-`resources/r/console-language-server/completion-runtime.R`; optional source inference is in
-`resources/r/console-language-server/completion-static.R`.
-
-Static syntax recovery, lexical scopes, assignments, aliases, return shapes and
-callable metadata belong to `languageserver`. The console adapter reads its
-recovered scope and inferred binding, and reuses `member_symbol_info` formals
-(or native definition metadata on released providers without that field).
-Static requests preserve unfinished input and pass the projected document and
-cursor to the native asynchronous provider. Projection supplies guarded stored
-source and selected package qualifications while preserving console edit mapping.
-Static requests wait on its existing parse queue for the current document
-version, including literal contexts where native completion can answer early.
-That queue owns cancellation, supersession and replay after parsing.
-
-The console retains authority over runtime evidence. When native metadata
-identifies an unresolved draft binding, the adapter suppresses signatures from
-live or package namesakes. An opaque live binding requires positive native
-evidence of a draft override. Missing APIs,
-stale analysis, exhausted inference budgets and conflicting native callable
-metadata fail closed. Pending inference retains any known source identity.
-Binding history is checked at the native recovery position. Navigation
-signatures supplement that evidence only for declarations enclosing the cursor;
-later declarations and declarations in other scopes cannot override a current
-inferred binding. A declaration whose indexed range contains the cursor remains
-opaque while its binding is unresolved. Argument matching and literal-choice
-formatting operate on inert metadata only.
-
-The static provider contract receives the full editable input, its UTF-16 cursor
-offset, document identity/version, query position, request scope and a guarded
-binding resolver. The terminal decides live inspection eligibility and retains
-successful live results, including empty results. Inline completion, explicit
-completion and picker refinement route remaining static requests to the provider.
-Syntax-derived presentation hints preserve known prefix and quoting behavior;
-blank ordinary expressions retain session symbol browsing.
-Receiver refusals and literals retain their isolated static routing. Static
-contexts without those hints use provider-supplied replacement edits. The edit
-validator checks explicit provider ranges in every static context. It requires a
-start on the cursor's line, an end inside the input and a range containing the
-cursor. Recognized contexts can also supply prefix-based edits for candidates
-without an explicit range.
-Quick Pick composes provider edits with its preview prefix replacement before
-applying them to the original input. Insertion and partial-token edits retain
-the relevant preview text; replacement bounds are checked against the original
-buffer, including multiline suffixes and escaped quoted prefixes.
-
-The console provider can request several current search-path bindings through
-`resolve({ name, lookup })`. Lookup distinguishes function, value and binding
-identity semantics and maps to native source, source-value and binding operations.
-Results distinguish source, verified package identity, missing, non-callable,
-opaque, safety refusal and unavailable information. Unknown query fields are
-rejected before native inspection. The native serializer accepts closures enclosed
-by the global environment; captured local/namespace closures remain unavailable.
-
-Binding reads are cached by name and lookup semantics only within one completion
-request and its prefix retry. Defaults permit 16 distinct reads, 64 KiB per source,
-256 KiB in total. A shared 1.5-second lookup deadline starts
-with the first read and bounds new and pending inspection. Settled snapshots remain
-available to prefix retries while the request is current. Cancellation, input
-changes, session changes and setting
-changes invalidate outstanding access and prevent late results from presentation.
-Provider completion has a 20-second deadline covering startup, dependency reads
-and the native completion response; capabilities expire when that invocation
-finishes. An expired deadline returns pending analysis with the `analysis-limit`
-reason. The request boundary also classifies provider exceptions, unavailable
-providers/documents, missing responses and loading metadata as pending outcomes.
-Collectors preserve their reason and incomplete status so growing picker searches
-request fresh results after recovery. Structural inference failures retain their
-unresolved status, and authoritative empty results remain complete.
-Outstanding provider-facing binding reads immediately
-settle as cancelled, while the shared resolver retains snapshots for prefix retries.
-Cancellation propagates to the native LSP request
-through its cancellation token. The terminal exposes the static provider while
-shared language-server startup and session preparation are in progress. The
-native adapter starts readiness and guarded dependency discovery concurrently,
-then waits for readiness before projecting source or sending a completion request.
-The adapter observes startup failure immediately and checks cancellation after
-startup, package refresh and session preparation, and inside queued document
-synchronization. Cancelling one provider invocation settles its readers immediately;
-shared startup can serve a later request. Argument snapshots
-retain document and runtime validity independently of each invocation's cancellation
-signal, allowing prefix retries to reuse their guarded inspection.
-New input and picker refinements obtain fresh
-snapshots. Closing or accepting a picker cancels its outstanding binding reads
-and provider invocation. Clearing a refined query or entering an unsupported
-preview context also cancels that refinement. Each picker owns its cancellation
-controller so an older picker can finish independently of a newer request.
-Clearing search reuses a completed baseline. If that baseline is incomplete or
-its original request was cancelled, the picker requests the exact original input
-again. Restored baselines retain staged results while pending and reject replies
-from earlier baseline generations. New searches and dismissal invalidate pending
-restorations.
-No expression evaluation operation is exposed by the resolver.
-
-Static providers return a completion list with explicit items and completeness.
-Native array replies are normalized at the adapter boundary. The request boundary
-carries `staticStatus` through collection and suppresses candidates from unresolved
-or pending replies while retaining their diagnostic metadata.
-Provider outcomes distinguish `resolved`, authoritative `resolved-empty`,
-`unresolved` and `pending`. Unresolved and pending outcomes supply no candidates;
-pending analysis is retried on a later request. Static candidates declare a typed
-`role`: `member`, `argument`, `value`, `scope` or `symbol`. Package identity,
-subscript parameters/specials and workspace definition/context URIs have explicit
-candidate fields. Receiver fallback accepts only `member` candidates, and workspace
-definitions must belong to the requesting console document. The native metadata
-adapter translates installed language-server annotations into these fields.
-Value candidates retain their explicit insertion text, with snippet expansion
-when requested through `SnippetString`. The static candidate type exposes the
-label, kind, detail, insertion text, replacement range and console provenance
-fields. Each candidate describes one terminal insertion or replacement. Providers
-must supply the complete edit in that candidate; auxiliary text edits, editor
-commands and deferred completion-item resolution are unsupported. The native
-adapter formats its literal string choices using the current R quoting context
-before passing them to presentation. Shared R name and
-literal formatting resides in `completion/rText.ts`.
-Deduplication preserves choices with distinct roles, insertion text, replacement
-ranges or package identities, even when their display text matches.
-Inline member refinement refreshes the provider whenever cached edits cannot be
-rebased to the new prefix, while retaining safely reusable suggestions.
-Resolved static argument candidates retain their provider's signature evidence.
-The native adapter retains validated
-expression symbols when callable parameter inference is unavailable, while
-excluding parameter and default-value candidates that require that signature.
-Independent expression symbols retain prefix broadening when parameter inference
-is unavailable. Native context classification, fallback and stored-receiver
-discovery share one request-local syntax snapshot, including cursor-specific token
-slices. The native adapter retains context and lazy receiver analysis in a weak
-cache keyed by request scope, input and actual cursor, so fuzzy prefix retries
-reuse the same analysis. Binding resolution, cancellation and runtime refusal
-checks run for each invocation. Derived contexts and absent results are computed
-lazily once per snapshot; input changes and cursor moves receive independent
-snapshots. Terminal context
-classification, static fallback classification and generic prefix extraction share
-one syntax snapshot for the same input and cursor. Snapshots are
-released with their consumers; the separate lexer cache retains only the latest
-input. Projected source uses its own snapshot when building native request
-parameters. Multiline replacement offsets share one document line-offset index
-per completion request. Virtual documents cache UTF-16 line offsets for each text
-version; offset lookup uses the index and position lookup uses binary search.
-Stored-source and package projections reuse those indexes for every candidate edit.
-An authoritative empty result
-does not trigger prefix broadening. Result validation retains fixed diagnostic
-codes, source precedence and console-relative replacement ranges.
-
-The installed `languageserver` compatibility adapter identifies the source
-information its current projection can consume, requests it through the resolver,
-and projects one eligible stored closure ahead of editable input. Its receiver
-selector is in `sourceReceiver.ts`. Method argument validation reuses root binding
-evidence from the call site, preserving source scope across statement layouts. It preserves function-versus-value lookup and
-opaque roots after native safety refusals. The protocol adapter constructs source-related
-supplemental parameters from the projected document, including opaque-binding
-positions and package qualifications. Call, pipe and subscript parameters share
-one lexical snapshot at the original context cursor, including during fuzzy
-prefix retries. Unsupported adapter contexts, including
-computed multidimensional bracket completion, return `unsupported-context`.
-Transitive dependency discovery remains limited by the installed provider;
-providers implementing the general contract can request additional bindings
-without changes to terminal routing. Static requests require the explicit
-static-provider method; runtime-only providers report unavailable static support.
-The native runtime inspection and source-serialization safety allowlists apply
-to every lookup.
-
-Static completion support follows the installed `languageserver`. The native
-adapter supplies the syntax recovery and lexical inference available in that
-version. The following examples describe limitations observed with version
-0.3.22; each input is unsubmitted, with the cursor at its end.
-
-| Input | Native result and console behavior |
+| Component | Responsibility |
 | --- | --- |
-| `f <- g <- function(alpha) NULL; f(` | Native inference supplies no signature; the console returns no parameters. |
-| `g <- function(f = function(alpha) NULL) { f(` | Native inference supplies no signature for the callable formal default; the console returns no parameters. |
-| `my_frob <- function(x) x; 1 \|> my_fr` | The unfinished pipe destination can omit the source-defined function from completion. |
-| `f <- function(earlier) NULL; f <- function() { f(` | Native inference retains `f(earlier)` while the navigation outline omits the unfinished redefinition; the console can suggest the stale `earlier` parameter. |
+| `src/Terminal/rTerminal/lang.ts` | Completion requests, session state and frontend updates. |
+| `src/Language/completion/service.ts` | Source selection, candidate collection and precedence. |
+| `src/Language/completion/context/` | Cursor context and safe stored-receiver syntax. |
+| `src/Language/completion/static/` | Guarded binding access and the native static-provider adapter. |
+| `src/Language/completion/presentation/` | Matching, grouping and validated insertion edits. |
+| `src/Language/consoleLspClient/client.ts` | Language-server transport, documents, synchronization and restart. |
+| `src/Language/packageInventory/` | Library workers, filesystem monitoring and inventory publication. |
+| `resources/r/console-language-server.R` and its adapter directory | R-side session synchronization, package refresh and completion providers. |
+| `sidecar/pty-host/src/runtime/member_inspection.rs` | Guarded live member, formal-name and stored-source inspection. |
 
-These cases belong to `languageserver`. Native `Document`, `parse_document`,
-`member_call_location` and `member_symbol` reproduce the callable limitations
-without loading console adapters. The adapter rejects conflicting metadata when
-both inference and navigation supply evidence. Where the outline omits the
-current declaration, completion depends on native scope inference and can inherit
-its inaccuracies. Provider-declined contexts return no signature. The provider
-contract also supports alternative implementations with additional dependency
-discovery and inference capabilities.
-`tests/static-provider.test.cjs` verifies the general contract with the real
-language-server adapter, fresh stored definitions and opaque binding barriers.
-Source-completion integration fixtures exercise the explicit static provider
-boundary and the production collector, with missing-binding resolvers for fixtures
-that have no embedded R session. Live-binding fixtures supply native inspection.
-Known callable-limitation fixtures derive signature availability independently
-through the native APIs in `tests/helpers/native-static-evidence.cjs`. A missing
-console signature is accepted only when the native probe also lacks that
-signature; provider or adapter failures cannot relax a supported-case assertion.
-Pipe destination fixtures compare candidates with native scope and workspace
-completion in both the LSP and extension-host suites.
-`tests/unit/static-bindings.test.cjs` covers resolver limits, lookup identity,
-scopes and cancellation. `tests/static-delegation.test.cjs` exercises the actual native resolver and
-verifies binding provenance, parse-queue replay, callable metadata compatibility,
-and the absence of execution side effects from draft bodies, defaults and indices.
+#### Completion Modes And Safety
 
-For nested completion, guarded live inspection remains authoritative for
-stored receivers, including stored receivers with no members. If the runtime
-parser rejects an executable receiver or native inspection suppresses unsafe
-access, enabling static analysis routes that request to the existing console
-language server without executing the receiver. The source-only result is
-filtered to receiver-specific inferred members, never unrelated scope fields,
-global symbols or indexing-method arguments after a safety refusal. Safe live
-bracket completion still retains the existing method-argument path. The
-existing language server infers source members for $ and @ access. Quoted [[
-keys can only be inferred if the installed languageserver version provides
-receiver-specific members (this is not yet available in released v0.3.22);
-unquoted [[ and single [ indices do not gain inferred member fields through
-the current compatibility adapter. Unsupported source inference returns no unrelated
-suggestions. Native root lookup follows the R search path through at most 128
-environments. Value lookup selects the first binding; bare function lookup skips
-ordinary non-callable values. Active bindings, unforced user promises and custom
-database environments stop lookup. A missing result confirms absence through
-that search path. Attached objects retain their stored members, including empty
-receivers. An inherited package binding can authorize installed metadata after
-its identity is verified against the loaded namespace, imports or lazy-data
-environment. This comparison reads stored pointers without forcing package
-promises. Materialized package receivers use guarded live storage inspection.
-The `member-inspection-search-path` capability negotiates a request flag,
-root-binding inspection and package/opaque response statuses. Computed receivers
-with a named root use a binding-only request to preserve that root's identity
-without traversing selectors or evaluating calls. A live root requires an
-independently inferred draft override before package metadata can contribute.
-Absence reported by an older backend remains
-unknown to the source adapter. Source-only results carry static inference diagnostics.
-The existing virtual document continues to describe the editable input, and
-source-only fallback can also retrieve the *current stored closure definition*
-for a named callable at the root of that expression. Bare identifiers and
-quoted call names use R function lookup; a grouped symbol in call position
-uses value lookup (and cannot skip a non-callable shadowing binding). The
-`function-source-value` capability negotiates the latter without changing
-existing function-source requests. A dedicated guarded,
-idle-only native request extracts the closure's syntax without evaluating its
-body, defaults, active bindings or promises. The source is projected ahead of
-the current input for that one LSP request, with console edit positions mapped
-back to the original buffer. Each request reads the current stored definition,
-so intervening submissions preserve it and redefinitions take effect on the
-next request. Source requests retain their structured native outcome.
-Verified inherited package bindings permit installed package inference.
-Missing bindings and exhausted bare function lookup permit editable source
-inference; a non-callable value lookup remains opaque.
-Unavailable or refused callables remain opaque to source inference. The adapter
-checks the native lexical scope at the callable's position before accepting a
-draft override; otherwise it returns an unresolved result. Explicit namespace
-calls and selected package qualifications retain their package identity.
-The opaque-binding check uses request metadata and leaves the input unchanged.
-Refused member and bracket receivers carry their root binding identity through
-static fallback. Package members are eligible only when editable source proves
-a replacement binding. Stored factory definitions also accompany method argument
-and value requests, with the same receiver identity and scope checks. Retrieval
-starts when the provider identifies a dependency and overlaps language-server
-startup and session preparation. Cancellation and setting changes invalidate the
-capability and discard obsolete snapshots before presentation.
+`r.console.completion.staticAnalysis` defaults to `false`. In this mode,
+completion uses the live session and installed package metadata. Unsubmitted
+definitions are masked in the language-server document while cursor positions
+are preserved. Recent Input remains available as a text source in both modes.
 
-Static completion logs retain the language server's inference reason when one
-is available. Missing receiver information, unresolved class-specific member
-access, analysis limits and recursive definitions have distinct explanations;
-unavailable services or failed requests are distinguished from inference gaps.
-After a runtime safety refusal, an unavailable static result reuses the existing
-runtime safety reason. For example, after submitting
-`custom_obj <- structure(list(inner = list(secret = 123)), class = "dangerous")`
-and `\`$.dangerous\` <- function(x, name) unclass(x)[[name]]`, request
-`custom_obj$inner$`. The log reads: "Request completion could run a custom method.
-No completion suggestions were returned."
-Every logged unavailable result has one brief reason sentence followed by that same
-action sentence. Without a runtime safety refusal, the reason comes from native
-source inference when available, including unresolved custom method results.
-The log does not describe an existing R object as missing. Known empty receivers and prefixes with no
-matching members remain successful inference; unresolved custom methods do not.
-Diagnostic metadata uses fixed reason codes and plain R-facing messages, without
-logging object names, submitted code or raw errors. Scheduling and result delivery
-share a completion-target identity, including method calls and growing literal
-prefixes. Repeated decisions are deduplicated per console; a changed target or
-failure reason remains visible. Unsupported generic typing contexts, including
-ordinary strings and comments, stay quiet while remaining available to providers.
-Real-LSP fixtures retry bounded transient results on fresh requests and keep
-permanent inference failures visible to their assertions.
+With static analysis enabled, the language server also infers symbols, arguments
+and members from editable input. It receives the full document and cursor through
+a provider contract, with a guarded resolver for current stored bindings. The
+native compatibility adapter can project one eligible stored closure ahead of the
+input and map returned edits back to console positions. Source retrieval reads
+bounded syntax from closures enclosed by the global environment. Closures with
+captured local or namespace environments remain unavailable because the projection
+cannot preserve their scope.
 
-The native source adapter serializes bounded stored syntax directly, rather
-than using R's general deparser. Embedded ALTREP values and promises are
-rejected before any callback or forcing operation, and attributed or unsupported
-literal objects are unavailable. Traversal is limited to 4,096 nodes, 64 levels
-and 64 KiB of output, using the existing request deadline and C error boundary.
-Direct named closures found in the search path whose enclosing environment is
-the global environment are eligible. Closures capturing a local or namespace environment
-return unavailable source because the projection cannot preserve that scope.
-Methods, namespace calls and
-computed call heads continue to use the existing source/package analysis route.
-Named call results can be wrapped in grouping parentheses, including grouping
-within member/index chains. The detector matches delimiters once and unwraps
-groups iteratively, requiring each whole group to be a supported receiver;
-compound expressions such as `(other + fn())$` cannot borrow `fn`'s source.
-The serializer reuses decoded call-head names while retaining the same node,
-depth, byte and deadline limits.
+Live inspection runs while R is idle and reads stored names and function formals.
+It supports safe member and literal-index chains, with published workspace schemas
+where appropriate. Active bindings, unforced user promises, custom extraction
+methods and callback-bearing values stop inspection. The C error boundary catches
+R errors and interrupts before they can cross Rust frames. Function-formal queries
+read names without evaluating bodies or defaults. The resolver exposes no
+expression-evaluation operation.
 
-Member context recognition retains prefixes continued after an accessor across
-newlines/comments and unfinished backticked names. A quoted name's replacement
-span includes its delimiters, including an existing closing backtick after the
-cursor. These contexts retain the same live/static routing and never fall back
-to unrelated global symbols. Context checks and stored-call selection reuse the
-completion lexer snapshot. Stored call serialization accepts both pairlist and
-language cons cells in argument spines, including R's native-pipe rewrites,
-without evaluating either representation. Character quoting enforces the UTF-8
-byte budget without allocating a temporary string for each ordinary character.
-The edit adapter requires replacement starts on the current console line, so
-literal names begun on an earlier line are suppressed instead of exposing
-negative replacement columns. Names containing escaped newlines on one source
-line remain supported. Quick Pick escapes decoded search text when projecting
-quoted keys and argument values, and maps replacement ends back to the original
-input. Static bracket fallback accepts standalone key prefixes; operators,
-argument tags and dimension separators keep the surrounding index unsupported.
-Bracket routing counts each delimiter independently,
-including adjacent closing brackets shared by nested single/double indices.
+Live results, including empty results, remain authoritative. A safety refusal
+can use optional source inference only when the provider supplies evidence for
+the requested receiver. Opaque bindings block unrelated package or global
+namesakes; a draft override requires positive lexical evidence. Verified package
+bindings retain their package identity. Cached workspace data supplies symbols,
+search paths, schemas and available signatures; typing does not request member
+inspection through `sess`.
+
+Guarded reads are bounded by count, source size and deadline, and cached only for
+one request and its prefix retry. Input, document, runtime, package or session
+changes invalidate outstanding results. Provider outcomes distinguish resolved,
+empty, unresolved and pending analysis. Pending work can be retried on a later
+request; unavailable evidence cannot authorize candidates. Cancellation propagates
+to language-server requests and expires the provider's binding access.
+
+Native syntax recovery, lexical scope, callable inference and package catalog
+limits determine which source suggestions are available. Computed multidimensional
+subscripts and some quoted-index members remain unsupported by the compatibility
+adapter or installed provider. Virtual properties require published schema or
+source evidence. Inference gaps return no receiver-specific suggestions. The
+console retains native inference diagnostics and avoids executing a receiver to
+obtain missing information. Completion logs use fixed, concise reasons without
+including submitted code or object names.
 
 #### Completion Frontends
 
-Inline completion is the terminal completion frontend selected with
-`r.console.completionUI = "inline"`; the default `quickPick` mode uses the
-VS Code picker. F7 is inactive in inline mode. `RTermLang` supplies both
-frontends with the same completion sources, query ranking, groups and insertion
-rules. In function-call contexts, the list is published after the LSP parameter
-results arrive. Parameter entries take selection priority over runtime symbols;
-an explicit selection is retained on refresh.
+`r.console.completionUI` selects `quickPick` (the default) or `inline`. Both use
+the same candidates, matching, groups and insertion rules. Function arguments
+receive selection priority once available; explicit user selections survive
+refreshes. Matching ranks exact, prefix and contiguous matches ahead of
+subsequence matches. Eligible queries can broaden a prefix once for local fuzzy
+matching.
 
-The `r.console.inlineCompletion.trigger` setting chooses automatic
-debounced suggestions or Tab activation. In Tab mode, editing refreshes an open
-list without opening a closed one. In typing mode, `inlineCompletion.minCharacters`
-sets the prefix length for ordinary names. The default is three characters and
-the minimum is one. Argument names and known values, member and namespace
-access, subscripts and pipe destinations can trigger suggestions with an empty
-prefix. Explicit Tab requests also bypass the threshold. Tab or Enter accepts the selected suggestion,
-or requests fresh suggestions without submitting input if the visible results are stale.
-With `inlineCompletion.acceptOnEnter` disabled, Enter submits the input instead.
-Escape dismisses it, and clearing the input dismisses the list and invalidates
-outstanding requests. Backspace resets the suggestion selection and viewport.
+Quick Pick supports asynchronous initial results and search refinement. Each
+picker owns cancellation and validates replies against its current query. Clearing
+a search restores a complete baseline or requests the original input again.
+Provider edits are composed with the preview and checked against the original
+buffer, including quoted prefixes and multiline suffixes.
 
-Accepting a function completion replaces the name at the cursor and places the
-cursor inside the call. An existing argument list is preserved. In inline
-typing mode, accepting a function schedules argument suggestions, and
-accepting an argument name schedules suggestions for its value.
+Inline completion supports Tab or debounced typing triggers. Ordinary names obey
+`inlineCompletion.minCharacters`; member, argument, namespace, subscript and pipe
+contexts can trigger earlier. Tab accepts a selection. Enter also accepts it when
+`inlineCompletion.acceptOnEnter` is enabled, otherwise Enter submits input. Stale
+visible results request a refresh before acceptance. Escape dismisses the list.
+Accepting a function preserves an existing argument list and can trigger argument
+suggestions in typing mode.
 
-The terminal renderer draws a bordered transient suggestion panel below the
-physical terminal row containing the input caret. Within a wrapped logical
-line, the remaining input is rendered below the panel. The renderer anchors
-the panel horizontally to the preceding display cell, clamps it to terminal
-width and fits the panel in the available viewport, reducing its height before
-windowing the input. Terminal Unicode display-cell widths determine
-suggestion alignment, input row counts and cursor positioning. Cursor
-positions exactly at the terminal's right edge remain in its final cell
-until xterm wraps on the next printable character. Suggestion rows are
-excluded from saved replay and restored terminal history.
-
-Each candidate occupies one row with its icon, label, match highlighting and
-description. A separate row shows only the selected candidate's details. Compact
-panels omit headings, icons and details to retain usable choices in small terminals.
-Group labels share the terminal background with
-unselected suggestions. The active row has a continuous selection background.
-Colors use the `workbench.colorCustomizations`
-`editorSuggestWidget.highlightForeground` and
-`editorSuggestWidget.selectedBackground` settings when defined, otherwise
-light/dark terminal-compatible defaults. Module icons use `{}`; other symbols
-use colored terminal glyphs. The pseudoterminal inherits the configured terminal
-font and reads explicit color customizations through the configuration API.
-
-The completion controller manages a bounded, scrollable viewport with an
-in-box scrollbar. When multiple groups fit, buttons above the list select the
-first suggestion in a group and scroll it into view. Up/Down changes selection and reveals the selected item.
-Page Up/Down, the footer's text triangles, wheel scrolling and thumb dragging
-move the viewport independently of selection. Clicking the scrollbar track pages
-towards the click. Temporary SGR button-motion reporting supports dragging,
-including movement and release outside the box. Only candidate rows accept a
-completion; details and navigation controls never do.
-Wheel reports outside the box invoke VS Code terminal page-scrolling commands.
-Wheel events over either the suggestion content or its scrollbar navigate
-the completion list.
-Cursor-position reports establish the panel's screen coordinates for mouse
-hit-testing. Mouse reporting is disabled when the panel closes.
-
-Inline edits synchronously filter cached candidates when only the same prefix
-has been extended, rebasing their input snapshots and edit ranges. Changed
-surrounding text invalidates reuse. Provider refreshes remain debounced; stale
-asynchronous results cannot replace current suggestions. The shared matcher
-ranks exact, prefix and contiguous matches before subsequence matches. When R's
-language server returns no usable candidates, a lookup at the prefix's first
-character supplies candidates for local abbreviation matching, without changing
-the console document.
-
-#### Completion Sources
-
-`RTermLang` owns the console completion flow. It detects the completion
-context, builds fast runtime suggestions from cached session data and the
-current input, then merges the full language-server result. Session metadata comes
-from the cache; stored members and method arguments use guarded native inspection
-while R is idle.
-
-Completion data comes from one shared flow:
-
-- runtime/global-environment symbols come from the selected session integration's
-  cached workspace data
-- `$` and `@` member completion uses guarded native storage inspection. Published
-  top-level schemas remain available where appropriate; a safety refusal cannot
-  be replaced by cached names. Optional source inference follows the fallback
-  rules above.
-- data-aware bracket and pipe-placeholder contexts use cached workspace names.
-  Nested runtime-only names are omitted instead of using sess workspace_children,
-  which can invoke user-defined extraction or formatting methods. Static LSP
-  suggestions remain available when the source supplies the nested structure.
-- function arguments for existing top-level R functions use signatures already
-  recorded in the cached workspace snapshot. The language server parses those
-  signatures without evaluating function bodies or defaults, applies R argument
-  matching, and supplies literal choices. When the snapshot has no recognizable
-  signature, the same guarded reader used for member functions retrieves formal
-  names directly. This works independently of the function's class or custom
-  display format, including S3 classed closures and S4/S7 generics. It does not
-  call `str()`, infer a signature from class-specific output, or select a method
-  by running generic dispatch. Obsolete replies are discarded after session changes.
-- stored function arguments use a guarded native request while R is idle.
-  For example, after `task <- mlr3::tsk("iris")`, `task$levels(` can offer `cols = `.
-  The inspector follows the existing safe receiver rules, then reads only the
-  closure's formal names, bounded to 128 names. It never reads the body or default
-  values. Active bindings, deferred values and custom access methods remain
-  refused. The `function-arguments` capability gates requests to persistent
-  backends; signatures are fetched per request and discarded after runtime changes.
-  The R adapter applies its usual positional, partial-name and `...` matching to
-  inert formals. With static analysis enabled, current source bindings take
-  precedence, including unresolved factories that shadow older session objects.
-  Package catalog signatures yield to verified live argument snapshots and
-  opaque or refused outcomes when the editable input has no binding for that
-  receiver. Stored primitives, missing methods and closures exceeding the formal
-  inspection limit retain an opaque receiver outcome. Transient unavailable
-  argument inspection also prevents borrowing a package signature. Explicit
-  namespace receivers retain their package identity.
-  Unavailable method arguments produce a reason-and-action completion log;
-  a known zero-argument or fully supplied signature is silently complete.
-- with static analysis enabled, chained method calls retain their complete
-  receiver syntax, including balanced calls and subscripts. Argument completion
-  uses the same receiver-specific package signature as the member popup when
-  the resolver refers to a catalog definition instead of inline function syntax.
-  For example, `api$scan()$collect(` can offer the declared `collect` arguments
-  without invoking `scan()`. An unrelated global `collect` cannot supply them.
-  The native receiver grammar remains unchanged; executable chains are never
-  sent to the stored-function inspector.
-- successful native member replies and constructor/S3 signature metadata are
-  reused by the console adapter. It resolves a member again only when it needs
-  evidence for an empty reply or a source-shadowing check. Within one request,
-  argument prefix filtering, value matching and validation share a full native
-  argument lookup; complete input reuses the existing parse. The initial
-  completion and its prefix retry share one guarded argument snapshot through
-  a request-scoped token. Runtime, session, document, package and client changes
-  invalidate that snapshot; each new completion retrieves fresh arguments.
-  An unresolved method signature does not trigger a second inspection just to
-  broaden its argument prefix; known signatures still support abbreviation matching. Static
-  receiver failures also skip prefix broadening when inference reports an
-  unresolved receiver, unsupported context, dispatch failure, cycle or analysis
-  limit. Pending metadata remains eligible for retry.
-- language-server symbols and package-name suggestions come from the
-  console-owned `languageserver` process.
-
-The storage reader and completion adapters do not need a new implementation for
-each object system. They read stored names and function formals, retain published
-top-level schemas where appropriate, and use the existing language server for
-source inference. They never call `.DollarNames` or `.AtNames` to discover new
-names during completion: those hooks can execute arbitrary class-supplied code.
-An inferred member must belong to the requested receiver after a safety refusal.
-
-This does not guarantee discovery of every virtual property on a submitted
-object. For example, an S7 getter-only `computed` property has no stored value;
-it needs declared schema metadata or a source definition available to the
-language server. The console does not guess schema layouts from arbitrary
-attributes or add object-system-specific property lookups. Cached workspace
-schemas can intentionally omit internal storage, so they are not blindly unioned
-with every attribute or environment binding.
+The transient panel follows the input caret, terminal width, Unicode display-cell
+widths and configured suggestion colors. Keyboard navigation, group buttons,
+scrollbar and mouse handling share a bounded viewport. Suggestion rows are excluded
+from replay. Prefix-only edits can reuse safely rebased candidates while refreshed
+results are pending; changed surrounding input invalidates reuse.
 
 #### Language Server Lifecycle
 
-`ConsoleLspClient` owns a `languageserver` child process for each console UI.
-The child inherits the console runtime's normalized R environment and runs
-`resources/r/console-language-server.R` from the console's project directory,
-so R reads the project startup files and discovers its package libraries.
-The LSP workspace remains a separate temporary folder to avoid project indexing.
-Opening the console starts the client and issues a silent completion request
-to initialize completion caches. Runtime start and attach events reuse the client.
-With static analysis enabled, session package changes also synchronize a separate
-in-memory document containing only namespace references for attached packages. Native
-language-server background tasks prepare their metadata before a member request;
-the document contains no submitted expressions or stored function definitions.
-Its fixed sentinel names only identify namespaces; no matching export is required.
-Namespace references avoid attaching packages in the metadata worker or changing
-the completion search order. Packages already covered by native startup metadata
-are excluded, using the startup list reported by the R adapter.
-Package preparation is memoized by client, attachment state, static-analysis mode
-and startup-package metadata. Concurrent requests share preparation; failed
-document synchronization remains retryable. Detach, library replacement, server
-restart and disabling static analysis update or clear it. The console does not
-copy package snapshots, alter their construction or override package-size limits.
+Each console UI owns a separate R `languageserver` process using the selected R
+executable, normalized launch environment, configured arguments and project working
+directory. R processes its normal user and project startup files on every launch.
+A temporary LSP workspace avoids project indexing. In-memory `r-console://`
+documents hold editable input; diagnostics are disabled. A silent initial
+completion prepares caches. Static mode also prepares attached-package metadata
+through a namespace-only document, leaving metadata construction and limits to
+`languageserver`.
 
-Search-path changes close the old completion documents before synchronizing the
-new attachment order. The adapter drops detached packages' in-memory member
-catalogs so their names cannot survive as inferred members of a bare receiver.
-The current input is then reopened; native disk metadata remains available for
-reattachment and explicit namespace requests.
+Windows uses authenticated loopback TCP; Unix follows `r.lsp.use_stdio`. TCP peers
+prove possession of a per-process secret with HMAC-SHA256 and fresh nonces before
+LSP traffic starts. TCP children use the OS null device for stdin and stdout,
+with lifecycle output on stderr. Stdio mode uses stdin and stdout for LSP traffic.
+Disposal cancels work, stops the child and removes its temporary workspace.
 
-Upstream metadata failures can still prevent inferred completions. For example,
-languageserver 0.3.22 with Polars 1.12.0 can exceed its 32 MiB member snapshot
-budget for `polars::pl$scan_csv()$`. Background preparation moves work earlier,
-but cannot make that failed snapshot usable; fixing its size requires an upstream
-change. No receiver expression is executed to work around this failure.
+At completed main prompts, the embedded runtime publishes the effective ordered
+`.libPaths()` list when it changes. Reattachment receives the last completed
+snapshot. The client synchronizes attached packages with `rConsole/syncSessionState`
+and library order with `rConsole/syncLibraryPaths`. Live library paths take
+precedence over the language server's startup paths. R's ordinary `.libPaths()`
+normalization applies with site-library inclusion disabled. The console language
+server derives its libraries from R startup and the live session; vscode-R's
+`r.libPaths` and `r.useRenvLibPath` settings do not configure this process.
 
-Windows uses an authenticated loopback TCP connection. On Unix,
-`r.lsp.use_stdio` selects stdio or TCP. For TCP, the R server initializes its
-workspaces before connecting. The peers exchange HMAC-SHA256 proofs using a
-process-specific secret and fresh nonces. The socket reader begins LSP traffic
-after authentication and reader registration.
+Each new process receives the latest paths through a count and numbered
+`VSCR_LSP_LIBRARY_*` environment variables, preserving complete path strings.
+Inherited transport variables are cleared, and malformed snapshots fail startup.
+The startup script applies the supplied order before loading `languageserver`.
+Library synchronization and package reconciliation share server replacement,
+coalesce concurrent changes and invalidate stale completion requests. The
+interactive R session retains its loaded packages throughout.
 
-The client sends open/change/close notifications for in-memory `r-console://`
-documents before requesting completion. `VirtualRDocument` projects console
-input into the server document and maps completion positions and ranges back
-to the console. Diagnostics are disabled for these completion documents.
+Library synchronization and package reconciliation have bounded deadlines and
+retry backoff. A stalled update permits one automatic server replacement, with
+the old process required to exit first. Repeated timeout or failed recovery stops
+automatic replacements and asks the user to reopen the console. A replacement
+that loads a conflicting package installation during startup suspends completion
+and reports the conflict. Unchanged inventory is verified without repeated
+restarts; changed libraries or installations allow another replacement. Successful
+verification resumes completion. A request interrupted by replacement can reopen
+its document and retry once.
 
-`rConsole/syncSessionState` synchronizes attached package names. The client
-deduplicates unchanged state and shares an in-flight sync request among concurrent
-callers. The language server starts from the console's project working directory
-and uses R's normal project and user startup library paths (including renv or uvr
-activation through .Rprofile). It does not use vscode-R's r.libPaths or
-r.useRenvLibPath settings. The embedded R host reads the fixed base `.libPaths()`
-call at a completed main prompt, publishing a bounded,
-ordered snapshot only when the effective search order changes. The console's
-completion client gives that snapshot priority over the LSP's own startup paths
-and sends the ordered directory list over the authenticated LSP connection using
-`rConsole/syncLibraryPaths`. The server applies R's `.libPaths()` rules with
-`include.site = FALSE` and reports the effective paths, whether the order changed,
-and whether it matches the requested order after R path normalization. Unavailable
-requested directories remain in that comparison; a mismatch keeps synchronization
-pending for retry. A change
-refreshes the separate language-server process, initializing namespace and completion
-caches with the latest library order. The interactive R session retains its loaded
-packages. Each language-server launch performs normal R startup with the configured
-arguments and inherited launch environment. Project and user startup files apply
-to each new process, including changes made since the preceding launch.
-The ordered library snapshot is transferred in `VSCR_LSP_LIBRARY_COUNT` and
-numbered `VSCR_LSP_LIBRARY_0`, `VSCR_LSP_LIBRARY_1`, etc. environment variables.
-Each variable contains one complete path, preserving newlines, quotes and Unicode.
-Base R reads these variables before loading language-server packages. An absent
-count retains normal startup libraries; a zero count applies an empty supplied
-list through R's ordinary `.libPaths()` rules. Invalid or incomplete snapshots
-fail startup. Every launch discards inherited library transport variables.
-Concurrent changes share a synchronization queue that drains to the latest snapshot
-before completion proceeds. Failed synchronization retries with delays increasing
-from 1 second to 30 seconds, stopping on success or disposal. Synchronization also
-runs after startup, and unchanged snapshots reuse the existing server.
-Each synchronization attempt permits one server replacement. A further mismatch
-uses the same retry backoff, and completion requests cannot bypass that delay.
-Standalone synchronization has a twenty-second deadline covering preparation,
-the request and replacement. Expiry cancels the request and releases waiting
-callers; late replies cannot acknowledge a newer state. Recovery uses the shared
-server replacement lifecycle, terminating the stalled process before launching
-one replacement. A second timeout or failed recovery stops automatic replacements
-and asks the user to reopen the console. Successful synchronization resets the
-recovery budget. Disposal cancels an outstanding synchronization immediately.
+#### Package Monitoring And Refresh
 
-A reconnect receives the last completed prompt snapshot without evaluating R on the socket
-thread. No library-path requests go through sess.
-Directory additions, removal and reordering reach the language server independently
-of filesystem inventory publication. Package installation, removal or update inside
-an unchanged directory remains an inventory event. Applying `.libPaths()` and loading
-packages still use R's ordinary filesystem access, including configured network paths.
+The inventory follows the effective library list in R search order. Added paths
+receive workers and initial scans; removed paths release their monitoring.
+Reordering preserves existing pins, watches and inventories. Each monitored
+library has one Node worker for filesystem operations, keeping blocked filesystem
+calls off the extension host and independent of healthy libraries. All consoles
+share a limit of 32 workers; a retired worker keeps its slot until it exits.
+Each directory enumeration and each library's retained package records are bounded
+to 4,096 entries. Excessive
+or unavailable libraries retain their last verified state and report the limit.
 
-The package inventory receives the same ordered snapshot for its own monitoring.
-Unchanged libraries retain their directory watchers and cached package inventories.
-Reordering avoids directory rescans; added paths are scanned
-and removed paths are unwatched. An in-flight scan from the previous search order
-cannot suppress publication of the newer order.
+Monitoring uses non-recursive filesystem notifications for library directories,
+up to 128 immediate ordinary package directories per library, and the parent
+entries needed to validate library locations. Reaching the package-watch limit
+reports reduced coverage while retaining the library watch. Idle monitoring has
+no periodic filesystem poller. Changes deeper inside a package are outside its scope, and network filesystem support
+determines notification delivery. Scans compare names and filesystem metadata for
+ordinary `DESCRIPTION` and `Meta/package.rds` files. The monitor does not read or
+deserialize their contents; R owns package validity and namespace loading.
 
-`PackageInventory` monitors the effective configured library directories and their
-immediate ordinary package directories outside the R process. Each directory receives
-a non-recursive `fs.watch()` subscription. The monitor opens no individual-file
-watches and descends no further than the package-directory level. The pinned library
-is validated immediately before and after each new watch registration. A changed pin
-stops further registrations and closes the newly created watch. Notifications from
-an immediate package directory trigger a package metadata check. Changes deeper
-inside a package remain outside monitoring scope. Folder
-events schedule a scan of the changed library after 250 ms; a notification-driven
-50 ms timer reconciles added, replaced and removed package-directory watches. Idle
-inventories have no periodic filesystem poller. Delivery of changes on a network
-filesystem depends on its support for filesystem notifications.
+Configured roots may include network paths and directory aliases. Initial
+resolution pins the physical library, its ordinary ancestors and alias dependencies.
+Routine validation checks those identities without following replacement targets.
+A missing, replaced or redirected library or ancestor suspends that library's
+monitoring, closes its watches and retains its verified inventory. Review New
+Location resolves a candidate for display; Trust and Resume adopts it only after
+timely revalidation. Dismissal, rejection or timeout keeps monitoring suspended.
+Removing and readding a configured library establishes a fresh pin.
 
-Directory enumeration uses worker-local synchronous `opendir`/`read` operations with a
-32-entry read-ahead buffer. Library discovery, change detection, watcher
-reconciliation and installation-lock backup discovery each retain at most 4,096
-entries per directory. Observing the 4,097th entry ends that enumeration and
-closes its handle. An oversized library or lock-backup directory suspends the
-library's inventory monitoring until reconfiguration, preserving its last verified
-package state. Each library also retains at most 4,096 distinct package names
-across current entries, lock backups and deferred records from earlier scans.
-Exceeding this combined budget suspends that library and preserves its last
-verified inventory. The lifecycle log identifies the directory or retained-record
-budget that exceeded the limit. Other libraries continue reconciliation.
-Pinned paths are validated with ordered worker-local `lstat` calls before and
-after opening and after batches of at most 32 entries. Each check stops at the
-first changed ancestor, without resolving its replacement. Enumeration reads only
-from its held directory handle and never follows child paths. Results are used
-only after the final validation succeeds. Cancellation is checked before and after
-each entry read and each ancestor lookup. Completion, cancellation and failures
-close the directory handle. A full 4,096-entry listing needs 131 path validations.
+Package symlinks, junctions and linked metadata are excluded from reconciliation;
+the monitor observes link-entry identity without resolving its destination.
+Suspended or unverified libraries and installation locks remain barriers in R's
+search order. Healthy earlier copies can still refresh. The R adapter uses
+`find.package()` on eligible candidates so invalid earlier installations can
+leave a valid later copy selected. Linked lock-backup paths are excluded.
 
-Each actively monitored library has a dedicated Node worker thread. Pin capture,
-validation, metadata inspection and watcher registration run in that worker;
-the extension-host thread combines inventories in configured search order and
-owns language-server requests and location-approval prompts. Filesystem calls run
-synchronously on the library's own worker thread, preserving the extension host's
-shared asynchronous filesystem pool. Enumeration yields between 32-entry batches
-and metadata scans yield between eight-package batches to process control messages
-and filesystem notifications. A blocked call leaves the host and other library
-workers responsive. Workers exchange structured snapshots with offer identifiers
-and invalidation epochs. A publication acknowledges only current snapshots;
-failed or superseded publications retain changes for retry. Quiet-library
-observations renew their epochs without sending redundant LSP requests.
+Ordinary named `00LOCK-package` directories defer that package, and `00LOCK`
+defers the library. Changes must be stable across two scans before publication.
+Lock release triggers reconciliation even when package identities are unchanged.
+While the console evaluates R, inventory publication and ordinary package-watch
+reconciliation pause; location validation remains active. The next main prompt
+reconciles accumulated changes. Busy reconnects and nested input retain the hold.
 
-A worker validation or location-review request has a five-second waiting deadline.
-Initial discovery and filesystem invalidations start an observation deadline;
-the next offered inventory clears it. Further invalidations preserve the original
-deadline. Ancestor validation and watcher maintenance signal their start and finish,
-so a stalled check is detected even before inventory invalidation. Maintenance that
-finishes after its deadline requests one recovery scan on its existing worker.
-Runtime evaluation pauses observation deadlines until monitoring resumes.
-Evaluation entry cancels unfinished scans; completed observations retain their
-validity until a filesystem event or configuration change. Quiet libraries remain
-eligible for pin validation and reconciliation after evaluation without rescanning.
-Startup, observation and request deadlines log an unavailable library once per episode.
-A pending request retains its slot until the worker replies or exits. Subsequent
-requests do not accumulate behind a blocked call. Busy state, publication
-acknowledgements and explicit rescans use a bounded,
-coalescing control queue. Stopping a location review marks the worker stopped
-locally before requesting termination. Location approval first verifies the proposed
-pin in a read-only request. The coordinator sends a resume command only when that
-verification succeeds before its deadline and the review is still current. A timed-out
-verification leaves monitoring suspended and requires a fresh confirmation. Resumption
-checks the pin again and requests another review if the location changed.
-Unresponsive libraries retain their verified inventory and are
-excluded from automatic reconciliation while healthy changes publish. Worker
-replies after a deadline trigger a fresh validation attempt. Crashed workers
-remain unavailable until their paths are removed and reconfigured.
+The coordinator publishes verified observations while other libraries are pending
+or unavailable. Revalidation around scanning, watch registration and publication
+rejects stale observations. Deadlines, bounded pending requests and limited
+recovery attempts prevent an unresponsive worker from accumulating work. Timely
+recovery requests a fresh validation; a crashed worker requires reconfiguration.
+Filesystem events can trigger another check after automatic recovery is exhausted.
 
-Removing a library or disposing the console requests worker termination.
-Uninterruptible OS calls can delay thread exit, so a retired worker retains its
-slot until it actually exits. All consoles in one extension host share an absolute
-budget of 32 library workers, including workers waiting to exit after removal or
-console disposal. Each coordinator additionally allows at most four retired slots
-beyond its configured library count. Further paths remain unavailable; an actual
-worker exit wakes deferred allocation without filesystem polling. Deferred paths
-retain their positions in the live R library search order. Each worker has its own
-V8 isolate and adds baseline memory overhead in addition to its inventory and watcher data.
+`rConsole/refreshPackages` updates package names and invalidates metadata for changed
+selected installations, including same-version replacements. Lower-priority copy
+changes preserve an unchanged selected copy's completion data. A changed package
+already loaded in the language server requires process replacement. Package
+changes invalidate affected visible suggestions and requests. Filesystem events
+drive scans independently of typing.
 
-Each library watcher serializes its asynchronous reconciliations. Notifications
-received during enumeration queue one follow-up reconciliation. Pausing evaluation
-invalidates in-flight results and retains that work for the next main prompt.
-Removal and disposal prevent pending enumerations from registering package watches.
-New and replacement package watches trigger a metadata check to include changes
-that occurred before registration completed.
+Initial discovery establishes baselines quietly. The R Console Language Server
+output channel reports verified library order and counts, package additions,
+updates and removals, refresh decisions and genuine failures or recovery.
+Superseded observations are rescheduled as ordinary work.
 
-An active console evaluation holds package inventory publication and ordinary
-package-directory watcher reconciliation. Filesystem notifications accumulate
-dirty libraries while pinned-path validation and replacement warnings remain
-active. The next main prompt releases the hold and schedules one reconciliation
-of the accumulated installs, updates and removals. Busy reconnect snapshots and
-nested input retain the hold; intermediate `busy(false)` events retain it until
-the main prompt. Runtime exit releases the hold. In-flight scans are invalidated
-and their pending changes are replayed after evaluation. Failed-watch and metadata
-recovery budgets are preserved across the hold.
-
-One reconciliation publishes the final stable inventory and requests a single
-language-server replacement when loaded namespaces changed. Lock checks and the
-two-snapshot stability check remain part of reconciliation. Stability is confirmed
-independently for each library. Per-library event revisions cover scanning,
-publication preparation and the language-server request. Preparation revalidates
-the snapshot after client startup and session synchronization, excluding libraries
-that changed while retaining healthy updates. Immediately before initial and
-replacement-verification requests, the adapter asynchronously revalidates physical
-library pins. A changed root or ancestor suspends only that library. Each library
-has at most one pending publication pin check; completed background checks are
-consumed once while their pin, configuration and event revisions remain current.
-Reuse also checks the physical pin synchronously inside the library worker to
-detect silent replacement after the background check finished. An event during the request prevents
-committing that snapshot and requeues all uncommitted observations.
-Libraries scan independently, with at most one outstanding inventory scan per
-configured path. Each publication waits up to one second for newly started scans;
-pending reads retain their slot until the filesystem operation completes. Healthy
-libraries publish while pending libraries retain their verified state. Completed
-background scans trigger reconciliation and are reused if their configuration and
-event revisions remain current. Only completed observations participate in the
-two-scan stability confirmation. Pending scans preserve the previous candidate;
-filesystem events invalidate it immediately. Unsettled roots are temporarily
-excluded from reconciliation
-during sibling publication. Changes made outside the console's active evaluation
-use a 250 ms scan deadline; subsequent events preserve the earliest deadline.
-The coordinator coalesces ready worker observations for 50 ms and advances a
-later startup deadline when an observation arrives. Subsequent offers preserve
-the earliest scheduled publication.
-Lock presence
-is logged once per library until the lock clears. Initial discovery establishes
-each library's baseline silently at the package level, including workers that
-finish after another library has published. Baseline discovery preserves pending
-completion requests, including when a later library becomes selectable after an
-earlier library finishes discovery. Changes to previously observed installations
-invalidate them.
-Only subsequent package additions,
-removals and updates produce package-level change logs. The initial search-order
-listing and totals wait for every library's verified baseline or a reported
-monitoring failure. A failed initial scan has an explicitly unknown package count.
-Routine startup
-and revalidation progress stay internal. Retained snapshots awaiting verification
-remain excluded from reconciliation. Genuine package deltas in healthy libraries
-continue to be logged while totals wait for verification to finish. The listing
-updates when the verified library paths or monitoring status change. Actual failures and suspensions
-retain their monitoring status in the listing and qualify retained totals.
-Superseded worker publications and event-invalidated observations use normal
-rescheduling. Failure recovery messages identify the affected library; successful
-recovery is reported only after its published inventory and monitoring are healthy.
-
-Each library makes at most five automatic recovery retries at one, two, four,
-eight and sixteen seconds. Exhaustion is logged once, retains the verified pin
-and inventory, and stops periodic recovery. A relevant filesystem event can
-trigger another check without renewing the automatic budget; a successful
-recovery resets that budget. An explicit rescan or reconfiguration can also
-request recovery. Root-entry events can restore a failed root watcher after its
-scheduled retries have stopped. Replacement identities always retain the explicit
-location-approval requirement.
-
-Package reconciliation has a twenty-second deadline covering client preparation,
-physical-pin validation, refresh requests, replacement verification and completion
-warmup. Expiry cancels supported LSP requests, rejects the publication, releases
-waiting callers and ignores late results. Completion remains unavailable from a
-client whose reconciliation timed out. One automatic replacement is permitted
-after a timeout, and the old R language-server process must exit before replacement
-starts. Forced termination also closes the server transport and lets the language
-client process its closure before client disposal or replacement proceeds.
-A successful reconciliation resets this recovery budget. If the
-replacement fails or also times out, automatic replacements stop and the lifecycle
-log asks the user to reopen the console. The coordinator stops after five failed
-reconciliation attempts for an unchanged inventory; new observations or an
-explicit rescan/reconfiguration permit another attempt. Disposal cancels an
-active reconciliation immediately. Windows process termination uses an
-asynchronous command with its own five-second timeout.
-
-Configured paths define the monitoring roots, including network paths and explicitly
-configured directory aliases. When a path enters the effective library list,
-the console resolves it and pins the physical directory and every ordinary
-ancestor using stable filesystem identities. Initial resolution records each
-alias and its ordinary parent chain, including links reached through other
-links and links below an aliased directory. Capture follows at most 40 links.
-Targets are resolved component by component, retaining directories traversed
-before `..` as dependencies of the pin.
-Routine validation checks these recorded identities without resolving targets.
-Reordering the list preserves these pins. Removing a path releases its pin; readding the path
-establishes a new pin. Package installation and directory timestamp changes
-do not change the pin. R's original `.libPaths()` search order remains authoritative
-and is not changed by monitoring.
-
-A different physical identity at the same pathname, a symlink or junction
-replacement, a non-directory replacement, or a missing/renamed pinned library
-or ancestor suspends monitoring. A changed configured alias likewise suspends
-monitoring. An initially missing path has no physical identity to authorise
-and is not watched. Suspension closes the affected subscriptions, invalidates
-in-flight inventory work, and retains the last verified package information
-without automatically reconciling the suspended location. Normal R package
-loading and the interactive R session are unaffected.
-
-A lifecycle log and VS Code warning identify the specific affected component
-and reason. Shared ancestor changes group their warnings. "Stop Monitoring"
-or dismissal leaves monitoring suspended without resolving the replacement.
-"Review New Location" resolves a candidate for review, without registering
-watchers or scanning packages. A compact confirmation displays the previous
-pin, proposed physical location and reason. Only "Trust and Resume" authorises
-a new pin, after revalidating the candidate identities and current library
-configuration. A changed candidate requires another review and confirmation;
-a missing candidate can be checked again only on request. Rejection or
-dismissal leaves monitoring suspended. Removing and readding a library
-through the effective search order also establishes a fresh pin. The
-console does not search for moved directories or modify `.libPaths()`.
-
-Shared non-recursive parent-entry watchers cover the authorised physical
-ancestry and every recorded alias parent chain. Before registering or
-recovering a watcher, the console verifies the original pin; recovery never
-adopts a replacement directory. Initial pinning, relevant watcher events,
-watcher errors, scheduled retries and inventory scans validate identities.
-Temporary permission and I/O errors retain the original pin for recovery.
-An unavailable watcher does not authorise resolving the path again.
-
-A failed parent watcher has five automatic registration attempts at 1, 2, 4,
-8 and 16 seconds; one shared timer schedules pending failures. Each recovery
-revalidates the original pin. After five failures the timer stops, and
-subsequent relevant library or ancestor events can retry registration no
-more often than once every 10 seconds. Unrelated notifications do not retry.
-Healthy monitoring is event-driven; no periodic filesystem polling is
-introduced. Shared watcher errors validate all currently associated libraries,
-including those added after registration. Failures and restorations are logged
-once per transition.
-
-Scans inspect only filesystem metadata inside each pinned library. Ordinary package
-directories must contain an ordinary `Meta` directory and ordinary
-`Meta/package.rds` and `DESCRIPTION` files. Their names and local filesystem
-identities (including timestamps and sizes) establish an installation fingerprint;
-the monitor never opens, reads, parses or deserializes either file. R and
-languageserver own package validity, version interpretation and namespace loading.
-Installation identity changes, including same-version replacement and in-place
-metadata updates, invalidate completion metadata without version-specific logs.
-
-Package symlinks and junctions are tracked by the identity of the link entry
-itself. Their destinations are never resolved, inspected or watched by the
-monitor. The link entry changing can invalidate the selected installation;
-changing only its external destination contents is outside monitoring scope.
-Linked metadata components are excluded from inventory reconciliation.
-The pinned root and observed ordinary directory ancestors are revalidated around
-asynchronous metadata and lock inspections; a changed ancestor stops that
-inspection. Node's path-based filesystem operations cannot make validation
-atomic with every concurrent filesystem mutation. No package-file content is
-accessed, and no new physical library location is authorised automatically.
-
-Scans use bounded worker-local file operations. Ordinary named installation locks
-defer their package; an ordinary `00LOCK` directory defers the whole library. Lock
-backup discovery checks directory components before descending, and linked lock
-entries are excluded. Deferred paths use logical and canonical library roots and
-remain tracked while a lock is held, including packages absent from the initial
-inventory. Package identities, exclusions and deferred paths must be stable across
-two scans before publication. Releasing a lock reconciles loaded namespaces even
-when the inventory contains the same package identities. Failed reconciliation
-keeps the release pending for retry.
-
-Failed library reads or language-server updates leave changes pending for retry.
-Retry delays increase from 1 second to a maximum of 30 seconds. Failed folder
-monitoring is also retried; restoring it triggers a scan to catch changes missed
-while monitoring was unavailable. Recovery stops once successful or when the
-console closes. Healthy libraries continue to use the existing inventory.
-
-The inventory records observed package entries in library order and reports
-changed physical entry paths for every monitored copy. The console-owned R
-adapter uses `find.package()` with the observed candidate libraries to validate
-metadata and select the effective installation. A link to a missing folder or
-an invalid earlier installation can leave a later valid copy selected. Updates
-to that later copy still invalidate its metadata and loaded namespace. Excluded
-and suspended installations retain their ordered positions as selection barriers.
-The R adapter validates monitored candidates preceding the first barrier. If none
-is valid, reconciliation of that name is deferred without opening or resolving the
-excluded installation. A library with no verified inventory supplies an ordered
-root barrier for every package name, including loaded namespaces absent from the
-observed inventory. Verified absence becomes available after a successful scan.
-Valid earlier copies continue to receive updates.
-Loaded namespaces whose installation and selection remain unchanged retain their
-startup completion catalogs when a library finishes initial discovery. Changes to
-loaded installations or selection replace the language-server process before
-metadata reconciliation.
-Named installation locks create a barrier at the affected library's search-order
-position, including when the package entry is absent. Healthy earlier copies
-remain eligible for refresh. Whole-library `00LOCK` state is
-published explicitly and participates in inventory signatures. Its root is a
-selection barrier for every package name, including a loaded namespace whose
-installation and backup directories were absent at initial discovery. Lock release
-publishes a new inventory even when no observed package identities changed.
-The R adapter retains changed entry paths for excluded names until reconciliation
-resumes or the process is replaced.
-Reusing an unchanged copy after a
-library-order refresh preserves the new server; replacing files in that copy
-still invalidates loaded namespaces. Inventory requests update package metadata;
-the dedicated library synchronization request owns the search order.
-With an unchanged library order, adding or removing a lower-priority copy updates
-the inventory and counts while preserving completion data. A newly installed
-package updates the package-name list without restarting. A changed effective copy invalidates that package's
-completion metadata and affected requests. `rConsole/refreshPackages` requests
-a restart only when a changed package is already loaded in the LSP process,
-or the loaded namespace comes from a different installation. Console-side
-package scans and change checks run in response to folder events, not typing.
-
-Package and library changes share one restart promise. Startup and completion
-callers await the replacement process, and session synchronization applies the
-latest library-path snapshot. Each child starts with the configured R executable,
-launch environment, arguments, and project working directory. R owns startup-file
-processing and package initialization. The console entry point applies the latest
-ordered library paths with site-library inclusion disabled before loading
-`languageserver`. The client's most recently reported server paths provide a
-fallback while live console library metadata is unavailable.
-
-The child uses its own R temporary directory and fresh LSP authentication settings.
-In TCP mode its stdin and stdout use the OS null device; stderr carries lifecycle
-messages, and the authenticated socket carries LSP traffic. In stdio mode stdin
-and stdout carry the LSP protocol. The isolated temporary LSP workspace remains
-available for native workspace initialization. R and `languageserver` own their
-package metadata caches and supported configuration.
-
-Reattachment launches a new language server and receives the persistent runtime's
-last completed library-path snapshot through the normal session protocol. The
-registry key broker serves only its session-lifetime encryption key. Its fixed
-request format and OS-protected endpoint enforce the registry-key protocol.
-
-The client verifies namespace installations before publishing the package
-inventory. A replacement whose startup configuration preloads a conflicting
-installation records a diagnostic and suspends its completion responses. Retrying
-an unchanged inventory verifies that process without repeatedly launching it.
-A changed installation or library order permits a new replacement; successful
-verification resumes completion. Correcting startup files and reopening the
-console also performs a fresh launch. A completion interrupted by replacement reopens its document and
-retries once on the replacement client. `languageserver` rebuilds its completion
-metadata after a restart.
-The replacement receives a silent completion request to prepare
-suggestions for the current input. Package changes invalidate stale displayed
-suggestions. Disposal closes library watchers and timers and stops the child
-process before removing its working directory. The `R Console Language Server`
-output channel records additions, updates, removals, remaining or selected
-copies, refresh/restart decisions, and library paths in search order with
-per-library and unique-package counts, process starts, stops, and errors.
-It also records filesystem events with their folder and filename when available,
-folder scans, checks that find no package changes, installation-lock deferrals,
-retry delays and attempts, restored watchers, and completed recovery.
+These safeguards govern console-owned background monitoring. R evaluation,
+startup files and package loading retain ordinary filesystem access, including
+configured network locations. R Console is not a sandbox. Path checks and Node's
+path-based filesystem calls also cannot make every operation atomic with a
+concurrent filesystem mutation.
 
 #### Keybinding Dispatch
 
@@ -1714,14 +961,11 @@ Workspaces store self-managed console records in
 its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions.json`.
 The extension saves the window ID in `context.workspaceState` and reuses it on reload.
 
-Each record contains:
-
-- runtime reconnect info: protocol version, session id, port, pid
-- persisted terminal options: R path, R args, watcher settings, bracketed paste,
-  cwd
-- UI replay state: replay buffer, dimensions, mode, prompt state, input text,
-  cursor position, backend pid
-- terminal location: panel or editor column
+The live runtime broker holds the session connection identity and original launch
+options, including R executable, arguments, working directory and bracketed-paste
+behavior. The disk registry holds encrypted UI replay: output, dimensions, prompt
+and input state, cursor, terminal name and panel or editor location. Non-secret
+session UUID and PID fields identify the runtime associated with each record.
 
 `PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
 socket directories or the Windows named-pipe namespace. Each candidate supplies
@@ -1739,7 +983,10 @@ and 128-bit authentication tags. The registry path, format version, session UUID
 runtime PID form authenticated associated data. The cleartext JSON envelope contains
 the format version, UUID, PID and encryption framing. Terminal location, name, replay,
 pending input and metadata are encrypted. Connection credentials and encryption keys
-are held exclusively in process memory.
+are held exclusively in process memory. Broker access trusts processes running
+as the same operating-system user; encryption protects saved replay without
+providing isolation from code executing under that account. Command history uses
+the separate storage described in section 4.8.
 
 Each persistent Rust runtime creates a random 256-bit key before R starts and
 retains it in memory for that process's lifetime. The extension obtains a copy
@@ -1838,15 +1085,13 @@ and deletion command.
 ### 4.3 Registry Loading And Pruning
 
 On activation, `extension.ts` discovers its live sessions through
-`Runtime/sessionReconnectStore.ts`, then loads matching replay from
-`persistent-sessions.json` through `Runtime/persistentSessionRegistry.ts`.
+`src/Runtime/sessions/sessionReconnectStore.ts`, then loads matching replay from
+`persistent-sessions.json` through `src/Runtime/sessions/persistentSessionRegistry.ts`.
 
-Records are validated individually before reconnecting. A record can reconnect only when:
-
-- its runtime reconnect info is structurally valid and uses the current protocol version
-- its terminal options are structurally valid
-- its UI replay state is structurally valid
-- its recorded backend pid is either absent or still alive
+Live session discovery validates the broker's session identity, PID, protocol and
+workspace-scoped launch options before reattachment. Saved replay is validated
+independently and applied only to its matching live runtime. Missing or invalid
+replay permits an empty console view; it does not prevent runtime recovery.
 
 Entries with dead runtime PIDs are pruned when the registry is saved. Each file
 holds the sessions for its workspace or folderless window. Removing one session
