@@ -1666,7 +1666,8 @@ stdout pipes and verifies the connected server PID and user SID.
 
 The existing temporary bootstrap files contain only port, PID and protocol
 version. They provide discovery hints for private broker queries. Discovery
-bounds directory scanning, candidate count, concurrency and elapsed request time;
+bounds directory scan time, candidate count, concurrency and elapsed request time;
+Unix bootstrap hints must be regular files owned by the current account;
 each returned record must match its candidate UUID, live PID and window scope.
 Credentials and terminal options are recovered from the live broker before
 loading replay. Missing or malformed replay therefore opens a fresh console view
@@ -1782,7 +1783,10 @@ whose keys are temporarily unavailable or whose authentication fails retain thei
 original ciphertext for retry; other sessions remain usable. Decrypted incompatible
 records are retained for authenticated shutdown only, not for reattachment.
 Unreadable or malformed replay files are preserved and replay saving is disabled.
-The runtime retains its reconnect record until it exits.
+The runtime retains its reconnect record until it exits. Older-protocol records
+found through memory discovery remain in the extension's memory for authenticated
+shutdown and are rediscovered after reload. They are exposed by the old-session
+manager without making them eligible for reattachment.
 
 Plaintext registry files are never migrated or reattached. On protocol upgrade, the
 extension stores only the old session UUID, PID, port, protocol version, and

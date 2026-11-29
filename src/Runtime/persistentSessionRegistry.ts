@@ -580,6 +580,7 @@ export class PersistentSessionStorage {
   private readonly replay: PersistentSessionRegistry;
   private readonly scope: string;
   private readonly registered = new Set<string>();
+  private readonly legacyRuntimeRecords = new Map<string, ShutdownRecord>();
   private reportedError: string | undefined;
   private runtimeRecords = new Map<string, PersistedConsoleRecord>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -612,8 +613,22 @@ export class PersistentSessionStorage {
     });
   }
 
-  get legacySessions(): LegacyConsoleRecord[] { return this.replay.legacySessions; }
-  forgetLegacySession(entry: LegacyConsoleRecord): Promise<boolean> { return this.replay.forgetLegacySession(entry); }
+  get legacySessions(): LegacyConsoleRecord[] {
+    const entries = [...this.replay.legacySessions, ...this.legacyRuntimeRecords.values()]
+      .filter(entry => { const id = identityOf(entry); return id !== undefined && isProcessAlive(id.pid); });
+    return [...new Map(entries.map(entry => [identityKey(identityOf(entry)!), entry])).values()];
+  }
+
+  forgetLegacySession(entry: LegacyConsoleRecord): Promise<boolean> {
+    const pending = this.queue.then(async () => {
+      if (this.disposed || !await this.replay.forgetLegacySession(entry)) return false;
+      const identity = identityOf(entry);
+      if (identity) this.legacyRuntimeRecords.delete(identityKey(identity));
+      return true;
+    });
+    this.queue = pending.catch(() => false);
+    return pending;
+  }
 
   load(): Promise<PersistedConsoleRecord[]> {
     this.scheduledSave = undefined;
@@ -621,9 +636,18 @@ export class PersistentSessionStorage {
       if (this.disposed) return [];
       this.registered.clear();
       this.runtimeRecords.clear();
+      for (const [id, entry] of this.legacyRuntimeRecords) {
+        if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyRuntimeRecords.delete(id);
+      }
       try {
         try {
           for (const value of await this.reconnectStore.load(this.scope)) {
+            if (this.disposed) return [];
+            const legacy = shutdownRecord(value);
+            if (legacy && isProcessAlive(legacy.terminal.runtime.pid) && this.legacyRuntimeRecords.size < MAX_REGISTRY_SESSIONS) {
+              this.legacyRuntimeRecords.set(identityKey(legacy.terminal.runtime), legacy);
+              continue;
+            }
             const entry = runtimeOnlyRecord(value);
             if (!entry || !hasLivePersistedRuntime(entry) || this.runtimeRecords.size >= MAX_REGISTRY_SESSIONS) continue;
             const id = identityKey(identityOf(entry)!);
@@ -697,6 +721,7 @@ export class PersistentSessionStorage {
     this.scheduledSave = undefined;
     this.runtimeRecords.clear();
     this.registered.clear();
+    this.legacyRuntimeRecords.clear();
     this.replay.dispose();
   }
 }

@@ -164,3 +164,25 @@ test("disposing while credentials register cannot write replay", async t => {
   assert.equal(await save, false);
   assert.equal(fs.existsSync(file), false);
 });
+
+test("a protocol upgrade retains memory-only sessions for authenticated shutdown without persisting their credentials", async t => {
+  const { file, store, keys, create } = fixture(t);
+  const entry = session(), original = create();
+  await original.load(); await original.save([entry]); original.dispose();
+  fs.unlinkSync(file);
+  const { PersistentSessionStorage: UpgradedStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts", {
+    "./backendProtocol": { BACKEND_PROTOCOL_VERSION: entry.terminal.runtime.protocolVersion + 1 },
+  });
+  const secrets = { get: async () => undefined, store: async () => assert.fail("runtime credentials must stay in memory"), delete: async () => {} };
+  const upgraded = new UpgradedStorage(file, keys.readKey, undefined, secrets, undefined, store);
+  t.after(() => upgraded.dispose());
+  assert.deepEqual(await upgraded.load(), []);
+  assert.equal(upgraded.legacySessions.length, 1);
+  assert.deepEqual(upgraded.legacySessions[0].terminal.runtime, entry.terminal.runtime);
+  assert.equal(await upgraded.save([]), true);
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(await upgraded.load(), []);
+  assert.equal(upgraded.legacySessions.length, 1, "dismissal and reload retain shutdown access");
+  assert.equal(await upgraded.forgetLegacySession(upgraded.legacySessions[0]), true);
+  assert.deepEqual(upgraded.legacySessions, []);
+});

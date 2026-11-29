@@ -90,7 +90,8 @@ fn exchange(id: &str, pid: u32, request: &mut [u8], is_key: bool) -> io::Result<
             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, null_mut()) };
         if raw != INVALID_HANDLE_VALUE { break unsafe { OwnedHandle::from_raw_handle(raw) }; }
         let error = io::Error::last_os_error();
-        if Instant::now() >= deadline || ![ERROR_FILE_NOT_FOUND as i32, ERROR_PIPE_BUSY as i32]
+        let missing_discovery = !is_key && &request[..4] == b"RCG3" && error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32);
+        if missing_discovery || Instant::now() >= deadline || ![ERROR_FILE_NOT_FOUND as i32, ERROR_PIPE_BUSY as i32]
             .contains(&error.raw_os_error().unwrap_or(0)) { return Err(error); }
         std::thread::sleep(Duration::from_millis(20));
     };

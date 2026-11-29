@@ -67,7 +67,7 @@ export async function readSessionRegistryKey(identity: SessionRegistryIdentity, 
   return exchangeUnixBroker(identity, request);
 }
 
-async function exchangeUnixBroker(identity: SessionRegistryIdentity, request: Buffer): Promise<Buffer> {
+async function exchangeUnixBroker(identity: SessionRegistryIdentity, request: Buffer, retryUnavailable = true): Promise<Buffer> {
   const endpoints = sessionRegistryKeyEndpoints(identity);
   const deadline = Date.now() + 3000;
   while (true) {
@@ -111,7 +111,7 @@ async function exchangeUnixBroker(identity: SessionRegistryIdentity, request: Bu
         retryable &&= ["ENOENT", "ECONNREFUSED", "EBUSY", "EPIPE"].includes(code ?? "");
       }
     }
-    if (!retryable || Date.now() >= deadline) throw failure;
+    if (!retryUnavailable || !retryable || Date.now() >= deadline) throw failure;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
@@ -188,7 +188,7 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
         child.stdin?.on("error", () => {});
         child.stdin?.end(request);
       });
-    } else response = await exchangeUnixBroker(identity, request);
+    } else response = await exchangeUnixBroker(identity, request, record !== undefined);
     return record === undefined ? JSON.parse(response.toString("utf8")) : undefined;
   } finally { request.fill(0); response?.fill(0); }
 }

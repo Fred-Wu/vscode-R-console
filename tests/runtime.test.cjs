@@ -120,8 +120,23 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   pid = runtime.pid;
   const entry = savedSession({ ...runtime, cwd: directory });
   assert.equal(registry.isLegacyConsoleRecord(entry), true);
+  const binary = getBundledRustSidecarPath(path.resolve(__dirname, ".."));
+  const { readSessionRegistryKey } = loadSource("src/Runtime/sessionRegistryKey.ts");
+  const keyReader = identity => readSessionRegistryKey(identity, binary);
+  const { PersistentSessionStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts");
+  const file = path.join(directory, "persistent-sessions.json");
+  const current = new PersistentSessionStorage(file, keyReader, undefined, undefined, binary);
+  t.after(() => current.dispose());
+  await current.load();
+  assert.equal(await current.save([entry]), true);
+  current.dispose();
+  fs.unlinkSync(file);
   backend.detach(handle);
-  await closeLegacySession(entry);
+  const upgraded = new registry.PersistentSessionStorage(file, keyReader, undefined, undefined, binary);
+  t.after(() => upgraded.dispose());
+  assert.deepEqual(await upgraded.load(), [], "older protocols must not reattach");
+  assert.equal(upgraded.legacySessions.length, 1, "memory discovery must preserve authenticated shutdown");
+  await closeLegacySession(upgraded.legacySessions[0]);
   assert.equal(registry.isProcessAlive(pid), false);
 });
 

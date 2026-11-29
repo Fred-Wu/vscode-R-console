@@ -18,17 +18,18 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
 
   async load(scope: string): Promise<unknown[]> {
     const candidates: SessionRegistryIdentity[] = [];
-    const directory = await fs.promises.opendir(os.tmpdir());
-    let scanned = 0;
+    const scanDeadline = Date.now() + 2000;
+    const directory = await fs.promises.opendir(os.tmpdir(), { bufferSize: 256 });
     for await (const entry of directory) {
-      if (++scanned > 16384 || candidates.length >= 256) break;
+      if (Date.now() >= scanDeadline || candidates.length >= 256) break;
       const match = /^r-console-session-([0-9a-f-]{36})\.json$/.exec(entry.name);
       if (!match || !entry.isFile()) continue;
       let handle: fs.promises.FileHandle | undefined;
       try {
-        handle = await fs.promises.open(path.join(os.tmpdir(), entry.name), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        handle = await fs.promises.open(path.join(os.tmpdir(), entry.name), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK |
+          (process.platform === "win32" ? 0 : fs.constants.O_NOFOLLOW));
         const stat = await handle.stat();
-        if (!stat.isFile() || stat.size > 4096) continue;
+        if (!stat.isFile() || stat.size > 4096 || (process.getuid && stat.uid !== process.getuid())) continue;
         const buffer = Buffer.alloc(4097);
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
         if (bytesRead > 4096) continue;

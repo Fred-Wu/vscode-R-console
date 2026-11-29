@@ -35,14 +35,15 @@ async function broker(t, respond, { api = { sessionRegistryKeyEndpoints }, index
 
 // Exercise Linux's two candidates on every Unix CI host without depending on
 // the runner's /run/user directory or leaving fixtures in its account home.
-function linuxKeyLocations(t) {
+function linuxKeyLocations(t, onStat) {
   const parent = fs.realpathSync.native(fs.mkdtempSync("/tmp/rck-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
   const home = path.join(parent, "home"), runtime = path.join(parent, "runtime");
   for (const base of [home, runtime]) fs.mkdirSync(base, { mode: 0o700 });
   const api = loadSource("src/Runtime/sessionRegistryKey.ts", {
     os: { userInfo: () => ({ homedir: home }) },
-    fs: { ...fs, realpathSync: { ...fs.realpathSync, native: file =>
+    fs: { ...fs, lstatSync: (...args) => { onStat?.(args[0]); return fs.lstatSync(...args); },
+      realpathSync: { ...fs.realpathSync, native: file =>
       file === `/run/user/${process.getuid()}` ? runtime : fs.realpathSync.native(file) } },
   }, { "process.platform": '"linux"' });
   return { api, home, runtime };
@@ -309,4 +310,12 @@ test("Linux key discovery retries missing endpoints until a broker appears", { s
   // The first attempt has already observed both missing directories.
   await broker(t, socket => socket.end(response()), { api, index: 1, identity });
   assert.deepEqual(await reading, Buffer.alloc(32, 42));
+});
+
+
+test("record discovery skips missing brokers without spending the key startup retry budget", { skip: process.platform === "win32" }, async t => {
+  let attempts = 0;
+  const { api } = linuxKeyLocations(t, file => { if (path.basename(file) === ".r-console") attempts++; });
+  await assert.rejects(api.exchangeSessionRecord({ sessionId: randomUUID(), pid: process.pid }, "a".repeat(64)));
+  assert.equal(attempts, 2, "each protected location is tried once for a discovery hint");
 });
