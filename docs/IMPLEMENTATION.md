@@ -1655,22 +1655,26 @@ Workspaces store self-managed console records in
 its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions.json`.
 The extension saves the window ID in `context.workspaceState` and reuses it on reload.
 
-Each record contains:
+The independent credential registry at `persistent-sessions.json.credentials`
+contains the runtime protocol version, session UUID, port, authentication token,
+PID and original terminal options (R path, R args, bracketed paste, cwd).
+The replay registry retains only the matching runtime identity, UI replay state
+(including pending input), terminal location, and optional custom terminal name.
 
-- runtime reconnect info: protocol version, session id, port, authentication token, pid
-- persisted terminal options: R path, R args, watcher settings, bracketed paste,
-  cwd
-- UI replay state: replay buffer, dimensions, mode, prompt state, input text,
-  cursor position, backend pid
-- terminal location: panel or editor column
+Both registries reuse the existing session-lifetime key broker. Each record is
+encrypted separately with AES-256-GCM, a fresh 96-bit nonce and a 128-bit
+authentication tag. The registry path, format version, session UUID and runtime
+PID form authenticated associated data. The cleartext JSON envelopes contain
+only the format version, UUID, PID and encryption framing. Each registry has
+its own lock and failure handling.
 
-The session manager uses these records to reconnect the backend and reconstruct
-its console UI. Each record is encrypted separately with AES-256-GCM, a fresh
-96-bit nonce and a 128-bit authentication tag. The registry path, format version,
-session UUID and runtime PID form authenticated associated data. The cleartext
-JSON envelope contains only the format version, UUID, PID and encryption framing.
-Root metadata is included in each encrypted record. Replay, pending input, paths,
-terminal options and reconnect credentials are encrypted together.
+The session manager restores credentials first, then overlays a valid matching
+replay. If replay cannot be read or authenticated, the original live R process
+can still be reattached in a fresh console view which waits for the backend's
+live state. The independent credential file is saved before rewriting replay;
+existing authenticated combined records remain readable and migrate only after
+their credentials have been saved. Plaintext and incompatible records are never
+reattached.
 
 Each persistent Rust runtime creates a random 256-bit key before R starts and
 retains it in memory for that process's lifetime. The extension obtains a copy
@@ -1755,15 +1759,14 @@ and deletion command.
 
 ### 4.3 Registry Loading And Pruning
 
-On activation, `extension.ts` loads `persistent-sessions.json` through
+On activation, `extension.ts` loads the credential and replay registries through
 `Runtime/persistentSessionRegistry.ts`.
 
-Records are validated individually before reconnecting. A record can reconnect only when:
-
-- its runtime reconnect info is structurally valid and uses the current protocol version
-- its terminal options are structurally valid
-- its UI replay state is structurally valid
-- its recorded backend pid is either absent or still alive
+Records are validated individually before reconnecting. A runtime can reconnect
+only with valid current-protocol credentials, structurally valid terminal options,
+a live runtime PID, and the existing authenticated backend connection. Valid
+replay is optional and must match that runtime's UUID and PID. Missing or
+unreadable replay does not block independent credential saves.
 
 Entries with dead runtime PIDs are pruned when the registry is saved. Each file
 holds the sessions for its workspace or folderless window. Removing one session
@@ -1773,7 +1776,7 @@ reboot. An empty window keeps its registry absent. Live entries
 whose keys are temporarily unavailable or whose authentication fails retain their
 original ciphertext for retry; other sessions remain usable. Decrypted incompatible
 records are retained for authenticated shutdown only, not for reattachment.
-Unreadable or malformed registry files are preserved and saving is disabled.
+Unreadable or malformed registry files are preserved and saving is disabled for the affected file only.
 
 Plaintext registry files are never migrated or reattached. On protocol upgrade, the
 extension stores only the old session UUID, PID, port, protocol version, and

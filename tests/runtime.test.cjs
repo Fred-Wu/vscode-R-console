@@ -372,12 +372,12 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   stage = "reconnect";
   const reconnect = backend.getReconnectInfo(session);
   assert.ok(reconnect);
-  const { PersistentSessionRegistry } = loadSource("src/Runtime/persistentSessionRegistry.ts");
+  const { PersistentSessionStorage } = loadSource("src/Runtime/persistentSessionRegistry.ts");
   const { session: savedSession } = require("./helpers/persistent-session.cjs");
   const registryFile = path.join(dir, "persistent-sessions.json");
   const { readSessionRegistryKey } = loadSource("src/Runtime/sessionRegistryKey.ts");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
-  const registry = new PersistentSessionRegistry(registryFile, keyReader);
+  const registry = new PersistentSessionStorage(registryFile, keyReader);
   assert.deepEqual(await registry.load(), []);
   const saved = savedSession({ ...reconnect, cwd: dir });
   saved.terminal.ui.replay.lines = [output];
@@ -390,13 +390,23 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   }
   backend.detach(session);
   assert.equal(alive(), true, "detach must preserve the R process");
-  const restoredRegistry = new PersistentSessionRegistry(registryFile, keyReader);
+  const restoredRegistry = new PersistentSessionStorage(registryFile, keyReader);
   t.after(() => restoredRegistry.dispose());
   const restoredRecords = await restoredRegistry.load();
   assert.deepEqual(restoredRecords, [saved], "runtime memory key must recover the complete replay after reload");
+  restoredRegistry.dispose();
+  fs.unlinkSync(registryFile);
+  const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader);
+  t.after(() => credentialsOnlyRegistry.dispose());
+  const credentialsOnly = await credentialsOnlyRegistry.load();
+  assert.equal(credentialsOnly.length, 1);
+  assert.deepEqual(credentialsOnly[0].terminal.runtime, reconnect);
+  assert.deepEqual(credentialsOnly[0].terminal.ui.replay.lines, []);
+  assert.equal(credentialsOnly[0].terminal.ui.inputText, "");
+  assert.equal(credentialsOnly[0].terminal.ui.promptReady, false);
   backend = new RustSidecarRuntimeBackend(binary);
   instrument(backend);
-  session = backend.reconnect(restoredRecords[0].terminal.runtime);
+  session = backend.reconnect(credentialsOnly[0].terminal.runtime);
   events.length = 0;
   backend.attach(session, handlers);
   // The snapshot follows the session-state frame and can arrive in a separate
@@ -410,10 +420,11 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   stage = "shutdown";
   backend.close(session);
   await waitFor(() => !alive(), "shutdown must terminate R");
-  restoredRegistry.dispose();
-  const endedRegistry = new PersistentSessionRegistry(registryFile, keyReader);
+  credentialsOnlyRegistry.dispose();
+  const endedRegistry = new PersistentSessionStorage(registryFile, keyReader);
   t.after(() => endedRegistry.dispose());
   assert.deepEqual(await endedRegistry.load(), [], "ended R sessions have no replay to reattach");
   assert.equal(await endedRegistry.save([]), true);
   assert.equal(fs.existsSync(registryFile), false, "the last ended session must remove the registry file");
+  assert.equal(fs.existsSync(registryFile + ".credentials"), false, "the last ended session must remove the credential file");
 });

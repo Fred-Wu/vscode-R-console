@@ -16,7 +16,7 @@ import {
   getPlatformRPathConfigEntry,
 } from "./Terminal/options";
 import {
-  PersistentSessionRegistry,
+  PersistentSessionStorage,
   getPersistentSessionRegistryPath,
   getPersistedRuntimePid,
   hasLivePersistedRuntime,
@@ -65,7 +65,7 @@ const R_CONSOLE_ACTIVE_CONTEXT = "rConsole.consoleActive";
 const PERSIST_DEBOUNCE_MS = 250;
 const PERSIST_HEARTBEAT_MS = 5000;
 let extensionBaseUri: vscode.Uri | undefined;
-let persistentRegistry: PersistentSessionRegistry | undefined;
+let persistentRegistry: PersistentSessionStorage | undefined;
 let persistDebounceTimer: NodeJS.Timeout | undefined;
 let persistHeartbeatTimer: NodeJS.Timeout | undefined;
 let extensionHostDeactivating = false;
@@ -97,7 +97,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
   extensionBaseUri = context.extensionUri;
-  persistentRegistry = new PersistentSessionRegistry(await getPersistentSessionRegistryPath(context),
+  persistentRegistry = new PersistentSessionStorage(await getPersistentSessionRegistryPath(context),
     identity => readSessionRegistryKey(identity, getBundledRustSidecarPath(context.extensionUri.fsPath)),
     message => { void vscode.window.showErrorMessage(message); }, context.secrets,
     getBundledRustSidecarPath(context.extensionUri.fsPath));
