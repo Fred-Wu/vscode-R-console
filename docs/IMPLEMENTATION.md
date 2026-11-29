@@ -1315,6 +1315,9 @@ deadline. Ancestor validation and watcher maintenance signal their start and fin
 so a stalled check is detected even before inventory invalidation. Maintenance that
 finishes after its deadline requests one recovery scan on its existing worker.
 Runtime evaluation pauses observation deadlines until monitoring resumes.
+Evaluation entry cancels unfinished scans; completed observations retain their
+validity until a filesystem event or configuration change. Quiet libraries remain
+eligible for pin validation and reconciliation after evaluation without rescanning.
 Startup, observation and request deadlines log an unavailable library once per episode.
 A pending request retains its slot until the worker replies or exits. Subsequent
 requests do not accumulate behind a blocked call. Busy state, publication
@@ -1389,7 +1392,9 @@ Lock presence
 is logged once per library until the lock clears. Initial discovery establishes
 each library's baseline silently at the package level, including workers that
 finish after another library has published. Baseline discovery preserves pending
-completion requests; changes to previously observed installations invalidate them.
+completion requests, including when a later library becomes selectable after an
+earlier library finishes discovery. Changes to previously observed installations
+invalidate them.
 Only subsequent package additions,
 removals and updates produce package-level change logs. The initial search-order
 listing and totals wait for every library's verified baseline or a reported

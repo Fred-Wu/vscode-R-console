@@ -145,6 +145,39 @@ test("worker inventories preserve search order, removal, and runtime pause", asy
   assert.equal(f.inventory.packages.has("added"), false);
 });
 
+test("evaluation changes one library while keeping a quiet sibling verified without rescanning", async t => {
+  const reads = new Int32Array(new SharedArrayBuffer(8));
+  const f = fixture(t, { waitMs: 1000, createWorker(file, options) {
+    return new Worker(`
+      const fs = require('node:fs'), {workerData} = require('node:worker_threads');
+      const reads = new Int32Array(workerData.reads), open = fs.opendirSync;
+      fs.opendirSync = function(directory, ...args) {
+        if (String(directory) === workerData.library) Atomics.add(reads, workerData.library.endsWith('first') ? 0 : 1, 1);
+        return open.call(fs, directory, ...args);
+      };
+      require(workerData.file);
+    `, { eval: true, workerData: { ...options.workerData, file, reads: reads.buffer } });
+  } });
+  const [changed, quiet] = f.libraries;
+  f.install(changed, "original"); f.install(quiet, "unchanged");
+  f.inventory.setLibraryPaths(f.libraries);
+  const settled = () => !f.inventory.pending && !f.inventory.timer &&
+    [...f.inventory.slots.values()].every(slot => !slot.request && slot.controlFlight === undefined && !slot.workPending);
+  await until(() => f.inventory.packages.has("unchanged") && f.inventory.packages.has("original") && settled());
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const before = f.changes.length;
+  Atomics.store(reads, 1, 0);
+  f.inventory.setRuntimeBusy(true);
+  await until(() => [...f.inventory.slots.values()].every(slot => slot.controlFlight === undefined));
+  f.install(changed, "added");
+  await new Promise(resolve => setTimeout(resolve, 300));
+  f.inventory.setRuntimeBusy(false);
+  await until(() => f.inventory.packages.has("added") && settled() && f.inventory.libraries.every(row => !row.unavailable));
+  assert.ok(f.changes.slice(before).every(change => !change.libraries.find(row => row.path === quiet).unavailable),
+    "an unchanged library remains eligible throughout reconciliation");
+  assert.equal(Atomics.load(reads, 1), 0, "a quiet library needs pin validation, not another enumeration");
+});
+
 test("a worker suspends a retargeted alias until the reviewed location is approved", async t => {
   const f = fixture(t), [first, second] = f.libraries;
   f.install(first, "original"); f.install(second, "replacement");
@@ -466,6 +499,18 @@ test("late baselines preserve completion while concurrent installs and later upd
   assert.deepEqual(concurrent.changed, ["example"], "a real install in an observed library still invalidates completion");
   const updated = { ...baseline, packages: new Map([["example", installed("/late", "updated")]]) };
   assert.deepEqual(publish([ready, updated], [ready, baseline], initial.packages).changed, ["example"]);
+});
+
+test("late higher-priority discovery preserves the baseline of an already observed later library", () => {
+  const { packageInventoryPublication } = loadSource("src/Language/packageInventory.ts");
+  const item = { name: "existing", path: "/later/existing", target: "/later/existing", identity: "verified" };
+  const later = { path: "/later", root: "/later", packages: new Map([[item.name, item]]) };
+  const pending = { path: "/first", packages: new Map(), unavailable: true, initializing: true };
+  const first = { path: "/first", root: "/first", packages: new Map() };
+  const publication = packageInventoryPublication([first, later], [pending, later], new Map(), true,
+    () => true, async () => publication);
+  assert.ok(publication.packages.has("existing"));
+  assert.deepEqual(publication.changed, [], "finishing discovery must not cancel completion for an unchanged installation");
 });
 
 test("an isolated library detects a post-discovery stall and recovers its retained inventory", async t => {

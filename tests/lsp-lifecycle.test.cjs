@@ -859,15 +859,34 @@ test("a lower-priority package lock permits refreshing the healthy selected inst
 });
 
 test("a higher-priority lock without an installed entry still defers a later copy", { timeout: 90000 }, async t => {
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  const release = () => { Atomics.store(gate, 0, 1); Atomics.notify(gate, 0); };
+  t.after(release);
   const { first, second, pkg, install, createClient } = lifecycleFixture(t);
   install(second, "originalExport");
   const lock = path.join(first, "00LOCK-" + pkg); fs.mkdirSync(lock);
   const { client, instances, complete } = createClient({ libraries: [first, second] });
-  await client.start(); await waitFor(() => client.packageInventory.initialized, "initial locked inventory");
+  client.packageInventory.options.createWorker = (file, options) => new (require('node:worker_threads').Worker)(`
+    const {workerData} = require('node:worker_threads');
+    if (require('node:path').resolve(workerData.library) === require('node:path').resolve(workerData.delayed)) {
+      const gate = new Int32Array(workerData.gate);
+      while (!Atomics.load(gate, 0)) Atomics.wait(gate, 0, 0);
+    }
+    require(workerData.file);
+  `, { ...options, eval: true, workerData: { ...options.workerData, file, delayed: second, gate: gate.buffer } });
+  await client.start();
+  await waitFor(() => client.packageInventory.libraries[0]?.deferred?.has(pkg), "earlier lock observed first");
+  assert.ok(client.packageInventory.initialized);
+  assert.ok(!client.packageInventory.libraries[1]?.packages.has(pkg), "initialization can precede a sibling's discovery");
+  release();
+  await waitFor(() => client.packageInventory.libraries[0]?.deferred?.has(pkg) &&
+    client.packageInventory.libraries[1]?.packages.has(pkg) && !client.packageRefreshPromise,
+    "both the earlier lock and later installation have been observed");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
   const old = client.packageInventory.libraries[1].packages.get(pkg).identity;
   client.setRuntimeBusy(true); install(second, "updatedExport"); client.setRuntimeBusy(false);
-  await waitFor(() => client.packageInventory.libraries[1]?.packages.get(pkg)?.identity !== old && !client.packageRefreshPromise,
+  await waitFor(() => client.packageInventory.libraries[1]?.packages.has(pkg) &&
+    client.packageInventory.libraries[1].packages.get(pkg).identity !== old && !client.packageRefreshPromise,
     "later update observed while earlier installation is locked");
   assert.equal(instances.length, 1);
   fs.rmdirSync(lock);

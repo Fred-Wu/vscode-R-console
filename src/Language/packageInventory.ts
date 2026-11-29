@@ -149,8 +149,12 @@ export class PackageInventory {
     if (this.disposed || this.runtimeBusy === busy) return;
     this.runtimeBusy = busy;
     if (busy && (this.timer || this.retryTimer || this.pending || this.candidates.size)) this.scanAfterEvaluation = true;
-    this.revision++;
-    this.options.onInvalidated?.(false);
+    // Cancel unfinished scans at evaluation entry. Completed observations keep
+    // their validity until a filesystem event or configuration change arrives.
+    if (busy && (this.pending || this.scans.size)) {
+      this.revision++;
+      this.options.onInvalidated?.(false);
+    }
     this.candidates.clear();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
@@ -1266,12 +1270,14 @@ export function packageInventoryPublication(libraries: LibraryInventory[], previ
         if (packages.get(name) === item) unmonitored.add(name);
       }
     }
-    // Each library establishes its own baseline. Discovering an existing
-    // installation later must not cancel completion requests as a new install.
-    const baselineEntries = new Set(libraries.filter(library => {
+    // A baseline can become selectable after an earlier library finishes
+    // discovery. Both new baselines and already observed unchanged entries
+    // preserve pending completion when they first enter the selected map.
+    const baselineEntries = new Set(libraries.flatMap(library => {
       const previous = previousLibraries.find(row => row.path === library.path);
-      return !previous || previous.initializing;
-    }).flatMap(library => [...library.packages.values()]));
+      return [...library.packages.values()].filter(item => !previous || previous.initializing ||
+        previous.packages.get(item.name)?.identity === item.identity);
+    }));
     const changed = [...new Set([...previousPackages.keys(), ...packages.keys()])].filter(name =>
       !unmonitored.has(name) && previousPackages.get(name)?.identity !== packages.get(name)?.identity &&
       (previousPackages.has(name) || !baselineEntries.has(packages.get(name)!)));

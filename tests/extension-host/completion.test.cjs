@@ -36,6 +36,7 @@ suite("Completion in the VS Code extension host", () => {
           let entries;
           await lang.handleAutocomplete({ input, getCurrentInput: () => input,
             getWorkspaceData: () => undefined, applyCompletion() {}, onInlineEntries: value => { entries = value; } });
+          assert.ok(Array.isArray(entries), `completion results for ${marked} (static analysis: ${mode})`);
           const picks = entries.filter(item => 'insertText' in item && item.detail === 'parameter');
           assert.deepEqual(picks.map(item => item.insertText), expected, marked);
           for (const item of picks) {
@@ -530,6 +531,83 @@ suite("Static fallback routing in the VS Code extension host", () => {
       assert.equal(native.length, 4);
     } finally {
       await lang.dispose();
+    }
+  });
+});
+
+suite("Library discovery in the VS Code extension host", () => {
+  test("late higher-priority discovery preserves an in-flight completion through the real client", async () => {
+    const fs = require('node:fs'), os = require('node:os');
+    const { Worker } = require('node:worker_threads');
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rconsole-discovery-')));
+    const gate = new Int32Array(new SharedArrayBuffer(4));
+    const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
+      'vscode-languageclient/node': require('vscode-languageclient/node'),
+      worker_threads: { ...require('node:worker_threads'), Worker: class extends Worker {
+        constructor(file, options) {
+          super(`
+            const {workerData} = require('node:worker_threads');
+            if (require('node:path').resolve(workerData.library) === require('node:path').resolve(workerData.delayed)) {
+              const gate = new Int32Array(workerData.gate);
+              while (!Atomics.load(gate, 0)) Atomics.wait(gate, 0, 0);
+            }
+            require(workerData.file);
+          `, { ...options, eval: true, workerData: { ...options.workerData, file, delayed: root, gate: gate.buffer } });
+        }
+      } },
+    });
+    let invalidated = 0, releaseCompletion;
+    const lang = new RTermLang({
+      extensionPath: path.resolve(__dirname, '../..'), rPath: process.env.R_TEST_EXECUTABLE || 'R',
+      env: { ...process.env, R_LIBS_USER: root + path.delimiter + (process.env.R_LIBS_USER || ''),
+        R_PROFILE: path.join(root, 'no-profile'), R_PROFILE_USER: path.join(root, 'no-profile'),
+        R_ENVIRON: path.join(root, 'no-environ'), R_ENVIRON_USER: path.join(root, 'no-environ') },
+      getStaticAnalysisEnabled: () => false, onPackagesChanged: () => invalidated++,
+    });
+    const until = async (predicate, description) => {
+      const deadline = Date.now() + 15000;
+      while (!predicate()) {
+        assert.ok(Date.now() < deadline, description);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    };
+    let completing;
+    try {
+      const lsp = await lang.getCompletionProvider();
+      const inventory = lsp.packageInventory;
+      await until(() => inventory.libraries.some(row => row.packages.has('stats')) && !inventory.pending,
+        'the later library is observed while the earlier library is pending');
+      assert.ok(inventory.libraries.find(row => path.resolve(row.path) === root)?.initializing);
+      const send = lsp.client.sendRequest.bind(lsp.client);
+      let held = false;
+      const pendingCompletion = new Promise(resolve => { releaseCompletion = resolve; });
+      lsp.client.sendRequest = async (method, ...args) => {
+        if (!held && (method.method ?? method) === 'textDocument/completion') {
+          held = true;
+          await pendingCompletion;
+        }
+        return send(method, ...args);
+      };
+      const text = 'stats::lm(';
+      const input = { text, currentLine: text, lines: [text], cursorRow: 0,
+        cursorCol: text.length, textBeforeCursor: text };
+      let entries;
+      completing = lang.handleAutocomplete({ input, getCurrentInput: () => input,
+        getWorkspaceData: () => undefined, applyCompletion() {}, onInlineEntries: value => { entries = value; } });
+      await until(() => held, 'completion reached the real language client');
+      Atomics.store(gate, 0, 1); Atomics.notify(gate, 0);
+      await until(() => inventory.libraries.every(row => !row.initializing && !row.unavailable) &&
+        !inventory.pending && !lsp.packageRefreshPromise, 'both library baselines are reconciled');
+      releaseCompletion();
+      await completing;
+      assert.equal(invalidated, 0, 'baseline selection must not cancel completion');
+      assert.ok(entries?.some(item => item.insertText === 'formula = '), 'the original request publishes its arguments');
+    } finally {
+      Atomics.store(gate, 0, 1); Atomics.notify(gate, 0);
+      releaseCompletion?.();
+      await completing;
+      await lang.dispose();
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });
