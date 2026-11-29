@@ -76,7 +76,10 @@ function holdLibraryWorker(t) {
   return { release, delay(client, library) {
     client.packageInventory.options.createWorker = (file, options) => new (require("node:worker_threads").Worker)(`
       const {workerData} = require('node:worker_threads');
-      if (require('node:path').resolve(workerData.library) === require('node:path').resolve(workerData.delayed)) {
+      // R may canonicalize /var or a Windows short path in its library list.
+      // Hold every spelling of the delayed physical library.
+      const realpath = require('node:fs').realpathSync.native;
+      if (realpath(workerData.library) === realpath(workerData.delayed)) {
         const gate = new Int32Array(workerData.gate);
         while (!Atomics.load(gate, 0)) Atomics.wait(gate, 0, 0);
       }
@@ -947,8 +950,9 @@ test("linked startup packages remain tracked and usable without monitoring their
   await waitFor(() => instances[0].requests.some(request => request.method === "rConsole/refreshPackages"),
     "partial discovery is sent before the linked library finishes");
   const initialRequest = instances[0].requests.find(request => request.method === "rConsole/refreshPackages");
-  assert.ok(initialRequest.params.unmonitored.includes(pkg),
-    "the first refresh excludes the linked package until its library discovery completes");
+  assert.ok(initialRequest.params.unknownRoots.includes(first));
+  assert.ok(initialRequest.params.unmonitoredRoots.includes(first));
+  assert.equal(Object.hasOwn(initialRequest.params.installations, pkg), false);
   release();
   await waitForVerifiedInventory(client);
   assert.equal(client.packageInventory.packages.get(pkg)?.linked, true,
