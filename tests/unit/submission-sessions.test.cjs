@@ -133,6 +133,32 @@ function submit(terminal, input, code) {
   return terminal.programmaticSubmissionQueue;
 }
 
+for (const mode of ["ready", "executing"]) test(`detach discards drafts before capture while R is ${mode}`, async () => {
+  const { terminal, commands, closed, detached } = consoleSession();
+  const handle = terminal.rProcess;
+  terminal.runtimeBackend.getReconnectInfo = () => ({ sessionId: "test" });
+  terminal.mode = mode;
+  terminal.inputState.insertText("unfinished <- 42");
+  terminal.inputState.cursorPosition = 4;
+  terminal.inBracketPaste = true;
+  terminal.pasteBuffer = "also_unfinished()";
+  terminal.savedHistoryInput = "previous_draft()";
+  terminal.exportPersistentState = () => {
+    assert.equal(terminal.inputState.text, "");
+    assert.equal(terminal.inputState.cursorPosition, 0);
+    assert.equal(terminal.pasteBuffer, "");
+    assert.equal(terminal.inBracketPaste, false);
+    assert.equal(terminal.savedHistoryInput, undefined);
+    assert.equal(terminal.mode, mode, "capture does not interrupt executing R");
+    return { runtime: handle };
+  };
+  assert.deepEqual(terminal.detachPersistentSession(), { runtime: handle });
+  await settle();
+  assert.deepEqual(detached, [handle]);
+  assert.deepEqual(closed, []);
+  assert.deepEqual(commands, [], "detach neither submits nor interrupts R");
+});
+
 for (const input of ["Enter", "editor", "paste"]) {
   for (const order of ["AB", "BA"]) {
     test(`${input === "paste" ? "paste + Enter" : input} uses its own ready R while the other console executes (connect ${order})`, async () => {
@@ -247,7 +273,10 @@ const lifecycle = {
   "interrupt": b => b.terminal.interruptR(),
   "exit": b => b.handlers.onExit(0),
   "error": b => b.handlers.onError(new Error("connection failed")),
-  "detach": b => b.terminal.detachPersistentSession(),
+  "detach": b => {
+    b.terminal.runtimeBackend.getReconnectInfo = () => ({ sessionId: "test" });
+    return b.terminal.detachPersistentSession();
+  },
   "close": b => b.terminal.forceClose(),
 };
 for (const [name, action] of Object.entries(lifecycle)) {

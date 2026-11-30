@@ -1360,7 +1360,7 @@ test('managed background reattachment waits for live runtime state and retries w
 });
 
 for (const edit of ['Ctrl+C', 'Escape', 'Backspace', 'Delete', 'history']) {
-test(`clearing restored input with ${edit} resumes pending attachment without a prompt or refocus`, async t => {
+test(`clearing input typed during attachment with ${edit} resumes pending attachment without a prompt or refocus`, async t => {
   const { createTerminal, runtime } = require('../helpers/submission-terminal.cjs');
   const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const { terminal, commands } = createTerminal();

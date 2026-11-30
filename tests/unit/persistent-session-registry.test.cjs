@@ -321,12 +321,14 @@ for (const content of ['{"sessions":', '{"futureSchema":true}']) {
   });
 }
 
-test("replay, typed input and metadata are encrypted with fresh nonces", async t => {
+test("replay and metadata are encrypted while historical drafts are discarded", async t => {
   const entry = session();
   entry.terminal.ui.replay.lines.push("PRINTED_SECRET_123");
   entry.terminal.ui.inputText = "TYPED_SECRET_456";
+  entry.terminal.ui.inputCursorPosition = 5;
   const { registry, file, keys, read } = fixture(t, { sessions: [entry], environment: "METADATA_SECRET_789" });
-  assert.deepEqual(await registry.load(), [entry]);
+  const expected = structuredClone(entry); delete expected.terminal.ui.inputText; delete expected.terminal.ui.inputCursorPosition;
+  assert.deepEqual(await registry.load(), [expected]);
   const first = fs.readFileSync(file, "utf8");
   for (const secret of ["PRINTED_SECRET_123", "TYPED_SECRET_456", "METADATA_SECRET_789", entry.terminal.options.cwd]) {
     assert.equal(first.includes(secret), false);
@@ -338,7 +340,8 @@ test("replay, typed input and metadata are encrypted with fresh nonces", async t
   registry.dispose();
   const restored = new PersistentSessionRegistry(file, keys.readKey);
   t.after(() => restored.dispose());
-  assert.deepEqual(await restored.load(), [entry]);
+  assert.deepEqual(await restored.load(), [expected]);
+  assert.equal(read().sessions[0].terminal.ui.inputText, undefined);
 });
 
 test("a lost key preserves that encrypted record while another session saves and reloads", async t => {
@@ -352,13 +355,13 @@ test("a lost key preserves that encrypted record while another session saves and
   const restored = new PersistentSessionRegistry(file, keys.readKey);
   t.after(() => restored.dispose());
   assert.deepEqual(await restored.load(), [b]);
-  b.terminal.ui.inputText = "changed";
+  b.terminal.ui.replay.lines[0] = "changed";
   assert.equal(await restored.save([b]), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).sessions.find(row => row.sessionId === a.terminal.runtime.sessionId), original);
   keys.runtimes.get(`${a.terminal.runtime.sessionId}:${process.pid}`).unavailable = false;
   const recovered = await new PersistentSessionRegistry(file, keys.readKey).load();
   assert.deepEqual(new Set(recovered.map(value => value.terminal.runtime.sessionId)), new Set([a, b].map(value => value.terminal.runtime.sessionId)));
-  assert.equal(recovered.find(value => value.terminal.runtime.sessionId === b.terminal.runtime.sessionId).terminal.ui.inputText, "changed");
+  assert.equal(recovered.find(value => value.terminal.runtime.sessionId === b.terminal.runtime.sessionId).terminal.ui.replay.lines[0], "changed");
 });
 
 for (const field of ["ciphertext", "tag", "sessionId", "pid", "path"]) {
@@ -404,10 +407,10 @@ test("concurrent saves finish in order and observe snapshots taken at request ti
   const { registry, read } = fixture(t, { sessions: [] });
   await registry.load();
   const first = registry.save([entry]);
-  entry.terminal.ui.inputText = "latest input";
+  entry.terminal.ui.replay.lines[0] = "latest input";
   const second = registry.save([entry]);
   assert.deepEqual(await Promise.all([first, second]), [true, true]);
-  assert.equal(read().sessions[0].terminal.ui.inputText, "latest input");
+  assert.equal(read().sessions[0].terminal.ui.replay.lines[0], "latest input");
 });
 
 test("external registry changes are preserved and failed saves do not leave temporary files", async t => {
@@ -453,7 +456,7 @@ test("queued snapshots coalesce while one runtime key request is in flight", asy
   await new Promise(resolve => setImmediate(resolve));
   const pending = [];
   for (let i = 0; i < 50; i++) {
-    entry.terminal.ui.inputText = `snapshot ${i}`;
+    entry.terminal.ui.replay.lines[0] = `snapshot ${i}`;
     pending.push(registry.save([entry]));
   }
   assert.equal(pending[0], pending.at(-1), "queued saves share one pending write");
@@ -461,7 +464,7 @@ test("queued snapshots coalesce while one runtime key request is in flight", asy
   assert.equal(await first, true);
   assert.ok((await Promise.all(pending)).every(Boolean));
   assert.equal(requests, 2);
-  assert.equal(keys.read(file).sessions[0].terminal.ui.inputText, "snapshot 49");
+  assert.equal(keys.read(file).sessions[0].terminal.ui.replay.lines[0], "snapshot 49");
 });
 
 test("missing runtime keys back off so heartbeat saves do not repeatedly block shutdown", async t => {
@@ -490,7 +493,9 @@ test("a new session with an unavailable key does not block healthy saves or repl
   keys.runtimes.get(`${missing.terminal.runtime.sessionId}:${process.pid}`).unavailable = false;
   registry.failedKeys.clear();
   assert.equal(await registry.save([healthy, missing, another]), true);
-  assert.deepEqual(read().sessions, [healthy, missing, another]);
+  const expected = structuredClone(missing); delete expected.terminal.ui.inputText;
+  assert.deepEqual(read().sessions, [healthy, expected, another]);
+  assert.equal(missing.terminal.ui.inputText, "UNSAVED_SECRET", "saving leaves the active draft alone");
 });
 
 test("a failed re-encryption retains the last ciphertext while other records advance", async t => {
@@ -499,9 +504,9 @@ test("a failed re-encryption retains the last ciphertext while other records adv
   await registry.load();
   const original = JSON.parse(fs.readFileSync(file, "utf8")).sessions[1];
   keys.runtimes.get(`${unavailable.terminal.runtime.sessionId}:${process.pid}`).unavailable = true;
-  healthy.terminal.ui.inputText = "healthy update";
+  healthy.terminal.ui.replay.lines[0] = "healthy update";
   const newer = structuredClone(unavailable);
-  newer.terminal.ui.inputText = "unavailable update";
+  newer.terminal.ui.replay.lines[0] = "unavailable update";
   assert.equal(await registry.save([healthy, newer]), false);
   assert.deepEqual(read().sessions, [healthy, unavailable]);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).sessions[1], original);
@@ -593,9 +598,9 @@ test("failed last-session deletion retains the file and can be retried", async t
   assert.equal(fs.existsSync(file), false);
 });
 
-test("Ctrl+L removes old output from encrypted replay while retaining the live session and draft", async t => {
+test("Ctrl+L clears saved output while keeping the draft only in the current console", async t => {
   const { createTerminalWithScreen } = require("../helpers/submission-terminal.cjs");
-  const { terminal, history } = createTerminalWithScreen(t);
+  const { terminal, history, screenLines } = createTerminalWithScreen(t);
   const record = session();
   terminal.options = { ...terminal.options, ...record.terminal.options };
   terminal.runtimeBackend.getReconnectInfo = () => record.terminal.runtime;
@@ -606,26 +611,60 @@ test("Ctrl+L removes old output from encrypted replay while retaining the live s
   terminal.replayStartAbsoluteRow = 0;
   const initialReplay = terminal.terminalState = terminal.createReplayTerminal();
   t.after(() => { initialReplay.dispose(); terminal.terminalState.dispose(); });
+  const display = terminal.writeEmitter.fire;
+  terminal.writeEmitter.fire = text => { terminal.captureTerminalWrite(text); display(text); };
   terminal.captureTerminalWrite("R> print('OLD_PRINTED_VALUE')\r\nOLD_PRINTED_VALUE\r\n");
-  terminal.inputState.text = "draft <- 42";
-  terminal.inputState.cursorToEnd();
+  terminal.handleInput("draft <- ");
+  terminal.handleInput("\x1b[200~42\x1b[201~");
+  assert.match(screenLines().join("\n"), /draft <- 42/);
   terminal.rHistory.push("print('OLD_PRINTED_VALUE')");
   const snapshot = () => ({ ...record, terminal: terminal.exportPersistentState() });
   const { registry, file, read, keys } = fixture(t, { sessions: [] });
   await registry.load();
   assert.equal(await registry.save([snapshot()]), true);
   assert.match(read().sessions[0].terminal.ui.replay.lines.join("\n"), /OLD_PRINTED_VALUE/);
+  assert.doesNotMatch(read().sessions[0].terminal.ui.replay.lines.join("\n"), /draft <- 42/);
+  assert.equal(read().sessions[0].terminal.ui.inputCursorPosition, undefined);
+  assert.equal(terminal.inputState.cursorPosition, "draft <- 42".length);
   terminal.handleInput("\x0c");
   assert.equal(await registry.save([snapshot()]), true);
   const saved = read().sessions[0];
   assert.doesNotMatch(saved.terminal.ui.replay.lines.join("\n"), /OLD_PRINTED_VALUE/);
-  assert.equal(saved.terminal.ui.inputText, "draft <- 42");
+  assert.equal(saved.terminal.ui.inputText, undefined);
+  assert.equal(terminal.inputState.text, "draft <- 42");
   assert.deepEqual(history, ["print('OLD_PRINTED_VALUE')"]);
   assert.equal(fs.existsSync(file), true, "the living session still needs its reconnect record");
   registry.dispose();
   const restored = new PersistentSessionRegistry(file, keys.readKey);
   t.after(() => restored.dispose());
   assert.deepEqual(await restored.load(), [saved]);
+});
+
+test("old replay restores history with empty input until the live runtime supplies its prompt", t => {
+  const { createTerminal, runtime } = require("../helpers/submission-terminal.cjs");
+  const { terminal, commands } = createTerminal();
+  const ui = session().terminal.ui;
+  ui.inputText = "DO_NOT_EXECUTE()";
+  ui.inputCursorPosition = 7;
+  ui.mode = "reply"; ui.promptKind = "reply"; ui.replyPromptText = "Old question: ";
+  ui.replay.lines = ["R> 1 + 1", "[1] 2"];
+  ui.replay.finalRow = ui.replay.cursorRow = 1;
+  terminal.terminalState = terminal.createReplayTerminal();
+  terminal.applyPersistedUiSnapshot(ui);
+  t.after(() => terminal.terminalState.dispose());
+  assert.equal(terminal.inputState.text, "");
+  assert.equal(terminal.inputState.cursorPosition, 0);
+  assert.equal(terminal.mode, "starting");
+  assert.equal(terminal.promptReady, false);
+  assert.equal(terminal.replyPromptText, "");
+  assert.match(terminal.buildTerminalReplay().lines.join("\n"), /R> 1 \+ 1\n\[1\] 2/);
+  runtime.handleRuntimeControl(terminal.runtimeHostAdapter, {
+    type: "session-state", busy: false, wait: { kind: "top-level", prompt: "main" },
+  });
+  assert.equal(terminal.mode, "ready");
+  assert.equal(terminal.promptReady, true);
+  assert.equal(terminal.promptKind, "main");
+  assert.deepEqual(commands, []);
 });
 
 for (const order of ["valid-first", "invalid-first", "both-valid"]) {

@@ -135,8 +135,6 @@ type PersistedUiSnapshot = {
   pendingInitialPromptGap: boolean;
   lastWriteEndedWithNewline: boolean;
   hasReceivedOutput: boolean;
-  inputText: string;
-  inputCursorPosition: number;
   backendChildPid?: number;
 };
 
@@ -439,18 +437,17 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   private applyPersistedUiSnapshot(snapshot: PersistedUiSnapshot): void {
-    this.mode = snapshot.mode;
-    this.promptReady = snapshot.promptReady;
-    this.promptKind = snapshot.promptKind;
-    this.promptVisible = snapshot.promptVisible;
-    this.replyPromptText = snapshot.replyPromptText;
-    this.pendingPromptToken = snapshot.pendingPromptToken;
+    this.mode = "starting";
+    this.promptReady = false;
+    this.promptKind = "main";
+    this.promptVisible = false;
+    this.replyPromptText = "";
+    this.pendingPromptToken = false;
     this.pendingInitialPromptGap = snapshot.pendingInitialPromptGap;
     this.lastWriteEndedWithNewline = snapshot.lastWriteEndedWithNewline;
     this.hasReceivedOutput = snapshot.hasReceivedOutput;
     this.backendChildPid = snapshot.backendChildPid;
-    this.inputState.text = snapshot.inputText;
-    this.inputState.cursorPosition = snapshot.inputCursorPosition;
+    this.inputState.reset();
 
     this.terminalState.dispose();
     this.terminalState = this.createReplayTerminal();
@@ -3123,6 +3120,12 @@ export class RTerminal implements vscode.Pseudoterminal {
       return undefined;
     }
 
+    if (!runtimeBackend.getReconnectInfo(runtimeSession)) return undefined;
+    this.cancelPendingSubmissions();
+    this.inputState.reset();
+    this.pasteBuffer = "";
+    this.inBracketPaste = false;
+    this.savedHistoryInput = undefined;
     const state = this.exportPersistentState();
     if (!state) {
       return undefined;
@@ -3130,7 +3133,6 @@ export class RTerminal implements vscode.Pseudoterminal {
 
     runtimeBackend.detach(runtimeSession);
     this.attachment?.cancel();
-    this.cancelPendingSubmissions();
     this.rProcess = null;
     this.backendChildPid = undefined;
     this.sessionHostConnected = false;
@@ -3231,8 +3233,6 @@ export class RTerminal implements vscode.Pseudoterminal {
         pendingInitialPromptGap: this.pendingInitialPromptGap,
         lastWriteEndedWithNewline: this.lastWriteEndedWithNewline,
         hasReceivedOutput: this.hasReceivedOutput,
-        inputText: this.inputState.text,
-        inputCursorPosition: this.inputState.cursorPosition,
         backendChildPid: this.backendChildPid,
       },
     };

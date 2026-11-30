@@ -540,11 +540,25 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   for (const secret of ["SENSITIVE_UNSUBMITTED_INPUT", "REPLY: 中文 café 🙂", dir]) {
     assert.equal(encrypted.includes(secret), false, "session secrets must be encrypted on disk");
   }
-  backend.detach(session);
+  const { terminal: frontend } = require("./helpers/submission-terminal.cjs").createTerminal();
+  frontend.runtimeBackend = backend;
+  frontend.rProcess = session;
+  frontend.options = saved.terminal.options;
+  frontend.terminalState = frontend.createReplayTerminal();
+  frontend.inputState.insertText("stop('UNSUBMITTED_DRAFT_EXECUTED')");
+  const detachStart = events.length;
+  assert.equal(backend.sendSessionCommand(session, { type: "submit", code: "Sys.sleep(0.3); survived_detach <- 123" }), true);
+  await waitFor(() => events.slice(detachStart).some(event => event.type === "busy" && event.value), "execution before detach");
+  frontend.mode = "executing";
+  const detached = frontend.detachPersistentSession();
+  assert.ok(detached);
+  assert.equal(frontend.inputState.text, "");
+  assert.equal(detached.ui.inputText, undefined);
   assert.equal(alive(), true, "detach must preserve the R process");
   const restoredRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   t.after(() => restoredRegistry.dispose());
   const restoredRecords = await discoverSession(restoredRegistry, session.sessionId);
+  delete saved.terminal.ui.inputText;
   assert.deepEqual(restoredRecords, [saved], "runtime memory key must recover the complete replay after reload");
   restoredRegistry.dispose();
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "credentials must stay in runtime memory");
@@ -560,7 +574,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     assert.equal(credentialsOnly.length, 1);
     assert.deepEqual(credentialsOnly[0].terminal.runtime, reconnect);
     assert.deepEqual(credentialsOnly[0].terminal.ui.replay.lines, []);
-    assert.equal(credentialsOnly[0].terminal.ui.inputText, '');
+    assert.equal(credentialsOnly[0].terminal.ui.inputText, undefined);
     assert.equal(credentialsOnly[0].terminal.ui.promptReady, false);
     backend = new RustSidecarRuntimeBackend(binary);
     instrument(backend);
@@ -573,6 +587,8 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     assert.deepEqual(events.filter(event => event.type === 'library-paths').at(-1)?.paths,
       initialLibraries.paths, 'reconnecting receives the most recent completed library snapshot');
     await submit(`cat("RESTORED_${replay}:", answer, "\\n")`, `RESTORED_${replay}: 42`);
+    await submit('cat("DETACHED_EXECUTION:", survived_detach, "\\n")', "DETACHED_EXECUTION: 123");
+    assert.doesNotMatch(output, /Error.*UNSUBMITTED_DRAFT_EXECUTED/);
     assert.equal(backend.getPid(session), pid);
     if (replay === 'damaged') {
       assert.equal(fs.readFileSync(registryFile, 'utf8'), '{damaged');
@@ -789,7 +805,7 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
   process.kill(pid, 'SIGCONT');
   const [recovered] = await discoverSession(storage, handle.sessionId);
   assert.equal(recovered.terminal.runtime.sessionId, runtime.sessionId);
-  assert.equal(recovered.terminal.ui.inputText, 'unsent_result <- 42');
+  assert.equal(recovered.terminal.ui.inputText, undefined);
   await terminal.forceClose();
   assert.equal(isProcessAlive(pid), false);
   assert.equal(released, true);

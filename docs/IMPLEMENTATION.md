@@ -1093,9 +1093,12 @@ registry order, independently of key retrieval order.
 
 Ctrl+L clears captured console output from the in-memory replay. The next
 successful registry save records that cleared replay, normally within the
-five-second heartbeat or during detach/deactivation. The current draft input
-and reconnect record remain available. Command history has its own storage
-and deletion command.
+five-second heartbeat or during detach/deactivation. Unsubmitted typed or pasted
+input stays in the active console only. Detach discards it before capturing replay,
+without submitting it or interrupting running commands. Reattachment starts with an
+empty input buffer and cursor; historical draft fields are ignored. Previously
+submitted commands and output provide optional visual continuity. Command history
+has its own storage and deletion command.
 
 ### 4.3 Registry Loading And Pruning
 
@@ -1127,10 +1130,9 @@ contention permits five retries at five-second intervals; other failures pause t
 affected work. Retries use current records and retain locking and change detection.
 Discovery returns both available sessions and completeness, allowing management to
 distinguish empty results, incomplete checks and pending cleanup.
-Saved-file and replay failures also keep the management check incomplete. Temporary
-load-time key failures retain encrypted replay and retry on later saves. Recovery
-restores detached placeholders and saves newer live snapshots; transferred keys and
-decrypted buffers are cleared after each operation.
+Saved-file and replay failures also keep the management check incomplete. Unavailable
+replay permits reattachment with an empty console view. Later saves use current
+console replay; transferred keys and decrypted buffers are cleared after each operation.
 
 Protocol incompatibility ends the old persistent-session lifecycle. Activation reads
 the existing registry, identifies incompatible records and checks PID liveness. It
@@ -1237,7 +1239,7 @@ Attaching a detached console follows this implementation path:
    submitting its command only at an empty main prompt.
 
 Input changes schedule one deferred readiness check after the complete edit.
-Clearing a restored draft resumes pending attachment when live prompt state and
+Clearing input typed during attachment resumes it when live prompt state and
 the existing submission guards permit it. Buffered paste, queued input, running
 commands, and nested prompts defer attachment. The check preserves the current
 attempt count and leaves an exhausted attempt sequence blocked until recovery

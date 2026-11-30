@@ -12,7 +12,7 @@ function session({ legacy = false, pid = process.pid, cwd = "/original/project",
         replayColumns: 80, replayRows: 24, mode: "ready", promptKind: "main",
         promptReady: true, promptVisible: true, replyPromptText: "", pendingPromptToken: false,
         pendingInitialPromptGap: false, lastWriteEndedWithNewline: true, hasReceivedOutput: true,
-        inputText: "", inputCursorPosition: 0, backendChildPid: pid,
+        backendChildPid: pid,
       },
     },
   };
