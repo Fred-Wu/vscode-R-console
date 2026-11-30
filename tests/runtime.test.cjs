@@ -864,7 +864,9 @@ for (const shutdown of ['quit', 'manager', 'forced']) test(`${shutdown} shutdown
     // Advance only the age calculation; no long sleep is needed to test the startup grace.
     const clock = Date.now;
     Date.now = () => clock() + 31000;
-    try { await assert.rejects(readSessionConnection(runtime.sessionId), error => error.code === 'ECONNREFUSED'); }
+    // Linux may report a missing fallback after cleaning the refused endpoint.
+    try { await assert.rejects(readSessionConnection(runtime.sessionId), error =>
+      error.stage === 'transport' && ['ECONNREFUSED', 'ENOENT'].includes(error.code)); }
     finally { Date.now = clock; }
   }
   assert.equal(endpoints.some(endpoint => fs.existsSync(endpoint)), false, 'completed cleanup must unlink the broker');
