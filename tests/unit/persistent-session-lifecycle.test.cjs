@@ -4,12 +4,15 @@ const loadSource = require('../helpers/load-source.cjs');
 
 async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
-  let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown;
+  let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
-    inspectLegacySessions: async () => { events.push("legacy-check"); return startup.inspect ? startup.inspect() : []; },
     discovery: { complete: true },
-    discover: async () => { events.push('discover'); return initialSessions; },
+    discover: async () => {
+      events.push('discover');
+      if (!discovered) { discovered = true; registry.legacySessions = await startup.discover?.() ?? []; }
+      return initialSessions;
+    },
     restoreReplay: async entry => { events.push('replay'); return entry; },
     save: async () => { events.push('save'); return true; },
     cleanup: async () => { events.push('cleanup'); return true; },
@@ -42,6 +45,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
   try { await api.activate(context); }
   finally { global.setInterval = interval; }
   t.after(() => { for (const disposable of context.subscriptions) disposable.dispose(); });
+  await new Promise(resolve => setImmediate(resolve));
   const activationEvents = events.splice(0);
   return { ...api, activationEvents, events, information, warnings, errors, context, registry, vscode, heartbeat,
     setShutdown: action => { shutdown = action; },
@@ -109,10 +113,10 @@ for (const layout of ['attached', 'multiple attached', 'mixed', 'detached']) {
   });
 }
 
-test('manager discovers survivors after idle activation and never loads replay or saves', async t => {
+test('command activation discovers survivors and the manager never loads replay or saves', async t => {
   const entry = require('../helpers/persistent-session.cjs').session(), f = await fixture(t, [entry]);
-  assert.deepEqual(f.activationEvents, ['legacy-check']);
-  assert.equal(f.persistentSessionRecords.size, 0);
+  assert.deepEqual(f.activationEvents, ['discover']);
+  assert.equal(f.persistentSessionRecords.size, 1);
   f.registry.discovery = { complete: false };
   f.registry.restoreReplay = async () => { throw new Error('manager must not load replay'); };
   f.registry.save = async () => { throw new Error('manager must not save on opening'); };
@@ -296,24 +300,24 @@ test('reattaching an existing console does not schedule startup cleanup', async 
 });
 
 
-test('first activation offers old-session shutdown without opening the manager', async t => {
-  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
+for (const protocolVersion of [2, 4]) test(`first activation offers discovered protocol ${protocolVersion} session shutdown without opening the manager`, async t => {
+  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion });
   let offered;
-  const f = await fixture(t, [], { inspect: () => [old], offer: entries => { offered = entries; } });
-  assert.deepEqual([...f.activationEvents, ...f.events], ['legacy-check', 'legacy-offer']);
+  const f = await fixture(t, [], { discover: () => [old], offer: entries => { offered = entries; } });
+  assert.deepEqual([...f.activationEvents, ...f.events], ['discover', 'legacy-offer']);
   assert.deepEqual(offered, [old]);
 });
 
-for (const stage of ['inspection', 'offer']) test(`a pending startup ${stage} cannot delay activation or a new console`, async t => {
+for (const stage of ['discovery', 'offer']) test(`a pending startup ${stage} cannot delay activation or a new console`, async t => {
   const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
   const pending = new Promise(() => {});
-  const f = await fixture(t, [], { inspect: () => stage === 'inspection' ? pending : [old], offer: () => pending });
+  const f = await fixture(t, [], { discover: () => stage === 'discovery' ? pending : [old], offer: () => pending });
   await assert.rejects(f.createRTerminal(f.context), /runtime constructor reached/);
   assert.equal(f.events.at(-1), 'start');
 });
 
-test('startup inspection failure is sanitized and does not block manual discovery or console launch', async t => {
-  const f = await fixture(t, [], { inspect: () => { throw new SyntaxError('secret registry contents'); } });
+test('startup discovery failure is sanitized and does not block manual discovery or console launch', async t => {
+  const f = await fixture(t, [], { discover: () => { throw new SyntaxError('secret registry contents'); } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.errors.length, 1);
   assert.doesNotMatch(f.errors[0], /secret registry contents/);
@@ -324,7 +328,7 @@ test('startup inspection failure is sanitized and does not block manual discover
 
 test('deactivation suppresses a late startup shutdown offer', async t => {
   let release;
-  const f = await fixture(t, [], { inspect: () => new Promise(resolve => { release = resolve; }) });
+  const f = await fixture(t, [], { discover: () => new Promise(resolve => { release = resolve; }) });
   f.registry.hasLegacyPersistence = false;
   await f.deactivate();
   release([require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 })]);

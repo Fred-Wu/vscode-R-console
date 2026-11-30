@@ -1125,15 +1125,16 @@ has its own storage and deletion command.
 Extension activation creates the storage infrastructure and registers commands.
 Contributed R Console commands activate the extension on demand. VS Code startup,
 editor language and file type have no console activation event. Activation starts
-one background metadata check for surviving incompatible historical sessions and
-automatically offers verified shutdown. The requested command runs independently
-of the check and notification response. The check performs no broker discovery,
-replay decryption, bootstrap read, native helper launch or registry save. Manual
-manager opening and Refresh remain independent discovery operations.
+one background broker discovery pass for surviving sessions and
+automatically offers verified shutdown of incompatible runtimes. The requested command runs independently
+of discovery and the notification response. Discovery reads workspace-scoped
+runtime metadata without retrieving credentials, decrypting replay or reading
+bootstraps. Windows uses the native broker helper. The manager shares a pending
+activation discovery pass; later openings and Refresh start a new pass.
 
 Opening **Manage Persistent Sessions** or choosing **Refresh** enumerates broker
-endpoints through `src/Runtime/sessions/sessionReconnectStore.ts`. Each explicit
-request makes one bounded discovery pass. The manager merges discovered identities
+endpoints through `src/Runtime/sessions/sessionReconnectStore.ts`. Concurrent
+requests share one bounded discovery pass. The manager merges discovered identities
 with live views and retained detach snapshots. It also reads bounded historical
 plaintext registry metadata to identify incompatible sessions. This read performs no
 replay decryption or bootstrap access. Incomplete discovery appears in the
@@ -1166,16 +1167,18 @@ affected work. **Retry Saving and Cleanup** explicitly resumes affected persiste
 using current snapshots and envelope metadata. It performs no discovery or historical
 replay decryption. Locking and digest checks protect every replacement and deletion.
 
-Runtime registration, explicit broker discovery and historical plaintext metadata
-populate a bounded workspace-state index of live sessions. It retains UUID, PID,
-protocol, port, working directory and available display names across extension
-reloads, without credentials or console replay. First activation compares indexed
-protocols with the current protocol to identify sessions for the shutdown offer,
-including sessions registered before a protocol upgrade. This metadata check needs
-no broker enumeration or replay access. Missing shutdown credentials produce an
-actionable error while the incompatible entry remains visible. Index writes merge
-successfully read saved metadata before persisting, so recovery from a read failure
-preserves entries whose original historical file is unavailable.
+Broker-backed sessions retain discovery metadata in runtime memory. Activation
+compares discovered protocols with the current protocol and offers shutdown of
+incompatible runtimes, including sessions surviving a protocol upgrade. Both
+compatible and incompatible broker metadata stay in extension-host memory while
+the extension is active.
+
+Pre-broker historical sessions use a bounded workspace-state fallback containing
+UUID, PID, protocol, port, working directory and available display names, without
+credentials or replay. This preserves their visibility when historical credentials
+are unavailable; attempted shutdown then reports an actionable error. Fallback
+writes merge successfully read saved metadata before persisting, so recovery from
+a read failure preserves entries whose original historical file is unavailable.
 
 The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
 while any recorded historical session remains alive or unidentified. Its credentials

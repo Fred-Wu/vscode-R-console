@@ -174,8 +174,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 async function offerLegacySessionsAtStartup(registry: PersistentSessionStorage): Promise<void> {
   try {
-    const entries = await registry.inspectLegacySessions();
-    if (extensionHostDeactivating || persistentRegistry !== registry || !entries.length) return;
+    await discoverManagedPersistentSessions();
+    if (extensionHostDeactivating || persistentRegistry !== registry) return;
+    if (registry.discovery.failure) {
+      void vscode.window.showErrorMessage(`Could not check all running R Console sessions. ${registry.discovery.failure.message} Open Manage Persistent Sessions to retry.`);
+    }
+    const entries = registry.legacySessions;
+    if (!entries.length) return;
     await manageLegacySessions(registry, entries);
   } catch (error) {
     if (extensionHostDeactivating || persistentRegistry !== registry) return;
@@ -434,9 +439,12 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
 }
 
 async function discoverManagedPersistentSessions(): Promise<ManagedSession[]> {
-  if (persistentRegistry) {
-    await retryNativeHost(persistentRegistry.nativeHelper, async () => {
-      for (const entry of await persistentRegistry!.discover()) {
+  const registry = persistentRegistry;
+  if (registry) {
+    await retryNativeHost(registry.nativeHelper, async () => {
+      const entries = await registry.discover();
+      if (extensionHostDeactivating || persistentRegistry !== registry) return;
+      for (const entry of entries) {
         const id = entry.terminal.runtime.sessionId;
         // Locally captured output and names take precedence over discovery metadata.
         if (!persistentSessionRecords.has(id) || persistentSessionRecords.get(id)?.runtimeOnly) {
