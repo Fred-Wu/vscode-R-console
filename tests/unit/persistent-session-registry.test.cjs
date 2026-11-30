@@ -142,10 +142,10 @@ function fixture(t, content, { plaintext = false } = {}) {
   return { file, registry, read: () => keys.read(file), keys, errors };
 }
 
-test("workspace sessions keep their existing registry path", async () => {
+test("workspace replay path uses the backend protocol version", async () => {
   const storagePath = path.join(os.tmpdir(), "workspace-storage");
   assert.equal(await getPersistentSessionRegistryPath({ storageUri: { fsPath: storagePath } }),
-    path.join(storagePath, "persistent-sessions.json"));
+    path.join(storagePath, `persistent-sessions-v${loadSource("src/Runtime/backend/backendProtocol.ts").BACKEND_PROTOCOL_VERSION}.json`));
 });
 
 test("folderless windows preserve separate sessions across saves and reloads", async (t) => {
@@ -189,9 +189,8 @@ test("folderless windows preserve separate sessions across saves and reloads", a
 
 
 function shutdownRecord(entry) {
-  const { sessionId, pid, port, protocolVersion, authToken } = entry.terminal.runtime;
-  return { terminalName: entry.terminalName, terminal: { options: { cwd: entry.terminal.options.cwd }, runtime: { sessionId, pid, port, protocolVersion,
-    ...(authToken ? { authToken } : {}) } } };
+  const { sessionId, pid, port, protocolVersion } = entry.terminal.runtime;
+  return { terminalName: entry.terminalName, terminal: { options: { cwd: entry.terminal.options.cwd }, runtime: { sessionId, pid, port, protocolVersion } } };
 }
 
 for (const protocolVersion of [2, 3]) {
@@ -219,7 +218,9 @@ for (const other of [session(), session({ protocolVersion: 99 }), null, session(
     const { registry, file } = fixture(t, { sessions: [old, other] }, { plaintext: true });
     const original = fs.readFileSync(file);
     await registry.prepare();
-    assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
+    const expected = [shutdownRecord(old)];
+    if (other?.terminal.runtime.authToken === "bad") expected.push(shutdownRecord(other));
+    assert.deepEqual(registry.legacySessions, expected, "invalid credentials cannot hide a known historical identity");
     assert.equal(await registry.save([session()]), false);
     assert.deepEqual(fs.readFileSync(file), original);
   });

@@ -7,14 +7,12 @@ async function fixture(t, initialSessions = [], startup = {}) {
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
-    releaseStartupLegacySessions() {},
     inspectLegacySessions: async () => { events.push("legacy-check"); return startup.inspect ? startup.inspect() : []; },
     discovery: { complete: true },
     discover: async () => { events.push('discover'); return initialSessions; },
     restoreReplay: async entry => { events.push('replay'); return entry; },
     save: async () => { events.push('save'); return true; },
     cleanup: async () => { events.push('cleanup'); return true; },
-    beginNewSession: async () => { events.push('reset'); return true; },
     dispose() {},
   };
   const disposable = () => ({ dispose() {} });
@@ -277,7 +275,7 @@ for (const path of ['heartbeat', 'manager prune', 'terminal close']) test(`natur
 });
 
 
-for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) test(`obsolete persistence retirement follows a fresh runtime's ${outcome}`, async t => {
+for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) test(`ended-session cleanup follows a fresh runtime's ${outcome}`, async t => {
   const f = await fixture(t);
   const terminal = { attachment: {}, getPid() {}, exportPersistentState() {}, onDidChangePid: () => ({ dispose() {} }) };
   f.createConsoleRecord(terminal, { kind: 'panel' }, true);
@@ -286,10 +284,10 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) test(`ob
   if (outcome === 'ready') terminal.attachment.onReady();
   else terminal.attachment.onFailure({ stage: outcome === 'runtime failure' ? 'runtime' : 'vscode-r', message: 'failed' });
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, outcome === 'runtime failure' ? [] : ['reset']);
+  assert.deepEqual(f.events, outcome === 'runtime failure' ? [] : ['cleanup']);
 });
 
-test('reattaching an existing console leaves obsolete persistence intact', async t => {
+test('reattaching an existing console does not schedule startup cleanup', async t => {
   const f = await fixture(t);
   const terminal = { attachment: { runtimeReady: true }, getPid() {}, exportPersistentState() {}, onDidChangePid: () => ({ dispose() {} }) };
   f.createConsoleRecord(terminal, { kind: 'panel' });

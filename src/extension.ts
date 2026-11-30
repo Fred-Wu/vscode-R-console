@@ -120,7 +120,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   persistentRegistry = new PersistentSessionStorage(await getPersistentSessionRegistryPath(context),
     identity => readSessionRegistryKey(identity, getBundledRustSidecarPath(context.extensionUri.fsPath)),
     message => { void vscode.window.showErrorMessage(message); },
-    getBundledRustSidecarPath(context.extensionUri.fsPath));
+    getBundledRustSidecarPath(context.extensionUri.fsPath), undefined, context.workspaceState);
   persistentSessionRecords.clear();
   persistentCleanupRequested = false;
   startPersistentSessionRegistry(context);
@@ -174,14 +174,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 async function offerLegacySessionsAtStartup(registry: PersistentSessionStorage): Promise<void> {
   try {
-    const entries = await registry.inspectLegacySessions(true);
+    const entries = await registry.inspectLegacySessions();
     if (extensionHostDeactivating || persistentRegistry !== registry || !entries.length) return;
     await manageLegacySessions(registry, entries);
   } catch (error) {
     if (extensionHostDeactivating || persistentRegistry !== registry) return;
     const failure = sessionFailure(error, "read", error instanceof SyntaxError ? "invalid" : "file");
     void vscode.window.showErrorMessage(`Could not check older R Console sessions. ${failure.message} Open Manage Persistent Sessions to retry.`);
-  } finally { registry.releaseStartupLegacySessions(); }
+  }
 }
 
 function normalizeRExecutablePathForComparison(rPath: string): string {
@@ -952,18 +952,18 @@ function createConsoleRecord(
     schedulePersistPersistentSessions();
   });
 
-  const retireObsoletePersistence = (): void => {
+  const cleanupEndedSessions = (): void => {
     if (!newSession || !rTerminal.attachment.runtimeReady) return;
     newSession = false;
-    void persistentRegistry?.beginNewSession();
+    void persistentRegistry?.cleanup();
   };
   rTerminal.attachment.onReady = () => {
-    retireObsoletePersistence();
+    cleanupEndedSessions();
     const id = getPersistentSessionIdForRecord(record);
     if (id) attachmentFailures.delete(id);
   };
   rTerminal.attachment.onFailure = failure => {
-    retireObsoletePersistence();
+    cleanupEndedSessions();
     const id = getPersistentSessionIdForRecord(record);
     if (!id) {
       void vscode.window.showErrorMessage(failure.message);

@@ -978,9 +978,12 @@ The handle is used for all protocol commands and for exporting reconnect state.
 ### 4.2 Persisted Console Records
 
 Workspaces store self-managed console records in
-`context.storageUri/persistent-sessions.json`. A window without a folder stores
-its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions.json`.
-The extension saves the window ID in `context.workspaceState` and reuses it on reload.
+`context.storageUri/persistent-sessions-v<protocol>.json`. A window without a folder stores
+its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions-v<protocol>.json`.
+The protocol suffix comes from `BACKEND_PROTOCOL_VERSION`; protocol 4 uses
+`persistent-sessions-v4.json`. The JSON envelope retains its separate storage-format
+`version`, currently 1. The extension saves the window ID in `context.workspaceState`
+and reuses it on reload. Existing unversioned historical files remain in place.
 
 The live runtime broker holds the session connection identity and original launch
 options, including R executable, arguments, working directory and bracketed-paste
@@ -994,10 +997,11 @@ its connection record through the same protected broker used for credentials.
 Discovery checks the enumerated candidates with four concurrent requests and a
 five-second scheduling budget. Stale endpoints do not impose a count-based cutoff.
 When the scheduling budget expires, explicit Refresh continues from the next candidate. The broker retains the original terminal options and session identity,
-bound to the SHA-256 digest of the absolute registry path. A live runtime can restore
+bound to the SHA-256 digest of the absolute unversioned workspace registry path.
+The scope remains stable across protocol-specific replay filenames. A live runtime can restore
 an empty console view when replay is missing, malformed or cannot be decrypted.
 Valid replay restores its saved UI state after matching a runtime in the same scope.
-Older runtimes without credential-broker support require a new R session.
+Historical incompatible runtimes remain available for manual shutdown.
 
 On Unix, the broker registers a process-exit handler so normal R shutdown removes
 its socket even when R exits without unwinding Rust stack frames. Rust destruction
@@ -1012,7 +1016,7 @@ authentication failures preserve the endpoint. Abrupt termination can leave a so
 until a subsequent explicit discovery scan confirms it is stale.
 
 
-The single `persistent-sessions.json` stores encrypted replay/UI payloads and their
+The current protocol's versioned JSON file stores encrypted replay/UI payloads and their
 non-secret identities. Each session uses its own AES-256-GCM key, fresh 96-bit nonces,
 and 128-bit authentication tags. The registry path, format version, session UUID and
 runtime PID form authenticated associated data. The cleartext JSON envelope contains
@@ -1163,14 +1167,20 @@ using current snapshots and envelope metadata. It performs no discovery or histo
 replay decryption. Locking and digest checks protect every replacement and deletion.
 
 Broker discovery and historical plaintext metadata identify incompatible runtimes.
-Historical shutdown identity, display name, working directory and credentials are
-retained in extension-host memory until the runtime exits or the extension is
-disposed. Credentials are used only after explicit shutdown confirmation. A new
-console can retire obsolete plaintext persistence while the old session remains
-available for verified shutdown in the same window. Protocol-1 bootstrap identity
-evidence is retained for that shutdown and removed after exit or extension disposal.
-Historical encrypted rows retain their ciphertext until their runtime exits.
-Extension activation and manager discovery leave historical files alone.
+A bounded workspace-state index retains their UUID, PID, protocol, port, display
+name and working directory across extension reloads. The index contains no
+credentials or console replay. Once indexed, their visibility does not depend on
+reading a credential source or a replay file. Missing shutdown credentials produce
+an actionable error while the incompatible entry remains visible.
+
+The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
+while any recorded historical session remains alive or unidentified. Its credentials
+are used only after explicit shutdown confirmation. Historical bootstrap identity
+evidence also remains until that session exits. New consoles save to their own
+protocol-versioned file without modifying the historical file. No migration occurs.
+An existing unversioned encrypted file can supply optional replay for a selected
+compatible runtime; fresh snapshots are saved to the current protocol's file.
+Historical encrypted files retain live ciphertext and are cleaned after runtime exit.
 
 The startup notification retains its existing Close Old Session and Cancel actions.
 After dismissal, Manage Persistent Sessions includes incompatible runtimes under
@@ -1179,9 +1189,9 @@ Their first-line description is “Incompatible — cannot attach; shutdown reco
 The detail line retains the working directory and session ID. Attach and Detach
 operations select only compatible sessions. Refresh updates the list without
 repeating the startup notification. Close All confirms the incompatible count and
-uses each selected runtime's verified shutdown path. These retained historical
-records are never saved into current replay; protocol-2 shutdown credentials cannot
-be recovered after extension reload once their original file has been retired.
+uses each selected runtime's verified shutdown path. The retained historical
+records stay separate from current replay, so declining shutdown continues to leave
+the same entry and verified Close actions available after reload.
 
 Confirmed shutdown uses the saved port and session-specific credential for mutual
 authentication. The backend must report the recorded PID, protocol version,
@@ -1200,12 +1210,10 @@ heartbeat also runs while obsolete persistence remains, even with no current con
 If an old R session subsequently exits, the heartbeat removes its bootstrap and
 removes the registry once the remaining sessions have exited.
 
-A successfully started new R Console schedules retirement of obsolete plaintext
-persistence and its validated bootstrap paths independently of console execution.
-Old runtimes may continue running while the new console saves encrypted replay.
-Invalid launch requests and failed runtime startup preserve the old files. File
-deletion failures retain the registry, report the persistence failure and pause
-cleanup for explicit retry; the new runtime remains usable and discoverable.
+A successfully started new R Console schedules cleanup of already-ended sessions.
+Living incompatible sessions keep their historical files, bootstraps and indexed
+metadata. File deletion failures preserve the affected data and remain available for
+explicit retry. Current runtime startup and versioned replay saving remain independent.
 
 Old replay and credentials are never migrated or written to SecretStorage. Registry
 changes remain protected by the file lock and digest check. Bootstrap cleanup uses

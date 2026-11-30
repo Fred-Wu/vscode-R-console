@@ -99,7 +99,7 @@ test('runtime initialization registers discovery before authentication and any r
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-initial-registration-'));
-  const file = path.join(directory, 'persistent-sessions.json');
+  const file = path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
   const binary = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
   const storage = new PersistentSessionStorage(file, undefined, undefined, binary);
   const reader = new PersistentSessionStorage(file, undefined, undefined, binary);
@@ -260,7 +260,7 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   const { readSessionRegistryKey } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
   const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
-  const file = path.join(directory, "persistent-sessions.json");
+  const file = path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
   const current = new PersistentSessionStorage(file, keyReader, undefined, binary);
   t.after(() => current.dispose());
   await current.discover();
@@ -268,7 +268,7 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   current.dispose();
   fs.unlinkSync(file);
   backend.detach(handle);
-  const upgraded = new registry.PersistentSessionStorage(file, keyReader, undefined, binary);
+  const upgraded = new registry.PersistentSessionStorage(path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION + 1}.json`), keyReader, undefined, binary);
   t.after(() => upgraded.dispose());
   assert.deepEqual(await discoverSession(upgraded, handle.sessionId), [], "older protocols must not reattach");
   assert.equal(upgraded.legacySessions.length, 1, "memory discovery must preserve authenticated shutdown");
@@ -524,7 +524,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   assert.ok(reconnect);
   const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
   const { session: savedSession } = require("./helpers/persistent-session.cjs");
-  const registryFile = path.join(dir, "persistent-sessions.json");
+  const registryFile = path.join(dir, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
   const { readSessionRegistryKey } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
   const registry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
@@ -764,7 +764,7 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
   const { createTerminal } = require('./helpers/submission-terminal.cjs');
   const { session: savedSession } = require('./helpers/persistent-session.cjs');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-ordinary-close-'));
-  const file = path.join(directory, 'persistent-sessions.json');
+  const file = path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
   const binary = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
   const storage = new PersistentSessionStorage(file, undefined, undefined, binary);
   const backend = new RustSidecarRuntimeBackend(binary);
