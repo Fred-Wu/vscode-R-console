@@ -1,12 +1,14 @@
 // Read the effective R library search order only at a completed main prompt.
 // This fixed base-environment call never evaluates user-supplied console text.
 use crate::protocol::OutputSink;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
 type Sexp = *mut c_void;
 
 #[derive(Clone, Copy)]
+#[repr(C)]
+// Keep the layout in sync with RlpApi in library_paths_guard.c.
 pub(crate) struct LibraryPathsApi {
     pub install: unsafe extern "C" fn(*const c_char) -> Sexp,
     pub lang1: unsafe extern "C" fn(Sexp) -> Sexp,
@@ -19,12 +21,13 @@ pub(crate) struct LibraryPathsApi {
     pub translate_utf8: unsafe extern "C" fn(Sexp) -> *const c_char,
     pub top_level_exec: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void) -> c_int,
     pub base_env: usize,
+    pub vmax_get: unsafe extern "C" fn() -> *mut c_void,
+    pub vmax_set: unsafe extern "C" fn(*const c_void),
 }
 
-struct ReadContext {
-    api: LibraryPathsApi,
-    paths: Vec<String>,
-    success: bool,
+extern "C" {
+    fn rlp_read(api: *const LibraryPathsApi, bytes: *mut u8, capacity: usize,
+        lengths: *mut usize, max_paths: usize, count: *mut usize) -> c_int;
 }
 
 const MAX_PATHS: usize = 256;
@@ -34,43 +37,32 @@ const MAX_PATH_BYTES: usize = 128 * 1024 - 4 * (MAX_PATHS + 1);
 impl LibraryPathsApi {
     // Must run on R's main thread, never while R is evaluating a submission.
     fn read(self) -> Option<Vec<String>> {
-        let mut context = ReadContext { api: self, paths: Vec::new(), success: false };
+        // All buffers live outside the C-only R error boundary. No transient
+        // R string pointer or partially read snapshot escapes it.
+        let mut bytes = vec![0u8; MAX_PATH_BYTES];
+        let mut lengths = [0usize; MAX_PATHS];
+        let mut count = 0;
         let ok = unsafe {
-            (self.top_level_exec)(read_paths, (&mut context as *mut ReadContext).cast())
+            rlp_read(&self, bytes.as_mut_ptr(), bytes.len(),
+                lengths.as_mut_ptr(), lengths.len(), &mut count)
         };
-        (ok != 0 && context.success).then_some(context.paths)
-    }
-}
-
-unsafe extern "C" fn read_paths(data: *mut c_void) {
-    let context = &mut *(data as *mut ReadContext);
-    let api = context.api;
-    let call = (api.protect)((api.lang1)((api.install)(b".libPaths\0".as_ptr().cast())));
-    let mut error = 0;
-    let paths = (api.protect)((api.try_eval)(call, *(api.base_env as *mut Sexp), &mut error));
-    if error == 0 && (api.is_string)(paths) != 0 {
-        let length = (api.length)(paths);
-        if length >= 0 && (length as usize) <= MAX_PATHS {
-            let mut bytes = 0;
-            let mut valid = true;
-            for index in 0..length {
-                let ptr = (api.translate_utf8)((api.string_elt)(paths, index as isize));
-                if ptr.is_null() {
-                    valid = false;
-                    break;
-                }
-                let value = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-                bytes += value.len();
-                if bytes > MAX_PATH_BYTES {
-                    valid = false;
-                    break;
-                }
-                context.paths.push(value);
-            }
-            context.success = valid;
+        if ok == 0 { return None; }
+        let lengths = lengths.get(..count)?;
+        let mut paths = Vec::with_capacity(count);
+        let mut offset = 0usize;
+        let mut utf8_bytes = 0usize;
+        for &length in lengths {
+            let end = offset.checked_add(length)?;
+            let value = String::from_utf8_lossy(bytes.get(offset..end)?).into_owned();
+            utf8_bytes = utf8_bytes.checked_add(value.len())?;
+            // Lossy conversion can expand invalid bytes. Bound the actual
+            // UTF-8 payload as well as the raw native copy.
+            if utf8_bytes > MAX_PATH_BYTES { return None; }
+            paths.push(value);
+            offset = end;
         }
+        Some(paths)
     }
-    (api.unprotect)(2);
 }
 
 #[derive(Default)]
@@ -114,6 +106,13 @@ pub(crate) fn publish_latest(output: &OutputSink) {
 #[cfg(test)]
 mod tests {
     use super::Snapshot;
+
+    extern "C" { fn rlp_test_error_and_recovery() -> std::ffi::c_int; }
+
+    #[test]
+    fn library_path_errors_and_interrupts_stay_inside_c_and_recover() {
+        assert_eq!(unsafe { rlp_test_error_and_recovery() }, 1);
+    }
 
     #[test]
     fn tracks_add_remove_reorder_and_unchanged_paths() {

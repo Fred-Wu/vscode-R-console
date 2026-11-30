@@ -1728,6 +1728,8 @@ mod unix_host {
                     translate_utf8: load_function(&library, b"Rf_translateCharUTF8\0")?,
                     top_level_exec: load_function(&library, b"R_ToplevelExec\0")?,
                     base_env: load_global::<Sexp>(&library, b"R_BaseEnv\0")? as usize,
+                    vmax_get: load_function(&library, b"vmaxget\0")?,
+                    vmax_set: load_function(&library, b"vmaxset\0")?,
                 },
                 tag: load_function(&library, b"TAG\0")?,
                 cdr: load_function(&library, b"CDR\0")?,

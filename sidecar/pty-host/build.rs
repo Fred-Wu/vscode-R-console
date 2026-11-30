@@ -5,9 +5,11 @@ fn main() {
     // C owns the R error/interrupt boundary: no R longjmp can cross Rust.
     cc::Build::new()
         .file("src/runtime/member_guard.c")
+        .file("src/runtime/library_paths_guard.c")
         .warnings(true)
         .compile("r_console_member_guard");
     println!("cargo:rerun-if-changed=src/runtime/member_guard.c");
+    println!("cargo:rerun-if-changed=src/runtime/library_paths_guard.c");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let host = env::var("HOST").unwrap_or_default();

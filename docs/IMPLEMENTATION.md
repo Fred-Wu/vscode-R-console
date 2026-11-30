@@ -1275,7 +1275,15 @@ and uses R's normal project and user startup library paths (including renv or uv
 activation through .Rprofile). It does not use vscode-R's r.libPaths or
 r.useRenvLibPath settings. The embedded R host reads the fixed base `.libPaths()`
 call at a completed main prompt, publishing a bounded,
-ordered snapshot only when the effective search order changes. The console's
+ordered snapshot only when the effective search order changes. Evaluation,
+inspection and UTF-8 conversion execute inside a C-only `R_ToplevelExec`
+boundary in `runtime/library_paths_guard.c`. The callback copies up to 256 paths
+into caller-owned buffers within the control-frame byte budget and releases each
+translation's temporary R allocation after copying it. Rust constructs strings
+after the guard returns successfully and checks the resulting UTF-8 byte budget.
+R errors, interrupts and invalid or oversized results discard the incomplete
+snapshot, retain the last published paths, and allow another read at the next
+main prompt. The console's
 completion client gives that snapshot priority over the LSP's own startup paths
 and sends the ordered directory list over the authenticated LSP connection using
 `rConsole/syncLibraryPaths`. The server applies R's `.libPaths()` rules with

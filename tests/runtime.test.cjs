@@ -19,6 +19,73 @@ async function discoverSession(storage, sessionId) {
   }
 }
 
+test('library-path R errors discard partial snapshots and recover in the same session', { timeout: 30000 }, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-library-boundary-'));
+  const extra = path.join(directory, 'valid-library');
+  fs.mkdirSync(extra);
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
+  const env = { ...process.env, R_HOME: rHome };
+  if (process.platform === 'linux') {
+    env.LD_LIBRARY_PATH = [path.join(rHome, 'lib'), env.LD_LIBRARY_PATH].filter(Boolean).join(':');
+  }
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const handle = backend.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env });
+  let output = '', failure, prompts = 0;
+  const snapshots = [];
+  t.after(async () => {
+    const pid = backend.getPid(handle);
+    backend.close(handle); backend.detach(handle);
+    await delay(100);
+    if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  backend.attach(handle, {
+    onStdout: text => { output += text; },
+    onStderr: text => { output += text; },
+    onError: error => { failure = error; },
+    onControl: event => {
+      if (event.type === 'prompt' && event.kind === 'main') prompts++;
+      if (event.type === 'library-paths') snapshots.push(event.paths);
+    },
+  });
+  const waitFor = async predicate => {
+    const deadline = Date.now() + 10000;
+    while (!predicate()) {
+      if (failure) throw failure;
+      assert.ok(Date.now() < deadline, output);
+      await delay(20, undefined, { signal: t.signal });
+    }
+  };
+  const submit = async code => {
+    const before = prompts;
+    assert.equal(backend.sendSessionCommand(handle, { type: 'submit', code }), true);
+    await waitFor(() => prompts > before);
+  };
+  await waitFor(() => prompts > 0 && snapshots.length && backend.canUseSessionCommands(handle));
+  const original = snapshots.at(-1);
+  // Ordinary .libPaths() rejects bytes-encoded paths. Inject private R state
+  // solely to exercise a native conversion error after one valid copied path.
+  await submit(`saved_paths <- .libPaths(); good_path <- ${JSON.stringify(extra.replaceAll('\\', '/'))}; bad_path <- rawToChar(as.raw(255L)); Encoding(bad_path) <- "bytes"`);
+  const before = snapshots.length;
+  await submit('assign(".lib.loc", c(good_path, bad_path), envir = environment(base::.libPaths))');
+  assert.match(output, /translating strings with "bytes" encoding is not allowed/);
+  assert.equal(snapshots.length, before, 'a valid prefix must not replace the previous snapshot');
+  assert.deepEqual(snapshots.at(-1), original);
+  await submit('cat("LIBRARY_BOUNDARY_ALIVE:", 6 * 7, "\\n")');
+  assert.match(output, /LIBRARY_BOUNDARY_ALIVE: 42/);
+  assert.equal(snapshots.length, before);
+  await submit('.libPaths(c(good_path, saved_paths))');
+  assert.equal(snapshots.length, before + 1, 'the next valid snapshot must publish');
+  assert.ok(snapshots.at(-1)[0].endsWith('/valid-library'));
+  await submit('.libPaths(saved_paths)');
+  assert.deepEqual(snapshots.at(-1), original);
+  const restored = snapshots.length;
+  await submit('invisible(gc())');
+  assert.equal(snapshots.length, restored, 'unchanged paths remain quiet after recovery');
+});
+
 test('runtime initialization registers discovery before authentication and any replay save', { timeout: 30000 }, async t => {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
