@@ -32,9 +32,6 @@
     "statistics",
     "data-science"
   ],
-  "activationEvents": [
-    "onStartupFinished"
-  ],
   "files": [
     "dist/**",
     "images/**",

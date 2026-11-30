@@ -744,6 +744,8 @@ export class PersistentSessionStorage {
   private readonly scope: string;
   private readonly registered = new Set<string>();
   private legacyFileRecords: ShutdownRecord[] = [];
+  private readonly startupShutdownRecords = new Map<LegacyConsoleRecord, ShutdownRecord>();
+  private startupInspection: Promise<LegacyConsoleRecord[]> | undefined;
   private readonly legacyRuntimeRecords = new Map<string, ShutdownRecord>();
   private readonly reportedErrors = new Set<string>();
   private reporting = true;
@@ -812,7 +814,11 @@ export class PersistentSessionStorage {
   /** Called only after the user confirms shutdown of this historical identity. */
   async resolveLegacySession(entry: LegacyConsoleRecord): Promise<LegacyConsoleRecord> {
     const selected = shutdownRecord(entry);
-    if (!selected) throw new Error("Invalid old session identity");
+    if (!selected || this.disposed) throw new Error("Invalid old session identity");
+    const startupRecord = this.startupShutdownRecords.get(entry);
+    if (startupRecord && identityKey(startupRecord.terminal.runtime) === identityKey(selected.terminal.runtime)
+      && startupRecord.terminal.runtime.port === selected.terminal.runtime.port
+      && startupRecord.terminal.runtime.protocolVersion === selected.terminal.runtime.protocolVersion) return shutdownRecord(startupRecord)!;
     if (this.legacyRuntimeRecords.has(identityKey(selected.terminal.runtime))) return shutdownMetadata(selected);
     let records: ShutdownRecord[];
     try { records = await readHistoricalSessions(this.filePath); }
@@ -826,6 +832,8 @@ export class PersistentSessionStorage {
 
   beginNewSession(): Promise<boolean> {
     const pending = this.queue.then(async () => {
+      // Capture the startup offer before retiring its original file. R is already running.
+      await this.startupInspection?.catch(() => {});
       if (this.disposed) return false;
       await this.replay.prepare();
       const complete = await this.replay.beginNewSession();
@@ -869,6 +877,32 @@ export class PersistentSessionStorage {
     return pending;
   }
 
+  /** Metadata-only upgrade check, independent of broker discovery and replay work. */
+  inspectLegacySessions(retainForStartupOffer = false): Promise<LegacyConsoleRecord[]> {
+    const inspection = (async () => {
+      if (this.disposed) return [];
+      const historical = await readHistoricalSessions(this.filePath);
+      if (this.disposed) return [];
+      this.legacyFileRecords = historical.map(shutdownMetadata);
+      const live = this.legacyFileRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
+      if (retainForStartupOffer) {
+        for (const entry of live) {
+          const original = historical.find(row => identityKey(row.terminal.runtime) === identityKey(entry.terminal.runtime));
+          if (original) this.startupShutdownRecords.set(entry, original);
+        }
+      }
+      return live;
+    })();
+    if (retainForStartupOffer) this.startupInspection = inspection;
+    return inspection;
+  }
+
+  /** Historical credentials exist only in memory while the startup offer is pending. */
+  releaseStartupLegacySessions(): void {
+    this.startupShutdownRecords.clear();
+    this.startupInspection = undefined;
+  }
+
   /** Enumerate brokers only for an explicit manager open or refresh. */
   async discover(): Promise<PersistedConsoleRecord[]> {
     if (this.disposed) return [];
@@ -897,8 +931,7 @@ export class PersistentSessionStorage {
       }
     } catch (error) { this.discovery = { complete: false, failure: sessionFailure(error, "discovery") }; }
     try {
-      const historical = await readHistoricalSessions(this.filePath);
-      if (!this.disposed) this.legacyFileRecords = historical.map(shutdownMetadata);
+      await this.inspectLegacySessions();
     } catch (error) {
       this.discovery = { complete: false, failure: sessionFailure(error, "read") };
     }
@@ -1047,6 +1080,7 @@ export class PersistentSessionStorage {
     this.registered.clear();
     this.legacyRuntimeRecords.clear();
     this.legacyFileRecords = [];
+    this.releaseStartupLegacySessions();
     this.replay.dispose();
   }
 }

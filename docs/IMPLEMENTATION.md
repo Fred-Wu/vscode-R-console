@@ -1122,9 +1122,13 @@ has its own storage and deletion command.
 ### 4.3 Registry Loading And Pruning
 
 Extension activation creates the storage infrastructure and registers commands.
-The manifest uses `onStartupFinished`; contributed commands can also activate the
-extension. Editor language and file type have no console activation event. Activation
-performs no broker discovery, replay loading, native helper launch or registry save.
+Contributed R Console commands activate the extension on demand. VS Code startup,
+editor language and file type have no console activation event. Activation starts
+one background metadata check for surviving incompatible historical sessions and
+automatically offers verified shutdown. The requested command runs independently
+of the check and notification response. The check performs no broker discovery,
+replay decryption, bootstrap read, native helper launch or registry save. Manual
+manager opening and Refresh remain independent discovery operations.
 
 Opening **Manage Persistent Sessions** or choosing **Refresh** enumerates broker
 endpoints through `src/Runtime/sessions/sessionReconnectStore.ts`. Each explicit
@@ -1163,7 +1167,12 @@ replay decryption. Locking and digest checks protect every replacement and delet
 
 Broker discovery and historical plaintext metadata identify incompatible runtimes
 for explicit legacy management. The manager retains only shutdown identity metadata;
-confirmation resolves the selected historical credential from the original file.
+manual confirmation resolves the selected historical credential from the original
+file. The automatic startup offer retains its historical shutdown credentials in
+memory until the offer completes, so a concurrent new console can retire obsolete
+persistence without invalidating the offered shutdown. Credentials are used only
+after explicit shutdown confirmation and released on dismissal, completion or
+extension disposal.
 Historical plaintext records remain available for verified shutdown until a new
 console successfully starts. Historical encrypted rows retain their ciphertext until their
 runtime exits. Extension activation and manager discovery leave historical files alone.

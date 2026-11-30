@@ -533,3 +533,50 @@ test('obsolete file deletion failure preserves data and reports failure while ne
   assert.equal(await registry.save([current]), true);
   assert.equal(f.keys.read(f.file).sessions.length, 1);
 });
+
+
+test('startup inspection identifies surviving historical sessions without broker or replay operations', async t => {
+  const f = fixture(t), old = session({ protocolVersion: 2 }), current = session();
+  const stopped = await runtimeProcess(t), dead = session({ protocolVersion: 2, pid: stopped.pid });
+  await stopped.stop();
+  const original = JSON.stringify({ sessions: [old, dead, current] });
+  fs.writeFileSync(f.file, original);
+  const bootstrap = historicalBootstrap(t, old, 'not read');
+  const registry = f.create(() => { throw new Error('startup must not retrieve keys'); });
+  registry.queue = new Promise(() => {});
+  registry.replay.prepare = () => { throw new Error('startup must not prepare replay'); };
+  f.store.load = () => { throw new Error('startup must not discover brokers'); };
+  const found = await registry.inspectLegacySessions();
+  assert.equal(found.length, 1);
+  assert.equal(found[0].terminal.runtime.sessionId, old.terminal.runtime.sessionId);
+  assert.equal(found[0].terminal.runtime.authToken, undefined);
+  assert.deepEqual(f.events, []);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+  assert.equal(fs.readFileSync(bootstrap, 'utf8'), 'not read');
+});
+
+for (const saved of ['missing', 'encrypted']) test(`startup inspection leaves ${saved} persistence alone`, async t => {
+  const f = fixture(t);
+  if (saved === 'encrypted') await f.create().save([session()]);
+  const before = fs.existsSync(f.file) ? fs.readFileSync(f.file, 'utf8') : undefined;
+  f.events.length = 0;
+  assert.deepEqual(await f.create().inspectLegacySessions(), []);
+  assert.deepEqual(f.events, []);
+  assert.equal(fs.existsSync(f.file) ? fs.readFileSync(f.file, 'utf8') : undefined, before);
+});
+
+
+test('startup shutdown selection survives new-console retirement until the offer completes', async t => {
+  const f = fixture(t), old = session({ protocolVersion: 2 });
+  fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
+  const registry = f.create();
+  const checking = registry.inspectLegacySessions(true);
+  const retiring = registry.beginNewSession();
+  const [selected] = await checking;
+  assert.equal(await retiring, true);
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(selected.terminal.runtime.authToken, undefined);
+  assert.equal((await registry.resolveLegacySession(selected)).terminal.runtime.authToken, old.terminal.runtime.authToken);
+  registry.releaseStartupLegacySessions();
+  await assert.rejects(registry.resolveLegacySession(selected), /identity has changed/);
+});

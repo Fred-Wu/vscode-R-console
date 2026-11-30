@@ -2,11 +2,13 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 
-async function fixture(t, initialSessions = []) {
-  const events = [], information = [], warnings = [];
+async function fixture(t, initialSessions = [], startup = {}) {
+  const events = [], information = [], warnings = [], errors = [];
   let options = { rPath: '/R', rArgs: [] }, allowReset = true, heartbeat, shutdown;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
+    releaseStartupLegacySessions() {},
+    inspectLegacySessions: async () => { events.push("legacy-check"); return startup.inspect ? startup.inspect() : []; },
     discovery: { complete: true },
     discover: async () => { events.push('discover'); return initialSessions; },
     restoreReplay: async entry => { events.push('replay'); return entry; },
@@ -21,7 +23,7 @@ async function fixture(t, initialSessions = []) {
     workspace: { isTrusted: true, workspaceFolders: [], getConfiguration: () => ({ get: () => true }), onDidChangeConfiguration: disposable },
     window: { terminals: [], tabGroups: { all: [], onDidChangeTabs: disposable },
       onDidOpenTerminal: disposable, onDidChangeActiveTerminal: disposable, onDidCloseTerminal: disposable,
-      onDidChangeActiveColorTheme: disposable, showErrorMessage() {},
+      onDidChangeActiveColorTheme: disposable, showErrorMessage(message) { errors.push(message); },
       showWarningMessage(message) { warnings.push(message); }, showInformationMessage(message) { information.push(message); },
     },
     commands: { registerCommand: disposable, executeCommand() {} },
@@ -32,7 +34,7 @@ async function fixture(t, initialSessions = []) {
     './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: () => shutdown() }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
     './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid },
     './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
-    './Terminal/rTerminal/legacySessionNotice': {},
+    './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); } },
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
   }, {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord']);
@@ -43,7 +45,7 @@ async function fixture(t, initialSessions = []) {
   finally { global.setInterval = interval; }
   t.after(() => { for (const disposable of context.subscriptions) disposable.dispose(); });
   const activationEvents = events.splice(0);
-  return { ...api, activationEvents, events, information, warnings, context, registry, vscode, heartbeat,
+  return { ...api, activationEvents, events, information, warnings, errors, context, registry, vscode, heartbeat,
     setShutdown: action => { shutdown = action; },
     rejectReset: () => { allowReset = false; }, invalidOptions: () => { options = undefined; } };
 }
@@ -112,7 +114,7 @@ for (const layout of ['attached', 'multiple attached', 'mixed', 'detached']) {
 
 test('manager discovers survivors after idle activation and never loads replay or saves', async t => {
   const entry = require('../helpers/persistent-session.cjs').session(), f = await fixture(t, [entry]);
-  assert.deepEqual(f.activationEvents, []);
+  assert.deepEqual(f.activationEvents, ['legacy-check']);
   assert.equal(f.persistentSessionRecords.size, 0);
   f.registry.discovery = { complete: false };
   f.registry.restoreReplay = async () => { throw new Error('manager must not load replay'); };
@@ -198,9 +200,9 @@ test('empty discovery reports no sessions without historical file checks', async
   assert.deepEqual(f.events, ['discover']);
 });
 
- test('activation performs no persistence IO', async t => {
+ test('activation checks only historical metadata without broker discovery or replay IO', async t => {
   const f = await fixture(t);
-  assert.deepEqual(f.activationEvents, []);
+  assert.deepEqual(f.activationEvents, ['legacy-check']);
  });
  test('fresh runtime creation never waits for historical cleanup', async t => {
   const f = await fixture(t); f.rejectReset();
@@ -217,9 +219,11 @@ test('idle heartbeat and deactivation perform no discovery or replay IO', async 
   assert.deepEqual(f.events, []);
 });
 
-test('language files do not activate the console extension', () => {
+test('only contributed console commands activate the extension', () => {
   const manifest = require('../../package.json');
-  assert.deepEqual(manifest.activationEvents, ['onStartupFinished']);
+  assert.equal(manifest.activationEvents, undefined);
+  assert.ok(manifest.contributes.commands.some(entry => entry.command === 'r-console.createTerminal'));
+  assert.ok(manifest.contributes.commands.some(entry => entry.command === 'r-console.managePersistentSessions'));
 });
 
 for (const unavailable of [false, true]) test(`selected attachment requests only its optional replay (unavailable=${unavailable})`, async t => {
@@ -301,5 +305,42 @@ test('reattaching an existing console leaves obsolete persistence intact', async
   const terminal = { attachment: { runtimeReady: true }, getPid() {}, exportPersistentState() {}, onDidChangePid: () => ({ dispose() {} }) };
   f.createConsoleRecord(terminal, { kind: 'panel' });
   terminal.attachment.onReady();
+  assert.deepEqual(f.events, []);
+});
+
+
+test('first activation offers old-session shutdown without opening the manager', async t => {
+  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
+  let offered;
+  const f = await fixture(t, [], { inspect: () => [old], offer: entries => { offered = entries; } });
+  assert.deepEqual([...f.activationEvents, ...f.events], ['legacy-check', 'legacy-offer']);
+  assert.deepEqual(offered, [old]);
+});
+
+for (const stage of ['inspection', 'offer']) test(`a pending startup ${stage} cannot delay activation or a new console`, async t => {
+  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
+  const pending = new Promise(() => {});
+  const f = await fixture(t, [], { inspect: () => stage === 'inspection' ? pending : [old], offer: () => pending });
+  await assert.rejects(f.createRTerminal(f.context), /runtime constructor reached/);
+  assert.equal(f.events.at(-1), 'start');
+});
+
+test('startup inspection failure is sanitized and does not block manual discovery or console launch', async t => {
+  const f = await fixture(t, [], { inspect: () => { throw new SyntaxError('secret registry contents'); } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.errors.length, 1);
+  assert.doesNotMatch(f.errors[0], /secret registry contents/);
+  await f.managePersistentSessions(f.context);
+  await assert.rejects(f.createRTerminal(f.context), /runtime constructor reached/);
+  assert.deepEqual(f.events, ['discover', 'start']);
+});
+
+test('deactivation suppresses a late startup shutdown offer', async t => {
+  let release;
+  const f = await fixture(t, [], { inspect: () => new Promise(resolve => { release = resolve; }) });
+  f.registry.hasLegacyPersistence = false;
+  await f.deactivate();
+  release([require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 })]);
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(f.events, []);
 });

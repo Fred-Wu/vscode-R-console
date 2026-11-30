@@ -27,7 +27,7 @@ import {
 import { manageLegacySessions, closeLegacyConsoleView } from "./Terminal/rTerminal/legacySessionNotice";
 import { readSessionRegistryKey } from "./Runtime/sessions/sessionRegistryKey";
 import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
-import { retryNativeHost } from "./Runtime/sessions/sessionFailure";
+import { retryNativeHost, sessionFailure } from "./Runtime/sessions/sessionFailure";
 
 type ConsoleRecord = {
   rTerminal: RTerminal;
@@ -156,6 +156,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   syncTerminalRecordsFromWindow();
   setRConsoleActiveContext(vscode.window.activeTerminal);
+  void offerLegacySessionsAtStartup(persistentRegistry);
+}
+
+async function offerLegacySessionsAtStartup(registry: PersistentSessionStorage): Promise<void> {
+  try {
+    const entries = await registry.inspectLegacySessions(true);
+    if (extensionHostDeactivating || persistentRegistry !== registry || !entries.length) return;
+    await manageLegacySessions(registry, entries);
+  } catch (error) {
+    if (extensionHostDeactivating || persistentRegistry !== registry) return;
+    const failure = sessionFailure(error, "read", error instanceof SyntaxError ? "invalid" : "file");
+    void vscode.window.showErrorMessage(`Could not check older R Console sessions. ${failure.message} Open Manage Persistent Sessions to retry.`);
+  } finally { registry.releaseStartupLegacySessions(); }
 }
 
 function normalizeRExecutablePathForComparison(rPath: string): string {
