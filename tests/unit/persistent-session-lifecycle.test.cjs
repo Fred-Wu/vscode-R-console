@@ -108,17 +108,22 @@ test('heartbeat retries pending current-protocol cleanup without treating the st
   assert.deepEqual(f.events, ['save'], 'pending but paused cleanup cannot schedule more attempts');
 });
 
-for (const scenario of ['empty', 'pending cleanup', 'failed discovery']) {
+for (const scenario of ['empty', 'pending cleanup', 'failed discovery', 'unreadable saved sessions']) {
   test(`management distinguishes ${scenario} without starting a console`, async t => {
     const f = await fixture(t);
     if (scenario === 'pending cleanup') f.registry.hasPendingCleanup = true;
     if (scenario === 'failed discovery') f.registry.discovery = { complete: false };
+    if (scenario === 'unreadable saved sessions') {
+      f.registry.savedSessionCheckIncomplete = true;
+      f.registry.failure = { operation: 'read', message: 'R Console could not read saved session data (EACCES).' };
+    }
     await f.managePersistentSessions(f.context);
     if (scenario === 'empty') assert.match(f.information[0], /No persistent R Console sessions were found for this workspace/);
     else if (scenario === 'pending cleanup') assert.match(f.warnings[0], /No persistent.*cleanup is pending/);
     else {
       assert.match(f.warnings[0], /could not check for persistent sessions/);
       assert.equal(f.information.length, 0);
+      assert.doesNotMatch(f.warnings[0], /No persistent R Console sessions were found/);
     }
     assert.ok(!f.events.includes('start'));
   });

@@ -41,6 +41,82 @@ function assertRuntimeOnly(restored, entry) {
   assert.equal(restored.terminalName, undefined);
 }
 
+for (const live of [false, true]) test(`load-time replay key recovery preserves ${live ? 'new live input' : 'detached unsent input'} without a registry reload`, async t => {
+  const f = fixture(t), original = session(); original.terminal.ui.inputText = 'saved_draft <- 42';
+  const writer = f.create(); await writer.load(); await writer.save([original]);
+  const ciphertext = fs.readFileSync(f.file, 'utf8');
+  let blocked = true, reads = 0, now = Date.now();
+  const clock = Date.now; Date.now = () => now; t.after(() => { Date.now = clock; });
+  const registry = new PersistentSessionStorage(f.file, async identity => {
+    reads++;
+    if (blocked) throw Object.assign(new Error('temporary broker outage'), { code: 'ETIMEDOUT' });
+    return f.keys.readKey(identity);
+  }, undefined, undefined, f.store);
+  t.after(() => registry.dispose());
+  const [placeholder] = await registry.load(false);
+  assertRuntimeOnly(placeholder, original);
+  assert.equal(registry.savedSessionCheckIncomplete, true);
+  assert.equal(registry.failure?.operation, 'key', 'suppressed notifications must not hide the unresolved key failure');
+  const current = live ? structuredClone(placeholder) : placeholder;
+  if (live) current.terminal.ui.inputText = 'new_live_draft <- 99';
+  await registry.save([current], false);
+  assert.equal(reads, 1, 'heartbeat respects the key retry delay');
+  assert.equal(fs.readFileSync(f.file, 'utf8'), ciphertext);
+  blocked = false; now += 5001;
+  assert.equal(await registry.save([current], false), true);
+  assert.equal(registry.savedSessionCheckIncomplete, false);
+  assert.equal(registry.failure, undefined);
+  assert.equal(current.terminal.ui.inputText, live ? 'new_live_draft <- 99' : 'saved_draft <- 42');
+  assert.equal(f.keys.read(f.file).sessions[0].terminal.ui.inputText, current.terminal.ui.inputText);
+  if (!live) assert.equal(fs.readFileSync(f.file, 'utf8'), ciphertext, 'placeholder recovery preserves the original encrypted row');
+});
+
+for (const live of [false, true]) test(`queued ${live ? 'live input' : 'placeholder'} during replay recovery cannot restore stale input`, async t => {
+  const f = fixture(t), original = session(); original.terminal.ui.inputText = 'old_saved_draft';
+  const writer = f.create(); await writer.load(); await writer.save([original]);
+  let blocked = true, release, started;
+  const requested = new Promise(resolve => { started = resolve; });
+  let now = Date.now(); const clock = Date.now; Date.now = () => now; t.after(() => { Date.now = clock; });
+  const registry = new PersistentSessionStorage(f.file, async identity => {
+    if (blocked) throw Object.assign(new Error('outage'), { code: 'ETIMEDOUT' });
+    if (started) { const signal = started; started = undefined; await new Promise(resolve => { release = resolve; signal(); }); }
+    return f.keys.readKey(identity);
+  }, undefined, undefined, f.store);
+  t.after(() => registry.dispose());
+  const [placeholder] = await registry.load(false);
+  blocked = false; now += 5001;
+  const recovering = registry.save([placeholder]); await requested;
+  const current = live ? structuredClone(placeholder) : placeholder;
+  if (live) current.terminal.ui.inputText = 'typed_while_recovering';
+  const queued = registry.save([current]); release();
+  assert.equal(await recovering, true); assert.equal(await queued, true);
+  assert.equal(f.keys.read(f.file).sessions[0].terminal.ui.inputText, live ? 'typed_while_recovering' : 'old_saved_draft');
+});
+
+test('replay recovery authenticates retained ciphertext before allowing a newer snapshot to replace it', async t => {
+  const f = fixture(t), original = session();
+  const writer = f.create(); await writer.load(); await writer.save([original]);
+  const damaged = JSON.parse(fs.readFileSync(f.file)); damaged.sessions[0].tag = Buffer.alloc(16).toString('base64');
+  fs.writeFileSync(f.file, JSON.stringify(damaged));
+  let blocked = true, reads = 0, now = Date.now();
+  const clock = Date.now; Date.now = () => now; t.after(() => { Date.now = clock; });
+  const registry = new PersistentSessionStorage(f.file, async identity => {
+    reads++;
+    if (blocked) throw Object.assign(new Error('outage'), { code: 'ETIMEDOUT' });
+    return f.keys.readKey(identity);
+  }, undefined, undefined, f.store);
+  t.after(() => registry.dispose());
+  const [placeholder] = await registry.load(false);
+  const current = structuredClone(placeholder); current.terminal.ui.inputText = 'new_input';
+  blocked = false; now += 5001; await registry.save([current]);
+  assert.equal(registry.savedSessionCheckIncomplete, true);
+  assert.equal(registry.failure.stage, 'invalid');
+  now += 5001; await registry.save([current]);
+  assert.equal(reads, 2, 'failed ciphertext authentication pauses automatic recovery');
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)), damaged);
+  assert.equal(current.terminal.ui.inputText, 'new_input');
+});
+
 test('startup registration bypasses pending replay work and only stores reconnect options', async t => {
   const { file, create } = fixture(t);
   const registry = create(), entry = session();
@@ -94,6 +170,7 @@ for (const failure of ["missing", "malformed", "not a file", "bad authentication
     const records = await restored.load();
     assert.equal(records.length, 1);
     assertRuntimeOnly(records[0], entry);
+    assert.equal(restored.savedSessionCheckIncomplete, failure !== 'missing');
     const another = session();
     await restored.save([...records, another]);
     restored.dispose();

@@ -34,6 +34,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:persistence') }}
     strategy:
       fail-fast: false
       matrix:

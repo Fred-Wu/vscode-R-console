@@ -432,7 +432,7 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
 }
 
 async function showPersistentSessionStatus(context: vscode.ExtensionContext, sessions: readonly ManagedPersistentSession[]): Promise<boolean> {
-  const incomplete = persistentRegistry?.discovery?.complete === false;
+  const incomplete = persistentRegistry?.discovery?.complete === false || persistentRegistry?.savedSessionCheckIncomplete;
   const pending = persistentRegistry?.hasPendingCleanup;
   const failure = persistentRegistry?.failure ?? persistentRegistry?.discovery?.failure;
   const empty = sessions.length === 0 && !persistentRegistry?.legacySessions.length;

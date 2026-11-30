@@ -1127,6 +1127,10 @@ contention permits five retries at five-second intervals; other failures pause t
 affected work. Retries use current records and retain locking and change detection.
 Discovery returns both available sessions and completeness, allowing management to
 distinguish empty results, incomplete checks and pending cleanup.
+Saved-file and replay failures also keep the management check incomplete. Temporary
+load-time key failures retain encrypted replay and retry on later saves. Recovery
+restores detached placeholders and saves newer live snapshots; transferred keys and
+decrypted buffers are cleared after each operation.
 
 Protocol incompatibility ends the old persistent-session lifecycle. Activation reads
 the existing registry, identifies incompatible records and checks PID liveness. It
