@@ -6,7 +6,7 @@ import type {
   WorkspaceData,
 } from "../types";
 import { SessProxy } from "./sessProxy";
-import { SessionFailure, sessionFailure } from "../../sessions/sessionFailure";
+import { SessionFailure, sessionFailure, captureNativeHostRetry } from "../../sessions/sessionFailure";
 
 type VscodeRSessionInfo = {
   endpoint?: unknown;
@@ -164,6 +164,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private connectionGeneration = 0;
   private proxy: SessProxy | undefined;
   private reconnectInFlight = false;
+  private retryLaunch = captureNativeHostRetry();
   private reconnectOperation: object | undefined;
   private reconnectAttempts = 0;
   private reconnectNoiseUntil = 0;
@@ -325,6 +326,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override requestAttachment(): void {
+    this.retryLaunch = captureNativeHostRetry();
     this.managedRequest = true;
     this.reconnectPending = true;
     this.reconnectRetryBlocked = false;
@@ -557,7 +559,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     }
 
     if (!this.connectionRefresh) {
-      this.connectionRefresh = this.createProxiedConnection().catch(error => {
+      this.connectionRefresh = this.retryLaunch(() => this.createProxiedConnection()).catch(error => {
         if (this.disposed) return undefined;
         this.reconnectPending = true;
         this.reconnectRetryBlocked = true;
@@ -759,6 +761,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private cancelAttachmentWait(): void {
+    this.retryLaunch = action => action();
     this.reconnectGeneration++;
     this.completeAttachmentWait(false);
   }

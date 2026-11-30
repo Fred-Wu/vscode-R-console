@@ -1418,3 +1418,52 @@ test('input changes preserve attachment safety and the exhausted retry limit', a
   assert.equal(fixture.commands.length, 0);
   assert.equal(integration.reconnectAttempts, 3);
 });
+
+for (const deferred of ['busy', 'typed input', 'typed input with refocus', 'busy with host event', 'cancelled']) test(`explicit helper Retry survives deferred attachment: ${deferred}`, async t => {
+  const { EventEmitter } = require('node:events');
+  let launches = 0, blocked = true;
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
+    execFile(_file, _args, _options, callback) {
+      launches++; const child = new EventEmitter();
+      queueMicrotask(() => {
+        if (!blocked) child.emit('spawn');
+        const error = blocked ? Object.assign(new Error('denied'), { code: 'EACCES' }) : null;
+        callback(error, Buffer.alloc(0), Buffer.alloc(0));
+        if (error) child.emit('error', error);
+      });
+      return child;
+    },
+  } });
+  const helper = '/extension/bundled/bin/R_CONSOLE_HOST.exe';
+  await assert.rejects(native.execNativeHost(helper, [], 'attachment', 4096)); blocked = false;
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {}, {
+    '../../sessions/sessionFailure': native,
+    './sessProxy': { SessProxy: class {
+      async start() { await native.execNativeHost(helper, [], 'attachment', 4096); return 'private-pipe'; }
+      dispose() {} setWorkspaceDataListener() {} setConnectionListener() {} getSessionId() {} isConnected() { return false; }
+    } },
+  });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  fixture.host.attachment = new SessionAttachment(true); fixture.host.attachment.runtimeReady = true;
+  const integration = fixture.create(); integration.handleMainPrompt();
+  if (deferred.startsWith('typed input')) fixture.host.inputState.text = 'unfinished'; else fixture.host.mode = 'executing';
+  native.retryNativeHost(helper, () => integration.requestAttachment());
+  assert.equal(launches, 1);
+  if (deferred.endsWith('refocus')) integration.setActive(true);
+  if (deferred.endsWith('host event')) { integration.active = true; integration.handleHostConnected(); }
+  if (deferred.includes(' with ')) {
+    await waitFor(() => launches === 2 || fixture.host.attachment.failure);
+    assert.equal(launches, 2);
+    assert.equal(fixture.commands.length, 0, 'proxy recovery cannot submit R code while input or execution is pending');
+  }
+  if (deferred === 'cancelled') integration.disposeUi();
+  fixture.host.mode = 'ready'; fixture.host.inputState.text = ''; integration.handleMainPrompt();
+  if (deferred === 'cancelled') { await delay(20); assert.equal(launches, 1); }
+  else {
+    await waitFor(() => fixture.commands.length === 1 || fixture.host.attachment.failure);
+    assert.equal(launches, 2);
+    assert.equal(fixture.commands.length, 1, 'deferred Retry reaches upstream preparation and submits its attachment command');
+    assert.equal(fixture.host.attachment.failure, undefined);
+  }
+});

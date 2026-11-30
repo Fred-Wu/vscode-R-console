@@ -3,12 +3,12 @@ import * as path from "path";
 import { AsyncLocalStorage } from "async_hooks";
 
 export type SessionOperation = "runtime" | "lock" | "discovery" | "key" | "registration" | "attachment" | "read" | "save" | "cleanup";
-export type SessionFailureStage = "launch" | "helper" | "timeout" | "file" | "invalid" | "changed";
+export type SessionFailureStage = "launch" | "helper" | "timeout" | "transport" | "file" | "invalid" | "changed";
 
 // Error messages, paths and helper output may contain credentials or replay data.
 // Only these known OS codes are suitable for a notification.
 const safeCodes = new Set(["EACCES", "EPERM", "ENOENT", "ENOEXEC", "EBUSY", "EAGAIN", "EWOULDBLOCK",
-  "ETXTBSY", "ENOSPC", "EROFS", "EIO", "EMFILE", "ENFILE", "EINVAL", "ECONNREFUSED", "EPIPE", "ETIMEDOUT"]);
+  "ETXTBSY", "ENOSPC", "EROFS", "EIO", "EMFILE", "ENFILE", "EINVAL", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"]);
 export function sessionErrorCode(error: unknown): string | undefined {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return typeof code === "string" && safeCodes.has(code) ? code : undefined;
@@ -28,6 +28,7 @@ export class SessionFailure extends Error {
     const detail = stage === "launch" ? `R_CONSOLE_HOST could not be launched to ${purposes[operation]}${suffix}.`
       : stage === "timeout" ? `R_CONSOLE_HOST timed out while attempting to ${purposes[operation]}.`
       : stage === "helper" ? `R_CONSOLE_HOST could not ${purposes[operation]}${suffix}${exitCode !== undefined ? ` (exit code ${exitCode})` : ""}.`
+      : stage === "transport" ? `R Console could not communicate with the session broker to ${purposes[operation]}${suffix}.`
       : stage === "changed" ? "The saved session registry changed in another writer."
       : stage === "invalid" ? `R Console could not ${purposes[operation]} because the data was invalid or exceeded its limits.`
       : `R Console could not ${purposes[operation]}${suffix}.`;
@@ -37,7 +38,8 @@ export class SessionFailure extends Error {
   get temporary(): boolean { return this.stage !== "launch" && ["EBUSY", "EAGAIN", "EWOULDBLOCK"].includes(this.code ?? ""); }
   get runtimeRetryable(): boolean {
     return ["discovery", "key", "registration"].includes(this.operation) &&
-      (this.stage === "timeout" || (this.stage === "helper" && this.temporary));
+      (this.stage === "timeout" || (this.stage === "helper" && this.temporary) ||
+        (this.stage === "transport" && ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "EBUSY", "EAGAIN", "ETIMEDOUT"].includes(this.code ?? "")));
   }
   report(onError: (message: string) => void, retrying = false, prefix = ""): void {
     if (this.reported) return;
@@ -52,8 +54,9 @@ export function sessionFailure(error: unknown, operation: SessionOperation, stag
   return error instanceof SessionFailure ? error : new SessionFailure(operation, stage, sessionErrorCode(error));
 }
 
-type LaunchPause = { failure: SessionFailure; attempting: boolean };
+type LaunchPause = { failure: SessionFailure };
 const pausedLaunches = new Map<string, LaunchPause>();
+const pendingLaunches = new Map<string, Promise<void>>();
 const launchRetry = new AsyncLocalStorage<{ executable: string; pause: LaunchPause | undefined }>();
 function executableKey(file: string): string {
   const resolved = path.resolve(file);
@@ -65,7 +68,7 @@ export function nativeHostLaunchFailure(file: string): SessionFailure | undefine
 export function nativeHostLaunchPaused(file: string): boolean {
   const pause = pausedLaunches.get(executableKey(file));
   const request = launchRetry.getStore();
-  return !!pause && (request?.executable !== executableKey(file) || request.pause !== pause || pause.attempting);
+  return !!pause && (request?.executable !== executableKey(file) || request.pause !== pause);
 }
 /** Only work belonging to this explicit action may probe the paused executable. */
 export function retryNativeHost<T>(file: string, action: () => T): T {
@@ -73,11 +76,34 @@ export function retryNativeHost<T>(file: string, action: () => T): T {
   return launchRetry.run({ executable, pause: pausedLaunches.get(executable) }, action);
 }
 
+/** Retain the current explicit action when work is deferred to a later UI/runtime event. */
+export function captureNativeHostRetry(): <T>(action: () => T) => T {
+  const request = launchRetry.getStore();
+  return action => request ? launchRetry.run(request, action) : action();
+}
+
+/** Serialize process creation only; helpers run concurrently after the spawn event. */
+export async function withNativeHostLaunch<T>(file: string, action: () => T): Promise<Awaited<T>> {
+  const key = executableKey(file);
+  while (pendingLaunches.has(key)) await pendingLaunches.get(key);
+  return await action();
+}
+
+function trackLaunch(file: string): () => void {
+  const key = executableKey(file);
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  pendingLaunches.set(key, pending);
+  return () => {
+    if (pendingLaunches.get(key) === pending) pendingLaunches.delete(key);
+    finish();
+  };
+}
+
 function beginLaunch(file: string): LaunchPause | undefined {
   const pause = pausedLaunches.get(executableKey(file));
   if (!pause) return;
   if (nativeHostLaunchPaused(file)) throw pause.failure;
-  pause.attempting = true;
   return pause;
 }
 function launchSucceeded(file: string, probe: LaunchPause | undefined): void {
@@ -85,26 +111,28 @@ function launchSucceeded(file: string, probe: LaunchPause | undefined): void {
 }
 function launchFailed(file: string, operation: SessionOperation, error: unknown): SessionFailure {
   const failure = new SessionFailure(operation, "launch", sessionErrorCode(error));
-  pausedLaunches.set(executableKey(file), { failure, attempting: false });
+  pausedLaunches.set(executableKey(file), { failure });
   return failure;
 }
 
 export function spawnNativeHost(file: string, args: string[], options: SpawnOptions, operation: SessionOperation): ChildProcess {
   const probe = beginLaunch(file);
+  const finished = trackLaunch(file);
   let child: ChildProcess;
   try { child = spawn(file, args, options); }
-  catch (error) { throw launchFailed(file, operation, error); }
+  catch (error) { const failure = launchFailed(file, operation, error); finished(); throw failure; }
   let spawned = false;
-  child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); });
-  child.once("error", error => { if (!spawned) launchFailed(file, operation, error); });
+  child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); finished(); });
+  child.once("error", error => { if (!spawned) { launchFailed(file, operation, error); finished(); } });
   return child;
 }
 
 /** Windows broker operations retain bounded output, anonymous pipes and no shell. */
 export function execNativeHost(file: string, args: string[], operation: SessionOperation,
   maxBuffer: number, input?: Buffer, classify?: (stderr: Buffer, operation: SessionOperation) => Error | undefined): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
+  return withNativeHostLaunch(file, () => new Promise<Buffer>((resolve, reject) => {
     const probe = beginLaunch(file);
+    const finished = trackLaunch(file);
     let spawned = false;
     let launchError: SessionFailure | undefined;
     let child: ChildProcess;
@@ -117,14 +145,15 @@ export function execNativeHost(file: string, args: string[], operation: SessionO
         const failure = !spawned ? launchError ??= launchFailed(file, operation, error)
           : new SessionFailure(operation, error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "invalid" : error.killed ? "timeout" : "helper", sessionErrorCode(error),
             typeof error.code === "number" ? error.code : undefined);
+        if (!spawned) finished();
         reject(classified ?? failure);
       });
-    } catch (error) { reject(launchFailed(file, operation, error)); return; }
-    child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); });
-    child.once("error", error => { if (!spawned) launchError ??= launchFailed(file, operation, error); });
+    } catch (error) { reject(launchFailed(file, operation, error)); finished(); return; }
+    child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); finished(); });
+    child.once("error", error => { if (!spawned) { launchError ??= launchFailed(file, operation, error); finished(); } });
     child.stdin?.on("error", () => {});
     if (input) child.stdin?.end(input);
-  });
+  }));
 }
 
 /** Only confirmed temporary contention permits five retries, five seconds apart. */

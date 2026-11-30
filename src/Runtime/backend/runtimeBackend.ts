@@ -2,7 +2,7 @@ import { readSessionCredential, readSessionConnection, isSessionConnectionInfo, 
 import { randomBytes, randomUUID } from "crypto";
 import { authenticateBackendSocket, BackendAuthenticationError } from "./backendAuthentication";
 import { ChildProcess, SpawnOptions } from "child_process";
-import { nativeHostLaunchFailure, SessionFailure, spawnNativeHost } from "../sessions/sessionFailure";
+import { nativeHostLaunchFailure, nativeHostLaunchPaused, SessionFailure, spawnNativeHost, withNativeHostLaunch } from "../sessions/sessionFailure";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
@@ -147,29 +147,35 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       windowsHide: true,
     };
 
-    const child = spawnNativeHost(this.sidecarPath, args, spawnOptions, "runtime");
-    child.unref();
+    if (nativeHostLaunchPaused(this.sidecarPath)) throw nativeHostLaunchFailure(this.sidecarPath);
     const handle: RuntimeSessionHandle = {
       sessionId,
     };
 
-    this.sessionStates.set(handle, {
+    const state: BackendSessionState = {
       capabilities: new Set<BackendCapability>(),
       hostConnected: false,
       nextRequestId: 0,
       pendingParseRequests: new Map(),
       pendingMemberRequests: new Map(),
-      child,
       childListenersAttached: false,
-      startup: readStartupConnection(child, sessionId, this.sidecarPath),
       registerRuntime: options.registerRuntime,
       initialCredential: Buffer.from(authToken, "ascii"),
       reconnectInfo: { sessionId },
       socketCarry: Buffer.alloc(0),
       explicitClose: false,
       attachGeneration: 0,
+    };
+    this.sessionStates.set(handle, state);
+    state.startup = withNativeHostLaunch(this.sidecarPath, () => {
+      if (state.explicitClose) throw new Error("Runtime startup was cancelled");
+      const child = spawnNativeHost(this.sidecarPath, args, spawnOptions, "runtime");
+      child.unref();
+      state.child = child;
+      this.attachChildListeners(state);
+      return readStartupConnection(child, sessionId, this.sidecarPath);
     });
-
+    void state.startup.catch(() => {});
     return handle;
   }
 
@@ -209,6 +215,12 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     state.socket = undefined;
     state.hostConnected = false;
 
+    this.attachChildListeners(state);
+
+    void this.attachSocket(state, generation);
+  }
+
+  private attachChildListeners(state: BackendSessionState): void {
     if (state.child && !state.childListenersAttached) {
       state.childListenersAttached = true;
       state.child.stderr?.on("data", (chunk: Buffer | string) => {
@@ -251,8 +263,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
       });
     }
-
-    void this.attachSocket(state, generation);
   }
 
   detach(session: RuntimeSessionHandle): void {

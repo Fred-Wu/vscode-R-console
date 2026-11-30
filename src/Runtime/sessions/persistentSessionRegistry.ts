@@ -8,7 +8,7 @@ import type { RuntimeSessionReconnectInfo } from "../backend/runtimeBackend";
 import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionDiscovery } from "./sessionReconnectStore";
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
-import { nativeHostLaunchFailure, retryNativeHost, SessionFailure, sessionFailure, SessionRetryState, spawnNativeHost } from "./sessionFailure";
+import { nativeHostLaunchFailure, retryNativeHost, SessionFailure, sessionFailure, SessionRetryState, spawnNativeHost, withNativeHostLaunch } from "./sessionFailure";
 
 const REGISTRY_FORMAT = "r-console-session-records";
 const MAX_REGISTRY_BYTES = 64 * 1024 * 1024;
@@ -153,7 +153,7 @@ export class PersistentSessionRegistry {
   private readFailure: SessionFailure | undefined;
   private rereadRequested = false;
   private readonly scope: string;
-  private readonly notify = (message: string): void => { if (!this.disposed) this.onError(message); };
+  private readonly notify = (message: string): void => this.reportError(message);
 
   constructor(readonly filePath: string, private readonly readKey: SessionRegistryKeyReader = readSessionRegistryKey,
     private readonly onError: (message: string) => void = () => {},
@@ -451,7 +451,7 @@ export class PersistentSessionRegistry {
     let key: Buffer;
     try { key = await this.readKey(identity); }
     catch (error) {
-      this.failedKeys.set(id, error instanceof SessionFailure ? error : Date.now() + 5000);
+      this.failedKeys.set(id, error instanceof SessionFailure && !error.runtimeRetryable ? error : Date.now() + 5000);
       throw error;
     }
     this.failedKeys.delete(id);
@@ -473,7 +473,8 @@ export class PersistentSessionRegistry {
   }
 
   private withFileLock(action: () => void): Promise<void> {
-    return new Promise((resolve, reject) => {
+    return withNativeHostLaunch(this.nativeHelper, () => new Promise<void>((resolve, reject) => {
+      if (this.disposed) { reject(new Error("Registry disposed before locking")); return; }
       const child = spawnNativeHost(this.nativeHelper, ["--lock-session-registry", this.filePath + ".lock"],
         { stdio: ["pipe", "pipe", "ignore"], shell: false, windowsHide: true }, "lock");
       let ready = "", ran = false, failure: unknown;
@@ -503,7 +504,7 @@ export class PersistentSessionRegistry {
         if (failure || !ran || code !== 0) reject(failure ?? new SessionFailure("lock", "helper", code === 75 ? "EBUSY" : undefined, code ?? undefined));
         else resolve();
       });
-    });
+    }));
   }
 
   private assertRegistryUnchanged(): void {
@@ -608,6 +609,7 @@ export class PersistentSessionRegistry {
           (failure.reason as SessionFailure).report(this.notify);
         } else this.reportError("Some R Console sessions could not be saved. Their previous encrypted records have been retained where available; other sessions were saved successfully.");
       }
+      if (!incomplete) this.reportedErrors.clear();
       return !incomplete;
     } catch (error) {
       this.writeFailed(error instanceof RegistryLimitError ? new SessionFailure("save", "invalid") : error,
@@ -651,6 +653,7 @@ export class PersistentSessionStorage {
   private readonly reportedErrors = new Set<string>();
   private reporting = true;
   private readonly registrationFailures = new Map<string, SessionFailure>();
+  private readonly registrationReports = new Set<string>();
   discovery: Omit<SessionDiscovery, "records"> = { complete: false };
   private runtimeRecords = new Map<string, PersistedConsoleRecord>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -703,6 +706,7 @@ export class PersistentSessionStorage {
   get hasPendingCleanup(): boolean { return this.replay.hasPendingCleanup; }
   get cleanupRetryable(): boolean { return this.replay.cleanupRetryable; }
   get failure(): SessionFailure | undefined {
+    this.pruneRegistrations();
     return this.replay.failure ?? nativeHostLaunchFailure(this.nativeHelper) ?? this.registrationFailures.values().next().value;
   }
 
@@ -710,6 +714,7 @@ export class PersistentSessionStorage {
     this.replay.retry();
     this.reconnectStore.retry?.();
     this.registrationFailures.clear();
+    this.registrationReports.clear();
     this.reportedErrors.clear();
     this.discovery = { complete: false };
   }
@@ -745,6 +750,7 @@ export class PersistentSessionStorage {
       if (this.disposed) return [];
       this.reporting = reportErrors;
       this.legacyReplayRequiresRestart = false;
+      this.pruneRegistrations();
       this.runtimeRecords.clear();
       for (const [id, entry] of this.legacyRuntimeRecords) {
         if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyRuntimeRecords.delete(id);
@@ -805,12 +811,8 @@ export class PersistentSessionStorage {
       if (this.disposed) return false;
       this.reporting = batch.reportErrors;
       try {
-        for (const id of this.registered) {
-          if (!isProcessAlive(Number(id.slice(id.lastIndexOf(":") + 1)))) {
-            this.registered.delete(id);
-            this.registrationFailures.delete(id);
-          }
-        }
+        this.pruneRegistrations();
+        const failures: SessionFailure[] = [];
         let complete = true;
         const deadline = Date.now() + KEY_READ_BUDGET_MS;
         await mapRegistryEntries(batch.runtimes, async entry => {
@@ -823,10 +825,17 @@ export class PersistentSessionStorage {
             await this.registerRuntime(entry.terminal.runtime, entry.terminal.options);
           } catch (error) {
             complete = false;
-            sessionFailure(error, "registration").report(message => { if (!this.disposed && this.reporting) this.onError(message); });
+            failures.push(sessionFailure(error, "registration"));
           }
         });
         if (this.disposed) return false;
+        const unresolved = new Set(failures.map(failure => failure.message));
+        for (const message of this.registrationReports) if (!unresolved.has(message)) this.registrationReports.delete(message);
+        for (const failure of failures) failure.report(message => {
+          if (!this.reporting || this.registrationReports.has(failure.message)) return;
+          this.registrationReports.add(failure.message);
+          this.onError(message);
+        });
         for (const [id, entry] of this.legacyRuntimeRecords) {
           if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyRuntimeRecords.delete(id);
         }
@@ -838,6 +847,22 @@ export class PersistentSessionStorage {
     this.scheduledSave = batch;
     this.queue = pending.catch(() => false);
     return pending;
+  }
+
+  private pruneRegistrations(): void {
+    for (const id of new Set([...this.registered, ...this.registrationFailures.keys()])) {
+      if (isProcessAlive(Number(id.slice(id.lastIndexOf(":") + 1)))) continue;
+      this.registered.delete(id);
+      this.clearRegistrationFailure(id);
+    }
+  }
+
+  private clearRegistrationFailure(id: string): void {
+    const previous = this.registrationFailures.get(id);
+    this.registrationFailures.delete(id);
+    if (previous && ![...this.registrationFailures.values()].some(failure => failure.message === previous.message)) {
+      this.registrationReports.delete(previous.message);
+    }
   }
 
   /** Startup discovery must complete independently of the replay save queue. */
@@ -860,7 +885,7 @@ export class PersistentSessionStorage {
       throw failure;
     }
     if (this.disposed) throw new Error("Session registration storage has been disposed");
-    this.registrationFailures.delete(id);
+    this.clearRegistrationFailure(id);
     this.registered.add(id);
   }
 

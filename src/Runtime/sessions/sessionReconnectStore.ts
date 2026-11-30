@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { exchangeSessionRecord, readSessionConnection, sessionRegistryKeyEndpoints, SessionScopeUnavailableError, type SessionRegistryIdentity } from "./sessionRegistryKey";
+import { exchangeSessionRecord, readSessionConnection, sessionRegistryKeyEndpoints, SessionScopeUnavailableError, SessionForeignUserError, type SessionRegistryIdentity } from "./sessionRegistryKey";
 import { nativeHostLaunchFailure, nativeHostLaunchPaused, sessionFailure, SessionFailure } from "./sessionFailure";
 
 export type SessionDiscovery = { records: unknown[]; complete: boolean; failure?: SessionFailure };
@@ -14,18 +14,17 @@ export interface SessionReconnectStore {
 /** OS endpoint names locate brokers; every connection record comes from runtime memory. */
 export class RuntimeSessionReconnectStore implements SessionReconnectStore {
   private nextCandidate = 0;
-  private lastResult: SessionDiscovery | undefined;
+  private readonly failedCandidates = new Map<string, SessionFailure>();
   constructor(private readonly nativeHelper?: string) {}
-  retry(): void { this.lastResult = undefined; }
+  retry(): void { this.failedCandidates.clear(); }
 
   async save(identity: SessionRegistryIdentity, scope: string, record: unknown): Promise<void> {
     await exchangeSessionRecord(identity, scope, record, this.nativeHelper);
   }
 
   async load(scope: string): Promise<SessionDiscovery> {
-    if (this.lastResult?.failure) return this.lastResult;
     try { return await this.loadInternal(scope); }
-    catch (error) { return this.lastResult = { records: [], complete: false, failure: sessionFailure(error, "discovery") }; }
+    catch (error) { return { records: [], complete: false, failure: sessionFailure(error, "discovery") }; }
   }
 
   private async loadInternal(scope: string): Promise<SessionDiscovery> {
@@ -57,6 +56,7 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
         } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error); }
       }
     }
+    for (const id of this.failedCandidates.keys()) if (!ids.has(id)) this.failedCandidates.delete(id);
     const candidates = [...ids].sort();
     const start = this.nextCandidate % Math.max(1, candidates.length);
     const count = Math.min(256, candidates.length), deadline = Date.now() + 5000;
@@ -68,6 +68,8 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
           failure = nativeHostLaunchFailure(this.nativeHelper); break;
         }
         const sessionId = candidates[(start + next++) % candidates.length];
+        const previous = this.failedCandidates.get(sessionId);
+        if (previous) { failed(previous); continue; }
         try {
           const identity = await readSessionConnection(sessionId, this.nativeHelper);
           const record = await exchangeSessionRecord(identity, scope, undefined, this.nativeHelper);
@@ -77,12 +79,19 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
             records.push({ ...record as object, terminal: { ...terminal, runtime: identity } });
           } else failed(new Error("Invalid session record identity"));
         } catch (error) {
-          if (error instanceof SessionFailure || (!(error instanceof SessionScopeUnavailableError) &&
-              !["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? ""))) failed(error);
+          if (error instanceof SessionScopeUnavailableError || error instanceof SessionForeignUserError) continue;
+          if ((!(error instanceof SessionFailure) || error.stage === "transport") && ["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+          const rejected = sessionFailure(error, "discovery");
+          // A failed candidate must not freeze discovery of other runtimes.
+          if (rejected.stage !== "launch") {
+            if (this.failedCandidates.size >= 256) this.failedCandidates.delete(this.failedCandidates.keys().next().value!);
+            this.failedCandidates.set(sessionId, rejected);
+          }
+          failed(rejected);
         }
       }
     }));
     this.nextCandidate = (start + next) % Math.max(1, candidates.length);
-    return this.lastResult = { records, complete: !failure && next >= candidates.length, ...(failure ? { failure } : {}) };
+    return { records, complete: !failure && next >= candidates.length, ...(failure ? { failure } : {}) };
   }
 }

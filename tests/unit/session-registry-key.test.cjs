@@ -336,7 +336,7 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
 }
 
 for (const method of ['readSessionCredential', 'readSessionConnection']) {
-  for (const reason of ['session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out', 'All pipe instances are busy. (os error 231)']) {
+  for (const reason of ['session key pipe belongs to a different user', 'session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out', 'All pipe instances are busy. (os error 231)', 'The system cannot find the file specified. (os error 2)', 'The pipe has been ended. (os error 109)']) {
     test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
       const output = Buffer.alloc(32, 42), diagnostics = Buffer.from(reason);
       const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
@@ -349,7 +349,9 @@ for (const method of ['readSessionCredential', 'readSessionConnection']) {
       const identity = { sessionId: randomUUID(), pid: process.pid };
       const pending = method === 'readSessionCredential' ? api[method](identity, '/helper') : api[method](identity.sessionId, '/helper', identity.pid);
       await assert.rejects(pending, error => reason.includes('timed out') ? error.stage === 'timeout' && error.runtimeRetryable :
-        reason.includes('os error 231') ? error.code === 'EBUSY' && error.runtimeRetryable : error.name === 'BackendAuthenticationError' && !error.retryable);
+        reason.includes('os error 231') ? error.code === 'EBUSY' && error.runtimeRetryable :
+        /os error (2|109)\)/.test(reason) ? error.stage === 'transport' && error.runtimeRetryable : error.name === 'BackendAuthenticationError' && !error.retryable);
+      if (reason.includes('different user')) await assert.rejects(pending, error => error instanceof api.SessionForeignUserError);
       assert.ok(output.every(byte => byte === 0));
       assert.ok(diagnostics.every(byte => byte === 0));
     });

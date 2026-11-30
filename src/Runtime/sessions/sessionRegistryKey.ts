@@ -4,22 +4,25 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { execFileSync } from "child_process";
-import { execNativeHost, SessionFailure, type SessionOperation } from "./sessionFailure";
+import { execNativeHost, SessionFailure, sessionFailure, type SessionOperation } from "./sessionFailure";
 
 export type SessionRegistryIdentity = { sessionId: string; pid: number };
 export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer>;
 export class SessionScopeUnavailableError extends Error {}
+export class SessionForeignUserError extends BackendAuthenticationError {}
 
 function classifyBrokerFailure(stderr: Buffer, operation: SessionOperation): Error | undefined {
   const diagnostic = stderr.toString("utf8");
   if (/session record is unavailable in this scope/.test(diagnostic)) return new SessionScopeUnavailableError();
   // The Windows verifier reports a vanished pipe as ERROR_FILE_NOT_FOUND.
   // This is a normal discovery exclusion only after successful process creation.
-  if (/\(os error 2\)\s*$/.test(diagnostic)) return Object.assign(new Error("Session broker no longer exists"), { code: "ENOENT" });
-  if (/session key pipe belongs to a different (process|user)|invalid session (key identity|broker response)|session record too large/.test(diagnostic)) {
+  if (/\(os error 2\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "transport", "ENOENT");
+  if (/session key pipe belongs to a different user/.test(diagnostic)) return new SessionForeignUserError("Session broker belongs to a different user");
+  if (/session key pipe belongs to a different process|invalid session (key identity|broker response)|session record too large/.test(diagnostic)) {
     return new BackendAuthenticationError("Session key broker could not be authenticated");
   }
   if (/session key transfer timed out|\(os error (258|1460)\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "timeout");
+  if (/\(os error (109|232|233)\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "transport", "EPIPE");
   if (/\(os error 231\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "helper", "EBUSY");
 }
 
@@ -94,6 +97,8 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
 }
 
 async function exchangeUnixBroker(identity: { sessionId: string; pid?: number }, request: Buffer, retryUnavailable = true): Promise<Buffer> {
+  const command = request.subarray(0, 4).toString("ascii");
+  const operation: SessionOperation = command === "RCP3" ? "registration" : ["RCI1", "RCG3"].includes(command) ? "discovery" : "key";
   const endpoints = sessionRegistryKeyEndpoints({ ...identity, pid: identity.pid ?? 1 });
   const deadline = Date.now() + 3000;
   while (true) {
@@ -124,7 +129,7 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
             }
             connectPath = `/proc/self/fd/${directoryFd}/${path.basename(endpoint)}`;
           }
-          return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()));
+          return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()), operation);
         } finally {
           if (directoryFd !== undefined) fs.closeSync(directoryFd);
         }
@@ -137,17 +142,20 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
         retryable &&= ["ENOENT", "ECONNREFUSED", "EBUSY", "EPIPE"].includes(code ?? "");
       }
     }
-    if (!retryUnavailable || !retryable || Date.now() >= deadline) throw failure;
+    if (!retryUnavailable || !retryable || Date.now() >= deadline) {
+      if (failure instanceof BackendAuthenticationError || failure instanceof SessionScopeUnavailableError) throw failure;
+      throw sessionFailure(failure, operation, "transport");
+    }
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
 
-function receiveBrokerResponse(endpoint: string, pid: number | undefined, request: Buffer, timeout: number): Promise<Buffer> {
+function receiveBrokerResponse(endpoint: string, pid: number | undefined, request: Buffer, timeout: number, operation: SessionOperation): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ path: endpoint });
     let bytes = Buffer.alloc(0);
     let settled = false;
-    const timer = setTimeout(() => finish(new Error("Session key request timed out")), timeout);
+    const timer = setTimeout(() => finish(new SessionFailure(operation, "timeout")), timeout);
     socket.once("connect", () => socket.write(request));
     function finish(error?: Error, key?: Buffer): void {
       if (settled) { key?.fill(0); return; }
@@ -158,7 +166,7 @@ function receiveBrokerResponse(endpoint: string, pid: number | undefined, reques
       if (error) reject(error); else resolve(key!);
     }
     socket.on("error", error => finish(error));
-    socket.on("close", () => { if (!settled) finish(new Error("Session key connection closed")); });
+    socket.on("close", () => { if (!settled) finish(new SessionFailure(operation, "transport", "ECONNRESET")); });
     socket.on("data", chunk => {
       if (settled) { chunk.fill(0); return; }
       const isKey = ["RCK1", "RCA1"].includes(request.subarray(0, 4).toString("ascii"));
