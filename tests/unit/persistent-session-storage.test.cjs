@@ -41,6 +41,37 @@ function assertRuntimeOnly(restored, entry) {
   assert.equal(restored.terminalName, undefined);
 }
 
+test("rejected replay authentication leaves the live runtime attachable without replay or drafts", async t => {
+  const f = fixture(t), original = session();
+  const writer = f.create(); await writer.load(); await writer.save([original]);
+  const ciphertext = fs.readFileSync(f.file, "utf8");
+  const authentication = loadSource("src/Runtime/backend/backendAuthentication.ts");
+  const { PersistentSessionStorage: Storage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
+    "../backend/backendAuthentication": authentication,
+  });
+  let requests = 0, now = Date.now();
+  const clock = Date.now; Date.now = () => now; t.after(() => { Date.now = clock; });
+  const messages = [];
+  const registry = new Storage(f.file, async () => {
+    requests++;
+    throw new authentication.BackendAuthenticationError("confirmed broker identity rejection");
+  }, message => messages.push(message), undefined, f.store);
+  t.after(() => registry.dispose());
+  const records = await registry.load();
+  assert.equal(records.length, 1);
+  assertRuntimeOnly(records[0], original);
+  assert.equal(records[0].terminal.ui.inputCursorPosition, undefined);
+  assert.equal(registry.discovery.complete, true);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    now += 5001;
+    await registry.save(records);
+  }
+  assert.equal(requests, 1);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /Automatic retries are paused/);
+  assert.equal(fs.readFileSync(f.file, "utf8"), ciphertext);
+});
+
 test("a load-time key outage permits runtime attachment and later saves current replay without restoring drafts", async t => {
   const f = fixture(t), original = session();
   const writer = f.create(); await writer.load(); await writer.save([original]);

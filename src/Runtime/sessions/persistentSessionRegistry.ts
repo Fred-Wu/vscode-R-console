@@ -5,6 +5,7 @@ import * as os from "os";
 import type * as vscode from "vscode";
 import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../../Terminal/rTerminal";
 import type { RuntimeSessionReconnectInfo } from "../backend/runtimeBackend";
+import { BackendAuthenticationError } from "../backend/backendAuthentication";
 import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionDiscovery } from "./sessionReconnectStore";
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
@@ -480,8 +481,10 @@ export class PersistentSessionRegistry {
     let key: Buffer;
     try { key = await this.readKey(identity); }
     catch (error) {
-      const failure = sessionFailure(error, "key", "transport");
-      this.failedKeys.set(id, { failure, retryAt: error instanceof SessionFailure && !error.runtimeRetryable ? Infinity : Date.now() + 5000 });
+      const retryable = error instanceof BackendAuthenticationError ? error.retryable
+        : error instanceof SessionFailure ? error.runtimeRetryable : true;
+      const failure = sessionFailure(error, "key", error instanceof BackendAuthenticationError && !retryable ? "invalid" : "transport");
+      this.failedKeys.set(id, { failure, retryAt: retryable ? Date.now() + 5000 : Infinity });
       throw failure;
     }
     this.failedKeys.delete(id);

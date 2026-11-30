@@ -210,3 +210,45 @@ test('temporary replay-key failures recover and deduplicate notifications across
   blocked = true; now += 5001; await registry.save([entry]);
   assert.equal(messages.length, 2, 'a later failure is a new notification after recovery');
 });
+
+for (const operation of ['load', 'save']) for (const retryable of [false, true]) {
+  test(`${operation} respects broker authentication retryable=${retryable}`, async t => {
+    const authentication = loadSource('src/Runtime/backend/backendAuthentication.ts');
+    const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+      '../backend/backendAuthentication': authentication,
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-auth-retry-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'registry.json'), messages = [];
+    let blocked = false, requests = 0, now = Date.now();
+    const clock = Date.now; Date.now = () => now; t.after(() => { Date.now = clock; });
+    const registry = new PersistentSessionRegistry(file, async () => {
+      requests++;
+      if (blocked) throw new authentication.BackendAuthenticationError('broker rejection', retryable);
+      return Buffer.alloc(32, 7);
+    }, message => messages.push(message));
+    t.after(() => registry.dispose());
+    const entry = session(); await registry.load(); await registry.save([entry]);
+    const ciphertext = fs.readFileSync(file, 'utf8');
+    blocked = true; requests = 0;
+    if (operation === 'load') assert.deepEqual(await registry.load(), []);
+    else assert.equal(await registry.save([entry]), false);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      now += 5001;
+      assert.equal(await registry.save([entry]), false);
+    }
+    assert.equal(requests, retryable ? 4 : 1, 'permanent rejection must stop automatic key requests');
+    assert.equal(messages.length, 1, 'report the unresolved failure once');
+    assert.equal(fs.readFileSync(file, 'utf8'), ciphertext);
+    blocked = false; now += 5001;
+    if (!retryable) {
+      assert.deepEqual(await registry.load(), [], 'a reload also respects the permanent rejection');
+      assert.equal(await registry.save([entry]), false);
+      assert.equal(requests, 1);
+      registry.retry();
+    }
+    entry.terminal.ui.replay.lines = ['current output'];
+    assert.equal(await registry.save([entry]), true);
+    assert.deepEqual(await registry.load(), [entry]);
+  });
+}
