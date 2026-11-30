@@ -16,7 +16,7 @@ function fixture(t) {
   const file = path.join(directory, `persistent-sessions-v${loadSource("src/Runtime/backend/backendProtocol.ts").BACKEND_PROTOCOL_VERSION}.json`);
   const historicalFile = path.join(directory, 'persistent-sessions.json');
   const keys = registryKeys(), memory = new Map(), events = [], errors = [], state = new Map();
-  const legacyState = { get: key => structuredClone(state.get(key)), update: async (key, value) => { state.set(key, structuredClone(value)); } };
+  const discoveryState = { get: key => structuredClone(state.get(key)), update: async (key, value) => { state.set(key, structuredClone(value)); } };
   const store = {
     async load(scope) {
       events.push('discover');
@@ -31,11 +31,11 @@ function fixture(t) {
     const registry = new PersistentSessionStorage(filePath, async identity => {
       events.push(`key:${identity.sessionId}`);
       return readKey(identity);
-    }, message => errors.push(message), undefined, store, legacyState);
+    }, message => errors.push(message), undefined, store, discoveryState);
     t.after(() => registry.dispose());
     return registry;
   };
-  return { directory, file, historicalFile, keys, memory, store, create, events, errors, state, legacyState };
+  return { directory, file, historicalFile, keys, memory, store, create, events, errors, state, discoveryState };
 }
 
 function assertRuntimeOnly(restored, entry) {
@@ -471,7 +471,7 @@ test('bootstrap cleanup unlinks a symlink without reading or deleting its target
   assert.equal(fs.existsSync(file), false);
 });
 
-test('confirmed broker-discovered legacy shutdown cleans ciphertext without reading replay keys', async t => {
+for (const damagedHistorical of [false, true]) test(`confirmed broker-discovered shutdown cleans ciphertext across historical files (damaged=${damagedHistorical})`, async t => {
   const f = fixture(t), old = await runtimeProcess(t), entry = session({ pid: old.pid });
   await f.create().save([entry]);
   const { PersistentSessionStorage: UpgradedStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
@@ -482,11 +482,16 @@ test('confirmed broker-discovered legacy shutdown cleans ciphertext without read
   await registry.discover();
   const selected = registry.legacySessions[0];
   assert.ok(selected);
+  if (damagedHistorical) fs.writeFileSync(f.historicalFile, '{broken');
   await old.stop();
-  assert.equal(await registry.forgetLegacySession(selected), true);
+  assert.equal(await registry.forgetLegacySession(selected), !damagedHistorical);
   assert.equal(fs.existsSync(f.file), false);
   assert.equal(registry.hasPendingCleanup, false);
   assert.equal(registry.hasLegacyPersistence, false);
+  if (damagedHistorical) {
+    assert.equal(fs.readFileSync(f.historicalFile, 'utf8'), '{broken');
+    assert.ok(registry.failure, 'preserve the affected file failure while cleaning other files');
+  }
 });
 
 
@@ -502,7 +507,7 @@ for (const withBroker of [false, true]) test(`future protocol upgrade merges his
   fs.writeFileSync(f.historicalFile, original);
   const bootstrap = historicalBootstrap(t, old, 'must not be parsed');
   const registry = new UpgradedStorage(f.file.replace(/-v\d+\.json$/, `-v${nextProtocol}.json`),
-    () => { throw new Error('no old replay keys'); }, undefined, undefined, f.store, f.legacyState);
+    () => { throw new Error('no old replay keys'); }, undefined, undefined, f.store, f.discoveryState);
   t.after(() => registry.dispose());
   assert.deepEqual(await registry.discover(), []);
   assert.equal(registry.legacySessions.length, withBroker ? 2 : 1);
@@ -596,49 +601,99 @@ for (const protocolVersion of [1, 2]) test(`declined protocol ${protocolVersion}
   assert.equal(fs.existsSync(bootstrap), true, 'extension disposal leaves a living session intact');
 });
 
-for (const operation of ['read', 'write']) test(`discovery-index ${operation} failure preserves current replay and retries only on explicit recovery`, async t => {
+for (const historical of ['missing', 'malformed', 'non-file']) test(`first activation after a protocol upgrade identifies registered runtimes with ${historical} historical data`, async t => {
+  const f = fixture(t), current = session();
+  const writer = f.create();
+  await writer.registerRuntime(current.terminal.runtime, current.terminal.options);
+  assert.deepEqual(writer.legacySessions, []);
+  assert.equal(fs.existsSync(f.file), false);
+  writer.dispose();
+  if (historical === 'malformed') fs.writeFileSync(f.historicalFile, '{broken');
+  if (historical === 'non-file') fs.mkdirSync(f.historicalFile);
+  f.events.length = 0;
+  f.store.load = () => { throw new Error('startup must not enumerate brokers'); };
+  const nextProtocol = current.terminal.runtime.protocolVersion + 1;
+  const { PersistentSessionStorage: UpgradedStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    '../backend/backendProtocol': { BACKEND_PROTOCOL_VERSION: nextProtocol },
+  });
+  const upgraded = new UpgradedStorage(f.file.replace(/-v\d+\.json$/, `-v${nextProtocol}.json`),
+    () => { throw new Error('startup must not retrieve keys'); }, undefined, undefined, f.store, f.discoveryState);
+  t.after(() => upgraded.dispose());
+  const found = await upgraded.inspectLegacySessions();
+  assert.equal(found.length, 1);
+  assert.equal(found[0].terminal.runtime.sessionId, current.terminal.runtime.sessionId);
+  assert.equal(found[0].terminal.runtime.authToken, undefined);
+  assert.equal(found[0].terminal.ui, undefined);
+  assert.deepEqual(await upgraded.resolveLegacySession(found[0]), found[0], 'confirmed shutdown can resolve broker identity without historical credentials');
+  assert.deepEqual(f.events, []);
+});
+
+for (const source of ['missing', 'malformed', 'non-file', 'retained']) test(`discovery-index failure recovers with ${source} historical source and preserves current replay`, async t => {
+  const operation = source === 'retained' ? 'write' : 'read';
   const f = fixture(t), old = session({ protocolVersion: 2 }), current = session();
   const original = JSON.stringify({ sessions: [old] });
   fs.writeFileSync(f.historicalFile, original);
+  const seed = f.create();
+  await seed.inspectLegacySessions();
+  seed.dispose();
+  if (operation === 'read') fs.unlinkSync(f.historicalFile);
+  if (source === 'malformed') fs.writeFileSync(f.historicalFile, '{broken');
+  if (source === 'non-file') fs.mkdirSync(f.historicalFile);
   let blocked = true, writes = 0;
-  const get = f.legacyState.get, update = f.legacyState.update;
-  f.legacyState.get = key => {
+  const get = f.discoveryState.get, update = f.discoveryState.update;
+  f.discoveryState.get = key => {
     if (blocked && operation === 'read') throw Object.assign(new Error('SECRET'), { code: 'EACCES' });
     return get(key);
   };
-  f.legacyState.update = async (key, value) => {
+  f.discoveryState.update = async (key, value) => {
     writes++;
     await update(key, value); // VS Code can update its cache before the disk write fails.
     if (blocked && operation === 'write') throw Object.assign(new Error('SECRET'), { code: 'EACCES' });
   };
   const registry = f.create();
-  assert.equal((await registry.inspectLegacySessions()).length, 1);
-  assert.equal(await registry.save([current]), true);
-  assert.equal(await registry.cleanup(), true);
+  const historicalReadable = source === 'missing' || source === 'retained';
+  if (historicalReadable) assert.equal((await registry.inspectLegacySessions()).length, operation === 'read' ? 0 : 1);
+  else await assert.rejects(registry.inspectLegacySessions());
+  assert.equal(await registry.save([current]), historicalReadable);
+  assert.equal(await registry.cleanup(), historicalReadable);
   assert.equal(writes, operation === 'write' ? 1 : 0, 'a permanent index failure pauses automatic writes');
-  assert.equal(registry.failure.code, 'EACCES');
-  assert.equal(f.errors.length, 1);
-  assert.doesNotMatch(f.errors[0], /SECRET/);
+  assert.equal(registry.catalogRetry.failure.code, 'EACCES');
+  assert.equal(f.errors.length, historicalReadable ? 1 : 2);
+  assert.doesNotMatch(f.errors.join('\n'), /SECRET/);
   assert.deepEqual(f.keys.read(f.file).sessions.map(entry => entry.terminal.runtime.sessionId), [current.terminal.runtime.sessionId]);
-  assert.equal(fs.readFileSync(f.historicalFile, 'utf8'), original);
+  if (operation === 'write') assert.equal(fs.readFileSync(f.historicalFile, 'utf8'), original);
   blocked = false; registry.retry();
-  assert.equal(await registry.save([current]), true);
+  await registry.discover();
+  assert.deepEqual(registry.legacySessions.map(entry => entry.terminal.runtime.sessionId), [old.terminal.runtime.sessionId]);
+  assert.equal(await registry.save([current]), historicalReadable);
   assert.equal(writes, operation === 'write' ? 2 : 1, 'retry persists the index even when the memento cache already matches');
-  assert.equal(registry.failure, undefined);
+  assert.equal(registry.catalogRetry.failure, undefined);
+  assert.deepEqual(registry.legacySessions.map(entry => entry.terminal.runtime.sessionId), [old.terminal.runtime.sessionId]);
+  assert.deepEqual(f.create().legacySessions.map(entry => entry.terminal.runtime.sessionId), [old.terminal.runtime.sessionId]);
 });
 
-test('retained incompatible sessions disappear only after verified process exit', async t => {
+for (const replay of ['valid', 'missing', 'malformed', 'non-file']) test(`verified historical exit cleans its persistence independently of ${replay} current replay`, async t => {
   const f = fixture(t), runtime = await runtimeProcess(t), old = session({ protocolVersion: 2, pid: runtime.pid });
+  if (replay === 'valid') await f.create().save([session()]);
+  if (replay === 'malformed') fs.writeFileSync(f.file, '{broken');
+  if (replay === 'non-file') fs.mkdirSync(f.file);
+  const current = ['valid', 'malformed'].includes(replay) ? fs.readFileSync(f.file, 'utf8') : undefined;
+  const bootstrap = historicalBootstrap(t, old);
   fs.writeFileSync(f.historicalFile, JSON.stringify({ sessions: [old] }));
   const registry = f.create();
   await registry.inspectLegacySessions();
-  await registry.save([session()]);
   assert.equal(await registry.forgetLegacySession(old), false);
   assert.equal(registry.legacySessions.length, 1);
+  assert.equal(fs.existsSync(bootstrap), true);
   await runtime.stop();
-  assert.equal(await registry.forgetLegacySession(old), true);
+  const cleaned = await registry.forgetLegacySession(old);
+  assert.equal(fs.existsSync(f.historicalFile), false, 'historical cleanup must run even when current replay is unavailable');
+  assert.equal(cleaned, true);
   assert.equal(registry.legacySessions.length, 0);
-  assert.equal(registry.legacyCatalog.size, 0);
-  assert.equal(fs.existsSync(f.historicalFile), false);
-  assert.equal(f.state.get('rConsole.incompatibleSessions'), undefined);
+  assert.equal(registry.sessionCatalog.size, replay === 'valid' ? 1 : 0);
+  assert.equal(fs.existsSync(bootstrap), false);
+  assert.equal(f.state.get('rConsole.incompatibleSessions')?.some(entry => entry.terminal.runtime.sessionId === old.terminal.runtime.sessionId) ?? false, false);
+  if (current !== undefined) assert.equal(fs.readFileSync(f.file, 'utf8'), current);
+  if (replay === 'non-file') assert.equal(fs.statSync(f.file).isDirectory(), true);
+  if (replay === 'missing') assert.equal(fs.existsSync(f.file), false);
 });

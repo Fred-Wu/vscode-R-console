@@ -1166,12 +1166,16 @@ affected work. **Retry Saving and Cleanup** explicitly resumes affected persiste
 using current snapshots and envelope metadata. It performs no discovery or historical
 replay decryption. Locking and digest checks protect every replacement and deletion.
 
-Broker discovery and historical plaintext metadata identify incompatible runtimes.
-A bounded workspace-state index retains their UUID, PID, protocol, port, display
-name and working directory across extension reloads. The index contains no
-credentials or console replay. Once indexed, their visibility does not depend on
-reading a credential source or a replay file. Missing shutdown credentials produce
-an actionable error while the incompatible entry remains visible.
+Runtime registration, explicit broker discovery and historical plaintext metadata
+populate a bounded workspace-state index of live sessions. It retains UUID, PID,
+protocol, port, working directory and available display names across extension
+reloads, without credentials or console replay. First activation compares indexed
+protocols with the current protocol to identify sessions for the shutdown offer,
+including sessions registered before a protocol upgrade. This metadata check needs
+no broker enumeration or replay access. Missing shutdown credentials produce an
+actionable error while the incompatible entry remains visible. Index writes merge
+successfully read saved metadata before persisting, so recovery from a read failure
+preserves entries whose original historical file is unavailable.
 
 The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
 while any recorded historical session remains alive or unidentified. Its credentials
@@ -1201,6 +1205,9 @@ bootstrap. The old registry is removed when all its recorded sessions have exite
 Partial shutdown preserves the remaining old registry and live sessions' files.
 Permanent shutdown uses cleanup-only persistence operations, preserving surviving
 encrypted rows without exporting snapshots or retrieving their replay keys.
+Historical shutdown cleanup operates on historical files independently of current
+replay availability. Each historical file is attempted even when another file has
+failed; affected files retain their failure and retry state.
 Successful bootstrap cleanup clears its failure state even while that registry is
 retained for other sessions.
 Authentication or shutdown failure is reported and never triggers process killing.
