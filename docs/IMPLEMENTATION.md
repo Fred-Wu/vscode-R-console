@@ -1062,7 +1062,12 @@ are committed, and failed sessions retain their last saved ciphertext when avail
 A new session with an unavailable key remains pending for a later save. An incomplete
 save returns failure and reports the affected persistence limitation while preserving
 successful updates. Explicitly removed sessions are pruned; opaque records retained
-during loading remain available for retry. VS Code reloads retrieve keys from the surviving runtimes.
+during loading remain available for retry. Permanent key failures stay paused while
+their session or retained ciphertext remains, until explicit retry, confirmed shutdown,
+or record removal.
+Saves with unchanged encrypted rows verify the registry without launching the lock
+helper or rewriting it. Healthy sessions continue saving through the normal locked path.
+VS Code reloads retrieve keys from the surviving runtimes.
 R exit, crash or reboot ends the key lifetime and makes the associated encrypted
 replay unrecoverable. Session persistence requires a living runtime.
 
@@ -1070,7 +1075,7 @@ Registry reads accept regular files up to 64 MiB and at most 256 session records
 Encrypted session identities must be unique before any key retrieval or decryption.
 An ambiguous registry remains intact with saving disabled. Duplicate identities in
 an outgoing snapshot reject that save while preserving the existing file.
-Registry verification and replacement/deletion run under an exclusive OS file lock
+Registry replacement and deletion verify the current file under an exclusive OS lock
 held by the bundled native helper. Conflicting snapshots preserve the existing file
 until an explicit retry reloads the current records.
 The OS releases locks on process exit, including crashes. A stable empty `.lock`
@@ -1145,6 +1150,8 @@ embedded-R identity and shutdown capability before receiving the sole command,
 `shutdown`. After process exit is confirmed, cleanup unlinks that session's
 bootstrap. The old registry is removed when all its recorded sessions have exited.
 Partial shutdown preserves the remaining old registry and live sessions' files.
+Successful bootstrap cleanup clears its failure state even while that registry is
+retained for other sessions.
 Authentication or shutdown failure is reported and never triggers process killing.
 
 Cancel leaves the old process and files untouched. The existing persistence

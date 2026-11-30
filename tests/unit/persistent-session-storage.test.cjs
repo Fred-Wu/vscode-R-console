@@ -101,6 +101,47 @@ test("a load-time key outage permits runtime attachment and later saves current 
   assert.equal(registry.savedSessionCheckIncomplete, false);
 });
 
+test('undiscovered encrypted sessions retain permanent key pauses across saves and management refreshes', async t => {
+  const f = fixture(t), runtimeProcess = await oldProcess(t), original = session({ pid: runtimeProcess.pid });
+  const writer = f.create(); await writer.load(); await writer.save([original]);
+  const ciphertext = fs.readFileSync(f.file, 'utf8');
+  const authentication = loadSource('src/Runtime/backend/backendAuthentication.ts');
+  const { PersistentSessionStorage: Storage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    '../backend/backendAuthentication': authentication,
+  });
+  let requests = 0, discover = false, blocked = true;
+  const messages = [];
+  const registry = new Storage(f.file, async identity => {
+    requests++;
+    if (blocked) throw new authentication.BackendAuthenticationError('broker rejection');
+    return f.keys.readKey(identity);
+  }, message => messages.push(message), undefined, {
+    ...f.store, load: scope => discover ? f.store.load(scope) : Promise.resolve({ records: [], complete: false }),
+  });
+  t.after(() => registry.dispose());
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.deepEqual(await registry.load(), []);
+    await registry.save([]);
+    assert.equal(registry.failure?.operation, 'key');
+    assert.equal(fs.readFileSync(f.file, 'utf8'), ciphertext);
+  }
+  assert.equal(requests, 1, 'heartbeat and management cannot retry a permanent rejection');
+  assert.equal(messages.length, 1);
+  discover = true; blocked = false;
+  const [runtime] = await registry.load();
+  assertRuntimeOnly(runtime, original);
+  assert.equal(requests, 1, 'successful discovery does not reset the key pause');
+  registry.retry();
+  assert.deepEqual(await registry.load(), [original]);
+  assert.equal(requests, 2);
+  assert.equal(registry.failure, undefined);
+  blocked = true; await registry.save([original]);
+  assert.equal(registry.failure?.operation, 'key');
+  await runtimeProcess.stop(); await registry.save([]);
+  assert.equal(registry.failure, undefined, 'confirmed termination clears the key pause');
+  assert.equal(fs.existsSync(f.file), false);
+});
+
 test('startup registration bypasses pending replay work and only stores reconnect options', async t => {
   const { file, create } = fixture(t);
   const registry = create(), entry = session();
@@ -515,6 +556,50 @@ test('activation removes leftover bootstrap and registry only for already exited
   assert.equal(fs.existsSync(bootstrap), false);
   assert.equal(fs.existsSync(file), false);
 });
+
+for (const recovery of ['heartbeat', 'load', 'forget']) {
+  test(`partial legacy cleanup clears a recovered failure through ${recovery}`, async t => {
+    const f = fixture(t), first = await oldProcess(t), second = await oldProcess(t);
+    const old = [session({ protocolVersion: 2, pid: first.pid }), session({ protocolVersion: 3, pid: second.pid })];
+    const bootstraps = old.map(entry => historicalBootstrap(t, entry));
+    const original = JSON.stringify({ sessions: old });
+    fs.writeFileSync(f.file, original);
+    let blocked = true, removals = 0, now = Date.now();
+    const clock = Date.now; Date.now = () => now; t.after(() => { Date.now = clock; });
+    const { PersistentSessionStorage: Storage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { fs: {
+      ...fs, unlinkSync(target) {
+        if (target === bootstraps[0]) {
+          removals++;
+          if (blocked) throw Object.assign(new Error('bootstrap locked'), { code: 'EBUSY' });
+        }
+        return fs.unlinkSync(target);
+      },
+    } });
+    const messages = [];
+    const registry = new Storage(f.file, f.keys.readKey, message => messages.push(message), undefined, f.store);
+    t.after(() => registry.dispose());
+    await registry.load(); await first.stop();
+    assert.equal(await registry.forgetLegacySession(old[0]), false);
+    assert.equal(registry.hasPendingCleanup, true);
+    assert.equal(registry.cleanupRetryable, true);
+    await registry.save([]);
+    assert.equal(removals, 1, 'contention observes the retry delay');
+    blocked = false; now += 5001;
+    if (recovery === 'heartbeat') await registry.save([]);
+    else if (recovery === 'load') await registry.load();
+    else assert.equal(await registry.forgetLegacySession(old[0]), true);
+    assert.equal(fs.existsSync(bootstraps[0]), false);
+    assert.equal(fs.existsSync(bootstraps[1]), true);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+    assert.equal(registry.hasPendingCleanup, false, 'intentional retention is not failed cleanup');
+    assert.equal(registry.cleanupRetryable, false);
+    assert.equal(registry.failure, undefined);
+    assert.equal(messages.length, 1);
+    await second.stop(); await registry.save([]);
+    assert.equal(fs.existsSync(bootstraps[1]), false);
+    assert.equal(fs.existsSync(f.file), false);
+  });
+}
 
 test('failed bootstrap deletion retains the registry and retries cleanup after process exit', async t => {
   const { file, create } = fixture(t);

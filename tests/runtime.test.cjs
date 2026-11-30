@@ -547,7 +547,9 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   frontend.terminalState = frontend.createReplayTerminal();
   frontend.inputState.insertText("stop('UNSUBMITTED_DRAFT_EXECUTED')");
   const detachStart = events.length;
-  assert.equal(backend.sendSessionCommand(session, { type: "submit", code: "Sys.sleep(0.3); survived_detach <- 123" }), true);
+  const resumeExecution = path.join(dir, 'resume-execution');
+  assert.equal(backend.sendSessionCommand(session, { type: "submit",
+    code: `while (!file.exists(${JSON.stringify(resumeExecution)})) Sys.sleep(0.01); survived_detach <- 123` }), true);
   await waitFor(() => events.slice(detachStart).some(event => event.type === "busy" && event.value), "execution before detach");
   frontend.mode = "executing";
   const detached = frontend.detachPersistentSession();
@@ -581,9 +583,15 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     session = backend.reconnect(credentialsOnly[0].terminal.runtime);
     events.length = 0;
     backend.attach(session, handlers);
+    await waitFor(() => backend.canUseSessionCommands(session) && events.some(event => event.type === 'session-state') &&
+      events.some(event => event.type === 'library-paths'), `${replay} replay initial reconnect state and library paths`);
+    const initialState = events.find(event => event.type === 'session-state');
+    assert.equal(initialState.busy, replay === 'damaged');
+    assert.equal(initialState.wait.kind, replay === 'damaged' ? 'none' : 'top-level');
+    if (replay === 'damaged') fs.writeFileSync(resumeExecution, '');
     await waitFor(() => backend.canUseSessionCommands(session) &&
-      events.some(event => event.type === 'session-state' && event.wait.kind === 'top-level') &&
-      events.some(event => event.type === 'library-paths'), `${replay} replay reconnect state and library paths`);
+      events.some(event => isPrompt(event) || (event.type === 'session-state' && event.wait.kind === 'top-level')),
+    `${replay} replay becomes ready for input`);
     assert.deepEqual(events.filter(event => event.type === 'library-paths').at(-1)?.paths,
       initialLibraries.paths, 'reconnecting receives the most recent completed library snapshot');
     await submit(`cat("RESTORED_${replay}:", answer, "\\n")`, `RESTORED_${replay}: 42`);

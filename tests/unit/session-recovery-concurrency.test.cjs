@@ -252,3 +252,53 @@ for (const operation of ['load', 'save']) for (const retryable of [false, true])
     assert.deepEqual(await registry.load(), [entry]);
   });
 }
+
+for (const discovered of [false, true]) test(`paused replay keys avoid unchanged registry writes (discovered=${discovered})`, async t => {
+  const authentication = loadSource('src/Runtime/backend/backendAuthentication.ts');
+  const cp = require('node:child_process');
+  let launches = 0, writes = 0;
+  const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    '../backend/backendAuthentication': authentication,
+    child_process: { ...cp, spawn(...args) { launches++; return cp.spawn(...args); } },
+    fs: { ...fs, renameSync(...args) { writes++; return fs.renameSync(...args); } },
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-paused-write-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'registry.json'), entry = session(), healthy = session();
+  let blocked = false, requests = 0;
+  const registry = new PersistentSessionRegistry(file, async identity => {
+    if (identity.sessionId === entry.terminal.runtime.sessionId) {
+      requests++;
+      if (blocked) throw new authentication.BackendAuthenticationError('broker rejection');
+    }
+    return Buffer.alloc(32, 7);
+  });
+  t.after(() => registry.dispose());
+  await registry.load(); await registry.save([entry]);
+  const ciphertext = fs.readFileSync(file, 'utf8');
+  blocked = true; requests = 0;
+  if (!discovered) await registry.load();
+  launches = 0; writes = 0;
+  const records = discovered ? [entry] : [];
+  for (let attempt = 0; attempt < 3; attempt++) await registry.save(records);
+  assert.equal(launches, 0, 'unchanged replay needs no native lock helper');
+  assert.equal(writes, 0);
+  assert.equal(requests, 1);
+  assert.equal(fs.readFileSync(file, 'utf8'), ciphertext);
+  fs.writeFileSync(file, ciphertext + '\n');
+  assert.equal(await registry.save(records), false, 'even a no-op detects intervening writers');
+  assert.equal(registry.failure?.stage, 'changed');
+  assert.equal(launches, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), ciphertext + '\n');
+  registry.retry(); await registry.load();
+  await registry.save([...records, healthy]);
+  assert.equal(writes, 1, 'healthy sessions still save beside the paused record');
+  const rows = JSON.parse(fs.readFileSync(file)).sessions;
+  assert.deepEqual(rows.find(row => row.sessionId === entry.terminal.runtime.sessionId), JSON.parse(ciphertext).sessions[0]);
+  assert.ok(rows.some(row => row.sessionId === healthy.terminal.runtime.sessionId));
+  // No-op saves still detect intervening writers before any later replacement.
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8') + '\n');
+  assert.equal(await registry.save(records), false);
+  assert.equal(registry.failure?.stage, 'changed');
+  assert.ok(fs.readFileSync(file, 'utf8').endsWith('\n'));
+});

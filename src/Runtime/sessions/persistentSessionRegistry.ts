@@ -428,7 +428,12 @@ export class PersistentSessionRegistry {
     }
     if (!this.plaintextIdentities) return this.writable;
     const stopped = () => this.plaintextIdentities!.every(identity => identity !== undefined && !isProcessAlive(identity.pid));
-    if (!discard && !stopped()) return false;
+    if (!discard && !stopped()) {
+      // Exited sessions' bootstraps were removed successfully. The remaining
+      // registry belongs to live or unidentified sessions and stays untouched.
+      this.cleanupSucceeded();
+      return false;
+    }
     await this.withFileLock(() => {
       this.assertRegistryUnchanged();
       if (!discard && !stopped()) throw new Error("An old session process is still running");
@@ -598,7 +603,8 @@ export class PersistentSessionRegistry {
     const removed = new Set([...this.encryptedRecords].filter(([id, row]) =>
       !isProcessAlive(row.pid) || (retained && !retained.has(id) && !this.opaque.some(opaque => identityKey(opaque) === id))).map(([id]) => id));
     for (const id of this.failedKeys.keys()) {
-      if ((retained && !retained.has(id)) || !isProcessAlive(Number(id.slice(id.lastIndexOf(":") + 1)))) this.failedKeys.delete(id);
+      if ((retained && !retained.has(id) && !this.encryptedRecords.has(id)) ||
+          !isProcessAlive(Number(id.slice(id.lastIndexOf(":") + 1)))) this.failedKeys.delete(id);
     }
     if (!removed.size && !(records?.length === 0 && this.encryptedRecords.size === 0 && this.originalDigest !== undefined)) {
       this.cleanupSucceeded();
@@ -615,7 +621,10 @@ export class PersistentSessionRegistry {
       this.encryptedRecords = new Map(rows.map(row => [identityKey(row), row]));
       this.opaque = this.opaque.filter(row => !removed.has(identityKey(row)));
       this.legacyRecords = this.legacyRecords.filter(row => !removed.has(identityKey(row.terminal.runtime)));
-      for (const id of removed) this.recordMetadata.delete(id);
+      for (const id of removed) {
+        this.recordMetadata.delete(id);
+        this.failedKeys.delete(id);
+      }
       this.cleanupSucceeded();
       if (!rows.length) { this.writeRetry.retry(); this.reportedErrors.clear(); }
       return true;
@@ -663,7 +672,11 @@ export class PersistentSessionRegistry {
         return previous ? [previous] : [];
       });
       if (this.disposed) return false;
-      await this.writeRegistryRows([...rows, ...opaque]);
+      const nextRows = [...rows, ...opaque];
+      const previousRows = [...this.encryptedRecords.values()];
+      if (nextRows.length !== previousRows.length || nextRows.some((row, index) => row !== previousRows[index])) {
+        await this.writeRegistryRows(nextRows);
+      } else this.assertRegistryUnchanged();
       this.writeRetry.retry();
       this.legacyRecords = this.legacyRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
       const retained = new Set([...rows, ...opaque].map(identityKey));
