@@ -2,7 +2,7 @@
 
 All notable changes to R Console will be documented in this file.
 
-## Unrleased - 2026-11-30
+## [0.6.0] - 2026-11-30
 
 ### Breaking Changes
 
