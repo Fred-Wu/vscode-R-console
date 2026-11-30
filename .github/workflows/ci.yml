@@ -14,12 +14,6 @@ on:
       - 'docs/**'
       - '.github/workflows/release.yml'
   workflow_dispatch:
-    inputs:
-      scope:
-        description: Checks to run
-        type: choice
-        options: [full, persistence]
-        default: full
   workflow_call:
 
 concurrency:
@@ -31,7 +25,6 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  PERSISTENCE_ONLY: ${{ inputs.scope == 'persistence' || contains(github.event.pull_request.labels.*.name, 'ci:persistence') }}
 
 jobs:
   test:
@@ -51,14 +44,13 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: r-lib/actions/setup-r@v2
-        if: env.PERSISTENCE_ONLY != 'true'
         with:
           r-version: release
           # Use matching Rtools on Windows to compile the native safety fixture.
           rtools-version: ''
       - run: npm ci
       - name: Audit npm dependencies
-        if: env.PERSISTENCE_ONLY != 'true' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: npm run audit:dependencies
       - name: Build runtime
         run: npm run build:sidecar
@@ -67,41 +59,29 @@ jobs:
       - name: Type-check and bundle
         run: npm run package:extension
       - name: Unit tests
-        if: env.PERSISTENCE_ONLY != 'true'
         run: npm test
-      - name: Persistence and session lifecycle tests
-        if: env.PERSISTENCE_ONLY == 'true'
-        run: node --test tests/unit/persistent-session-*.test.cjs tests/unit/session-failure-recovery.test.cjs tests/unit/session-recovery-concurrency.test.cjs tests/unit/session-reconnect-store.test.cjs tests/unit/session-registry-key.test.cjs tests/unit/registry-file-lock.test.cjs tests/unit/legacy-session-notice.test.cjs
       - name: Install Linux system dependency for R fs
-        if: env.PERSISTENCE_ONLY != 'true' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libuv1-dev
       - name: Install R completion test dependencies
-        if: env.PERSISTENCE_ONLY != 'true'
         run: Rscript -e "packages <- c('digest', 'languageserver', 'magrittr', 'data.table', 'R6', 'S7'); repo <- Sys.getenv('RSPM'); if (!nzchar(repo)) repo <- 'https://cloud.r-project.org'; needed <- setdiff(packages, rownames(installed.packages())); if (length(needed)) install.packages(needed, repos = repo); stopifnot(all(vapply(packages, requireNamespace, logical(1), quietly = TRUE)))"
       - name: Real R language server startup and reattachment regressions
-        if: env.PERSISTENCE_ONLY != 'true'
         run: npm run test:lsp:startup
       - name: Real R language server completion and restart tests
-        if: env.PERSISTENCE_ONLY != 'true'
         run: npm run test:lsp:completion
       - name: Extension host activation and completion tests (Linux)
-        if: env.PERSISTENCE_ONLY != 'true' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: xvfb-run -a npm run test:extension-host
       - name: Extension host activation and completion tests
-        if: env.PERSISTENCE_ONLY != 'true' && runner.os != 'Linux'
+        if: runner.os != 'Linux'
         run: npm run test:extension-host
       - name: Native inspector R error/interrupt boundary test
-        if: env.PERSISTENCE_ONLY != 'true'
         run: cargo test --locked --manifest-path sidecar/pty-host/Cargo.toml r_error_and_interrupt_jumps_are_caught_without_crossing_rust
       - name: Rust tests
-        if: env.PERSISTENCE_ONLY != 'true'
         run: cargo test --locked --manifest-path sidecar/pty-host/Cargo.toml
       - name: Real R runtime, native callback safety, and frontend submission tests
-        if: env.PERSISTENCE_ONLY != 'true'
         run: npm run test:runtime
       - name: Package VSIX
-        if: env.PERSISTENCE_ONLY != 'true'
         run: npm run package:vsix
       - name: Verify VSIX
-        if: env.PERSISTENCE_ONLY != 'true'
         run: npm run test:package
