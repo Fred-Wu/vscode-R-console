@@ -11,7 +11,7 @@ Implementation details are documented in [docs/IMPLEMENTATION.md](docs/IMPLEMENT
 - A local R installation. R Console resolves `r.executablePath`, then deprecated `r.rpath.*`, then `PATH`, with the Windows registry as the final Windows fallback.
 - [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r). R Console declares `REditorSupport.r` in `extensionDependencies` and depends on [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) session bootstrap/configuration.
 - The R package `languageserver` for language-server completion during local testing.
-- Rust/Cargo if you are building the sidecar binaries from source.
+- Rust/Cargo and a C compiler toolchain for the target platform when building the sidecar from source. The runtime build compiles `sidecar/pty-host/src/runtime/member_guard.c` alongside the Rust code.
 
 ## Local Build
 
@@ -22,7 +22,9 @@ npm run build:sidecar
 npm run stage:sidecar
 ```
 
-`compile` type-checks the extension and bundles the extension host and background history worker into `dist/extension.js` and `dist/historyWorker.js`.
+`compile` type-checks the extension and bundles the extension host, history worker
+and package inventory worker into `dist/extension.js`, `dist/historyWorker.js`
+and `dist/packageInventoryWorker.js`.
 
 The extension uses VS Code's bundled Node.js runtime. Its Node.js 22 bundle target
 and type definitions align with the runtime in VS Code 1.101. Node.js 24 is used
@@ -60,28 +62,37 @@ packages to the VS Code Marketplace and Open VSX using trusted publishing.
 Run the fast unit tests with `npm test`. They use Node's built-in test runner and
 the existing esbuild dependency; VS Code and R are not required.
 
-For the same checks as CI, with Node.js 24, Rust, and R on `PATH`:
+For the same checks as CI, with Node.js 24, Rust, R and `Rscript` on `PATH`,
+and the required C toolchains available:
 
 ```bash
 npm ci
 npm run audit:dependencies
+npm run build:sidecar
+npm run stage:sidecar
 npm run package:extension
 npm test
+Rscript -e "packages <- c('digest', 'languageserver', 'magrittr', 'data.table', 'R6', 'S7'); needed <- setdiff(packages, rownames(installed.packages())); if (length(needed)) install.packages(needed, repos = 'https://cloud.r-project.org'); stopifnot(all(vapply(packages, requireNamespace, logical(1), quietly = TRUE)))"
 npm run test:lsp
 npm run test:extension-host
 cargo test --locked --manifest-path sidecar/pty-host/Cargo.toml
-npm run build:sidecar
-npm run stage:sidecar
 npm run test:runtime
 npm run package:vsix
 npm run test:package
 ```
 
+Build and stage the runtime before running the LSP and extension-host suites;
+the persistent-session LSP tests start the bundled runtime. `test:lsp` runs
+`test:lsp:startup` followed by `test:lsp:completion`.
+
+On Linux, CI installs `libuv1-dev` for R's `fs` dependency. Headless Linux runs
+the extension-host suite with `xvfb-run -a npm run test:extension-host`.
+
 The extension host tests run on VS Code 1.101.0 and current stable, install
 declared extension dependencies, activate R Console, and check its core commands
 and completion results through the real VS Code API.
-The language server and extension host completion tests require R's
-`languageserver`, `magrittr`, and `data.table` packages. The language server tests
+The R test dependencies used by CI are `digest`, `languageserver`, `magrittr`,
+`data.table`, `R6` and `S7`. The language server tests
 exercise startup, authenticated connections, and completion during session updates
 and server restarts, using the production R server with a simulated VS Code host.
 Set `R_TEST_EXECUTABLE` to choose the R executable for these lifecycle tests;
@@ -102,8 +113,11 @@ primitive aliases, and non-function bindings skipped by R's function lookup.
 Definitive safety refusals must not fall back to cached receiver suggestions.
 The package test inspects the generated VSIX for the current platform.
 
-CI runs on every pull request and pushes to `main` and `dev` on Linux, Windows,
-and macOS. Releases must pass the same workflow before packaging or publishing.
+CI runs on Linux, Windows and macOS for pull requests and pushes to `dev` when
+the changed files pass its path filters. Changes confined to Markdown files,
+`docs/` or `.github/workflows/release.yml` do not trigger that workflow. The
+release workflow invokes the same tests for eligible pushes to `main` and version
+tags; packaging and publishing depend on those tests passing.
 The runtime build workflow checks all six target platforms when relevant files change in pull requests or pushes to `main` and `dev`.
 Native graphics, interactive VS Code UI behavior, and external package integrations
 remain covered by the manual checklist.

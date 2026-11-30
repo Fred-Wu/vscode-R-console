@@ -2,15 +2,39 @@
 
 All notable changes to R Console will be documented in this file.
 
-## Unreleased
+## [0.6.0] - 2026-11-30
+
+### Breaking Changes
+
+- The console connection protocol has changed from version 2 to version 4 to support library path synchronisation and enhanced security. Persistent sessions using earlier protocols can no longer reconnect, and their saved console output and drafts are not restored.
+- Removed legacy [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) session integration. Versions of vscode-R without the supported session API no longer provide workspace, plot, help or data-viewer integration in R Console.
+
+### Added
+
+- Expanded the **R Console Language Server** output channel with detailed package-monitoring logs, including library search order, package counts, installations, updates and removals, completion refreshes, and monitoring warnings and recovery.
+- Introduced optional static analysis using R's `languageserver` 0.3.22, enabled through `r.console.completion.staticAnalysis`. It infers completion suggestions from unsubmitted code and supported function-call results without running those calls.
+- Enabled recovery of running persistent sessions even when their saved display state is missing or damaged. Connection failures offer **Retry** and **Close** actions; recovered sessions without saved display state open with an empty view.
 
 ### Changed
 
-- Existing consoles using the previous backend protocol must be restarted after upgrading R Console.
+- Replaced live completion requests through [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r)'s `sess` with R Console's internal inspection of live objects for member and function-argument suggestions in both Quick Pick and inline mode, avoiding expression evaluation and custom accessor calls during inspection.
+- Code pasted into R Console is no longer submitted automatically; it now stays editable until Enter is pressed.
+- Replaced library-path queries through vscode-R's `sess` with updates sent directly by the R runtime, keeping completion aligned with the session's library search order.
+- Moved package-change checks from completion requests to filesystem monitoring. Changes are now collected while R is busy and applied at the next main prompt, with language-server restarts when required.
+- Updated the bundled runtime from 0.2.6 to 0.2.11 and recompiled it for all supported platforms.
+- Updated the README with clearer feature descriptions, version requirements and configuration guidance.
+
+### Security Enhancements
+
+- Moved session credentials, encryption keys and reconnection metadata into runtime memory, accessed through private local IPC. Unix sockets use owner-only permissions; Windows named pipes restrict access to the current operating-system user and reject remote clients. Processes running under that account remain trusted.
+- Strengthened runtime identity checks during reconnection and shutdown, including older sessions. Runtime control uses loopback TCP with mutual HMAC-SHA256 authentication; failed verification prevents attachment or shutdown.
+- Encrypted saved console output, drafts and display state with AES-256-GCM, providing tamper detection and binding records to their session and workspace. Keys remain available only while the R process is alive. Command history remains separately stored and is not covered by this encryption.
+- Live-session completion avoids evaluation side effects: inspecting members and function arguments does not evaluate expressions, invoke custom accessors or force deferred values. When safe inspection is unavailable, suggestions are omitted or inferred from source when static analysis is enabled.
+- Package monitoring validates library locations and their parent directories, suspending monitoring when a directory is replaced or a symbolic link or junction is redirected. New locations require review before monitoring resumes, and links inside package libraries are not followed. This boundary protects background monitoring; R code and package loading retain their normal filesystem access.
 
 ### Fixed
 
-- Console autocompletion now follows library paths added, removed or reordered during an active R session.
+- Fixed incorrect text replacement when refining Quick Pick completions for quoted member names containing backticks.
 
 ## [0.5.6] - 2026-11-19
 
