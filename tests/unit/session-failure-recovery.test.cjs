@@ -14,7 +14,7 @@ function directory(t) {
   return root;
 }
 
-test('unavailable helper reports the actual operation and pauses load, save, and other helper callers until explicit Start', async t => {
+test('unavailable helper reports the actual operation and pauses load, save, and other helper callers until explicit retry', async t => {
   const root = directory(t), file = path.join(root, 'persistent-sessions.json');
   const executable = path.join(root, 'missing-R_CONSOLE_HOST');
   let launches = 0;
@@ -39,10 +39,11 @@ test('unavailable helper reports the actual operation and pauses load, save, and
   }
   assert.equal(launches, 1);
   assert.equal(messages.length, 1);
-  assert.equal(await registry.beginNewSession(), false);
+  registry.retry();
+  assert.equal(await native.retryNativeHost(executable, () => registry.cleanup()), false);
   assert.equal(launches, 2);
   assert.equal(messages.length, 2);
-  assert.match(messages[1], /^R Console was not started\./);
+  assert.match(messages[1], /could not be launched to lock/);
   for (let i = 0; i < 8; i++) await registry.save([]);
   assert.equal(launches, 2, 'the failed Start request must never be replayed in the background');
   assert.equal(fs.readFileSync(file, 'utf8'), original);
@@ -209,7 +210,7 @@ test('native lock contention has a specific exit status and does not pause execu
   const exited = once(owner, 'exit'); owner.stdin.end(); await exited;
 });
 
-test('Start rereads a recovered registry and resumes saving replay', async t => {
+test('Explicit persistence retry rereads a recovered registry and resumes saving replay', async t => {
   const file = path.join(directory(t), 'registry.json');
   const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
   const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
@@ -218,17 +219,19 @@ test('Start rereads a recovered registry and resumes saving replay', async t => 
   await registry.load();
   assert.equal(await registry.save([session()]), false);
   fs.unlinkSync(file);
-  assert.equal(await registry.beginNewSession(), true);
+  registry.retry();
+  await registry.prepare();
   assert.equal(await registry.save([session()]), true);
 });
 
-test('Start retains an unresolved read failure while allowing independent runtime startup', async t => {
+test('Explicit persistence retry retains an unresolved read failure while allowing independent runtime startup', async t => {
   const file = path.join(directory(t), 'registry.json');
   const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
   const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
   t.after(() => registry.dispose()); fs.writeFileSync(file, 'invalid JSON');
   await registry.load();
-  assert.equal(await registry.beginNewSession(), true);
+  registry.retry();
+  await registry.prepare();
   assert.equal(registry.failure?.operation, 'read');
   assert.equal(fs.readFileSync(file, 'utf8'), 'invalid JSON');
 });
@@ -344,7 +347,8 @@ async function shutdownFixture(t, survivors = [], storage = false) {
     storage ? { load: async () => ({ records: [], complete: true }), save: async () => {} } : undefined);
   t.after(() => registry.dispose());
   const entry = session({ pid: child.pid });
-  await registry.load(); assert.equal(await registry.save([entry, ...survivors]), true);
+  if (!storage) await registry.load();
+  assert.equal(await registry.save([entry, ...survivors]), true);
   return { registry, file, entry, messages, native, launches: () => launches, blockLaunch: value => { denied = value; },
     writes: () => writes, keyReads: () => keyReads,
     fault: value => { fault = value; },

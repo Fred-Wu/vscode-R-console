@@ -33,9 +33,7 @@
     "data-science"
   ],
   "activationEvents": [
-    "onStartupFinished",
-    "onLanguage:r",
-    "onLanguage:rmd"
+    "onStartupFinished"
   ],
   "files": [
     "dist/**",

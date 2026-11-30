@@ -7,9 +7,8 @@ type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "
   readonly failure?: PersistentSessionStorage["failure"];
 };
 
-const NOTICE_KEY = "rConsole.legacySessionUpgradeNotice";
 const CLOSE = "Close Old Session";
-const MESSAGE = "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or start a new R Console to discard their saved session files.";
+const MESSAGE = "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or leave them running and start a new R Console.";
 
 function label(entry: LegacyConsoleRecord): string {
   return `R Console (${getPersistedRuntimePid(entry.terminal) ?? "unknown PID"})`;
@@ -18,18 +17,6 @@ function label(entry: LegacyConsoleRecord): string {
 function processDescription(entry: LegacyConsoleRecord): string {
   const pid = getPersistedRuntimePid(entry.terminal);
   return pid ? `Recorded PID ${pid}: ${isProcessAlive(pid) ? "running" : "not running"}` : "No recorded PID";
-}
-
-export async function showLegacySessionNotice(state: vscode.Memento, registry: LegacySessionRegistry): Promise<void> {
-  const seen = state.get<string[]>(NOTICE_KEY, []);
-  const unseen = registry.legacySessions.filter((entry) => {
-    const pid = getPersistedRuntimePid(entry.terminal);
-    return !seen.includes(entry.terminal.runtime.sessionId) && (!pid || isProcessAlive(pid));
-  });
-  if (!unseen.length) return;
-  // Remember detection even when the user dismisses the notification.
-  await state.update(NOTICE_KEY, [...new Set([...seen, ...unseen.map((entry) => entry.terminal.runtime.sessionId)])]);
-  await manageLegacySessions(registry);
 }
 
 export async function manageLegacySessions(

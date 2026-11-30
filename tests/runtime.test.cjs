@@ -13,7 +13,7 @@ const { BACKEND_PROTOCOL_VERSION } = loadSource("src/Runtime/backend/backendProt
 async function discoverSession(storage, sessionId) {
   const deadline = Date.now() + 10000;
   for (;;) {
-    const records = await storage.load();
+    const records = await storage.discover();
     if ([...records, ...storage.legacySessions].some(entry => entry.terminal.runtime.sessionId === sessionId)) return records;
     assert.ok(Date.now() < deadline, 'runtime must be found across bounded discovery pages');
   }
@@ -265,7 +265,7 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   const file = path.join(directory, "persistent-sessions.json");
   const current = new PersistentSessionStorage(file, keyReader, undefined, binary);
   t.after(() => current.dispose());
-  await current.load();
+  await current.discover();
   assert.equal(await current.save([entry]), true);
   current.dispose();
   fs.unlinkSync(file);
@@ -530,7 +530,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const { readSessionRegistryKey } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
   const registry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
-  assert.deepEqual(await registry.load(), []);
+  assert.deepEqual(await registry.discover(), []);
   const saved = savedSession({ ...reconnect, cwd: dir });
   saved.terminal.ui.replay.lines = [output];
   saved.terminal.ui.inputText = "SENSITIVE_UNSUBMITTED_INPUT";
@@ -561,11 +561,11 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   t.after(() => restoredRegistry.dispose());
   const restoredRecords = await discoverSession(restoredRegistry, session.sessionId);
   delete saved.terminal.ui.inputText;
-  assert.deepEqual(restoredRecords, [saved], "runtime memory key must recover the complete replay after reload");
+  assert.deepEqual(await Promise.all(restoredRecords.map(entry => restoredRegistry.restoreReplay(entry))), [saved], "runtime memory key must recover the complete replay after reload");
   restoredRegistry.dispose();
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "credentials must stay in runtime memory");
   const wrongScope = new PersistentSessionStorage(path.join(dir, "another-window.json"), keyReader, undefined, binary);
-  assert.deepEqual(await wrongScope.load(), [], "a different window cannot discover this runtime");
+  assert.deepEqual(await wrongScope.discover(), [], "a different window cannot discover this runtime");
   wrongScope.dispose();
   for (const replay of ['damaged', 'missing']) {
     if (replay === 'damaged') fs.writeFileSync(registryFile, '{damaged');
@@ -573,6 +573,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
     t.after(() => credentialsOnlyRegistry.dispose());
     const credentialsOnly = await discoverSession(credentialsOnlyRegistry, session.sessionId);
+    credentialsOnly[0] = await credentialsOnlyRegistry.restoreReplay(credentialsOnly[0]);
     assert.equal(credentialsOnly.length, 1);
     assert.deepEqual(credentialsOnly[0].terminal.runtime, reconnect);
     assert.deepEqual(credentialsOnly[0].terminal.ui.replay.lines, []);
@@ -609,7 +610,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   await waitFor(() => !alive(), "shutdown must terminate R");
   const endedRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   t.after(() => endedRegistry.dispose());
-  assert.deepEqual(await endedRegistry.load(), [], "ended R sessions have no replay to reattach");
+  assert.deepEqual(await endedRegistry.discover(), [], "ended R sessions have no replay to reattach");
   assert.equal(await endedRegistry.save([]), true);
   assert.equal(fs.existsSync(registryFile), false, "the last ended session must remove the registry file");
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "the last ended session must remove the credential file");
@@ -778,7 +779,7 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
     storage.dispose();
     await fs.promises.rm(directory, { recursive: true, force: true });
   });
-  await storage.load();
+  await storage.discover();
   handle = backend.start([options.rPath, ...options.rArgs], {
     cwd: directory, env: { ...process.env, R_HOME: rHome },
     registerRuntime: runtime => storage.registerRuntime(runtime, options),

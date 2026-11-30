@@ -96,7 +96,7 @@ test('registration failure must expire after its unregistered runtime exits',asy
   });t.after(()=>registry.dispose());
   const record=session({pid:child.pid});await assert.rejects(registry.registerRuntime(record.terminal.runtime,record.terminal.options));
   const exited=once(child,'exit');child.kill();await exited;
-  await registry.load(false);await registry.save([],false);
+  await registry.discover();await registry.save([],false);
   assert.equal(registry.failure,undefined);
 });
 
@@ -105,12 +105,12 @@ test('a registration budget exhaustion should not notify once per queued session
   const {PersistentSessionStorage}=loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
   let now=Date.now();const originalNow=Date.now;Date.now=()=>now;t.after(()=>Date.now=originalNow);
   let slow = true;
-  const messages=[];const registry=new PersistentSessionStorage(path.join(dir,'registry.json'),undefined,m=>messages.push(m),undefined,{
+  const messages=[];const registry=new PersistentSessionStorage(path.join(dir,'registry.json'),async () => Buffer.alloc(32, 7),m=>messages.push(m),undefined,{
     save:async()=>{if (slow) now+=6000;}
   });t.after(()=>registry.dispose());
   const records=Array.from({length:6},()=>session());
   await registry.save(records); await registry.save(records);
-  assert.equal(messages.length,1);
+  assert.equal(messages.length,1, JSON.stringify(messages));
   slow = false; await registry.save(records);
   slow = true; await registry.save(Array.from({length:6},()=>session()));
   assert.equal(messages.length,2, "a resolved budget failure may be reported if it occurs again");
