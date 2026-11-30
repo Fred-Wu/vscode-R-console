@@ -19,7 +19,21 @@ function processDescription(entry: LegacyConsoleRecord): string {
   return pid ? `Recorded PID ${pid}: ${isProcessAlive(pid) ? "running" : "not running"}` : "No recorded PID";
 }
 
+const pendingOffers = new WeakMap<LegacySessionRegistry, Promise<void>>();
+
 export async function manageLegacySessions(
+  registry: LegacySessionRegistry,
+  entries: LegacyConsoleRecord[] = registry.legacySessions
+): Promise<void> {
+  const pending = pendingOffers.get(registry);
+  if (pending) return pending;
+  const offer = offerLegacySessions(registry, entries);
+  pendingOffers.set(registry, offer);
+  try { await offer; }
+  finally { if (pendingOffers.get(registry) === offer) pendingOffers.delete(registry); }
+}
+
+async function offerLegacySessions(
   registry: LegacySessionRegistry,
   entries: LegacyConsoleRecord[] = registry.legacySessions
 ): Promise<void> {

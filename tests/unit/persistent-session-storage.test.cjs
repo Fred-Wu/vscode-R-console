@@ -576,7 +576,56 @@ test('startup shutdown selection survives new-console retirement until the offer
   assert.equal(await retiring, true);
   assert.equal(fs.existsSync(f.file), false);
   assert.equal(selected.terminal.runtime.authToken, undefined);
-  assert.equal((await registry.resolveLegacySession(selected)).terminal.runtime.authToken, old.terminal.runtime.authToken);
+  assert.equal((await registry.resolveLegacySession(structuredClone(selected))).terminal.runtime.authToken, old.terminal.runtime.authToken);
   registry.releaseStartupLegacySessions();
   await assert.rejects(registry.resolveLegacySession(selected), /identity has changed/);
+});
+
+for (const retirement of [false, true]) test(`pending protocol-1 offer retains bootstrap until release (retirement=${retirement})`, async t => {
+  const f = fixture(t), old = session({ legacy: true });
+  fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
+  const bootstrap = historicalBootstrap(t, old, 'required identity evidence');
+  const registry = f.create();
+  await registry.inspectLegacySessions(true);
+  if (retirement) assert.equal(await registry.beginNewSession(), true);
+  assert.equal(fs.readFileSync(bootstrap, 'utf8'), 'required identity evidence');
+  registry.releaseStartupLegacySessions();
+  assert.equal(fs.existsSync(bootstrap), !retirement);
+  assert.equal(fs.existsSync(f.file), !retirement);
+});
+
+
+test('deferred bootstrap deletion failure remains retryable after retiring the old registry', async t => {
+  const f = fixture(t), old = session({ legacy: true }), registry = f.create();
+  fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
+  const bootstrap = historicalBootstrap(t, old);
+  await registry.inspectLegacySessions(true);
+  assert.equal(await registry.beginNewSession(), true);
+  const unlink = fs.unlinkSync;
+  fs.unlinkSync = target => {
+    if (target === bootstrap) throw Object.assign(new Error('locked'), { code: 'EACCES' });
+    return unlink(target);
+  };
+  try {
+    registry.releaseStartupLegacySessions();
+    assert.equal(registry.hasPendingCleanup, true);
+    assert.equal(fs.existsSync(bootstrap), true);
+    assert.ok(f.errors.some(message => /EACCES/.test(message)));
+  } finally { fs.unlinkSync = unlink; }
+  registry.retry();
+  assert.equal(await registry.cleanup(), true);
+  assert.equal(fs.existsSync(bootstrap), false);
+  assert.equal(registry.hasPendingCleanup, false);
+});
+
+test('disposal releases startup shutdown credentials and deferred bootstrap files', async t => {
+  const f = fixture(t), old = session({ legacy: true }), registry = f.create();
+  fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
+  const bootstrap = historicalBootstrap(t, old);
+  const [selected] = await registry.inspectLegacySessions(true);
+  assert.equal(await registry.beginNewSession(), true);
+  registry.dispose();
+  assert.equal(fs.existsSync(bootstrap), false);
+  assert.equal(registry.startupShutdownRecords.size, 0);
+  await assert.rejects(registry.resolveLegacySession(selected), /Invalid old session/);
 });

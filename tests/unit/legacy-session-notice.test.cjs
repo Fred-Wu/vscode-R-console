@@ -178,3 +178,18 @@ test('historical credentials are resolved only after explicit shutdown confirmat
   await f.manageLegacySessions(f.registry);
   assert.equal(resolutions, 1);
 });
+
+test('startup and manager share a pending old-session shutdown offer', async () => {
+  let respond;
+  const f = fixture({ answer: () => new Promise(resolve => { respond = resolve; }) });
+  f.registry.legacySessions = [f.old[0]];
+  const startup = f.manageLegacySessions(f.registry, f.registry.legacySessions);
+  const manual = f.manageLegacySessions(f.registry);
+  assert.equal(f.calls.filter(([kind]) => kind === 'warning').length, 1);
+  respond('Close Old Session');
+  await Promise.all([startup, manual]);
+  assert.equal(f.calls.filter(([kind]) => kind === 'close').length, 1);
+  const next = f.manageLegacySessions(f.registry);
+  assert.equal(f.calls.filter(([kind]) => kind === 'warning').length, 2, 'later explicit management can offer again');
+  respond('Cancel'); await next;
+});

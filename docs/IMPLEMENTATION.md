@@ -1172,7 +1172,9 @@ file. The automatic startup offer retains its historical shutdown credentials in
 memory until the offer completes, so a concurrent new console can retire obsolete
 persistence without invalidating the offered shutdown. Credentials are used only
 after explicit shutdown confirmation and released on dismissal, completion or
-extension disposal.
+extension disposal. Concurrent startup and manual management share one pending
+shutdown offer. Protocol-1 bootstrap identity evidence remains available until the
+offer completes; retirement then removes any deferred bootstrap files.
 Historical plaintext records remain available for verified shutdown until a new
 console successfully starts. Historical encrypted rows retain their ciphertext until their
 runtime exits. Extension activation and manager discovery leave historical files alone.

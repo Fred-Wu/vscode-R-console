@@ -164,6 +164,8 @@ function withoutUnsubmittedInput(record: PersistedConsoleRecord): PersistedConso
 export class PersistentSessionRegistry {
   private legacyRecords: ShutdownRecord[] = [];
   private retirePlaintext = false;
+  private readonly retainedBootstraps = new Set<string>();
+  private readonly deferredBootstraps = new Map<string, ShutdownRecord>();
   private plaintextIdentities: (SessionRegistryIdentity | undefined)[] | undefined;
   private metadata: Record<string, unknown> = {};
   private readonly recordMetadata = new Map<string, Record<string, unknown>>();
@@ -266,6 +268,7 @@ export class PersistentSessionRegistry {
   private async cleanupInternal(records?: unknown[]): Promise<boolean> {
     if (this.disposed || (!this.writable && !this.plaintextIdentities) || !this.cleanupRetry.allowed) return false;
     try {
+      for (const entry of this.deferredBootstraps.values()) this.removeLegacyBootstrap(entry);
       if (!await this.cleanupPlaintext()) return false;
       return await this.cleanupRecords(records);
     } catch (error) {
@@ -424,13 +427,31 @@ export class PersistentSessionRegistry {
     return pending;
   }
 
+  retainLegacyBootstrap(entry: ShutdownRecord): void {
+    if (entry.terminal.runtime.protocolVersion === 1) this.retainedBootstraps.add(identityKey(entry.terminal.runtime));
+  }
+
+  releaseLegacyBootstraps(): void {
+    this.retainedBootstraps.clear();
+    for (const entry of this.deferredBootstraps.values()) {
+      try { this.removeLegacyBootstrap(entry); }
+      catch (error) { this.writeFailed(error, "cleanup"); }
+    }
+  }
+
   private removeLegacyBootstrap(entry: ShutdownRecord): void {
     // Protocol 4 introduced memory-only discovery. Historical paths are derived
     // from validated UUIDs; unlink never reads or follows a bootstrap symlink.
     if (entry.terminal.runtime.protocolVersion >= 4) return;
+    const id = identityKey(entry.terminal.runtime);
+    if (this.retainedBootstraps.has(id) && isProcessAlive(entry.terminal.runtime.pid)) {
+      this.deferredBootstraps.set(id, entry);
+      return;
+    }
     const file = path.join(os.tmpdir(), `r-console-session-${entry.terminal.runtime.sessionId}.json`);
     try { fs.unlinkSync(file); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    this.deferredBootstraps.delete(id);
   }
 
   private async cleanupPlaintext(): Promise<boolean> {
@@ -744,7 +765,7 @@ export class PersistentSessionStorage {
   private readonly scope: string;
   private readonly registered = new Set<string>();
   private legacyFileRecords: ShutdownRecord[] = [];
-  private readonly startupShutdownRecords = new Map<LegacyConsoleRecord, ShutdownRecord>();
+  private readonly startupShutdownRecords = new Map<string, ShutdownRecord>();
   private startupInspection: Promise<LegacyConsoleRecord[]> | undefined;
   private readonly legacyRuntimeRecords = new Map<string, ShutdownRecord>();
   private readonly reportedErrors = new Set<string>();
@@ -815,7 +836,7 @@ export class PersistentSessionStorage {
   async resolveLegacySession(entry: LegacyConsoleRecord): Promise<LegacyConsoleRecord> {
     const selected = shutdownRecord(entry);
     if (!selected || this.disposed) throw new Error("Invalid old session identity");
-    const startupRecord = this.startupShutdownRecords.get(entry);
+    const startupRecord = this.startupShutdownRecords.get(identityKey(selected.terminal.runtime));
     if (startupRecord && identityKey(startupRecord.terminal.runtime) === identityKey(selected.terminal.runtime)
       && startupRecord.terminal.runtime.port === selected.terminal.runtime.port
       && startupRecord.terminal.runtime.protocolVersion === selected.terminal.runtime.protocolVersion) return shutdownRecord(startupRecord)!;
@@ -888,7 +909,10 @@ export class PersistentSessionStorage {
       if (retainForStartupOffer) {
         for (const entry of live) {
           const original = historical.find(row => identityKey(row.terminal.runtime) === identityKey(entry.terminal.runtime));
-          if (original) this.startupShutdownRecords.set(entry, original);
+          if (original) {
+            this.startupShutdownRecords.set(identityKey(entry.terminal.runtime), original);
+            this.replay.retainLegacyBootstrap(original);
+          }
         }
       }
       return live;
@@ -901,6 +925,7 @@ export class PersistentSessionStorage {
   releaseStartupLegacySessions(): void {
     this.startupShutdownRecords.clear();
     this.startupInspection = undefined;
+    this.replay.releaseLegacyBootstraps();
   }
 
   /** Enumerate brokers only for an explicit manager open or refresh. */
