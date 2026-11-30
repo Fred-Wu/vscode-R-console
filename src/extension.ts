@@ -176,8 +176,9 @@ async function offerLegacySessionsAtStartup(registry: PersistentSessionStorage):
   try {
     await discoverManagedPersistentSessions();
     if (extensionHostDeactivating || persistentRegistry !== registry) return;
-    if (registry.discovery.failure) {
-      void vscode.window.showErrorMessage(`Could not check all running R Console sessions. ${registry.discovery.failure.message} Open Manage Persistent Sessions to retry.`);
+    if (!registry.discovery.complete) {
+      const detail = registry.discovery.failure ? ` ${registry.discovery.failure.message}` : "";
+      void vscode.window.showErrorMessage(`Could not check all running R Console sessions.${detail} Open Manage Persistent Sessions and select Refresh to retry.`);
     }
     const entries = registry.legacySessions;
     if (!entries.length) return;

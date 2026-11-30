@@ -490,6 +490,43 @@ test('bootstrap cleanup unlinks a symlink without reading or deleting its target
   assert.equal(fs.existsSync(file), false);
 });
 
+for (const cleanupError of [undefined, 'EBUSY', 'EACCES']) test(`last incompatible runtime exit retains cleanup work until historical replay is removed (${cleanupError ?? 'success'})`, async t => {
+  const f = fixture(t), old = await runtimeProcess(t), entry = session({ pid: old.pid });
+  await f.create().save([entry]);
+  const nextProtocol = entry.terminal.runtime.protocolVersion + 1;
+  const { PersistentSessionStorage: UpgradedStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    '../backend/backendProtocol': { BACKEND_PROTOCOL_VERSION: nextProtocol },
+  });
+  const registry = new UpgradedStorage(f.file.replace(/-v\d+\.json$/, `-v${nextProtocol}.json`),
+    () => { throw new Error('cleanup must not decrypt'); }, undefined, undefined, f.store);
+  t.after(() => registry.dispose());
+  assert.deepEqual(await registry.discover(), []);
+  assert.equal(registry.legacySessions.length, 1);
+  assert.equal(registry.hasLegacyPersistence, true);
+  f.events.length = 0;
+  await old.stop();
+  assert.deepEqual(registry.legacySessions, [], 'manager inspection may prune before the heartbeat');
+  assert.equal(registry.hasLegacyPersistence, true, 'the idle heartbeat must still schedule cleanup');
+  assert.equal(registry.hasPendingCleanup, true);
+  assert.equal(registry.hasLegacyPersistence, true, 'the persistence callback must still see the work');
+  const historical = registry.historical.find(store => store.filePath === f.file);
+  const write = historical.writeRegistryRows.bind(historical);
+  if (cleanupError) {
+    historical.writeRegistryRows = async () => { throw Object.assign(new Error('cleanup denied'), { code: cleanupError }); };
+    assert.equal(await registry.save([]), false);
+    assert.equal(fs.existsSync(f.file), true);
+    assert.equal(registry.hasLegacyPersistence, true);
+    assert.equal(registry.hasPendingCleanup, true);
+    historical.writeRegistryRows = write;
+    registry.retry();
+  }
+  assert.equal(await registry.save([]), true);
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(registry.hasLegacyPersistence, false);
+  assert.equal(registry.hasPendingCleanup, false);
+  assert.deepEqual(f.events, [], 'cleanup neither scans brokers nor retrieves replay keys');
+});
+
 for (const damagedHistorical of [false, true]) test(`confirmed broker-discovered shutdown cleans ciphertext across historical files (damaged=${damagedHistorical})`, async t => {
   const f = fixture(t), old = await runtimeProcess(t), entry = session({ pid: old.pid });
   await f.create().save([entry]);

@@ -7,7 +7,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
-    discovery: { complete: true },
+    discovery: startup.discovery ?? { complete: true },
     discover: async () => {
       events.push('discover');
       if (!discovered) { discovered = true; registry.legacySessions = await startup.discover?.() ?? []; }
@@ -324,6 +324,22 @@ test('startup discovery failure is sanitized and does not block manual discovery
   await f.managePersistentSessions(f.context);
   await assert.rejects(f.createRTerminal(f.context), /runtime constructor reached/);
   assert.deepEqual(f.events, ['discover', 'start']);
+});
+
+for (const failure of [undefined, { message: 'Broker unavailable.' }]) test(`incomplete startup discovery reports once without blocking launch (failure=${!!failure})`, async t => {
+  const f = await fixture(t, [], { discovery: { complete: false, failure } });
+  f.registry.hasLegacyPersistence = false;
+  assert.equal(f.errors.length, 1);
+  assert.match(f.errors[0], /Could not check all running R Console sessions/);
+  assert.match(f.errors[0], /Manage Persistent Sessions.*refresh/i);
+  assert.doesNotMatch(f.errors[0], /undefined/);
+  if (failure) assert.ok(f.errors[0].includes(failure.message));
+  f.heartbeat();
+  f.heartbeat();
+  await assert.rejects(f.createRTerminal(f.context), /runtime constructor reached/);
+  assert.deepEqual(f.activationEvents, ['discover']);
+  assert.deepEqual(f.events, ['start']);
+  assert.equal(f.errors.length, 1);
 });
 
 test('deactivation suppresses a late startup shutdown offer', async t => {

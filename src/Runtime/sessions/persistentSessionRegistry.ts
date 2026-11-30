@@ -710,6 +710,7 @@ export class PersistentSessionStorage {
   private catalogWrite: Promise<void> = Promise.resolve();
   private catalogDirty = false;
   private readonly legacyRuntimeRecords = new Map<string, ShutdownRecord>();
+  private readonly pendingLegacyCleanup = new Set<string>();
   private readonly reportedErrors = new Set<string>();
   private reporting = true;
   private readonly registrationFailures = new Map<string, SessionFailure>();
@@ -769,10 +770,10 @@ export class PersistentSessionStorage {
 
   get hasLegacyPersistence(): boolean {
     this.pruneLegacySessions();
-    return this.historical.some(store => store.hasLegacyPersistence) || this.legacyFileRecords.length > 0 || this.legacyRuntimeRecords.size > 0 || this.legacyCatalog.size > 0;
+    return this.pendingLegacyCleanup.size > 0 || this.historical.some(store => store.hasLegacyPersistence) || this.legacyFileRecords.length > 0 || this.legacyRuntimeRecords.size > 0 || this.legacyCatalog.size > 0;
   }
 
-  get hasPendingCleanup(): boolean { return this.replay.hasPendingCleanup || this.historical.some(store => store.hasPendingCleanup); }
+  get hasPendingCleanup(): boolean { return this.pendingLegacyCleanup.size > 0 || this.replay.hasPendingCleanup || this.historical.some(store => store.hasPendingCleanup); }
   get cleanupRetryable(): boolean { return this.replay.cleanupRetryable || this.historical.some(store => store.cleanupRetryable) || (!!this.catalogRetry.failure && this.catalogRetry.retryable); }
   get failure(): SessionFailure | undefined {
     this.pruneRegistrations();
@@ -833,6 +834,7 @@ export class PersistentSessionStorage {
           if (!await store.forgetLegacySession(entry) && store.failure) complete = false;
         }
         const id = identityKey(runtime);
+        if (complete) this.pendingLegacyCleanup.delete(id);
         this.legacyRuntimeRecords.delete(id);
         this.legacyCatalog.delete(id);
         this.legacyFileRecords = this.legacyFileRecords.filter(item => identityKey(item.terminal.runtime) !== id);
@@ -903,11 +905,14 @@ export class PersistentSessionStorage {
   }
 
   private async cleanupHistorical(): Promise<boolean> {
+    this.pruneLegacySessions();
+    const pending = [...this.pendingLegacyCleanup];
     let complete = true;
     for (const store of this.historical) {
       await store.prepare();
       if (!await store.cleanup() && store.failure) complete = false;
     }
+    if (complete) for (const id of pending) this.pendingLegacyCleanup.delete(id);
     return complete;
   }
 
@@ -916,7 +921,10 @@ export class PersistentSessionStorage {
       if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyCatalog.delete(id);
     }
     for (const [id, entry] of this.legacyRuntimeRecords) {
-      if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyRuntimeRecords.delete(id);
+      if (!isProcessAlive(entry.terminal.runtime.pid)) {
+        this.pendingLegacyCleanup.add(id);
+        this.legacyRuntimeRecords.delete(id);
+      }
     }
   }
 
