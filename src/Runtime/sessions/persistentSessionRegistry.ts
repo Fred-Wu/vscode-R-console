@@ -719,7 +719,6 @@ export class PersistentSessionStorage {
   private readonly scope: string;
   private readonly registered = new Set<string>();
   private readonly legacyRuntimeRecords = new Map<string, ShutdownRecord>();
-  private legacyReplayRequiresRestart = false;
   private readonly reportedErrors = new Set<string>();
   private reporting = true;
   private readonly registrationFailures = new Map<string, SessionFailure>();
@@ -736,7 +735,7 @@ export class PersistentSessionStorage {
     private readonly reconnectStore: SessionReconnectStore = new RuntimeSessionReconnectStore(nativeHelper)) {
     this.scope = digest(path.resolve(filePath));
     this.replay = new PersistentSessionRegistry(filePath, readKey, message => {
-      if (!this.disposed && this.reporting && (!this.legacyReplayRequiresRestart || !message.startsWith("Some saved R Console sessions could not be decrypted."))) onError(message);
+      if (!this.disposed && this.reporting) onError(message);
     }, nativeHelper, {
       encode: record => {
         if (!isPersistedConsoleRecord(record)) throw new Error("Invalid console replay");
@@ -751,11 +750,6 @@ export class PersistentSessionStorage {
         if (entry && isObjectRecord(record) && isObjectRecord(record.terminal)) {
           return { terminal: { runtime: entry.terminal.runtime, options: entry.terminal.options, ui: record.terminal.ui },
             location: record.location, terminalName: record.terminalName };
-        }
-        if (isObjectRecord(record) && isObjectRecord(record.terminal) &&
-            isObjectRecord(record.terminal.runtime) && typeof record.terminal.runtime.authToken === "string") {
-          this.legacyReplayRequiresRestart = true;
-          this.report("This saved R session requires runtime credential retrieval. Start a new R Console to use persistent reattachment. Existing replay has been preserved.");
         }
         // Replay is restored only for a runtime discovered through this scope.
         throw new Error("Runtime discovery required for replay restoration");
