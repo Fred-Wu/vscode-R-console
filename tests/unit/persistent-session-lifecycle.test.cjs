@@ -11,6 +11,7 @@ async function fixture(t, initialSessions = []) {
     discover: async () => { events.push('discover'); return initialSessions; },
     restoreReplay: async entry => { events.push('replay'); return entry; },
     save: async () => { events.push('save'); return true; },
+    cleanup: async () => { events.push('cleanup'); return true; },
     beginNewSession: async () => { events.push('reset'); return allowReset; },
     dispose() {},
   };
@@ -34,7 +35,7 @@ async function fixture(t, initialSessions = []) {
     './Terminal/rTerminal/legacySessionNotice': {},
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord']);
+  }, {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -144,7 +145,8 @@ for (const detached of [false, true]) test(`confirmed ${detached ? 'detached' : 
   const stopped = new Promise(resolve => { terminate = resolve; });
   const cleanup = new Promise(resolve => { cleaned = resolve; });
   f.setShutdown(() => stopped);
-  f.registry.save = async () => { f.events.push('cleanup'); await cleanup; return true; };
+  f.registry.save = async () => { throw new Error('shutdown must not save unrelated snapshots'); };
+  f.registry.cleanup = async () => { f.events.push('cleanup'); await cleanup; return true; };
   const record = { sessionId: 'closing', pidSubscription: { dispose() {} },
     rTerminal: { forceClose: () => stopped, attachment: {}, setVscodeRSessionTerminal() {} } };
   const pending = detached
@@ -279,4 +281,25 @@ for (const path of ['heartbeat', 'manager prune', 'terminal close']) test(`natur
   f.heartbeat();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(f.events, ['save'], 'idle heartbeat must stop after cleanup');
+});
+
+
+for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) test(`obsolete persistence retirement follows a fresh runtime's ${outcome}`, async t => {
+  const f = await fixture(t);
+  const terminal = { attachment: {}, getPid() {}, exportPersistentState() {}, onDidChangePid: () => ({ dispose() {} }) };
+  f.createConsoleRecord(terminal, { kind: 'panel' }, true);
+  assert.deepEqual(f.events, []);
+  terminal.attachment.runtimeReady = outcome !== 'runtime failure';
+  if (outcome === 'ready') terminal.attachment.onReady();
+  else terminal.attachment.onFailure({ stage: outcome === 'runtime failure' ? 'runtime' : 'vscode-r', message: 'failed' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, outcome === 'runtime failure' ? [] : ['reset']);
+});
+
+test('reattaching an existing console leaves obsolete persistence intact', async t => {
+  const f = await fixture(t);
+  const terminal = { attachment: { runtimeReady: true }, getPid() {}, exportPersistentState() {}, onDidChangePid: () => ({ dispose() {} }) };
+  f.createConsoleRecord(terminal, { kind: 'panel' });
+  terminal.attachment.onReady();
+  assert.deepEqual(f.events, []);
 });

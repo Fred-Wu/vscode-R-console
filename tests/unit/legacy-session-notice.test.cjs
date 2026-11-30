@@ -8,6 +8,7 @@ function fixture({ answer, selection, failClose = false } = {}) {
   const old = [session({ legacy: true, cwd: "/project-a" }), session({ legacy: true, cwd: "/project-b" })];
   const registry = {
     legacySessions: old,
+    resolveLegacySession: async entry => entry,
     forgetLegacySession(entry) { calls.push(["forget", entry]); return true; },
   };
   const values = new Map();
@@ -162,4 +163,18 @@ test("failed manual shutdown retains credentials and reports error", async () =>
   assert.equal(f.calls.filter(([kind]) => kind === "close").length, 1);
   assert.equal(f.calls.some(([kind]) => kind === "forget"), false);
   assert.ok(f.calls.some(([kind]) => kind === "error"));
+});
+
+
+test('historical credentials are resolved only after explicit shutdown confirmation', async () => {
+  let confirmed = false;
+  const f = fixture({ answer: () => confirmed ? 'Close Old Session' : 'Cancel' });
+  f.registry.legacySessions = [f.old[0]];
+  let resolutions = 0;
+  f.registry.resolveLegacySession = async entry => { resolutions++; return entry; };
+  await f.manageLegacySessions(f.registry);
+  assert.equal(resolutions, 0);
+  confirmed = true;
+  await f.manageLegacySessions(f.registry);
+  assert.equal(resolutions, 1);
 });

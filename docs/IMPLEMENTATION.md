@@ -1129,7 +1129,9 @@ performs no broker discovery, replay loading, native helper launch or registry s
 Opening **Manage Persistent Sessions** or choosing **Refresh** enumerates broker
 endpoints through `src/Runtime/sessions/sessionReconnectStore.ts`. Each explicit
 request makes one bounded discovery pass. The manager merges discovered identities
-with live views and retained detach snapshots. Incomplete discovery appears in the
+with live views and retained detach snapshots. It also reads bounded historical
+plaintext registry metadata to identify incompatible sessions. This read performs no
+replay decryption or bootstrap access. Incomplete discovery appears in the
 picker, where Refresh can retry; available sessions remain actionable.
 
 Creating a console launches its own runtime directly and registers its identity
@@ -1159,10 +1161,12 @@ affected work. **Retry Saving and Cleanup** explicitly resumes affected persiste
 using current snapshots and envelope metadata. It performs no discovery or historical
 replay decryption. Locking and digest checks protect every replacement and deletion.
 
-Broker discovery identifies incompatible runtimes for explicit legacy management.
-Historical plaintext records encountered while preparing a save remain available
-for verified shutdown. Historical encrypted rows retain their ciphertext until their
-runtime exits. Ordinary startup and manager discovery leave historical files alone.
+Broker discovery and historical plaintext metadata identify incompatible runtimes
+for explicit legacy management. The manager retains only shutdown identity metadata;
+confirmation resolves the selected historical credential from the original file.
+Historical plaintext records remain available for verified shutdown until a new
+console successfully starts. Historical encrypted rows retain their ciphertext until their
+runtime exits. Extension activation and manager discovery leave historical files alone.
 
 Confirmed shutdown uses the saved port and session-specific credential for mutual
 authentication. The backend must report the recorded PID, protocol version,
@@ -1170,6 +1174,8 @@ embedded-R identity and shutdown capability before receiving the sole command,
 `shutdown`. After process exit is confirmed, cleanup unlinks that session's
 bootstrap. The old registry is removed when all its recorded sessions have exited.
 Partial shutdown preserves the remaining old registry and live sessions' files.
+Permanent shutdown uses cleanup-only persistence operations, preserving surviving
+encrypted rows without exporting snapshots or retrieving their replay keys.
 Successful bootstrap cleanup clears its failure state even while that registry is
 retained for other sessions.
 Authentication or shutdown failure is reported and never triggers process killing.
@@ -1179,11 +1185,12 @@ heartbeat also runs while obsolete persistence remains, even with no current con
 If an old R session subsequently exits, the heartbeat removes its bootstrap and
 removes the registry once the remaining sessions have exited.
 
-A new R Console uses runtime-memory registration and ordinary encrypted replay
-saving. Live or unidentified historical plaintext prevents replacement of that file;
-the new runtime remains usable and discoverable. Cleanup removes historical files
-once their recorded runtimes have exited. File failures preserve the existing data
-and pause the affected persistence operation.
+A successfully started new R Console schedules retirement of obsolete plaintext
+persistence and its validated bootstrap paths independently of console execution.
+Old runtimes may continue running while the new console saves encrypted replay.
+Invalid launch requests and failed runtime startup preserve the old files. File
+deletion failures retain the registry, report the persistence failure and pause
+cleanup for explicit retry; the new runtime remains usable and discoverable.
 
 Old replay and credentials are never migrated or written to SecretStorage. Registry
 changes remain protected by the file lock and digest check. Bootstrap cleanup uses

@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { closeLegacySession } from "../../Runtime/sessions/legacySession";
 import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type PersistentSessionStorage } from "../../Runtime/sessions/persistentSessionRegistry";
 
-type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession"> & {
+type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession" | "resolveLegacySession"> & {
   readonly nativeHelper?: string;
   readonly failure?: PersistentSessionStorage["failure"];
 };
@@ -48,7 +48,7 @@ async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry
   const operation = (async () => {
     let stopped = false;
     try {
-      await closeLegacySession(entry, registry.nativeHelper);
+      await closeLegacySession(await registry.resolveLegacySession(entry), registry.nativeHelper);
       stopped = true;
       if (!await registry.forgetLegacySession(entry, false)) {
         throw registry.failure ?? new Error("Saved-file cleanup is pending. Retry through Manage Persistent Sessions.");

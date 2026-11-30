@@ -260,7 +260,8 @@ async function createRTerminal(
     rTerminal,
     inSideEditor
       ? { kind: "editor", viewColumn: vscode.ViewColumn.Beside }
-      : { kind: "panel" }
+      : { kind: "panel" },
+    true
   );
 
   attachTerminal(record);
@@ -833,8 +834,6 @@ async function closePersistentSessions(
       }
     }
   }
-
-  void persistPersistentSessions();
 }
 
 async function closeDetachedPersistentSessions(
@@ -858,7 +857,7 @@ async function closeDetachedPersistentSessions(
       disposeVscodeRIntegrationForRuntimeSession(session.sessionId);
       persistentSessionRecords.delete(session.sessionId);
       attachmentFailures.delete(session.sessionId);
-      await flushPersistPersistentSessions(true);
+      await cleanupPersistentSessions();
     } catch (error) {
       void vscode.window.showErrorMessage(`Could not close ${formatManagedSessionLabel(session)}: ${String(error)}. Its session record has been kept.`);
     }
@@ -915,7 +914,8 @@ function getBracketedPasteConfigScope(): vscode.ConfigurationScope | undefined {
 
 function createConsoleRecord(
   rTerminal: RTerminal,
-  location: TerminalContext
+  location: TerminalContext,
+  newSession = false
 ): ConsoleRecord {
   const record: ConsoleRecord = {
     rTerminal,
@@ -928,11 +928,18 @@ function createConsoleRecord(
     schedulePersistPersistentSessions();
   });
 
+  const retireObsoletePersistence = (): void => {
+    if (!newSession || !rTerminal.attachment.runtimeReady) return;
+    newSession = false;
+    void persistentRegistry?.beginNewSession();
+  };
   rTerminal.attachment.onReady = () => {
+    retireObsoletePersistence();
     const id = getPersistentSessionIdForRecord(record);
     if (id) attachmentFailures.delete(id);
   };
   rTerminal.attachment.onFailure = failure => {
+    retireObsoletePersistence();
     const id = getPersistentSessionIdForRecord(record);
     if (!id) {
       void vscode.window.showErrorMessage(failure.message);
@@ -1021,7 +1028,7 @@ async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boo
   if (terminalToDispose) {
     terminalToDispose.dispose();
   }
-  await flushPersistPersistentSessions(true);
+  await cleanupPersistentSessions();
   return true;
 }
 
@@ -1415,6 +1422,15 @@ function schedulePersistPersistentSessions(): void {
     persistDebounceTimer = undefined;
     void persistPersistentSessions();
   }, PERSIST_DEBOUNCE_MS);
+}
+
+async function cleanupPersistentSessions(): Promise<void> {
+  if (persistDebounceTimer) {
+    clearTimeout(persistDebounceTimer);
+    persistDebounceTimer = undefined;
+  }
+  persistentCleanupRequested = false;
+  await persistentRegistry?.cleanup();
 }
 
 async function flushPersistPersistentSessions(cleanup = false): Promise<void> {

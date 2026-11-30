@@ -52,7 +52,7 @@ async function runtimeProcess(t) {
   return { pid: child.pid, async stop() { const exited = once(child, 'exit'); child.kill(); await exited; } };
 }
 
-test('discovery bypasses blocked replay work and never reads files, keys, or launches a helper', async t => {
+test('discovery bypasses blocked replay work and never decodes replay, retrieves keys, or launches a helper', async t => {
   const f = fixture(t), entry = session(), writer = f.create();
   await writer.save([entry]);
   const ciphertext = fs.readFileSync(f.file, 'utf8');
@@ -190,20 +190,19 @@ test('confirmed shutdown cleans up without decrypting survivors or discovering b
   const retained = JSON.parse(fs.readFileSync(f.file)).sessions[1];
   await dead.stop(); f.events.length = 0;
   const cleanup = f.create(() => { throw new Error('cleanup must not retrieve keys'); });
-  assert.equal(await cleanup.save([]), true);
+  assert.equal(await cleanup.cleanup(), true);
   assert.deepEqual(f.events, []);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions, [retained]);
 });
 
-test('saving preserves live historical plaintext and cleans it only after confirmed exit', async t => {
+test('a successful new launch retires live historical persistence and can save new replay', async t => {
   const f = fixture(t), old = await runtimeProcess(t), entry = session({ protocolVersion: 2, pid: old.pid });
   const original = JSON.stringify({ sessions: [entry] }); fs.writeFileSync(f.file, original);
   const registry = f.create(), current = session();
-  assert.equal(await registry.save([current]), false);
-  assert.equal(fs.readFileSync(f.file, 'utf8'), original);
-  assert.equal(f.memory.size, 1, 'the new runtime registers even when old replay cannot be saved');
-  assert.equal(registry.legacySessions.length, 1);
-  await old.stop();
+  await registry.beginNewSession();
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(registry.legacySessions.length, 0);
+  assert.doesNotThrow(() => process.kill(old.pid, 0), 'old runtime remains running');
   assert.equal(await registry.save([current]), true);
   assert.equal(f.keys.read(f.file).sessions.length, 1);
 });
@@ -492,4 +491,45 @@ test('confirmed broker-discovered legacy shutdown cleans ciphertext without read
   assert.equal(fs.existsSync(f.file), false);
   assert.equal(registry.hasPendingCleanup, false);
   assert.equal(registry.hasLegacyPersistence, false);
+});
+
+
+test('v0.5.6 plaintext sessions are visible on first manager discovery without replay or bootstrap reads', async t => {
+  const f = fixture(t), old = session({ protocolVersion: 2 });
+  const original = JSON.stringify({ sessions: [old] });
+  fs.writeFileSync(f.file, original);
+  const bootstrap = historicalBootstrap(t, old, 'must not be parsed');
+  const registry = f.create(() => { throw new Error('no old replay keys'); });
+  assert.deepEqual(await registry.discover(), []);
+  assert.equal(registry.legacySessions.length, 1);
+  const selected = registry.legacySessions[0];
+  assert.equal(selected.terminal.runtime.authToken, undefined);
+  assert.equal(selected.terminal.runtime.sessionId, old.terminal.runtime.sessionId);
+  assert.deepEqual(f.events, ['discover']);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+  assert.equal(fs.readFileSync(bootstrap, 'utf8'), 'must not be parsed');
+  const shutdown = await registry.resolveLegacySession(selected);
+  assert.equal(shutdown.terminal.runtime.authToken, old.terminal.runtime.authToken);
+});
+
+test('obsolete file deletion failure preserves data and reports failure while new runtime stays registered', async t => {
+  const f = fixture(t), old = session({ protocolVersion: 2 }), current = session();
+  const original = JSON.stringify({ sessions: [old] }); fs.writeFileSync(f.file, original);
+  const registry = f.create();
+  await registry.registerRuntime(current.terminal.runtime, current.terminal.options);
+  const remove = fs.rmSync;
+  fs.rmSync = (target, options) => {
+    if (target === f.file) throw Object.assign(new Error('locked'), { code: 'EACCES' });
+    return remove(target, options);
+  };
+  try {
+    assert.equal(await registry.beginNewSession(), false);
+    assert.equal(await registry.save([current]), false);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+    assert.ok(f.errors.some(message => /remove saved session data.*EACCES/i.test(message)));
+    assert.equal((await registry.discover()).length, 1);
+  } finally { fs.rmSync = remove; }
+  registry.retry();
+  assert.equal(await registry.save([current]), true);
+  assert.equal(f.keys.read(f.file).sessions.length, 1);
 });
