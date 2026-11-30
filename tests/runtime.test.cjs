@@ -822,3 +822,52 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
   await storage.save([]);
   assert.equal(fs.existsSync(file), false);
 });
+
+for (const shutdown of ['quit', 'manager', 'forced']) test(`${shutdown} shutdown removes its Unix broker endpoint${shutdown === 'forced' ? ' on discovery' : ''}`, {
+  skip: process.platform === 'win32', timeout: 30000,
+}, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { sessionRegistryKeyEndpoints, readSessionConnection } = loadSource('src/Runtime/sessions/sessionRegistryKey.ts');
+  const { isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-broker-shutdown-'));
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin/R');
+  const env = { ...process.env, R_HOME: rHome };
+  if (process.platform === 'linux') env.LD_LIBRARY_PATH = [path.join(rHome, 'lib'), env.LD_LIBRARY_PATH].filter(Boolean).join(':');
+  const handle = backend.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env });
+  let ready = false, failure, runtime;
+  t.after(async () => {
+    backend.detach(handle);
+    if (runtime && isProcessAlive(runtime.pid)) { try { process.kill(runtime.pid, 'SIGKILL'); } catch {} }
+    if (runtime) for (const endpoint of sessionRegistryKeyEndpoints(runtime)) fs.rmSync(endpoint, { force: true });
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  });
+  backend.attach(handle, { onControl: event => { if (event.type === 'prompt') ready = true; }, onError: error => { failure = error; } });
+  const deadline = Date.now() + 10000;
+  while (!ready || !(runtime = backend.getReconnectInfo(handle))) {
+    if (failure) throw failure;
+    assert.ok(Date.now() < deadline, 'R must be ready');
+    await delay(20, undefined, { signal: t.signal });
+  }
+  const endpoints = sessionRegistryKeyEndpoints(runtime);
+  assert.ok(endpoints.some(endpoint => fs.existsSync(endpoint)));
+  if (shutdown === 'manager') await backend.closeAndWait(handle);
+  else {
+    if (shutdown === 'forced') process.kill(runtime.pid, 'SIGKILL');
+    else assert.equal(backend.sendSessionCommand(handle, { type: 'submit', code: 'q("no")' }), true);
+    while (isProcessAlive(runtime.pid)) {
+      assert.ok(Date.now() < deadline, 'R must exit');
+      await delay(20, undefined, { signal: t.signal });
+    }
+  }
+  if (shutdown === 'forced') {
+    assert.ok(endpoints.some(endpoint => fs.existsSync(endpoint)), 'forced exit bypasses process cleanup');
+    // Advance only the age calculation; no long sleep is needed to test the startup grace.
+    const clock = Date.now;
+    Date.now = () => clock() + 31000;
+    try { await assert.rejects(readSessionConnection(runtime.sessionId), error => error.code === 'ECONNREFUSED'); }
+    finally { Date.now = clock; }
+  }
+  assert.equal(endpoints.some(endpoint => fs.existsSync(endpoint)), false, 'completed cleanup must unlink the broker');
+});

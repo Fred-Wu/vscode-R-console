@@ -999,6 +999,19 @@ an empty console view when replay is missing, malformed or cannot be decrypted.
 Valid replay restores its saved UI state after matching a runtime in the same scope.
 Older runtimes without credential-broker support require a new R session.
 
+On Unix, the broker registers a process-exit handler so normal R shutdown removes
+its socket even when R exits without unwinding Rust stack frames. Rust destruction
+also removes the endpoint. Cleanup checks the creating process and socket identity;
+forked R children leave the parent's endpoint intact. Windows closes named-pipe
+endpoints when the owning runtime exits.
+
+Discovery removes abandoned Unix socket paths after a refused connection. A
+30-second startup grace and revalidation of the private socket and parent-directory
+identities protect recent or replaced endpoints. Permission errors, timeouts and
+authentication failures preserve the endpoint. Abrupt termination can leave a socket
+until a subsequent explicit discovery scan confirms it is stale.
+
+
 The single `persistent-sessions.json` stores encrypted replay/UI payloads and their
 non-secret identities. Each session uses its own AES-256-GCM key, fresh 96-bit nonces,
 and 128-bit authentication tags. The registry path, format version, session UUID and

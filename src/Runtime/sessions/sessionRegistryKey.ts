@@ -96,6 +96,22 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
   return exchangeUnixBroker(identity, request);
 }
 
+/** A refused discovery connection can leave a pathname after an unclean process exit. */
+function removeStaleUnixBroker(endpoint: string, directory: fs.Stats, socket: fs.Stats): void {
+  // Allow the bind/listen startup window, and never remove a replaced endpoint or parent.
+  if (Date.now() - socket.ctimeMs < 30_000 || !Number.isFinite(socket.ctimeMs)) return;
+  try {
+    const currentDirectory = fs.lstatSync(path.dirname(endpoint));
+    const currentSocket = fs.lstatSync(endpoint);
+    const uid = process.getuid!();
+    if (!currentDirectory.isDirectory() || currentDirectory.uid !== uid || (currentDirectory.mode & 0o077) !== 0 ||
+        currentDirectory.dev !== directory.dev || currentDirectory.ino !== directory.ino ||
+        !currentSocket.isSocket() || currentSocket.uid !== uid || (currentSocket.mode & 0o077) !== 0 ||
+        currentSocket.dev !== socket.dev || currentSocket.ino !== socket.ino || currentSocket.ctimeMs !== socket.ctimeMs) return;
+    fs.unlinkSync(endpoint);
+  } catch { /* Cleanup is best effort; discovery still reports the original connection result. */ }
+}
+
 async function exchangeUnixBroker(identity: { sessionId: string; pid?: number }, request: Buffer, retryUnavailable = true): Promise<Buffer> {
   const command = request.subarray(0, 4).toString("ascii");
   const operation: SessionOperation = command === "RCP3" ? "registration" : ["RCI1", "RCG3"].includes(command) ? "discovery" : "key";
@@ -129,7 +145,14 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
             }
             connectPath = `/proc/self/fd/${directoryFd}/${path.basename(endpoint)}`;
           }
-          return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()), operation);
+          try {
+            return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()), operation);
+          } catch (error) {
+            if (command === "RCI1" && (error as NodeJS.ErrnoException).code === "ECONNREFUSED") {
+              removeStaleUnixBroker(endpoint, directory, socket);
+            }
+            throw error;
+          }
         } finally {
           if (directoryFd !== undefined) fs.closeSync(directoryFd);
         }

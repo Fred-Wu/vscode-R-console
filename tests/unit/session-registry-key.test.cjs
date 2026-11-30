@@ -357,3 +357,47 @@ for (const method of ['readSessionCredential', 'readSessionConnection']) {
     });
   }
 }
+
+for (const scenario of ['stale', 'new', 'replaced socket', 'replaced directory', 'permission failure', 'timeout', 'authentication failure', 'symlink', 'foreign socket', 'unsafe directory']) {
+  test(`Unix discovery cleanup preserves safety for ${scenario}`, { skip: process.platform === 'win32' }, async t => {
+    const { EventEmitter } = require('node:events');
+    const identity = { sessionId: randomUUID(), pid: process.pid }, removed = [];
+    let socketStats = 0, directoryStats = 0;
+    const now = Date.now();
+    const stat = (directory, inode) => ({
+      isDirectory: () => directory, isSocket: () => !directory && scenario !== 'symlink',
+      uid: process.getuid() + (!directory && scenario === 'foreign socket' ? 1 : 0),
+      mode: directory ? (scenario === 'unsafe directory' ? 0o777 : 0o700) : 0o600,
+      dev: 1, ino: inode, ctimeMs: now - (scenario === 'new' ? 0 : 60000),
+    });
+    const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
+      child_process: { execFileSync: () => '/private' },
+      fs: { ...fs, realpathSync: { ...fs.realpathSync, native: target => target },
+        lstatSync: target => {
+          if (target.endsWith(identity.sessionId.replaceAll('-', ''))) {
+            return stat(false, scenario === 'replaced socket' && ++socketStats > 1 ? 3 : 2);
+          }
+          if (target.endsWith('.r-console')) {
+            return stat(true, scenario === 'replaced directory' && ++directoryStats > 1 ? 4 : 1);
+          }
+          return stat(true, 1);
+        },
+        unlinkSync: target => removed.push(target),
+      },
+      net: { createConnection: () => {
+        const socket = new EventEmitter();
+        socket.destroy = () => {}; socket.write = () => {};
+        queueMicrotask(() => {
+          if (scenario === 'authentication failure') socket.emit('data', Buffer.alloc(80));
+          else socket.emit('error', Object.assign(new Error('unavailable'), {
+            code: scenario === 'permission failure' ? 'EACCES' : scenario === 'timeout' ? 'ETIMEDOUT' : 'ECONNREFUSED',
+          }));
+        });
+        return socket;
+      } },
+    }, { 'process.platform': '"darwin"' });
+    await assert.rejects(api.readSessionConnection(identity.sessionId));
+    assert.equal(removed.length, scenario === 'stale' ? 1 : 0);
+    if (removed.length) assert.equal(removed[0], `/private/.r-console/${identity.sessionId.replaceAll('-', '')}`);
+  });
+}

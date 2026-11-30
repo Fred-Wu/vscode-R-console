@@ -33,6 +33,65 @@ impl Drop for Key {
     }
 }
 
+#[cfg(unix)]
+struct ExitEndpoint {
+    path: std::path::PathBuf,
+    owner_pid: u32,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+impl ExitEndpoint {
+    fn remove(&self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        // Forked R children inherit exit handlers but must leave their parent's broker alone.
+        if self.owner_pid != std::process::id() { return; }
+        if let Ok(current) = std::fs::symlink_metadata(&self.path) {
+            if current.file_type().is_socket() && current.dev() == self.device && current.ino() == self.inode {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+static EXIT_ENDPOINTS: std::sync::Mutex<Vec<ExitEndpoint>> = std::sync::Mutex::new(Vec::new());
+#[cfg(unix)]
+static EXIT_HOOK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+extern "C" fn remove_exit_endpoints() {
+    if let Ok(endpoints) = EXIT_ENDPOINTS.lock() {
+        for endpoint in endpoints.iter() { endpoint.remove(); }
+    }
+}
+
+#[cfg(unix)]
+fn register_exit_endpoint(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // R may call exit() from its main loop, bypassing Rust stack destructors.
+    if !*EXIT_HOOK.get_or_init(|| unsafe { libc::atexit(remove_exit_endpoints) == 0 }) {
+        return Err(io::Error::other("could not register broker exit cleanup"));
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    EXIT_ENDPOINTS.lock().map_err(|_| io::Error::other("broker cleanup registry unavailable"))?
+        .push(ExitEndpoint { path: path.to_path_buf(), owner_pid: std::process::id(),
+            device: metadata.dev(), inode: metadata.ino() });
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_registered_endpoint(path: &std::path::Path) {
+    if let Ok(mut endpoints) = EXIT_ENDPOINTS.lock() {
+        endpoints.retain(|endpoint| {
+            if endpoint.path != path || endpoint.owner_pid != std::process::id() { return true; }
+            endpoint.remove();
+            false
+        });
+    }
+}
+
 pub(crate) struct Broker {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -45,7 +104,7 @@ impl Drop for Broker {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
         #[cfg(unix)]
-        let _ = std::fs::remove_file(&self.endpoint);
+        remove_registered_endpoint(&self.endpoint);
     }
 }
 
@@ -269,6 +328,10 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
     let bases = std::iter::once(Ok(std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }))))
         .chain(bases);
     let (endpoint, listener) = bind_session_listener(id, bases)?;
+    if let Err(error) = register_exit_endpoint(&endpoint) {
+        let _ = std::fs::remove_file(&endpoint);
+        return Err(error);
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let id = id.to_owned();
@@ -597,6 +660,54 @@ mod tests {
         assert!(bind_session_listener(id, [Ok(rejected), Ok(usable)]).is_err());
         assert_eq!(std::fs::read(&endpoint).unwrap(), b"occupied");
         std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_exit_removes_broker_without_rust_destructors() {
+        const MARKER: &str = "R_CONSOLE_TEST_EXIT_MARKER";
+        if let Ok(marker) = std::env::var(MARKER) {
+            let id = std::env::var("R_CONSOLE_TEST_EXIT_ID").unwrap();
+            let broker = start(&id).unwrap();
+            std::fs::write(marker, broker.endpoint.to_str().unwrap()).unwrap();
+            // The same C exit path used by embedded R skips the Broker destructor.
+            unsafe { libc::exit(0); }
+        }
+        let nonce = crate::protocol::secure_server_nonce().unwrap();
+        let hex: String = nonce[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let id = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        let marker = std::env::temp_dir().join(format!("r-console-exit-{id}"));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sessions::registry_key::tests::process_exit_removes_broker_without_rust_destructors"])
+            .env(MARKER, &marker).env("R_CONSOLE_TEST_EXIT_ID", id).status().unwrap();
+        let endpoint = std::fs::read_to_string(&marker).unwrap();
+        std::fs::remove_file(marker).unwrap();
+        assert!(status.success());
+        assert!(!std::path::Path::new(&endpoint).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_cleanup_preserves_parent_broker_and_replaced_paths() {
+        use std::os::unix::fs::MetadataExt;
+        let nonce = crate::protocol::secure_server_nonce().unwrap();
+        let hex: String = nonce[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let id = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        let broker = start(&id).unwrap();
+        let metadata = std::fs::symlink_metadata(&broker.endpoint).unwrap();
+        let mut cleanup = ExitEndpoint { path: broker.endpoint.clone(), owner_pid: std::process::id() + 1,
+            device: metadata.dev(), inode: metadata.ino() };
+        cleanup.remove();
+        assert!(broker.endpoint.exists(), "a forked child cannot remove its parent's endpoint");
+        std::fs::remove_file(&broker.endpoint).unwrap();
+        std::fs::write(&broker.endpoint, "replacement").unwrap();
+        cleanup.owner_pid = std::process::id();
+        cleanup.remove();
+        assert_eq!(std::fs::read_to_string(&broker.endpoint).unwrap(), "replacement");
+        let endpoint = broker.endpoint.clone();
+        drop(broker);
+        assert_eq!(std::fs::read_to_string(&endpoint).unwrap(), "replacement");
+        std::fs::remove_file(endpoint).unwrap();
     }
 
     #[cfg(unix)]
