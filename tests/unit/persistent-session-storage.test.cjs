@@ -475,3 +475,21 @@ test('bootstrap cleanup unlinks a symlink without reading or deleting its target
   assert.equal(fs.readFileSync(target, 'utf8'), 'preserved');
   assert.equal(fs.existsSync(file), false);
 });
+
+test('confirmed broker-discovered legacy shutdown cleans ciphertext without reading replay keys', async t => {
+  const f = fixture(t), old = await runtimeProcess(t), entry = session({ pid: old.pid });
+  await f.create().save([entry]);
+  const { PersistentSessionStorage: UpgradedStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    '../backend/backendProtocol': { BACKEND_PROTOCOL_VERSION: entry.terminal.runtime.protocolVersion + 1 },
+  });
+  const registry = new UpgradedStorage(f.file, () => { throw new Error('cleanup must not decrypt'); }, undefined, undefined, f.store);
+  t.after(() => registry.dispose());
+  await registry.discover();
+  const selected = registry.legacySessions[0];
+  assert.ok(selected);
+  await old.stop();
+  assert.equal(await registry.forgetLegacySession(selected), true);
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(registry.hasPendingCleanup, false);
+  assert.equal(registry.hasLegacyPersistence, false);
+});

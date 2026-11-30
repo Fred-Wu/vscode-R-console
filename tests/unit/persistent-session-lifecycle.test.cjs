@@ -34,7 +34,7 @@ async function fixture(t, initialSessions = []) {
     './Terminal/rTerminal/legacySessionNotice': {},
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession']);
+  }, {}, ['createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -242,4 +242,41 @@ test('pending persistence failure stays inside management and retries only on ex
   await f.managePersistentSessions(f.context);
   assert.deepEqual(f.events, ['discover', 'retry', 'save']);
   assert.deepEqual(f.warnings, []);
+});
+
+test('pending attachment keeps discovered replay out of the save pipeline', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  f.registry.hasLegacyPersistence = false;
+  entry.runtimeOnly = true;
+  entry.terminal.ui.replay.lines = [];
+  const id = entry.terminal.runtime.sessionId;
+  f.persistentSessionRecords.set(id, entry);
+  const terminal = { isRunning: () => true, exportPersistentState: () => undefined };
+  f.rTerminalToRecord.set(terminal, { sessionId: id, rTerminal: terminal, location: entry.location });
+  const [managed] = f.collectManagedPersistentSessions();
+  assert.equal(managed.entry.runtimeOnly, true);
+  await f.persistPersistentSessions();
+  assert.deepEqual(f.events, []);
+  terminal.exportPersistentState = () => entry.terminal;
+  f.collectManagedPersistentSessions();
+  assert.equal(f.persistentSessionRecords.get(id).runtimeOnly, undefined);
+  await f.persistPersistentSessions();
+  assert.deepEqual(f.events, ['save']);
+});
+
+for (const path of ['heartbeat', 'manager prune', 'terminal close']) test(`natural exit requests cleanup through ${path}`, async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  f.registry.hasLegacyPersistence = false;
+  entry.live = false;
+  const id = entry.terminal.runtime.sessionId;
+  f.persistentSessionRecords.set(id, entry);
+  if (path === 'manager prune') f.prunePersistentSessionRegistry();
+  if (path === 'terminal close') f.forgetPersistentSessionForRecord({ sessionId: id });
+  f.heartbeat();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, ['save']);
+  assert.equal(f.persistentSessionRecords.size, 0);
+  f.heartbeat();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, ['save'], 'idle heartbeat must stop after cleanup');
 });

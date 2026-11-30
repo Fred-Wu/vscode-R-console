@@ -440,8 +440,8 @@ export class PersistentSessionRegistry {
       const selected = shutdownRecord(entry);
       if (!selected) return false;
       const id = identityKey(selected.terminal.runtime);
-      if (!this.legacyRecords.some(item => identityKey(item.terminal.runtime) === id)) return true;
       if (isProcessAlive(selected.terminal.runtime.pid)) return false;
+      if (!this.legacyRecords.some(item => identityKey(item.terminal.runtime) === id)) return this.cleanupInternal();
       if (!this.cleanupRetry.allowed) return false;
       try {
         this.removeLegacyBootstrap(selected);

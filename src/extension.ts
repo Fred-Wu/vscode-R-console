@@ -75,6 +75,7 @@ let persistentRegistry: PersistentSessionStorage | undefined;
 let persistDebounceTimer: NodeJS.Timeout | undefined;
 let persistHeartbeatTimer: NodeJS.Timeout | undefined;
 let extensionHostDeactivating = false;
+let persistentCleanupRequested = false;
 
 function trackTerminalCleanup(cleanup: Promise<void>): void {
   pendingTerminalCleanups.add(cleanup);
@@ -108,6 +109,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     message => { void vscode.window.showErrorMessage(message); },
     getBundledRustSidecarPath(context.extensionUri.fsPath));
   persistentSessionRecords.clear();
+  persistentCleanupRequested = false;
   startPersistentSessionRegistry(context);
   context.subscriptions.push(
     vscode.commands.registerCommand("r-console.createTerminal", () => {
@@ -467,8 +469,9 @@ function collectManagedPersistentSessions(): ManagedPersistentSession[] {
     if (!record.rTerminal.isRunning()) {
       continue;
     }
-    const terminal = record.rTerminal.exportPersistentState() ??
-      (record.sessionId ? persistentSessionRecords.get(record.sessionId)?.terminal : undefined);
+    const exported = record.rTerminal.exportPersistentState();
+    const retained = record.sessionId ? persistentSessionRecords.get(record.sessionId) : undefined;
+    const terminal = exported ?? retained?.terminal;
     if (!terminal) continue;
     const sessionId = terminal.runtime.sessionId;
     const terminalName = captureCustomConsoleName(record);
@@ -477,6 +480,7 @@ function collectManagedPersistentSessions(): ManagedPersistentSession[] {
       terminal,
       location: record.location,
       terminalName,
+      ...(!exported && retained?.runtimeOnly ? { runtimeOnly: true as const } : {}),
     };
     persistentSessionRecords.set(sessionId, entry);
     sessions.set(sessionId, {
@@ -497,6 +501,7 @@ function prunePersistentSessionRegistry(): void {
   for (const [sessionId, entry] of persistentSessionRecords) {
     if (!hasLivePersistedRuntime(entry)) {
       persistentSessionRecords.delete(sessionId);
+      persistentCleanupRequested = true;
     }
   }
 }
@@ -684,6 +689,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
   }
   if (!hasLivePersistedRuntime(session.entry)) {
     persistentSessionRecords.delete(session.sessionId);
+    persistentCleanupRequested = true;
     return { status: "cancelled" };
   }
   const currentOptions = resolveRTerminalOptions();
@@ -1023,6 +1029,7 @@ function forgetPersistentSessionForRecord(record: ConsoleRecord): void {
   const sessionId = getPersistentSessionIdForRecord(record);
   if (sessionId) {
     persistentSessionRecords.delete(sessionId);
+    persistentCleanupRequested = true;
     attachmentFailures.delete(sessionId);
   }
 }
@@ -1382,7 +1389,7 @@ export async function deactivate(): Promise<void> {
 
 function startPersistentSessionRegistry(context: vscode.ExtensionContext): void {
   persistHeartbeatTimer = setInterval(() => {
-    if (!extensionHostDeactivating && (rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0 || persistentRegistry?.hasLegacyPersistence || persistentRegistry?.cleanupRetryable)) {
+    if (!extensionHostDeactivating && (persistentCleanupRequested || rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0 || persistentRegistry?.hasLegacyPersistence || persistentRegistry?.cleanupRetryable)) {
       void persistPersistentSessions();
     }
   }, PERSIST_HEARTBEAT_MS);
@@ -1442,6 +1449,8 @@ async function persistPersistentSessions(reportErrors = true, cleanup = false): 
   }
 
   const persisted = [...sessionMap.values()].filter(hasLivePersistedRuntime);
+  cleanup ||= persistentCleanupRequested || persisted.length !== sessionMap.size;
+  persistentCleanupRequested = false;
   persistentSessionRecords.clear();
   for (const entry of persisted) {
     persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
