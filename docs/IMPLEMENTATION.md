@@ -1135,9 +1135,13 @@ contention permits five retries at five-second intervals; other failures pause t
 affected work. Retries use current records and retain locking and change detection.
 Discovery returns both available sessions and completeness, allowing management to
 distinguish empty results, incomplete checks and pending cleanup.
-Saved-file and replay failures also keep the management check incomplete. Unavailable
-replay permits reattachment with an empty console view. Later saves use current
-console replay; transferred keys and decrypted buffers are cleared after each operation.
+The manager opens and refreshes known sessions from live console views and retained
+detach snapshots. These actions perform no broker discovery, replay loading or registry
+save. Activation discovers surviving runtimes after an extension-host reload; an empty
+manager can explicitly retry an incomplete activation check. Discovery and optional
+replay status never block access to known sessions.
+Unavailable replay permits reattachment with an empty console view. Later saves use
+current console replay; transferred keys and decrypted buffers are cleared after each operation.
 
 Protocol incompatibility ends the old persistent-session lifecycle. Activation reads
 the existing registry, identifies incompatible records and checks PID liveness. It
@@ -1234,8 +1238,9 @@ continuation boundaries, including literal newlines and cursor positions.
 
 Attaching a detached console follows this implementation path:
 
-1. The existing persistent-session manager loads the selected runtime records and
-   combines current settings with persisted launch options.
+1. The persistent-session manager uses the selected in-memory session record and
+   combines current settings with its retained launch options. Authentication runs
+   for that runtime when the user selects Attach.
 2. `RTerminal` rebuilds the frontend and terminal replay, then starts runtime IPC
    reattachment with three sequential attempts. The terminal retains its restoration
    mode throughout its lifetime, so opening its view can only use the original runtime.

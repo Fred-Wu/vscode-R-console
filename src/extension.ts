@@ -336,14 +336,14 @@ function setRConsoleActiveContext(
 }
 
 async function managePersistentSessions(context: vscode.ExtensionContext, review?: RecoveryReview): Promise<void> {
-  let sessions = await refreshManagedPersistentSessions();
+  let sessions = refreshManagedPersistentSessions();
   if (review && (review.action === "retry" || review.action === "close") && Array.isArray(review.sessionIds)) {
     const requested = new Set(review.sessionIds);
     const failed = sessions.filter(session => requested.has(session.sessionId) && currentAttachmentFailure(session));
     const selected = await pickPersistentSessions(failed,
       review.action === "retry" ? "Review failed sessions to retry" : "Review failed R runtimes to close permanently", true);
     // Revalidate after the review; a background success must never be closed by a stale notification.
-    const refreshed = await refreshManagedPersistentSessions();
+    const refreshed = refreshManagedPersistentSessions();
     const chosen = new Set(selected.map(session => session.sessionId));
     const remaining = refreshed.filter(session => chosen.has(session.sessionId) && currentAttachmentFailure(session));
     if (remaining.length) {
@@ -372,7 +372,7 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
     }
 
     if (action.action === "refresh") {
-      sessions = await refreshManagedPersistentSessions();
+      sessions = refreshManagedPersistentSessions();
       if (await showPersistentSessionStatus(context, sessions)) return;
       if (sessions.length === 0) {
         if (persistentRegistry?.legacySessions.length) {
@@ -432,36 +432,43 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
 }
 
 async function showPersistentSessionStatus(context: vscode.ExtensionContext, sessions: readonly ManagedPersistentSession[]): Promise<boolean> {
+  // Known sessions are managed from their live views or retained detach snapshots.
+  // Discovery/replay status must not gate access to those sessions.
+  if (sessions.length > 0 || persistentRegistry?.legacySessions.length) return false;
   const incomplete = persistentRegistry?.discovery?.complete === false || persistentRegistry?.savedSessionCheckIncomplete;
   const pending = persistentRegistry?.hasPendingCleanup;
   const failure = persistentRegistry?.failure ?? persistentRegistry?.discovery?.failure;
-  const empty = sessions.length === 0 && !persistentRegistry?.legacySessions.length;
   if (!incomplete && !pending && !failure) {
-    if (empty) void vscode.window.showInformationMessage("No persistent R Console sessions were found for this workspace.");
-    return empty;
+    void vscode.window.showInformationMessage("No persistent R Console sessions were found for this workspace.");
+    return true;
   }
   const status = incomplete
-    ? (empty ? "R Console could not check for persistent sessions." : "Some persistent sessions are shown, but the session check is incomplete.")
-    : empty ? "No persistent R Console sessions were found for this workspace." : "Persistent R Console sessions are available.";
+    ? "R Console could not check for persistent sessions."
+    : "No persistent R Console sessions were found for this workspace.";
   const cleanup = pending ? " Saved-file cleanup is pending." : "";
   const detail = failure ? ` ${failure.message}` : "";
   const action = await vscode.window.showWarningMessage(`${status}${cleanup}${detail}`, "Retry");
   if (action === "Retry" && persistentRegistry) {
-    persistentRegistry.retry();
-    await retryNativeHost(persistentRegistry.nativeHelper, () => managePersistentSessions(context));
+    await retryNativeHost(persistentRegistry.nativeHelper, async () => {
+      // Retry may recover an empty window after activation failed. A console
+      // opened while the notification was visible already supplies live state.
+      if (refreshManagedPersistentSessions().length === 0 && persistentRegistry) {
+        persistentRegistry.retry();
+        for (const entry of await loadPersistentSessionsFromDisk(false)) {
+          persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+        }
+        await persistPersistentSessions(false);
+      }
+      await managePersistentSessions(context);
+    });
     return true;
   }
-  return empty;
+  return true;
 }
 
-async function refreshManagedPersistentSessions(): Promise<ManagedPersistentSession[]> {
-  for (const entry of await loadPersistentSessionsFromDisk(false)) {
-    persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
-  }
+function refreshManagedPersistentSessions(): ManagedPersistentSession[] {
   prunePersistentSessionRegistry();
-  const sessions = collectManagedPersistentSessions();
-  await persistPersistentSessions(false);
-  return sessions;
+  return collectManagedPersistentSessions();
 }
 
 function collectManagedPersistentSessions(): ManagedPersistentSession[] {
@@ -817,7 +824,7 @@ async function closePersistentSessions(
 
   if (failedOnly) {
     const selected = new Set(liveSessions.map(session => session.sessionId));
-    liveSessions = (await refreshManagedPersistentSessions()).filter(session =>
+    liveSessions = refreshManagedPersistentSessions().filter(session =>
       selected.has(session.sessionId) && currentAttachmentFailure(session));
   }
   const detachedSessions = liveSessions.filter((session) => !session.attachedRecord);

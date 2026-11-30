@@ -2,13 +2,13 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 
-async function fixture(t) {
+async function fixture(t, initialSessions = []) {
   const events = [], information = [], warnings = [];
   let options = { rPath: '/R', rArgs: [] }, allowReset = true, heartbeat, shutdown;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [],
     discovery: { complete: true },
-    load: async () => [],
+    load: async () => initialSessions,
     save: async () => { events.push('save'); return true; },
     beginNewSession: async () => { events.push('reset'); return allowReset; },
   };
@@ -26,13 +26,13 @@ async function fixture(t) {
   const api = loadSource('src/extension.ts', {
     vscode,
     './Terminal/rTerminal': { RTerminal: class { constructor() { events.push('start'); throw new Error('runtime constructor reached'); } }, resolveRTerminalOptions: () => options },
-    './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: () => shutdown() }) },
-    './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: () => true },
+    './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: () => shutdown() }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
+    './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid },
     './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
     './Terminal/rTerminal/legacySessionNotice': { showLegacySessionNotice: async () => {} },
     './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions']);
+  }, {}, ['createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -44,6 +44,100 @@ async function fixture(t) {
     setShutdown: action => { shutdown = action; },
     rejectReset: () => { allowReset = false; }, invalidOptions: () => { options = undefined; } };
 }
+
+for (const layout of ['attached', 'multiple attached', 'mixed', 'detached']) {
+  test(`manager uses known ${layout} sessions without persistence IO or warning dismissal`, async t => {
+    const f = await fixture(t);
+    const { session } = require('../helpers/persistent-session.cjs');
+    const { createTerminal, nextPrompt } = require('../helpers/submission-terminal.cjs');
+    const live = [];
+    f.registry.hasLegacyPersistence = false;
+    f.registry.discovery = { complete: false };
+    f.registry.savedSessionCheckIncomplete = true;
+    f.registry.failure = { message: 'stale replay check failure' };
+    f.registry.load = async () => { throw new Error('manager must not reload known sessions'); };
+    f.registry.save = async () => { throw new Error('manager must not save on opening'); };
+    f.vscode.window.showWarningMessage = () => { throw new Error('manager must not gate known sessions on a notification'); };
+    if (layout !== 'detached') {
+      for (let i = 0; i < (layout === 'multiple attached' ? 2 : 1); i++) {
+        const saved = session();
+        const terminalFixture = createTerminal(), terminal = terminalFixture.terminal;
+        terminal.options = { ...terminal.options, ...saved.terminal.options };
+        terminal.rProcess = { sessionId: saved.terminal.runtime.sessionId };
+        terminal.runtimeBackend.getReconnectInfo = () => saved.terminal.runtime;
+        terminal.terminalState = terminal.createReplayTerminal();
+        t.after(() => terminal.terminalState.dispose());
+        terminal.handleInput('x <- 42\r');
+        const deadline = Date.now() + 1000;
+        while (!terminalFixture.commands.some(command => command.type === 'submit')) {
+          assert.ok(Date.now() < deadline, 'first command reaches R');
+          await new Promise(resolve => setTimeout(resolve, 1));
+        }
+        nextPrompt(terminal);
+        terminal.handleInput('unsubmitted <- x + 1');
+        while (terminal.inputState.text !== 'unsubmitted <- x + 1') {
+          assert.ok(Date.now() < deadline, 'second command remains editable');
+          await new Promise(resolve => setTimeout(resolve, 1));
+        }
+        const record = { rTerminal: terminal, location: saved.location };
+        f.rTerminalToRecord.set(terminal, record);
+        live.push({ ...terminalFixture, before: terminal.inputState.text, cursor: terminal.inputState.cursorPosition,
+          commandsBefore: structuredClone(terminalFixture.commands) });
+      }
+    }
+    if (layout === 'mixed' || layout === 'detached') {
+      const saved = session();
+      f.persistentSessionRecords.set(saved.terminal.runtime.sessionId, saved);
+    }
+    let picks = 0;
+    f.vscode.window.showQuickPick = async (items, options) => {
+      assert.equal(options.placeHolder, 'Manage persistent R console sessions');
+      assert.equal(items.some(item => item.action === 'attach'), layout === 'mixed' || layout === 'detached');
+      assert.equal(items.some(item => item.action === 'detach'), layout !== 'detached');
+      return ++picks === 1 ? items.find(item => item.action === 'refresh') : undefined;
+    };
+    await f.managePersistentSessions(f.context);
+    assert.equal(picks, 2, 'both opening and Refresh use the live session list');
+    assert.deepEqual(f.events, []);
+    for (const item of live) {
+      assert.equal(item.terminal.inputState.text, item.before);
+      assert.equal(item.terminal.inputState.cursorPosition, item.cursor);
+      assert.deepEqual(item.commands, item.commandsBefore, 'manager must not submit or interrupt input');
+    }
+  });
+}
+
+test('activation restores detached sessions once without a manager reload or warning gate', async t => {
+  const entry = require('../helpers/persistent-session.cjs').session(), f = await fixture(t, [entry]);
+  f.registry.discovery = { complete: false };
+  f.registry.load = async () => { throw new Error('manager must not repeat activation discovery'); };
+  f.registry.save = async () => { throw new Error('manager must not save on opening'); };
+  f.vscode.window.showWarningMessage = () => { throw new Error('discovery status must not hide available sessions'); };
+  let picks = 0;
+  f.vscode.window.showQuickPick = async items => { picks++; assert.ok(items.some(item => item.action === 'attach')); };
+  await f.managePersistentSessions(f.context);
+  assert.equal(picks, 1);
+});
+
+for (const recoveredWhileOpen of [false, true]) test(`empty-window Retry preserves recovery without rechecking known sessions (recovered=${recoveredWhileOpen})`, async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  f.registry.discovery = { complete: false };
+  f.registry.nativeHelper = '/helper';
+  let retried = false, loads = 0, picks = 0;
+  f.registry.retry = () => { retried = true; };
+  f.registry.load = async () => {
+    assert.equal(retried, true, 'only explicit recovery may repeat activation discovery');
+    loads++; return [entry];
+  };
+  f.vscode.window.showWarningMessage = () => {
+    if (recoveredWhileOpen) f.persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+    return 'Retry';
+  };
+  f.vscode.window.showQuickPick = async items => { picks++; assert.ok(items.some(item => item.action === 'attach')); };
+  await f.managePersistentSessions(f.context);
+  assert.equal(loads, recoveredWhileOpen ? 0 : 1);
+  assert.equal(picks, 1);
+});
 
 for (const detached of [false, true]) test(`confirmed ${detached ? 'detached' : 'attached'} shutdown immediately awaits persistence cleanup`, async t => {
   const f = await fixture(t);
