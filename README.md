@@ -17,18 +17,14 @@ R Console is a lightweight R console for VS Code that runs R inside a custom pse
 
 - Custom R console hosted in the VS Code terminal area.
 - Persistent R console sessions that can be attached, detached, or closed from VS Code, while preserving custom console names.
-- Console completion, including objects from the active R session and runtime `$` / `@` member completion:
-  - **Quick Pick:** The default mode (`r.console.completionUI: "quickPick"`). Press Tab for completions, or `F7` to open the **R console completions** picker at the cursor, including empty positions where Tab is used for indentation.
-  - **Inline terminal completion:** Set `r.console.completionUI` to `"inline"` to show suggestions directly in the terminal. Press Tab to open the list, use Up/Down to select a suggestion, Tab or Enter to insert it, and Escape to dismiss the list. Set `r.console.inlineCompletion.trigger` to `"typing"` for automatic suggestions or keep `"tab"` for Tab-triggered suggestions. This trigger setting applies only to inline completion and does not affect Quick Pick. Tab still indents at the start of a line, and `F7` is only used in Quick Pick mode.
+- Private local IPC for accessing session credentials and connection metadata stored in runtime memory, with authenticated runtime connections.
+- Console completion for live R objects, members and function arguments, with Quick Pick (`F7`) or inline terminal suggestions.
+- Optional static analysis through R's `languageserver` for suggestions inferred from unsubmitted code and supported function-call results without executing those calls.
+- Package monitoring that keeps completion up to date as libraries and installed packages change, with detailed logs in the **R Console Language Server** output channel.
 - Syntax highlighting that follows the active VS Code color theme.
 - Multiline editing and long-input rendering.
-- Reverse search on entered text using `Ctrl+R`; repeated presses find older matches. `F8` opens **Command History**, a searchable picker with on-demand loading, native multi-selection checkboxes, Select All, and a toggle to collapse or expand exact duplicate entries. Selected entries can be restored as a single editable input without execution, or deleted using the picker toolbar.
-- Workspace-aware history:
-  - **History scope:** `r.console.historyScope` defaults to `"workspace"`, sharing history between consoles in the same workspace folder. Set it to `"global"` for one shared history; consoles without a workspace automatically use global history.
-  - **On-demand loading:** The history picker loads matching commands in pages, while console Up/Down navigation fetches older history from the on-disk file as needed.
-  - **History deletion:** Delete individual or multiple entries using the history picker. When duplicates are collapsed, deleting a selected entry removes all its matching occurrences.
-  - **History retention:** The latest 20,000 commands are retained per scope.
-  - **Existing history:** The old `~/.r_console_history` file is left unchanged and is no longer used. Its commands are not imported into the new history.
+- Workspace-aware command history with optional global sharing and reverse search (`Ctrl+R`).
+- Searchable command history (`F8`) with multiple selection, duplicate grouping, editable recall and deletion.
 - Auto-matching brackets and quotes.
 - Bracketed paste handling.
 
@@ -40,16 +36,18 @@ https://github.com/user-attachments/assets/d4877829-07e9-42c2-a66b-652695a5ebf4
 
 ### Requirements
 
-| Component | Minimum version | Required for |
+| Component | Version | Required for |
 | --- | --- | --- |
-| [VS Code](https://code.visualstudio.com/) | 1.101.0 | Running the extension |
-| [R](https://cloud.r-project.org/) | 4.0.0 | Running the console; use a 64-bit installation matching the bundled runtime's architecture |
-| [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) | 3.2.0 | R configuration and session integration |
-| R package [`languageserver`](https://cran.r-project.org/package=languageserver) | 0.3.22 | Language-server completion, including opt-in static analysis; optional for running the console |
+| [VS Code](https://code.visualstudio.com/) | $\geq$ 1.101.0 | Running the extension |
+| [R](https://cloud.r-project.org/) | $\geq$ 4.0.0 | Running the console; use a 64-bit installation matching the bundled runtime's architecture |
+| [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) | $\geq$ 3.2.0 | R configuration and session integration |
+| R package [`languageserver`](https://cran.r-project.org/package=languageserver) | $\geq$ 0.3.22 | Language-server completion, including opt-in static analysis; optional for running the console |
 
 The default pipe operator, `|>`, requires R 4.1.0 or later. With R 4.0.x, configure `r.console.pipeOperator` as `%>%` and load a package that provides it, such as `magrittr`.
 
 For vscode-R 3.0.1 or earlier, use R Console 0.5.2.
+
+R Console 0.6.0 no longer supports vscode-R versions earlier than 3.0.0 or their legacy session watcher.
 
 ### Setup
 
@@ -65,7 +63,7 @@ For vscode-R 3.0.1 or earlier, use R Console 0.5.2.
    ```json
    "r.alwaysUseActiveTerminal": true
    ```
-5. Optional: keep the [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) session watcher enabled for active-session object completion and runtime `$` / `@` member completion:
+5. Optional: keep [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) session integration enabled for workspace metadata, plots, help and data viewers:
 
    ```json
    "r.sessionWatcher": true
@@ -109,27 +107,23 @@ The command requires confirmation and affects all consoles sharing that history 
 
 ## Configuration
 
-R Console reads several settings from [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r):
+### Core vscode-R settings
+
+Configure these settings from [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) for R discovery, editor and session integration:
 
 | Setting | Purpose |
 | --- | --- |
-| `r.executablePath` | Vanilla R executable path |
-| `r.consoleArgs` | Extra arguments passed to R |
-| `r.rpath.<platform>` | Deprecated. Use `r.executablePath` instead |
-| `r.rterm.option` | Deprecated. Use `r.consoleArgs` instead |
-| `r.sessionWatcher` | Enables the [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) session watcher or console-scoped JSON-RPC bridge |
-| `r.bracketedPaste` | Enables bracketed paste mode |
-| `r.lsp.args` | Extra arguments passed when starting `languageserver` |
-| `r.lsp.use_stdio` | Uses stdio instead of a loopback socket for the console LSP client when supported |
-| `r.alwaysUseActiveTerminal` | Controls whether the new console is immediately focused |
+| `r.executablePath` | Vanilla R executable path; required when R cannot be discovered automatically |
+| `r.bracketedPaste` | Set to `true` for correct handling of code sent from the vscode-R editor; clipboard paste handling is always enabled |
+| `r.alwaysUseActiveTerminal` | Set to `true` so vscode-R commands target the active R Console; also focuses newly opened consoles |
+| `r.sessionWatcher` | Enabled by default. Provides session integration through [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r)'s `sess`, including workspace metadata, plots, help and data viewers |
 
-The executable fallback order is `r.executablePath`, deprecated `r.rpath.*`, `PATH`, then the Windows registry on Windows. For console arguments, `r.consoleArgs` takes precedence over deprecated `r.rterm.option`.
-
-R Console also contributes its own settings:
+### R Console settings
 
 | Setting                    | Default       | Purpose                                                                                                                       |
 | -------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `r.console.completionUI` | `quickPick` | Show suggestions in Quick Pick (`quickPick`) or directly in the terminal (`inline`). |
+| `r.console.completion.staticAnalysis` | `false` | Enable static analysis through R's `languageserver` to infer function arguments and members from unsubmitted code and supported function-call results without executing those calls. Applies to both completion modes. |
 | `r.console.inlineCompletion.trigger` | `tab` | Show inline suggestions while typing (`typing`) or when pressing Tab (`tab`). Applies only when `r.console.completionUI` is `inline`; it does not affect Quick Pick. |
 | `r.console.inlineCompletion.minCharacters` | `3` | Start automatic suggestions after this many characters in the current completion prefix. Minimum: `1`. Applies only to `inline` + `typing`; Tab can request suggestions earlier. |
 | `r.console.inlineCompletion.acceptOnEnter` | `true` | Accept inline suggestions with Enter. Disable to submit input with Enter and accept suggestions with Tab. Applies only to `inline`. |
@@ -138,13 +132,27 @@ R Console also contributes its own settings:
 | `r.console.tabSize`      | `2`         | Number of spaces per indentation level (a non-negative integer). Set to `0` for zero-width indentation. |
 | `r.console.pipeOperator` | <code>&#124;&gt;</code> | Pipe operator inserted by`R Console: Insert Pipe Operator` / `Ctrl+Alt+M`; supported values are <code>&#124;&gt;</code> and `%>%` |
 
+### Optional vscode-R settings
+
+| Setting | Purpose |
+| --- | --- |
+| `r.consoleArgs` | Extra arguments passed to R |
+| `r.rpath.<platform>` | Deprecated. Use `r.executablePath` instead |
+| `r.rterm.option` | Deprecated. Use `r.consoleArgs` instead |
+| `r.session.emulateRStudioAPI` | Enables RStudio API emulation through `sess` |
+| `r.rtermSendDelay` | Helps determine buffering time for programmatically sent input |
+| `r.lsp.args` | Extra arguments passed when starting `languageserver` |
+| `r.lsp.use_stdio` | Uses stdio instead of a loopback socket for the console language server on macOS and Linux; Windows always uses a loopback socket |
+| `r.lsp.lang` | Sets the language-server process locale |
+
 ## Dependency Model
 
 Minimum versions are listed together under [Requirements](#requirements).
 
-- [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) is a hard dependency. R Console uses the same configured R binary and the supported `sess` JSON-RPC 2.0 protocol for vscode-R 3.x, while retaining deprecated compatibility with the pre-3.0 session watcher.
+- [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) is a hard dependency. R Console uses the same configured R binary and vscode-R's supported `sess` session API.
 - R's `languageserver` package is optional at runtime but required for language-server completion.
 - The bundled `R_CONSOLE_HOST` sidecar is required at runtime. If the bundled binary for the current target is missing, the console does not fall back to a separate backend.
+- Legacy session-watcher integration for vscode-R versions earlier than 3.0.0 is no longer supported. An incompatible session API leaves the console running without session integration.
 
 ## Acknowledgements
 
