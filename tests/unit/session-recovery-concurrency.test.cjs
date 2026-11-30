@@ -42,7 +42,9 @@ test('successful explicit discovery retry should clear the launch failure with m
 
 for (const fault of ['disconnect', 'timeout', 'invalid identity']) test(`Unix registration handles an actual broker ${fault}`, {skip: process.platform === 'win32'}, async t=>{
   const native=loadSource('src/Runtime/sessions/sessionFailure.ts');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr123-unix-'));
+  // macOS runner TMPDIR paths can exceed the Unix socket path limit on Node 24.
+  const dir = fs.realpathSync.native(fs.mkdtempSync('/tmp/rck-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const cp = require('node:child_process');
   const keys = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
     './sessionFailure': native, child_process: { ...cp, execFileSync: () => dir },
@@ -61,7 +63,6 @@ for (const fault of ['disconnect', 'timeout', 'invalid identity']) test(`Unix re
   });
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(endpoint,resolve);});fs.chmodSync(endpoint,0o600);
   t.after(()=>new Promise(resolve=>server.close(resolve)));
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const {PersistentSessionStorage}=loadSource('src/Runtime/sessions/persistentSessionRegistry.ts',{'./sessionFailure':native});
   const store={save:async(identity,scope,record)=>keys.exchangeSessionRecord(identity,scope,record)};
   const registry=new PersistentSessionStorage(path.join(dir,'registry.json'),undefined,undefined,'/host',store);t.after(()=>registry.dispose());
