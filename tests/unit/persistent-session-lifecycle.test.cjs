@@ -3,10 +3,11 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 
 async function fixture(t) {
-  const events = [];
+  const events = [], information = [], warnings = [];
   let options = { rPath: '/R', rArgs: [] }, allowReset = true, heartbeat;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [],
+    discovery: { complete: true },
     load: async () => [],
     save: async () => { events.push('save'); return true; },
     beginNewSession: async () => { events.push('reset'); return allowReset; },
@@ -17,7 +18,8 @@ async function fixture(t) {
     workspace: { isTrusted: true, workspaceFolders: [], getConfiguration: () => ({ get: () => true }), onDidChangeConfiguration: disposable },
     window: { terminals: [], tabGroups: { all: [], onDidChangeTabs: disposable },
       onDidOpenTerminal: disposable, onDidChangeActiveTerminal: disposable, onDidCloseTerminal: disposable,
-      onDidChangeActiveColorTheme: disposable, showErrorMessage() {}, showWarningMessage() {},
+      onDidChangeActiveColorTheme: disposable, showErrorMessage() {},
+      showWarningMessage(message) { warnings.push(message); }, showInformationMessage(message) { information.push(message); },
     },
     commands: { registerCommand: disposable, executeCommand() {} },
   };
@@ -30,7 +32,7 @@ async function fixture(t) {
     './Terminal/rTerminal/legacySessionNotice': { showLegacySessionNotice: async () => {} },
     './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': {},
-  }, {}, ['createRTerminal']);
+  }, {}, ['createRTerminal', 'managePersistentSessions']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -38,7 +40,7 @@ async function fixture(t) {
   finally { global.setInterval = interval; }
   t.after(() => { for (const disposable of context.subscriptions) disposable.dispose(); });
   events.length = 0;
-  return { ...api, events, context, registry, vscode, heartbeat,
+  return { ...api, events, information, warnings, context, registry, vscode, heartbeat,
     rejectReset: () => { allowReset = false; }, invalidOptions: () => { options = undefined; } };
 }
 
@@ -71,3 +73,31 @@ test('heartbeat handles old-session exit without any current console and stops w
   f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(f.events, ['save']);
 });
+
+test('heartbeat retries pending current-protocol cleanup without treating the stopped session as running', async t => {
+  const f = await fixture(t);
+  f.registry.hasLegacyPersistence = false;
+  f.registry.hasPendingCleanup = true;
+  f.registry.cleanupRetryable = true;
+  f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, ['save']);
+  f.registry.cleanupRetryable = false;
+  f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, ['save'], 'pending but paused cleanup cannot schedule more attempts');
+});
+
+for (const scenario of ['empty', 'pending cleanup', 'failed discovery']) {
+  test(`management distinguishes ${scenario} without starting a console`, async t => {
+    const f = await fixture(t);
+    if (scenario === 'pending cleanup') f.registry.hasPendingCleanup = true;
+    if (scenario === 'failed discovery') f.registry.discovery = { complete: false };
+    await f.managePersistentSessions(f.context);
+    if (scenario === 'empty') assert.match(f.information[0], /No persistent R Console sessions were found for this workspace/);
+    else if (scenario === 'pending cleanup') assert.match(f.warnings[0], /No persistent.*cleanup is pending/);
+    else {
+      assert.match(f.warnings[0], /could not check for persistent sessions/);
+      assert.equal(f.information.length, 0);
+    }
+    assert.ok(!f.events.includes('start'));
+  });
+}

@@ -17,6 +17,7 @@ let records;
 process.on("message", async message => {
   try {
     if (message.type === "load") {
+      registry.retry();
       records = await registry.load();
       process.send({ type: "loaded", count: records.length });
     } else if (message.type === "save") {

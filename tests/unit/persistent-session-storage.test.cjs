@@ -14,7 +14,7 @@ function fixture(t) {
   const file = path.join(directory, "persistent-sessions.json");
   const keys = registryKeys(), memory = new Map();
   const store = {
-    async load(scope) { return [...memory.values()].filter(row => row.scope === scope).map(row => row.record); },
+    async load(scope) { return { records: [...memory.values()].filter(row => row.scope === scope).map(row => row.record), complete: true }; },
     async save(identity, scope, record) {
       const id = `${identity.sessionId}:${identity.pid}`;
       const existing = memory.get(id);
@@ -54,9 +54,10 @@ test('failed startup registration stays retryable and rejects after disposal', a
   const { store, create, memory } = fixture(t);
   const registry = create(), entry = session(), save = store.save;
   store.save = async () => { throw new Error('broker unavailable'); };
-  await assert.rejects(registry.registerRuntime(entry.terminal.runtime, entry.terminal.options), /broker unavailable/);
+  await assert.rejects(registry.registerRuntime(entry.terminal.runtime, entry.terminal.options), /could not register/);
   assert.equal(memory.size, 0);
   store.save = save;
+  registry.retry();
   await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
   assert.equal(memory.size, 1);
   registry.dispose();
@@ -347,6 +348,7 @@ test('cleanup detects external changes and retries only after rereading the orig
   assert.equal(await registry.forgetLegacySession(selected), false);
   assert.equal(await registry.save([]), false);
   assert.equal(fs.readFileSync(file, 'utf8'), original + '\n');
+  registry.retry();
   await registry.load();
   assert.equal(fs.existsSync(file), false);
   assert.equal(await registry.save([session()]), true);
@@ -471,6 +473,7 @@ test('failed bootstrap deletion retains the registry and retries cleanup after p
     assert.equal(fs.readFileSync(file, 'utf8'), original);
     assert.equal(fs.existsSync(bootstrap), true);
   } finally { fs.unlinkSync = unlink; }
+  registry.retry();
   assert.equal(await registry.save([]), true);
   assert.equal(fs.existsSync(file), false);
   assert.equal(fs.existsSync(bootstrap), false);

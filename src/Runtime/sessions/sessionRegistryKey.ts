@@ -3,10 +3,23 @@ import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
-import { execFile, execFileSync } from "child_process";
+import { execFileSync } from "child_process";
+import { execNativeHost } from "./sessionFailure";
 
 export type SessionRegistryIdentity = { sessionId: string; pid: number };
 export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer>;
+export class SessionScopeUnavailableError extends Error {}
+
+function classifyBrokerFailure(stderr: Buffer): Error | undefined {
+  const diagnostic = stderr.toString("utf8");
+  if (/session record is unavailable in this scope/.test(diagnostic)) return new SessionScopeUnavailableError();
+  // The Windows verifier reports a vanished pipe as ERROR_FILE_NOT_FOUND.
+  // This is a normal discovery exclusion only after successful process creation.
+  if (/\(os error 2\)\s*$/.test(diagnostic)) return Object.assign(new Error("Session broker no longer exists"), { code: "ENOENT" });
+  if (/session key pipe belongs to a different (process|user)|invalid session (key identity|broker response)|session record too large/.test(diagnostic)) {
+    return new BackendAuthenticationError("Session key broker could not be authenticated");
+  }
+}
 
 export function isSessionRegistryIdentity(value: unknown): value is SessionRegistryIdentity {
   const item = value as SessionRegistryIdentity | undefined;
@@ -65,19 +78,13 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
   if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session key identity");
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session key verification is unavailable");
-    return new Promise((resolve, reject) => {
-      // The packaged helper owns the pipe handle through verification and read.
-      // Its anonymous stdout pipe carries only the key, with no shell involved.
-      execFile(nativeHelper, [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)],
-        { encoding: "buffer", timeout: 3500, maxBuffer: 4096, windowsHide: true }, (error, stdout, stderr) => {
-          const invalidIdentity = invalidBrokerIdentity(stderr);
-          stderr.fill(0);
-          if (error || stdout.length !== 32) {
-            stdout.fill(0);
-            reject(new BackendAuthenticationError("Session key broker could not be authenticated or read", !!error && !invalidIdentity));
-          } else resolve(stdout);
-        });
-    });
+    const secret = await execNativeHost(nativeHelper,
+      [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)], "key", 4096, undefined, classifyBrokerFailure);
+    if (secret.length !== 32) {
+      secret.fill(0);
+      throw new BackendAuthenticationError("Invalid session key response");
+    }
+    return secret;
   }
   const request = Buffer.alloc(37);
   request.write(credential ? "RCA1" : "RCK1", "ascii");
@@ -169,7 +176,8 @@ function receiveBrokerResponse(endpoint: string, pid: number | undefined, reques
         return;
       }
       if (bytes[8] !== 0) {
-        finish(new BackendAuthenticationError("Invalid session key response"));
+        finish(bytes[8] === 1 && request.subarray(0, 4).toString("ascii") === "RCG3"
+          ? new SessionScopeUnavailableError() : new BackendAuthenticationError("Invalid session key response"));
         return;
       }
       if (request.subarray(0, 4).toString("ascii") === "RCI1") {
@@ -200,16 +208,8 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
   try {
     if (process.platform === "win32") {
       if (!nativeHelper) throw new Error("Native session verification is unavailable");
-      response = await new Promise<Buffer>((resolve, reject) => {
-        const child = execFile(nativeHelper, ["--session-record", identity.sessionId, String(identity.pid)],
-          { encoding: "buffer", timeout: 3500, maxBuffer: MAX_SESSION_RECORD_BYTES, windowsHide: true }, (error, stdout, stderr) => {
-            stderr.fill(0);
-            if (error) { stdout.fill(0); reject(new Error("Session reconnect broker could not be authenticated or read")); }
-            else resolve(stdout);
-          });
-        child.stdin?.on("error", () => {});
-        child.stdin?.end(request);
-      });
+      response = await execNativeHost(nativeHelper, ["--session-record", identity.sessionId, String(identity.pid)],
+        record === undefined ? "discovery" : "registration", MAX_SESSION_RECORD_BYTES, request, classifyBrokerFailure);
     } else response = await exchangeUnixBroker(identity, request, record !== undefined);
     return record === undefined ? JSON.parse(response.toString("utf8")) : undefined;
   } finally { request.fill(0); response?.fill(0); }
@@ -229,15 +229,7 @@ export async function readSessionConnection(sessionId: string, nativeHelper?: st
   let response: Buffer;
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session verification is unavailable");
-    response = await new Promise<Buffer>((resolve, reject) => {
-      execFile(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)],
-        { encoding: "buffer", timeout: 3500, maxBuffer: 4096, windowsHide: true }, (error, stdout, stderr) => {
-          const invalidIdentity = invalidBrokerIdentity(stderr);
-          stderr.fill(0);
-          if (error) { stdout.fill(0); reject(new BackendAuthenticationError("Session connection broker unavailable", !invalidIdentity)); }
-          else resolve(stdout);
-        });
-    });
+    response = await execNativeHost(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)], "discovery", 4096, undefined, classifyBrokerFailure);
   } else {
     const request = Buffer.alloc(37); request.write("RCI1");
     response = await exchangeUnixBroker({ sessionId, pid }, request, false);
@@ -251,9 +243,4 @@ export async function readSessionConnection(sessionId: string, nativeHelper?: st
     }
     return info;
   } finally { response.fill(0); }
-}
-
-/** Classify fixed native-helper identity errors without exposing its diagnostics or secrets. */
-function invalidBrokerIdentity(stderr: Buffer): boolean {
-  return /session key pipe belongs to a different (process|user)|invalid session (key identity|broker response)|session record too large/.test(stderr.toString("utf8"));
 }

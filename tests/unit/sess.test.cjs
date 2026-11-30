@@ -77,7 +77,7 @@ async function connectR(t, endpoint, respond = true) {
   return { socket, messages };
 }
 
-function integrationFixture(t, info, overrides = {}) {
+function integrationFixture(t, info, overrides = {}, mocks = {}) {
   const activations = [];
   const activationOptions = [];
   const warnings = [];
@@ -124,6 +124,7 @@ function integrationFixture(t, info, overrides = {}) {
   };
   const extension = { isActive: false, activate: async () => ({ session }) };
   const { SessVscodeRIntegration, proxiesByRuntimeSession, preparationsByRuntimeSession } = loadSource("src/Runtime/VSCR/sess/integration.ts", {
+    ...mocks,
     vscode: {
       extensions: { getExtension: () => extension },
       workspace: { getConfiguration: () => ({ get: (key) =>
@@ -1119,6 +1120,18 @@ test("Windows sess startup fails closed if pipe permissions cannot be set", {
   assert.equal(proxy.getPipePath(), undefined);
   assert.equal(proxy.server, undefined);
   assert.equal(proxy.isConnected(), false);
+});
+
+test('console-owned proxy launch failure ends startup without an additional integration warning', async t => {
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
+  const failure = new native.SessionFailure('attachment', 'launch', 'EACCES');
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {}, {
+    '../../sessions/sessionFailure': native,
+    './sessProxy': { SessProxy: class { async start() { throw failure; } dispose() {} } },
+  });
+  await assert.rejects(fixture.create().prepareStart({}), error => error === failure);
+  assert.deepEqual(fixture.warnings, [], 'runtime startup owns the single notification');
+  assert.deepEqual(fixture.preparations, []);
 });
 
 test("CI cancels superseded branch builds instead of retaining a queue", () => {

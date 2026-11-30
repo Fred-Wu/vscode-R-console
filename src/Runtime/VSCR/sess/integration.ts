@@ -6,6 +6,7 @@ import type {
   WorkspaceData,
 } from "../types";
 import { SessProxy } from "./sessProxy";
+import { SessionFailure } from "../../sessions/sessionFailure";
 
 type VscodeRSessionInfo = {
   endpoint?: unknown;
@@ -521,8 +522,9 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         proxiesByRuntimeSession.set(sessionId, proxy);
       }
       return this.connection;
-    } catch {
+    } catch (error) {
       proxy.dispose();
+      if (error instanceof SessionFailure) throw error;
       return undefined;
     }
   }
@@ -765,6 +767,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.reconnectOperation = operation;
     this.reconnectInFlight = true;
     this.reconnectNoiseUntil = Date.now() + 10000;
+    let nativeFailure: SessionFailure | undefined;
     try {
       while (this.reconnectAttempts < MAX_ATTACHMENT_ATTEMPTS) {
         if (!current() || !this.reconnectPending || !this.canSubmitHiddenCommand()) return;
@@ -806,9 +809,13 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
             this.completeAttachmentWait(false);
           }
           if (await accepted) return;
-        } catch {
+        } catch (error) {
           // Preparation/transport failure consumes this attempt; R stays available.
           this.completeAttachmentWait(false);
+          if (error instanceof SessionFailure) {
+            nativeFailure = error;
+            this.reconnectAttempts = MAX_ATTACHMENT_ATTEMPTS;
+          }
         }
         if (!current()) return;
         this.releasePreparation();
@@ -817,7 +824,10 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       }
       if (current() && this.reconnectPending) {
         this.reconnectRetryBlocked = true;
-        const message = "Could not attach to vscode-R after 3 attempts. The R console remains usable without vscode-R session features.";
+        if (nativeFailure) nativeFailure.reported = true;
+        const message = nativeFailure
+          ? `${nativeFailure.message} Automatic retries are paused. The R console remains usable.`
+          : "Could not attach to vscode-R after 3 attempts. The R console remains usable without vscode-R session features.";
         this.host.attachment?.fail("vscode-r", message);
         this.managedRequest = false;
         if (!this.host.attachment?.managed && !this.host.attachment?.onFailure) void vscode.window.showWarningMessage(`${message} Retry through Manage Persistent Sessions later.`);

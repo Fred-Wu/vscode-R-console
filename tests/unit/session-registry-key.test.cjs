@@ -230,7 +230,10 @@ test("Windows key reads require the native verifier and clear rejected output", 
     child_process: { execFile: (file, args, options, callback) => {
       calls.push({ file, args, options });
       output = Buffer.alloc(32, 42);
-      callback(fail ? new Error("wrong server identity") : null, output, Buffer.alloc(0));
+      const child = new (require('node:events').EventEmitter)();
+      queueMicrotask(() => { child.emit('spawn'); callback(fail ? new Error("wrong server identity") : null, output,
+        Buffer.from(fail ? 'session key pipe belongs to a different process' : '')); });
+      return child;
     } },
     net: { createConnection: () => { throw new Error("must not accept an unverified pipe response"); } },
   }, { "process.platform": '"win32"' });
@@ -337,11 +340,15 @@ for (const method of ['readSessionCredential', 'readSessionConnection']) {
     test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
       const output = Buffer.alloc(32, 42), diagnostics = Buffer.from(reason);
       const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
-        child_process: { execFile: (_file, _args, _options, callback) => callback(new Error('helper failed'), output, diagnostics) },
+        child_process: { execFile: (_file, _args, _options, callback) => {
+          const child = new (require('node:events').EventEmitter)();
+          queueMicrotask(() => { child.emit('spawn'); callback(new Error('helper failed'), output, diagnostics); });
+          return child;
+        } },
       }, { 'process.platform': '"win32"' });
       const identity = { sessionId: randomUUID(), pid: process.pid };
       const pending = method === 'readSessionCredential' ? api[method](identity, '/helper') : api[method](identity.sessionId, '/helper', identity.pid);
-      await assert.rejects(pending, error => error.name === 'BackendAuthenticationError' && error.retryable === reason.includes('timed out'));
+      await assert.rejects(pending, error => reason.includes('timed out') ? error.stage === 'helper' : error.name === 'BackendAuthenticationError' && !error.retryable);
       assert.ok(output.every(byte => byte === 0));
       assert.ok(diagnostics.every(byte => byte === 0));
     });

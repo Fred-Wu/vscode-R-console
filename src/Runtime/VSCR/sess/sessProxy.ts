@@ -1,6 +1,5 @@
 import { randomUUID } from "crypto";
-import { execFile } from "child_process";
-import { promisify } from "util";
+import { execNativeHost } from "../../sessions/sessionFailure";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
@@ -30,9 +29,7 @@ const MAX_PENDING_R_SOCKETS = 8;
 async function setOwnerOnlyPermissions(filePath: string, runtimeHostPath?: string): Promise<void> {
   if (process.platform === "win32") {
     if (!runtimeHostPath) throw new Error("R Console runtime host is required to secure the session pipe.");
-    await promisify(execFile)(runtimeHostPath, ["--secure-session-pipe", filePath], {
-      windowsHide: true,
-    });
+    (await execNativeHost(runtimeHostPath, ["--secure-session-pipe", filePath], "attachment", 4096)).fill(0);
     return;
   }
   await fs.promises.chmod(filePath, 0o600);

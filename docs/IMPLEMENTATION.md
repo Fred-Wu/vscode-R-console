@@ -1040,12 +1040,8 @@ connection-credential (`RCA1`) requests return independent session secrets. Reco
 registration (`RCP3`) and retrieval (`RCG3`) bind immutable terminal options to one
 window scope and allow at most 64 KiB. Requests and responses have bounded deadlines. The
 Windows client acknowledges receipt before the server disconnects the pipe.
-Runtime initialization registers these options and the workspace scope before the
-first authenticated runtime connection. Registration uses the existing broker and
-runs independently of the replay save queue. A failed registration consumes a
-startup connection attempt; until it succeeds, reconnect state is unavailable and
-the host retains its bounded initial connection lifetime. Replay saving also checks
-registration before encrypting a session's display state.
+Runtime registration uses the existing broker independently of the replay save
+queue. Registration is required before persistent attachment and replay saving.
 Windows key reads run through the bundled native helper, which holds the connected
 pipe while verifying `GetNamedPipeServerProcessId` against the expected runtime PID
 and comparing the server's process-token user SID with its own. It requests only
@@ -1075,10 +1071,8 @@ Encrypted session identities must be unique before any key retrieval or decrypti
 An ambiguous registry remains intact with saving disabled. Duplicate identities in
 an outgoing snapshot reject that save while preserving the existing file.
 Registry verification and replacement/deletion run under an exclusive OS file lock
-held by the bundled native helper. The helper acknowledges acquisition over stdout
-and holds the lock until its parent closes stdin. Acquisition fails promptly when
-another writer owns the lock. Conflicting snapshots retain the existing file;
-reloading the registry permits a subsequent save of the combined current records.
+held by the bundled native helper. Conflicting snapshots preserve the existing file
+until an explicit retry reloads the current records.
 The OS releases locks on process exit, including crashes. A stable empty `.lock`
 file remains beside a previously persisted registry; it contains no session data
 and is never unlinked during normal operation. A window that has never persisted
@@ -1123,6 +1117,14 @@ whose keys are temporarily unavailable or whose authentication fails retain thei
 original ciphertext for retry; other sessions remain usable. Decrypted incompatible
 records are retained for authenticated shutdown only, not for reattachment.
 Unreadable or malformed registry files are preserved and saving is disabled.
+
+Persistence uses structured, sanitized failures and deduplicates unresolved errors.
+A shared launch guard pauses a failed native executable until an explicit retry.
+Pending cleanup is tracked independently of live sessions. Confirmed temporary
+contention permits five retries at five-second intervals; other failures pause the
+affected work. Retries use current records and retain locking and change detection.
+Discovery returns both available sessions and completeness, allowing management to
+distinguish empty results, incomplete checks and pending cleanup.
 
 Protocol incompatibility ends the old persistent-session lifecycle. Activation reads
 the existing registry, identifies incompatible records and checks PID liveness. It

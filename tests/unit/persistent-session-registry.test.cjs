@@ -307,6 +307,7 @@ test("locked obsolete plaintext is left intact until deletion can safely retry",
   try { assert.deepEqual(await registry.load(), []); }
   finally { fs.rmSync = remove; }
   assert.deepEqual(fs.readFileSync(file), original);
+  registry.retry();
   assert.equal(await registry.save([]), true);
   assert.equal(fs.existsSync(file), false);
 });
@@ -587,6 +588,7 @@ test("failed last-session deletion retains the file and can be retried", async t
   try { assert.equal(await registry.save([]), false); }
   finally { fs.rmSync = remove; }
   assert.equal(fs.readFileSync(file, "utf8"), before);
+  registry.retry();
   assert.equal(await registry.save([]), true);
   assert.equal(fs.existsSync(file), false);
 });
@@ -653,5 +655,6 @@ test("duplicate outgoing identities cannot create an ambiguous registry", async 
   const original = fs.readFileSync(file, "utf8");
   assert.equal(await registry.save([entry, entry]), false);
   assert.equal(fs.readFileSync(file, "utf8"), original);
+  registry.retry();
   assert.equal(await registry.save([entry]), true);
 });
