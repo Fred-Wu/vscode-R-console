@@ -96,7 +96,7 @@ test('registration failure must expire after its unregistered runtime exits',asy
   });t.after(()=>registry.dispose());
   const record=session({pid:child.pid});await assert.rejects(registry.registerRuntime(record.terminal.runtime,record.terminal.options));
   const exited=once(child,'exit');child.kill();await exited;
-  await registry.discover();await registry.save([],false);
+  await registry.discover();await registry.save([]);
   assert.equal(registry.failure,undefined);
 });
 
@@ -198,7 +198,7 @@ test('temporary replay-key failures recover and deduplicate notifications across
     return Buffer.alloc(32, 7);
   }, message => messages.push(message));
   t.after(() => registry.dispose());
-  const entry = session(); await registry.load(); assert.equal(await registry.save([entry]), true);
+  const entry = session(); await registry.prepare(); assert.equal(await registry.save([entry]), true);
   blocked = true;
   for (let attempt = 0; attempt < 3; attempt++) {
     now += 5001; assert.equal(await registry.save([entry]), false);
@@ -206,7 +206,7 @@ test('temporary replay-key failures recover and deduplicate notifications across
   assert.equal(messages.length, 1);
   blocked = false; now += 5001;
   assert.equal(await registry.save([entry]), true);
-  assert.deepEqual(await registry.load(), [entry]);
+  assert.deepEqual(await registry.load(entry.terminal.runtime), [entry]);
   blocked = true; now += 5001; await registry.save([entry]);
   assert.equal(messages.length, 2, 'a later failure is a new notification after recovery');
 });
@@ -228,10 +228,10 @@ for (const operation of ['load', 'save']) for (const retryable of [false, true])
       return Buffer.alloc(32, 7);
     }, message => messages.push(message));
     t.after(() => registry.dispose());
-    const entry = session(); await registry.load(); await registry.save([entry]);
+    const entry = session(); await registry.prepare(); await registry.save([entry]);
     const ciphertext = fs.readFileSync(file, 'utf8');
     blocked = true; requests = 0;
-    if (operation === 'load') assert.deepEqual(await registry.load(), []);
+    if (operation === 'load') assert.deepEqual(await registry.load(entry.terminal.runtime), []);
     else assert.equal(await registry.save([entry]), false);
     for (let attempt = 0; attempt < 3; attempt++) {
       now += 5001;
@@ -242,14 +242,14 @@ for (const operation of ['load', 'save']) for (const retryable of [false, true])
     assert.equal(fs.readFileSync(file, 'utf8'), ciphertext);
     blocked = false; now += 5001;
     if (!retryable) {
-      assert.deepEqual(await registry.load(), [], 'a reload also respects the permanent rejection');
+      assert.deepEqual(await registry.load(entry.terminal.runtime), [], 'a reload also respects the permanent rejection');
       assert.equal(await registry.save([entry]), false);
       assert.equal(requests, 1);
       registry.retry();
     }
     entry.terminal.ui.replay.lines = ['current output'];
     assert.equal(await registry.save([entry]), true);
-    assert.deepEqual(await registry.load(), [entry]);
+    assert.deepEqual(await registry.load(entry.terminal.runtime), [entry]);
   });
 }
 
@@ -274,10 +274,10 @@ for (const discovered of [false, true]) test(`paused replay keys avoid unchanged
     return Buffer.alloc(32, 7);
   });
   t.after(() => registry.dispose());
-  await registry.load(); await registry.save([entry]);
+  await registry.prepare(); await registry.save([entry]);
   const ciphertext = fs.readFileSync(file, 'utf8');
   blocked = true; requests = 0;
-  if (!discovered) await registry.load();
+  if (!discovered) await registry.load(entry.terminal.runtime);
   launches = 0; writes = 0;
   const records = discovered ? [entry] : [];
   for (let attempt = 0; attempt < 3; attempt++) await registry.save(records);
@@ -290,7 +290,7 @@ for (const discovered of [false, true]) test(`paused replay keys avoid unchanged
   assert.equal(registry.failure?.stage, 'changed');
   assert.equal(launches, 0);
   assert.equal(fs.readFileSync(file, 'utf8'), ciphertext + '\n');
-  registry.retry(); await registry.load();
+  registry.retry(); await registry.prepare();
   await registry.save([...records, healthy]);
   assert.equal(writes, 1, 'healthy sessions still save beside the paused record');
   const rows = JSON.parse(fs.readFileSync(file)).sessions;

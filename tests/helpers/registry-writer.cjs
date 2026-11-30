@@ -13,15 +13,14 @@ const { PersistentSessionRegistry } = loadSource("src/Runtime/sessions/persisten
   },
 } });
 const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
-let records;
 process.on("message", async message => {
   try {
     if (message.type === "load") {
       registry.retry();
-      records = await registry.load();
-      process.send({ type: "loaded", count: records.length });
+      await registry.prepare();
+      process.send({ type: "loaded" });
     } else if (message.type === "save") {
-      const saved = await registry.save([...records, message.record]);
+      const saved = await registry.save([message.record]);
       process.send({ type: "saved", saved });
     }
   } catch (error) { process.send({ type: "error", error: String(error) }); }

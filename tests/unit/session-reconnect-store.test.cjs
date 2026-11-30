@@ -76,7 +76,7 @@ test('the live broker supplies the port even when the registered record has stal
   assert.equal(record.terminal.options.cwd, '/project');
 });
 
-test('partial discovery preserves healthy sessions, reports access failure, and pauses only the rejected candidate until explicit retry', async () => {
+test('partial discovery preserves healthy sessions, reports access failure, and retries on the next explicit discovery', async () => {
   const ids = [randomUUID(), randomUUID()];
   let probes = 0, deny = true;
   const f = fixture(ids, undefined, { readConnection: async id => {
@@ -89,9 +89,8 @@ test('partial discovery preserves healthy sessions, reports access failure, and 
   assert.equal(result.failure.code, 'EACCES');
   assert.doesNotMatch(result.failure.message, /SECRET/);
   assert.deepEqual(result.records.map(row => row.terminal.runtime.sessionId), [ids[1]]);
-  await f.store.load('a'.repeat(64));
-  assert.equal(probes, 3, "healthy candidates remain refreshable");
-  f.store.retry(); deny = false;
+  assert.equal(probes, 2);
+  deny = false;
   const retry = await f.store.load('a'.repeat(64));
   assert.equal(retry.complete, true); assert.equal(retry.records.length, 2);
 });

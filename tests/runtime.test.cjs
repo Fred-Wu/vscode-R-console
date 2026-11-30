@@ -9,14 +9,12 @@ const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { BACKEND_PROTOCOL_VERSION } = loadSource("src/Runtime/backend/backendProtocol.ts");
 
-// Runtime discovery scans a bounded page; previous runs may leave exited broker sockets.
+// Each caller awaits runtime registration before checking first-open discovery.
 async function discoverSession(storage, sessionId) {
-  const deadline = Date.now() + 10000;
-  for (;;) {
-    const records = await storage.discover();
-    if ([...records, ...storage.legacySessions].some(entry => entry.terminal.runtime.sessionId === sessionId)) return records;
-    assert.ok(Date.now() < deadline, 'runtime must be found across bounded discovery pages');
-  }
+  const records = await storage.discover();
+  assert.ok([...records, ...storage.legacySessions].some(entry => entry.terminal.runtime.sessionId === sessionId),
+    'a registered runtime must appear on the first discovery');
+  return records;
 }
 
 test('library-path R errors discard partial snapshots and recover in the same session', { timeout: 30000 }, async t => {

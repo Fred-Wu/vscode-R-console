@@ -1462,10 +1462,10 @@ async function flushPersistPersistentSessions(cleanup = false): Promise<void> {
     clearTimeout(persistDebounceTimer);
     persistDebounceTimer = undefined;
   }
-  await persistPersistentSessions(true, cleanup);
+  await persistPersistentSessions(cleanup);
 }
 
-async function persistPersistentSessions(reportErrors = true, cleanup = false): Promise<void> {
+async function persistPersistentSessions(cleanup = false): Promise<void> {
   if (!persistentRegistry) {
     return;
   }
@@ -1498,6 +1498,6 @@ async function persistPersistentSessions(reportErrors = true, cleanup = false): 
 
   const snapshots = persisted.filter(entry => !entry.runtimeOnly);
   if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-    await persistentRegistry.save(snapshots, reportErrors);
+    await persistentRegistry.save(snapshots);
   }
 }

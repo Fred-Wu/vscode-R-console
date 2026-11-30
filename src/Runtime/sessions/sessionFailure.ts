@@ -163,13 +163,12 @@ export class SessionRetryState {
   private nextAttempt = 0;
   get retryable(): boolean { return !!this.failure?.temporary && this.retries < 5; }
   get allowed(): boolean { return !this.failure || (this.retryable && Date.now() >= this.nextAttempt); }
-  fail(error: unknown, operation: SessionOperation, explicit = false): SessionFailure {
+  fail(error: unknown, operation: SessionOperation): SessionFailure {
     let failure = sessionFailure(error, operation);
     if (this.failure?.message === failure.message) failure = this.failure;
     if (this.failure) this.retries++;
     this.failure = failure;
     this.nextAttempt = Date.now() + 5000;
-    if (explicit) this.retries = 5;
     return failure;
   }
   retry(): void { this.failure = undefined; this.retries = 0; this.nextAttempt = 0; }

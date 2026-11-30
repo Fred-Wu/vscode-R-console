@@ -4,7 +4,7 @@ const loadSource = require('../helpers/load-source.cjs');
 
 async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
-  let options = { rPath: '/R', rArgs: [] }, allowReset = true, heartbeat, shutdown;
+  let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
     releaseStartupLegacySessions() {},
@@ -14,7 +14,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
     restoreReplay: async entry => { events.push('replay'); return entry; },
     save: async () => { events.push('save'); return true; },
     cleanup: async () => { events.push('cleanup'); return true; },
-    beginNewSession: async () => { events.push('reset'); return allowReset; },
+    beginNewSession: async () => { events.push('reset'); return true; },
     dispose() {},
   };
   const disposable = () => ({ dispose() {} });
@@ -47,7 +47,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
   const activationEvents = events.splice(0);
   return { ...api, activationEvents, events, information, warnings, errors, context, registry, vscode, heartbeat,
     setShutdown: action => { shutdown = action; },
-    rejectReset: () => { allowReset = false; }, invalidOptions: () => { options = undefined; } };
+    invalidOptions: () => { options = undefined; } };
 }
 
 for (const layout of ['attached', 'multiple attached', 'mixed', 'detached']) {
@@ -58,7 +58,6 @@ for (const layout of ['attached', 'multiple attached', 'mixed', 'detached']) {
     const live = [];
     f.registry.hasLegacyPersistence = false;
     f.registry.discovery = { complete: true };
-    f.registry.savedSessionCheckIncomplete = true;
     f.registry.failure = { message: 'stale replay check failure' };
     f.registry.discover = async () => { f.events.push('discover'); return []; };
     f.registry.save = async () => { throw new Error('manager must not save on opening'); };
@@ -193,22 +192,12 @@ test('heartbeat retries pending current-protocol cleanup without treating the st
   assert.deepEqual(f.events, ['save'], 'pending but paused cleanup cannot schedule more attempts');
 });
 
-test('empty discovery reports no sessions without historical file checks', async t => {
+test('empty discovery reports no sessions', async t => {
   const f = await fixture(t);
   await f.managePersistentSessions(f.context);
   assert.match(f.information[0], /No persistent R Console sessions/);
   assert.deepEqual(f.events, ['discover']);
 });
-
- test('activation checks only historical metadata without broker discovery or replay IO', async t => {
-  const f = await fixture(t);
-  assert.deepEqual(f.activationEvents, ['legacy-check']);
- });
- test('fresh runtime creation never waits for historical cleanup', async t => {
-  const f = await fixture(t); f.rejectReset();
-  await assert.rejects(f.createRTerminal(f.context), /runtime constructor reached/);
-  assert.deepEqual(f.events, ['start']);
- });
 
 test('idle heartbeat and deactivation perform no discovery or replay IO', async t => {
   const f = await fixture(t);
@@ -226,14 +215,14 @@ test('only contributed console commands activate the extension', () => {
   assert.ok(manifest.contributes.commands.some(entry => entry.command === 'r-console.managePersistentSessions'));
 });
 
-for (const unavailable of [false, true]) test(`selected attachment requests only its optional replay (unavailable=${unavailable})`, async t => {
+test('selected attachment requests only its optional replay', async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   entry.terminal.options.rPath = '/R';
   entry.runtimeOnly = true;
   f.registry.restoreReplay = async selected => {
     assert.equal(selected, entry);
     f.events.push('replay');
-    return unavailable ? entry : { ...entry, runtimeOnly: undefined };
+    return entry;
   };
   await assert.rejects(f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context), /runtime constructor reached/);
   assert.deepEqual(f.events, ['replay', 'start']);

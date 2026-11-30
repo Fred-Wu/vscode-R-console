@@ -45,7 +45,7 @@ function worker(t, file, gate = "") {
 test("simultaneous registry writers cannot pass verification and overwrite each other", async t => {
   const { file, root, registry } = fixture(t);
   const base = session(), first = session(), second = session();
-  await registry.load(); assert.equal(await registry.save([base]), true);
+  await registry.prepare(); assert.equal(await registry.save([base]), true);
   const gate = path.join(root, "release");
   const a = worker(t, file, gate), b = worker(t, file);
   for (const child of [a, b]) {
@@ -58,17 +58,17 @@ test("simultaneous registry writers cannot pass verification and overwrite each 
   fs.writeFileSync(gate, "");
   assert.equal((await savedA).saved, true);
   assert.equal(attempted.saved, false, "the competing writer must fail while the first owns the critical section");
-  assert.deepEqual(await registry.load(), [base, first]);
+  assert.deepEqual((await Promise.all([base, first].map(entry => registry.load(entry.terminal.runtime)))).flat(), [base, first]);
   const reloaded = waitMessage(b, "loaded"); b.send({ type: "load" }); await reloaded;
   const retried = waitMessage(b, "saved"); b.send({ type: "save", record: second });
   assert.equal((await retried).saved, true);
-  assert.deepEqual(await registry.load(), [base, first, second]);
+  assert.deepEqual((await Promise.all([base, first, second].map(entry => registry.load(entry.terminal.runtime)))).flat(), [base, first, second]);
 });
 
 for (const release of ["parent exit", "helper exit"]) {
   test(`registry lock recovers after abrupt ${release}`, async t => {
     const { file, root, registry } = fixture(t);
-    const base = session(); await registry.load(); await registry.save([base]);
+    const base = session(); await registry.prepare(); await registry.save([base]);
     let child;
     if (release === "parent exit") {
       child = worker(t, file, path.join(root, "unreleased"));
@@ -86,6 +86,6 @@ for (const release of ["parent exit", "helper exit"]) {
       assert.ok(Date.now() < deadline, "the OS must release the abandoned lock");
       await new Promise(resolve => setTimeout(resolve, 20));
     }
-    assert.deepEqual(await registry.load(), [base]);
+    assert.deepEqual(await registry.load(base.terminal.runtime), [base]);
   });
 }

@@ -1100,15 +1100,12 @@ Reads stop at the byte limit even if a file grows after its initial size check.
 The same limits protect reads before replacement and newly encoded registry writes.
 An oversized or invalid registry remains intact, disables saving for that registry,
 and reports the problem while ordinary console creation remains available.
-Loading and saving process at most four records concurrently. Each operation admits
-new key requests for five seconds; already-started requests retain their transport
-timeouts (three seconds on Unix and 3.5 seconds for the Windows helper). Unread records
-retain their ciphertext, failed saves retain previous ciphertext where available,
-and disposal stops queued key requests. These limits apply before ciphertext authentication.
-Records skipped when the retrieval budget expires receive priority on the next
-load. Saves place those unread records before previously attempted unread records,
-preserving that priority across registry reopen. Decrypted records are returned in
-registry order, independently of key retrieval order.
+Selected reattachment retrieves one replay key. Saves process at most four records
+concurrently and admit new key requests for five seconds. Already-started requests
+retain their transport timeouts (three seconds on Unix and 3.5 seconds for the
+Windows helper). Unrequested records retain their ciphertext, failed saves retain
+previous ciphertext where available, and disposal stops queued key requests.
+These limits apply before ciphertext authentication.
 
 Ctrl+L clears captured console output from the in-memory replay. The next
 successful registry save records that cleared replay, normally within the

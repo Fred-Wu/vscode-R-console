@@ -8,15 +8,12 @@ export type SessionDiscovery = { records: unknown[]; complete: boolean; failure?
 export interface SessionReconnectStore {
   load(scope: string): Promise<SessionDiscovery>;
   save(identity: SessionRegistryIdentity, scope: string, record: unknown): Promise<void>;
-  retry?(): void;
 }
 
 /** OS endpoint names locate brokers; every connection record comes from runtime memory. */
 export class RuntimeSessionReconnectStore implements SessionReconnectStore {
   private nextCandidate = 0;
-  private readonly failedCandidates = new Map<string, SessionFailure>();
   constructor(private readonly nativeHelper?: string) {}
-  retry(): void { this.failedCandidates.clear(); }
 
   async save(identity: SessionRegistryIdentity, scope: string, record: unknown): Promise<void> {
     await exchangeSessionRecord(identity, scope, record, this.nativeHelper);
@@ -56,7 +53,6 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
         } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error); }
       }
     }
-    for (const id of this.failedCandidates.keys()) if (!ids.has(id)) this.failedCandidates.delete(id);
     const candidates = [...ids].sort();
     const start = this.nextCandidate % Math.max(1, candidates.length);
     // Stale endpoints must not consume a page that hides a live runtime on first open.
@@ -69,8 +65,6 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
           failure = nativeHostLaunchFailure(this.nativeHelper); break;
         }
         const sessionId = candidates[(start + next++) % candidates.length];
-        const previous = this.failedCandidates.get(sessionId);
-        if (previous) { failed(previous); continue; }
         try {
           const identity = await readSessionConnection(sessionId, this.nativeHelper);
           const record = await exchangeSessionRecord(identity, scope, undefined, this.nativeHelper);
@@ -83,11 +77,6 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
           if (error instanceof SessionScopeUnavailableError || error instanceof SessionForeignUserError) continue;
           if ((!(error instanceof SessionFailure) || error.stage === "transport") && ["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
           const rejected = sessionFailure(error, "discovery");
-          // A failed candidate must not freeze discovery of other runtimes.
-          if (rejected.stage !== "launch") {
-            if (this.failedCandidates.size >= 256) this.failedCandidates.delete(this.failedCandidates.keys().next().value!);
-            this.failedCandidates.set(sessionId, rejected);
-          }
           failed(rejected);
         }
       }

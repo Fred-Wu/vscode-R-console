@@ -75,7 +75,7 @@ test('only selected replay is decrypted, preserving other runtimes and their cip
   f.events.length = 0;
   assert.deepEqual(await reader.restoreReplay(discovered[1]), second);
   assert.deepEqual(f.events, [`key:${second.terminal.runtime.sessionId}`]);
-  assert.equal(reader.savedSessionCheckIncomplete, false, 'unrequested replay is not a failed check');
+  assert.equal(reader.failure, undefined, 'unrequested replay is not a failed check');
   second.terminal.ui.replay.lines = ['new submitted output'];
   await reader.save([second]);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions.find(row => row.sessionId === first.terminal.runtime.sessionId), before.sessions[0]);
@@ -193,18 +193,6 @@ test('confirmed shutdown cleans up without decrypting survivors or discovering b
   assert.equal(await cleanup.cleanup(), true);
   assert.deepEqual(f.events, []);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions, [retained]);
-});
-
-test('a successful new launch retires live historical persistence and can save new replay', async t => {
-  const f = fixture(t), old = await runtimeProcess(t), entry = session({ protocolVersion: 2, pid: old.pid });
-  const original = JSON.stringify({ sessions: [entry] }); fs.writeFileSync(f.file, original);
-  const registry = f.create(), current = session();
-  await registry.beginNewSession();
-  assert.equal(fs.existsSync(f.file), false);
-  assert.equal(registry.legacySessions.length, 0);
-  assert.doesNotThrow(() => process.kill(old.pid, 0), 'old runtime remains running');
-  assert.equal(await registry.save([current]), true);
-  assert.equal(f.keys.read(f.file).sessions.length, 1);
 });
 
 test('external registry changes remain protected by the digest check', async t => {
@@ -585,6 +573,12 @@ test('dismissed startup session stays visible and closable after new-console ret
   assert.equal(managed.terminalName, old.terminalName);
   assert.equal((await registry.resolveLegacySession(managed)).terminal.runtime.authToken, old.terminal.runtime.authToken);
   assert.equal(fs.existsSync(f.file), false, 'retained shutdown data is never written to disk');
+  assert.doesNotThrow(() => process.kill(old.terminal.runtime.pid, 0), 'old runtime remains running');
+  const current = session();
+  assert.equal(await registry.save([current]), true);
+  const saved = f.keys.read(f.file).sessions;
+  assert.deepEqual(saved.map(entry => entry.terminal.runtime.sessionId), [current.terminal.runtime.sessionId], 'new replay excludes retained shutdown data');
+  assert.deepEqual(saved[0].terminal.ui, current.terminal.ui);
 });
 
 for (const retirement of [false, true]) test(`dismissed protocol-1 session retains bootstrap for manager shutdown (retirement=${retirement})`, async t => {

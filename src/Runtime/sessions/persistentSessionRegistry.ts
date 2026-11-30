@@ -179,11 +179,9 @@ export class PersistentSessionRegistry {
   private readonly recordMetadata = new Map<string, Record<string, unknown>>();
   private writable = false;
   private initialized = false;
-  private opaque: EncryptedSession[] = [];
-  private readonly unrequestedReplay = new Set<string>();
+  private readonly unreadableReplay = new Set<string>();
   private encryptedRecords = new Map<string, EncryptedSession>();
   private readonly failedKeys = new Map<string, { failure: SessionFailure; retryAt: number }>();
-  private deferredKeyReads = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
   private scheduledSave: { records: unknown[]; generation: number; result: Promise<boolean> } | undefined;
   private originalDigest: string | undefined;
@@ -216,12 +214,9 @@ export class PersistentSessionRegistry {
 
   get hasPendingCleanup(): boolean { return this.cleanupPending; }
   get cleanupRetryable(): boolean { return this.cleanupPending && this.cleanupRetry.retryable; }
-  get savedSessionCheckIncomplete(): boolean {
-    return !!this.readFailure || this.opaque.some(row => !this.unrequestedReplay.has(identityKey(row)) && !this.legacyRecords.some(entry => identityKey(entry.terminal.runtime) === identityKey(row)));
-  }
   get failure(): SessionFailure | undefined {
     return this.cleanupRetry.failure ?? this.writeRetry.failure ?? this.readFailure ?? this.failedKeys.values().next().value?.failure
-      ?? (this.savedSessionCheckIncomplete ? new SessionFailure("read", "invalid") : undefined);
+      ?? (this.unreadableReplay.size ? new SessionFailure("read", "invalid") : undefined);
   }
 
   retry(): void {
@@ -244,9 +239,9 @@ export class PersistentSessionRegistry {
     this.cleanupPending = false;
   }
 
-  load(selected?: SessionRegistryIdentity): Promise<PersistedConsoleRecord[]> {
+  load(selected: SessionRegistryIdentity): Promise<PersistedConsoleRecord[]> {
     this.scheduledSave = undefined;
-    const pending = this.queue.then(() => this.loadInternal(selected === undefined, selected));
+    const pending = this.queue.then(() => this.loadInternal(selected));
     this.queue = pending.catch(() => {});
     return pending;
   }
@@ -254,7 +249,7 @@ export class PersistentSessionRegistry {
   /** Read envelope metadata for merging and cleanup without retrieving historical keys. */
   prepare(): Promise<void> {
     const pending = this.queue.then(async () => {
-      if (!this.initialized || this.rereadRequested) await this.loadInternal(false, null);
+      if (!this.initialized || this.rereadRequested) await this.loadInternal();
     });
     this.queue = pending.catch(() => {});
     return pending;
@@ -285,7 +280,7 @@ export class PersistentSessionRegistry {
     }
   }
 
-  private async loadInternal(cleanup = true, selected?: SessionRegistryIdentity | null): Promise<PersistedConsoleRecord[]> {
+  private async loadInternal(selected?: SessionRegistryIdentity): Promise<PersistedConsoleRecord[]> {
     if (this.disposed) return [];
     if (this.readFailure && !this.rereadRequested) return [];
     this.rereadRequested = false;
@@ -297,8 +292,7 @@ export class PersistentSessionRegistry {
     this.legacyRecords = [];
     this.plaintextIdentities = undefined;
     this.recordMetadata.clear();
-    this.opaque = [];
-    this.unrequestedReplay.clear();
+    this.unreadableReplay.clear();
     this.encryptedRecords.clear();
     try {
       const original = await readRegistryFile(this.filePath);
@@ -321,25 +315,11 @@ export class PersistentSessionRegistry {
           return row;
         });
         this.encryptedRecords = new Map(entries.map(row => [identityKey(row), row]));
-        const deferred = this.deferredKeyReads;
-        this.deferredKeyReads = new Set();
-        const scheduled = [...entries].sort((a, b) => Number(deferred.has(identityKey(b))) - Number(deferred.has(identityKey(a))));
-        const deadline = Date.now() + KEY_READ_BUDGET_MS;
-        let transferFailure: SessionFailure | undefined;
-        const decoded = await mapRegistryEntries(scheduled, async row => {
-          if (this.disposed) return;
-          if (!isProcessAlive(row.pid)) return;
-          if (selected !== undefined && (selected === null || identityKey(row) !== identityKey(selected))) {
-            this.opaque.push(row);
-            this.unrequestedReplay.add(identityKey(row));
-            return;
-          }
+        records = [];
+        const row = selected && entries.find(entry => identityKey(entry) === identityKey(selected));
+        if (row && isProcessAlive(row.pid)) {
           let key: Buffer | undefined;
           try {
-            if (Date.now() >= deadline) {
-              this.deferredKeyReads.add(identityKey(row));
-              throw new Error("Registry key retrieval budget exhausted");
-            }
             key = await this.keyFor(row);
             const decipher = createDecipheriv("aes-256-gcm", key, base64(row.iv, 12));
             decipher.setAAD(this.associatedData(row));
@@ -352,27 +332,18 @@ export class PersistentSessionRegistry {
               if (!isObjectRecord(value) || identityKey(identityOf(value.record) ?? { sessionId: "", pid: 0 }) !== identityKey(row) ||
                   !isObjectRecord(value.metadata)) throw new Error("Registry identity mismatch");
               if (this.codec && !isLegacyConsoleRecord(value.record)) value.record = this.codec.decode(value.record);
-              if (!isPersistedConsoleRecord(value.record) && !isLegacyConsoleRecord(value.record)) {
-                this.opaque.push(row);
-                return;
-              }
+              if (!isPersistedConsoleRecord(value.record) && !isLegacyConsoleRecord(value.record)) throw new Error("Invalid console replay");
               if (isPersistedConsoleRecord(value.record)) value.record = withoutUnsubmittedInput(value.record);
               this.recordMetadata.set(identityKey(row), value.metadata);
-              return value;
+              this.metadata = value.metadata;
+              records.push(value.record);
             } finally { partial.fill(0); plaintext?.fill(0); }
           } catch (error) {
-            if (error instanceof SessionFailure) transferFailure ??= error;
-            this.opaque.push(row);
-            return;
+            this.unreadableReplay.add(identityKey(row));
+            if (error instanceof SessionFailure) this.reportKeyFailure(error);
+            else this.reportError("The selected R Console replay could not be decrypted. Its encrypted record has been retained for retry.");
           } finally { key?.fill(0); }
-        });
-        const restored = new Map(decoded.map((value, index) => [identityKey(scheduled[index]), value] as const));
-        const ordered = entries.map(row => restored.get(identityKey(row))).filter(value => value !== undefined);
-        records = ordered.map(value => value.record);
-        this.metadata = ordered.find(value => isPersistedConsoleRecord(value.record))?.metadata ?? {};
-        if (transferFailure) {
-          this.reportKeyFailure(transferFailure);
-        } else if (this.opaque.some(row => selected === undefined || (selected !== null && identityKey(row) === identityKey(selected)))) this.reportError("Some saved R Console sessions could not be decrypted. Their encrypted records have been retained for retry.");
+        }
       } else {
         if (Object.hasOwn(parsed, "format")) throw new Error("Unsupported registry format");
         records = parsed.sessions;
@@ -384,16 +355,7 @@ export class PersistentSessionRegistry {
         // The original file is the retry source. Keep it byte-for-byte until
         // every recorded session has ended or a new console has started.
         this.plaintextIdentities = records.map(identityOf);
-        if (cleanup && this.cleanupRetry.allowed) {
-          try { if (await this.cleanupPlaintext()) this.cleanupSucceeded(); }
-          catch (error) { this.writeFailed(error, "cleanup"); }
-        }
         return [];
-      }
-      // Keep old encrypted records in their original ciphertext until shutdown.
-      const legacyIds = new Set(this.legacySessions.map(entry => identityKey(entry.terminal.runtime as SessionRegistryIdentity)));
-      for (const [id, row] of this.encryptedRecords) {
-        if (legacyIds.has(id)) this.opaque.push(row);
       }
       const sessions = records.filter(isPersistedConsoleRecord).filter(hasLivePersistedRuntime);
       this.writable = true;
@@ -617,14 +579,13 @@ export class PersistentSessionRegistry {
     if (current !== this.originalDigest) throw new SessionFailure("save", "changed");
   }
 
-  private async writeRegistryRows(rows: EncryptedSession[], beforeWrite: () => void = () => {}): Promise<void> {
-    if (!rows.length && this.originalDigest === undefined) { this.assertRegistryUnchanged(); beforeWrite(); return; }
+  private async writeRegistryRows(rows: EncryptedSession[]): Promise<void> {
+    if (!rows.length && this.originalDigest === undefined) { this.assertRegistryUnchanged(); return; }
     const temporary = `${this.filePath}.${randomUUID()}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       await this.withFileLock(() => {
         this.assertRegistryUnchanged();
-        beforeWrite();
         if (!rows.length) {
           fs.rmSync(this.filePath, { force: true });
           this.originalDigest = undefined;
@@ -642,8 +603,7 @@ export class PersistentSessionRegistry {
   /** Cleanup retains other sessions' ciphertext and has its own retry lifecycle. */
   private async cleanupRecords(records?: unknown[]): Promise<boolean> {
     const retained = records && new Set(records.map(record => identityOf(record)).filter(isSessionRegistryIdentity).map(identityKey));
-    const removed = new Set([...this.encryptedRecords].filter(([id, row]) =>
-      !isProcessAlive(row.pid) || (!this.codec && retained && !retained.has(id) && !this.opaque.some(opaque => identityKey(opaque) === id))).map(([id]) => id));
+    const removed = new Set([...this.encryptedRecords].filter(([, row]) => !isProcessAlive(row.pid)).map(([id]) => id));
     for (const id of this.failedKeys.keys()) {
       if ((retained && !retained.has(id) && !this.encryptedRecords.has(id)) ||
           !isProcessAlive(Number(id.slice(id.lastIndexOf(":") + 1)))) this.failedKeys.delete(id);
@@ -661,11 +621,11 @@ export class PersistentSessionRegistry {
       const rows = [...this.encryptedRecords.values()].filter(row => !removed.has(identityKey(row)));
       await this.writeRegistryRows(rows);
       this.encryptedRecords = new Map(rows.map(row => [identityKey(row), row]));
-      this.opaque = this.opaque.filter(row => !removed.has(identityKey(row)));
       this.legacyRecords = this.legacyRecords.filter(row => !removed.has(identityKey(row.terminal.runtime)));
       for (const id of removed) {
         this.recordMetadata.delete(id);
         this.failedKeys.delete(id);
+        this.unreadableReplay.delete(id);
       }
       this.cleanupSucceeded();
       if (!rows.length) { this.writeRetry.retry(); this.reportedErrors.clear(); }
@@ -684,8 +644,7 @@ export class PersistentSessionRegistry {
       const identities = owned.map(item => identityKey(item.identity!));
       if (new Set(identities).size !== identities.length) throw new Error("Duplicate saved session identity");
       // A current runtime supplies fresh visual replay even when older replay was unavailable.
-      const opaque = (this.codec ? [...this.encryptedRecords.values()] : this.opaque).filter(row => isProcessAlive(row.pid) && !identities.includes(identityKey(row)))
-        .sort((a, b) => Number(this.deferredKeyReads.has(identityKey(b))) - Number(this.deferredKeyReads.has(identityKey(a))));
+      const opaque = [...this.encryptedRecords.values()].filter(row => isProcessAlive(row.pid) && !identities.includes(identityKey(row)));
       const alive = owned.filter(item => isProcessAlive(item.identity!.pid));
       if (alive.length + opaque.length > MAX_REGISTRY_SESSIONS) throw new RegistryLimitError();
       const deadline = Date.now() + KEY_READ_BUDGET_MS;
@@ -725,7 +684,7 @@ export class PersistentSessionRegistry {
       for (const id of this.recordMetadata.keys()) if (!retained.has(id)) this.recordMetadata.delete(id);
       for (const id of this.failedKeys.keys()) if (!retained.has(id) && !identities.includes(id)) this.failedKeys.delete(id);
       const saved = new Set(alive.filter((_, index) => encrypted[index]?.status === "fulfilled").map(item => identityKey(item.identity!)));
-      this.opaque = this.opaque.filter(row => retained.has(identityKey(row)) && !saved.has(identityKey(row)));
+      for (const id of this.unreadableReplay) if (!retained.has(id) || saved.has(id)) this.unreadableReplay.delete(id);
       this.encryptedRecords = new Map([...rows, ...opaque].map(row => [identityKey(row), row]));
       if (incomplete) {
         const failure = encrypted.find(result => result.status === "rejected" && result.reason instanceof SessionFailure);
@@ -733,7 +692,7 @@ export class PersistentSessionRegistry {
           this.reportKeyFailure(failure.reason as SessionFailure);
         } else this.reportError("Some R Console sessions could not be saved. Their previous encrypted records have been retained where available; other sessions were saved successfully.");
       }
-      if (!incomplete && !this.savedSessionCheckIncomplete) this.reportedErrors.clear();
+      if (!incomplete && !this.readFailure && !this.unreadableReplay.size) this.reportedErrors.clear();
       return !incomplete;
     } catch (error) {
       this.writeFailed(error instanceof RegistryLimitError ? new SessionFailure("save", "invalid") : error,
@@ -784,7 +743,7 @@ export class PersistentSessionStorage {
   discovery: Omit<SessionDiscovery, "records"> = { complete: false };
   private runtimeRecords = new Map<string, PersistedConsoleRecord>();
   private queue: Promise<unknown> = Promise.resolve();
-  private scheduledSave: { records?: PersistedConsoleRecord[]; runtimes: PersistedConsoleRecord[]; reportErrors: boolean; result: Promise<boolean> } | undefined;
+  private scheduledSave: { records?: PersistedConsoleRecord[]; runtimes: PersistedConsoleRecord[]; result: Promise<boolean> } | undefined;
   private disposed = false;
 
   constructor(private readonly filePath: string, readKey: SessionRegistryKeyReader = readSessionRegistryKey,
@@ -828,7 +787,6 @@ export class PersistentSessionStorage {
   }
 
   get hasPendingCleanup(): boolean { return this.replay.hasPendingCleanup; }
-  get savedSessionCheckIncomplete(): boolean { return this.replay.savedSessionCheckIncomplete; }
   get cleanupRetryable(): boolean { return this.replay.cleanupRetryable; }
   get failure(): SessionFailure | undefined {
     this.pruneRegistrations();
@@ -837,7 +795,6 @@ export class PersistentSessionStorage {
 
   retry(): void {
     this.replay.retry();
-    this.reconnectStore.retry?.();
     this.registrationFailures.clear();
     this.registrationReports.clear();
     this.reportedErrors.clear();
@@ -950,7 +907,6 @@ export class PersistentSessionStorage {
   /** Enumerate brokers only for an explicit manager open or refresh. */
   async discover(): Promise<PersistedConsoleRecord[]> {
     if (this.disposed) return [];
-    this.reconnectStore.retry?.();
     this.pruneRegistrations();
     const records = new Map<string, PersistedConsoleRecord>();
     this.pruneLegacySessions();
@@ -996,7 +952,7 @@ export class PersistentSessionStorage {
     return pending;
   }
 
-  save(sessions: PersistedConsoleRecord[], reportErrors = true): Promise<boolean> {
+  save(sessions: PersistedConsoleRecord[]): Promise<boolean> {
     if (this.disposed) return Promise.resolve(false);
     if (sessions.length > MAX_REGISTRY_SESSIONS || new Set(sessions.map(entry => {
       const id = identityOf(entry); return id && identityKey(id);
@@ -1016,50 +972,46 @@ export class PersistentSessionStorage {
     if (this.scheduledSave) {
       this.scheduledSave.records = records;
       this.scheduledSave.runtimes = runtimes;
-      this.scheduledSave.reportErrors = reportErrors;
       return this.scheduledSave.result;
     }
-    const batch = { records, runtimes, reportErrors, result: Promise.resolve(false) };
+    const batch = { records, runtimes, result: Promise.resolve(false) };
     const pending = this.queue.then(async () => {
       if (this.scheduledSave === batch) this.scheduledSave = undefined;
       if (this.disposed) return false;
-      this.reporting = batch.reportErrors;
-      try {
-        this.pruneRegistrations();
-        await this.replay.prepare();
-        await this.replay.cleanup();
-        const failures: SessionFailure[] = [];
-        let complete = true;
-        const deadline = Date.now() + KEY_READ_BUDGET_MS;
-        await mapRegistryEntries(batch.runtimes, async entry => {
-          const identity = identityOf(entry)!;
-          const id = identityKey(identity);
-          if (!isProcessAlive(identity.pid) || this.registered.has(id)) return;
-          try {
-            if (this.registrationFailures.has(id)) throw this.registrationFailures.get(id);
-            if (this.disposed || Date.now() >= deadline) throw new Error("Runtime registration budget exhausted");
-            await this.registerRuntime(entry.terminal.runtime, entry.terminal.options);
-          } catch (error) {
-            complete = false;
-            failures.push(sessionFailure(error, "registration"));
-          }
-        });
-        if (this.disposed) return false;
-        const unresolved = new Set(failures.map(failure => failure.message));
-        for (const message of this.registrationReports) if (!unresolved.has(message)) this.registrationReports.delete(message);
-        for (const failure of failures) failure.report(message => {
-          if (!this.reporting || this.registrationReports.has(failure.message)) return;
-          this.registrationReports.add(failure.message);
-          this.onError(message);
-        });
-        this.pruneLegacySessions();
-        const replaySaved = batch.records !== undefined && await this.replay.save(batch.records.filter(entry => {
-          const identity = identityOf(entry);
-          return identity !== undefined && this.registered.has(identityKey(identity));
-        }));
-        if (!this.replay.hasLegacyPersistence) this.legacyFileRecords = [];
-        return complete && replaySaved;
-      } finally { this.reporting = true; }
+      this.pruneRegistrations();
+      await this.replay.prepare();
+      await this.replay.cleanup();
+      const failures: SessionFailure[] = [];
+      let complete = true;
+      const deadline = Date.now() + KEY_READ_BUDGET_MS;
+      await mapRegistryEntries(batch.runtimes, async entry => {
+        const identity = identityOf(entry)!;
+        const id = identityKey(identity);
+        if (!isProcessAlive(identity.pid) || this.registered.has(id)) return;
+        try {
+          if (this.registrationFailures.has(id)) throw this.registrationFailures.get(id);
+          if (this.disposed || Date.now() >= deadline) throw new Error("Runtime registration budget exhausted");
+          await this.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+        } catch (error) {
+          complete = false;
+          failures.push(sessionFailure(error, "registration"));
+        }
+      });
+      if (this.disposed) return false;
+      const unresolved = new Set(failures.map(failure => failure.message));
+      for (const message of this.registrationReports) if (!unresolved.has(message)) this.registrationReports.delete(message);
+      for (const failure of failures) failure.report(message => {
+        if (!this.reporting || this.registrationReports.has(failure.message)) return;
+        this.registrationReports.add(failure.message);
+        this.onError(message);
+      });
+      this.pruneLegacySessions();
+      const replaySaved = batch.records !== undefined && await this.replay.save(batch.records.filter(entry => {
+        const identity = identityOf(entry);
+        return identity !== undefined && this.registered.has(identityKey(identity));
+      }));
+      if (!this.replay.hasLegacyPersistence) this.legacyFileRecords = [];
+      return complete && replaySaved;
     });
     batch.result = pending;
     this.scheduledSave = batch;
