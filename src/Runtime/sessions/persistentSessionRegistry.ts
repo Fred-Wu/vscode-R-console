@@ -149,6 +149,7 @@ export class PersistentSessionRegistry {
   private disposed = false;
   private readonly reportedErrors = new Set<string>();
   private readonly writeRetry = new SessionRetryState();
+  private readonly cleanupRetry = new SessionRetryState();
   private cleanupPending = false;
   private readFailure: SessionFailure | undefined;
   private rereadRequested = false;
@@ -172,13 +173,14 @@ export class PersistentSessionRegistry {
   }
 
   get hasPendingCleanup(): boolean { return this.cleanupPending; }
-  get cleanupRetryable(): boolean { return this.cleanupPending && this.writeRetry.retryable; }
+  get cleanupRetryable(): boolean { return this.cleanupPending && this.cleanupRetry.retryable; }
   get failure(): SessionFailure | undefined {
-    return this.writeRetry.failure ?? this.readFailure ?? [...this.failedKeys.values()].find(value => value instanceof SessionFailure);
+    return this.cleanupRetry.failure ?? this.writeRetry.failure ?? this.readFailure ?? [...this.failedKeys.values()].find(value => value instanceof SessionFailure);
   }
 
   retry(): void {
     this.writeRetry.retry();
+    this.cleanupRetry.retry();
     this.rereadRequested = true;
     this.failedKeys.clear();
     this.reportedErrors.clear();
@@ -186,12 +188,13 @@ export class PersistentSessionRegistry {
 
   private writeFailed(error: unknown, operation: "save" | "cleanup", explicit = false): void {
     if (operation === "cleanup") this.cleanupPending = true;
-    const failure = this.writeRetry.fail(error, operation, explicit);
-    failure.report(this.notify, this.writeRetry.retryable, explicit ? "R Console was not started. " : "");
+    const retry = operation === "cleanup" ? this.cleanupRetry : this.writeRetry;
+    const failure = retry.fail(error, operation, explicit);
+    failure.report(operation === "cleanup" ? this.onError : this.notify, retry.retryable, explicit ? "R Console was not started. " : "");
   }
 
-  private writeSucceeded(): void {
-    this.writeRetry.retry();
+  private cleanupSucceeded(): void {
+    this.cleanupRetry.retry();
     this.cleanupPending = false;
   }
 
@@ -200,6 +203,24 @@ export class PersistentSessionRegistry {
     const pending = this.queue.then(() => this.loadInternal());
     this.queue = pending.catch(() => {});
     return pending;
+  }
+
+  /** Remove terminated runtimes independently of replay encoding and key retrieval. */
+  cleanup(): Promise<boolean> {
+    const pending = this.queue.then(() => this.cleanupInternal());
+    this.queue = pending.catch(() => false);
+    return pending;
+  }
+
+  private async cleanupInternal(records?: unknown[]): Promise<boolean> {
+    if (this.disposed || (!this.writable && !this.plaintextIdentities) || !this.cleanupRetry.allowed) return false;
+    try {
+      if (!await this.cleanupPlaintext()) return false;
+      return await this.cleanupRecords(records);
+    } catch (error) {
+      this.writeFailed(error, "cleanup");
+      return false;
+    }
   }
 
   private async loadInternal(cleanup = true): Promise<PersistedConsoleRecord[]> {
@@ -293,8 +314,8 @@ export class PersistentSessionRegistry {
         // The original file is the retry source. Keep it byte-for-byte until
         // every recorded session is known to have ended, including mixed versions.
         this.plaintextIdentities = records.map(identityOf);
-        if (cleanup && this.writeRetry.allowed) {
-          try { if (await this.cleanupPlaintext()) this.writeSucceeded(); }
+        if (cleanup && this.cleanupRetry.allowed) {
+          try { if (await this.cleanupPlaintext()) this.cleanupSucceeded(); }
           catch (error) { this.writeFailed(error, "cleanup"); }
         }
         return [];
@@ -334,13 +355,8 @@ export class PersistentSessionRegistry {
     const pending = this.queue.then(async () => {
       if (this.scheduledSave === batch) this.scheduledSave = undefined;
       if (generation !== this.generation) return false;
+      if (!await this.cleanupInternal(batch.records)) return false;
       if (!this.writeRetry.allowed) return false;
-      try {
-        if (!await this.cleanupPlaintext()) return false;
-      } catch (error) {
-        this.writeFailed(error, "cleanup");
-        return false;
-      }
       return this.saveInternal(batch.records);
     });
     batch.result = pending;
@@ -358,7 +374,7 @@ export class PersistentSessionRegistry {
       try {
         if (this.plaintextIdentities) {
           const cleaned = await this.cleanupPlaintext(true);
-          if (cleaned) this.writeSucceeded();
+          if (cleaned) this.cleanupSucceeded();
           return cleaned;
         }
         if (!this.writable) return true;
@@ -371,7 +387,7 @@ export class PersistentSessionRegistry {
         this.opaque = this.opaque.filter(row => !obsolete.has(identityKey(row)));
         for (const id of obsolete) this.recordMetadata.delete(id);
         this.legacyRecords = [];
-        this.writeSucceeded();
+        this.cleanupSucceeded();
         return true;
       } catch (error) {
         this.writeFailed(error, "cleanup", true);
@@ -420,11 +436,12 @@ export class PersistentSessionRegistry {
       const id = identityKey(selected.terminal.runtime);
       if (!this.legacyRecords.some(item => identityKey(item.terminal.runtime) === id)) return true;
       if (isProcessAlive(selected.terminal.runtime.pid)) return false;
-      if (!this.writeRetry.allowed) return false;
+      if (!this.cleanupRetry.allowed) return false;
       try {
         this.removeLegacyBootstrap(selected);
         // Other live or unidentifiable rows keep the original file available.
         await this.cleanupPlaintext();
+        if (!this.plaintextIdentities && !await this.cleanupRecords()) return false;
         this.legacyRecords = this.legacyRecords.filter(item => identityKey(item.terminal.runtime) !== id);
         return true;
       } catch (error) {
@@ -553,12 +570,41 @@ export class PersistentSessionRegistry {
     } finally { try { fs.rmSync(temporary, { force: true }); } catch {} }
   }
 
+  /** Cleanup retains other sessions' ciphertext and has its own retry lifecycle. */
+  private async cleanupRecords(records?: unknown[]): Promise<boolean> {
+    const retained = records && new Set(records.map(record => identityOf(record)).filter(isSessionRegistryIdentity).map(identityKey));
+    const removed = new Set([...this.encryptedRecords].filter(([id, row]) =>
+      !isProcessAlive(row.pid) || (retained && !retained.has(id) && !this.opaque.some(opaque => identityKey(opaque) === id))).map(([id]) => id));
+    for (const id of this.failedKeys.keys()) {
+      if ((retained && !retained.has(id)) || !isProcessAlive(Number(id.slice(id.lastIndexOf(":") + 1)))) this.failedKeys.delete(id);
+    }
+    if (!removed.size && !(records?.length === 0 && this.encryptedRecords.size === 0 && this.originalDigest !== undefined)) {
+      this.cleanupSucceeded();
+      if (retained?.size === 0 && this.encryptedRecords.size === 0) {
+        this.writeRetry.retry();
+        this.reportedErrors.clear();
+      }
+      return true;
+    }
+    this.cleanupPending = true;
+    try {
+      const rows = [...this.encryptedRecords.values()].filter(row => !removed.has(identityKey(row)));
+      await this.writeRegistryRows(rows);
+      this.encryptedRecords = new Map(rows.map(row => [identityKey(row), row]));
+      this.opaque = this.opaque.filter(row => !removed.has(identityKey(row)));
+      this.legacyRecords = this.legacyRecords.filter(row => !removed.has(identityKey(row.terminal.runtime)));
+      for (const id of removed) this.recordMetadata.delete(id);
+      this.cleanupSucceeded();
+      if (!rows.length) { this.writeRetry.retry(); this.reportedErrors.clear(); }
+      return true;
+    } catch (error) {
+      this.writeFailed(error, "cleanup");
+      return false;
+    }
+  }
+
   private async saveInternal(records: unknown[]): Promise<boolean> {
     if (this.disposed || !this.writable) return false;
-    const retained = new Set(records.map(record => identityOf(record)).filter(isSessionRegistryIdentity).map(identityKey));
-    const cleanup = (!records.length && this.originalDigest !== undefined) ||
-      [...this.encryptedRecords].some(([id, row]) => !retained.has(id) &&
-        (!isProcessAlive(row.pid) || !this.opaque.some(opaque => identityKey(opaque) === id)));
     try {
       const opaque = this.opaque.filter(row => isProcessAlive(row.pid))
         .sort((a, b) => Number(this.deferredKeyReads.has(identityKey(b))) - Number(this.deferredKeyReads.has(identityKey(a))));
@@ -596,7 +642,7 @@ export class PersistentSessionRegistry {
       });
       if (this.disposed) return false;
       await this.writeRegistryRows([...rows, ...opaque]);
-      this.writeSucceeded();
+      this.writeRetry.retry();
       this.legacyRecords = this.legacyRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
       const retained = new Set([...rows, ...opaque].map(identityKey));
       for (const id of this.recordMetadata.keys()) if (!retained.has(id)) this.recordMetadata.delete(id);
@@ -613,7 +659,7 @@ export class PersistentSessionRegistry {
       return !incomplete;
     } catch (error) {
       this.writeFailed(error instanceof RegistryLimitError ? new SessionFailure("save", "invalid") : error,
-        cleanup ? "cleanup" : "save");
+        "save");
       return false;
     }
   }
@@ -812,13 +858,14 @@ export class PersistentSessionStorage {
       this.reporting = batch.reportErrors;
       try {
         this.pruneRegistrations();
+        await this.replay.cleanup();
         const failures: SessionFailure[] = [];
         let complete = true;
         const deadline = Date.now() + KEY_READ_BUDGET_MS;
         await mapRegistryEntries(batch.runtimes, async entry => {
           const identity = identityOf(entry)!;
           const id = identityKey(identity);
-          if (this.registered.has(id)) return;
+          if (!isProcessAlive(identity.pid) || this.registered.has(id)) return;
           try {
             if (this.registrationFailures.has(id)) throw this.registrationFailures.get(id);
             if (this.disposed || Date.now() >= deadline) throw new Error("Runtime registration budget exhausted");

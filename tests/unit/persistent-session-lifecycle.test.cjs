@@ -4,7 +4,7 @@ const loadSource = require('../helpers/load-source.cjs');
 
 async function fixture(t) {
   const events = [], information = [], warnings = [];
-  let options = { rPath: '/R', rArgs: [] }, allowReset = true, heartbeat;
+  let options = { rPath: '/R', rArgs: [] }, allowReset = true, heartbeat, shutdown;
   const registry = {
     hasLegacyPersistence: true, legacySessions: [],
     discovery: { complete: true },
@@ -26,13 +26,13 @@ async function fixture(t) {
   const api = loadSource('src/extension.ts', {
     vscode,
     './Terminal/rTerminal': { RTerminal: class { constructor() { events.push('start'); throw new Error('runtime constructor reached'); } }, resolveRTerminalOptions: () => options },
-    './Terminal/rTerminal/runtime': {},
+    './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: () => shutdown() }) },
     './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: () => true },
     './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
     './Terminal/rTerminal/legacySessionNotice': { showLegacySessionNotice: async () => {} },
     './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': {},
-    './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': {},
-  }, {}, ['createRTerminal', 'managePersistentSessions']);
+    './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
+  }, {}, ['createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -41,8 +41,30 @@ async function fixture(t) {
   t.after(() => { for (const disposable of context.subscriptions) disposable.dispose(); });
   events.length = 0;
   return { ...api, events, information, warnings, context, registry, vscode, heartbeat,
+    setShutdown: action => { shutdown = action; },
     rejectReset: () => { allowReset = false; }, invalidOptions: () => { options = undefined; } };
 }
+
+for (const detached of [false, true]) test(`confirmed ${detached ? 'detached' : 'attached'} shutdown immediately awaits persistence cleanup`, async t => {
+  const f = await fixture(t);
+  let terminate, cleaned;
+  const stopped = new Promise(resolve => { terminate = resolve; });
+  const cleanup = new Promise(resolve => { cleaned = resolve; });
+  f.setShutdown(() => stopped);
+  f.registry.save = async () => { f.events.push('cleanup'); await cleanup; return true; };
+  const record = { sessionId: 'closing', pidSubscription: { dispose() {} },
+    rTerminal: { forceClose: () => stopped, attachment: {}, setVscodeRSessionTerminal() {} } };
+  const pending = detached
+    ? f.closeDetachedPersistentSessions([{ sessionId: 'closing', entry: { terminal: { runtime: {} } } }], f.context)
+    : f.closeConsoleRecordPermanently(record);
+  let completed = false; void pending.then(() => { completed = true; });
+  assert.deepEqual(f.events, []);
+  terminate(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, ['cleanup']);
+  assert.equal(completed, false);
+  cleaned(); await pending;
+  assert.equal(completed, true);
+});
 
 test('a valid new-console request resets obsolete persistence before starting the runtime', async t => {
   const f = await fixture(t);

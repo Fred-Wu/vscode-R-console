@@ -410,8 +410,7 @@ test('production storage exposes decryptable older encrypted sessions without co
   assert.equal(reloaded.legacySessions.length, 1);
   await process.stop();
   assert.equal(await reloaded.forgetLegacySession(reloaded.legacySessions[0] ?? selected), true);
-  assert.equal(await reloaded.save([current]), true);
-  assert.equal(JSON.parse(fs.readFileSync(file)).sessions.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(file)).sessions.length, 1, 'confirmed shutdown cleans up without another replay save');
   assert.deepEqual(await create().load(), [current]);
 });
 

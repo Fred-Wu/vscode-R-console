@@ -1120,7 +1120,9 @@ Unreadable or malformed registry files are preserved and saving is disabled.
 
 Persistence uses structured, sanitized failures and deduplicates unresolved errors.
 A shared launch guard pauses a failed native executable until an explicit retry.
-Pending cleanup is tracked independently of live sessions. Confirmed temporary
+Confirmed shutdown removes the session's saved data while preserving other live
+sessions' ciphertext. Cleanup has independent retry state and runs before replay
+saving. Pending cleanup is tracked independently of live sessions. Confirmed temporary
 contention permits five retries at five-second intervals; other failures pause the
 affected work. Retries use current records and retain locking and change detection.
 Discovery returns both available sessions and completeness, allowing management to

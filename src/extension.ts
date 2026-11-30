@@ -855,6 +855,7 @@ async function closeDetachedPersistentSessions(
       disposeVscodeRIntegrationForRuntimeSession(session.sessionId);
       persistentSessionRecords.delete(session.sessionId);
       attachmentFailures.delete(session.sessionId);
+      await flushPersistPersistentSessions();
     } catch (error) {
       void vscode.window.showErrorMessage(`Could not close ${formatManagedSessionLabel(session)}: ${String(error)}. Its session record has been kept.`);
     }
@@ -1017,6 +1018,7 @@ async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boo
   if (terminalToDispose) {
     terminalToDispose.dispose();
   }
+  await flushPersistPersistentSessions();
   return true;
 }
 

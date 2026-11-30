@@ -317,3 +317,135 @@ test('temporary registration failure can recover on the next runtime connection 
   await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
   assert.equal(attempts, 2);
 });
+
+async function shutdownFixture(t, survivors = [], storage = false) {
+  const child = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  await once(child, 'spawn');
+  t.after(() => child.kill());
+  const file = path.join(directory(t), 'registry.json'), messages = [];
+  let fault, writes = 0, keyReads = 0, denied = false, launches = 0;
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
+    ...cp, spawn(executable, args, options) {
+      launches++;
+      return cp.spawn(denied ? path.join(path.dirname(file), 'missing-host') : executable, args, options);
+    },
+  } });
+  const beforeWrite = () => {
+    writes++;
+    if (fault) throw Object.assign(new Error('write unavailable'), { code: fault });
+  };
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native, fs: {
+    ...fs,
+    renameSync(from, to) { if (to === file) beforeWrite(); return fs.renameSync(from, to); },
+    rmSync(target, options) { if (target === file) beforeWrite(); return fs.rmSync(target, options); },
+  } });
+  const Registry = storage ? api.PersistentSessionStorage : api.PersistentSessionRegistry;
+  const registry = new Registry(file, async () => { keyReads++; return Buffer.alloc(32, 7); }, message => messages.push(message), undefined,
+    storage ? { load: async () => ({ records: [], complete: true }), save: async () => {} } : undefined);
+  t.after(() => registry.dispose());
+  const entry = session({ pid: child.pid });
+  await registry.load(); assert.equal(await registry.save([entry, ...survivors]), true);
+  return { registry, file, entry, messages, native, launches: () => launches, blockLaunch: value => { denied = value; },
+    writes: () => writes, keyReads: () => keyReads,
+    fault: value => { fault = value; },
+    async stop() { const exited = once(child, 'exit'); child.kill(); await exited; },
+  };
+}
+
+for (const storage of [false, true]) for (const survivors of [[], [session()]]) test(`shutdown cleanup bypasses a paused replay save with ${survivors.length} surviving sessions (storage=${storage})`, async t => {
+  const f = await shutdownFixture(t, survivors, storage);
+  const previous = JSON.parse(fs.readFileSync(f.file)).sessions;
+  f.fault('EACCES'); assert.equal(await f.registry.save([f.entry, ...survivors]), false);
+  const reads = f.keyReads();
+  await f.stop(); f.fault(undefined);
+  await f.registry.save(survivors);
+  assert.equal(f.registry.hasPendingCleanup, false);
+  assert.equal(f.keyReads(), reads, 'cleanup retains surviving ciphertext without retrieving keys');
+  if (survivors.length) assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions,
+    previous.filter(row => row.pid !== f.entry.terminal.runtime.pid));
+  else { assert.equal(fs.existsSync(f.file), false); assert.equal(f.registry.failure, undefined); }
+});
+
+test('shutdown receives five fresh cleanup retries after replay save exhausts its allowance', async t => {
+  const f = await shutdownFixture(t), originalNow = Date.now;
+  let now = Date.now(); Date.now = () => now; t.after(() => { Date.now = originalNow; });
+  f.fault('EBUSY');
+  for (let attempt = 0; attempt < 6; attempt++) { await f.registry.save([f.entry]); now += 5000; }
+  const before = f.writes(); await f.stop();
+  await f.registry.save([]);
+  assert.equal(f.writes(), before + 1, 'shutdown immediately starts its own operation');
+  assert.equal(f.registry.hasPendingCleanup, true);
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    await f.registry.save([]); assert.equal(f.writes(), before + attempt);
+    now += 5000; await f.registry.save([]);
+  }
+  assert.equal(f.writes(), before + 6);
+  assert.equal(f.registry.cleanupRetryable, false);
+  assert.equal(f.registry.hasPendingCleanup, true);
+  assert.equal(f.messages.length, 2, 'save and cleanup each report their failure once');
+  now += 60000; await f.registry.save([]); assert.equal(f.writes(), before + 6);
+  f.fault(undefined); f.registry.retry(); await f.registry.save([]);
+  assert.equal(f.registry.hasPendingCleanup, false); assert.equal(fs.existsSync(f.file), false);
+});
+
+test('permanent shutdown cleanup failure remains pending after a replay save failure', async t => {
+  const f = await shutdownFixture(t);
+  f.fault('EACCES'); await f.registry.save([f.entry]); await f.stop();
+  const before = f.writes(); await f.registry.save([]);
+  assert.equal(f.writes(), before + 1);
+  for (let attempt = 0; attempt < 8; attempt++) await f.registry.save([]);
+  assert.equal(f.writes(), before + 1);
+  assert.equal(f.registry.hasPendingCleanup, true);
+  assert.equal(f.registry.cleanupRetryable, false);
+  assert.equal(f.messages.length, 2);
+  assert.match(f.messages[1], /remove saved session data.*EACCES/);
+});
+
+test('shutdown preserves pending cleanup behind a blocked native executable until explicit recovery', async t => {
+  const f = await shutdownFixture(t);
+  f.blockLaunch(true); assert.equal(await f.registry.save([f.entry]), false);
+  const launches = f.launches(); await f.stop();
+  for (let attempt = 0; attempt < 8; attempt++) await f.registry.save([]);
+  assert.equal(f.launches(), launches);
+  assert.equal(f.registry.hasPendingCleanup, true);
+  assert.equal(f.registry.cleanupRetryable, false);
+  assert.equal(f.messages.length, 1, 'the shared launch failure was already reported');
+  f.blockLaunch(false); f.registry.retry();
+  await f.native.retryNativeHost(f.registry.nativeHelper, () => f.registry.save([]));
+  assert.equal(f.launches(), launches + 1);
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(f.registry.hasPendingCleanup, false);
+});
+
+test('queued replay snapshots cannot restore a runtime after its confirmed shutdown', async t => {
+  const survivor = session(), f = await shutdownFixture(t, [survivor]);
+  let release;
+  f.registry.queue = new Promise(resolve => { release = resolve; });
+  const staleSave = f.registry.save([f.entry, survivor]);
+  await f.stop();
+  const cleanup = f.registry.cleanup();
+  release(); await staleSave; await cleanup;
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions.map(row => row.sessionId), [survivor.terminal.runtime.sessionId]);
+  assert.equal(f.registry.hasPendingCleanup, false);
+});
+
+test('shutdown cleanup proceeds even when a surviving console replay cannot be encoded', async t => {
+  const survivor = session(), f = await shutdownFixture(t, [survivor], true);
+  const retained = JSON.parse(fs.readFileSync(f.file)).sessions.filter(row => row.pid !== f.entry.terminal.runtime.pid);
+  survivor.terminal.ui.cycle = survivor;
+  await f.stop(); await f.registry.save([survivor]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions, retained);
+  assert.equal(f.registry.hasPendingCleanup, false);
+});
+
+test('queued storage work retires registration for a runtime that shuts down before it starts', async t => {
+  const f = await shutdownFixture(t, [], true);
+  let release, registrations = 0;
+  f.registry.queue = new Promise(resolve => { release = resolve; });
+  f.registry.reconnectStore.save = async () => { registrations++; };
+  const pending = f.registry.save([f.entry]);
+  await f.stop(); release(); await pending;
+  assert.equal(registrations, 0);
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(f.registry.failure, undefined);
+});
