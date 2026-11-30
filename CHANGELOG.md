@@ -2,7 +2,7 @@
 
 All notable changes to R Console will be documented in this file.
 
-## [0.6.0] - 2026-11-30
+## [0.6.0] - 2026-12-01
 
 ### Breaking Changes
 
@@ -12,23 +12,26 @@ All notable changes to R Console will be documented in this file.
 ### Added
 
 - Expanded the **R Console Language Server** output channel with detailed package-monitoring logs, including library search order, package counts, installations, updates and removals, completion refreshes, and monitoring warnings and recovery.
-- Introduced optional static analysis using R's `languageserver` 0.3.22, enabled through `r.console.completion.staticAnalysis`. It infers completion suggestions from unsubmitted code and supported function-call results without running those calls.
+- Added the `r.console.completion.staticAnalysis` setting for optional static completion. R's `languageserver` 0.3.22 infers suggestions from unsubmitted code and supported function-call results without executing those calls.
 - Enabled recovery of running persistent sessions even when their saved display state is missing or damaged. Connection failures offer **Retry** and **Close** actions; recovered sessions without saved display state open with an empty view.
+- Added **Retry Saving and Cleanup** to persistent session management to retry saving console replay files and removing files left by ended sessions.
 
 ### Changed
 
 - Replaced live completion requests through [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r)'s `sess` with R Console's internal inspection of live objects for member and function-argument suggestions in both Quick Pick and inline mode, avoiding expression evaluation and custom accessor calls during inspection.
 - Code pasted into R Console is no longer submitted automatically; it now stays editable until Enter is pressed.
-- Replaced library-path queries through vscode-R's `sess` with updates sent directly by the R runtime, keeping completion aligned with the session's library search order.
+- Persistent session console replay excludes unexecuted codes, including after VS Code closes or reloads.
+- Removed unnecessary extension activation triggers.
+- Included incompatible sessions launched with an older version of R Console in the **Close Session** and **Close All Sessions** actions.
+- Completion now receives library-path updates directly from the R runtime and follows the session's library search order.
 - Moved package-change checks from completion requests to filesystem monitoring. Changes are now collected while R is busy and applied at the next main prompt, with language-server restarts when required.
-- Updated the bundled runtime from 0.2.6 to 0.2.11 and recompiled it for all supported platforms.
-- Updated the README with clearer feature descriptions, version requirements and configuration guidance.
+- Updated the bundled runtime from 0.2.6 to 0.2.11.
 
 ### Security Enhancements
 
-- Moved session credentials, encryption keys and reconnection metadata into runtime memory, accessed through private local IPC. Unix sockets use owner-only permissions; Windows named pipes restrict access to the current operating-system user and reject remote clients. Processes running under that account remain trusted.
-- Strengthened runtime identity checks during reconnection and shutdown, including older sessions. Runtime control uses loopback TCP with mutual HMAC-SHA256 authentication; failed verification prevents attachment or shutdown.
-- Encrypted saved console output, drafts and display state with AES-256-GCM, providing tamper detection and binding records to their session and workspace. Keys remain available only while the R process is alive. Command history remains separately stored and is not covered by this encryption.
+- Session credentials, encryption keys and reconnection metadata are now stored in runtime memory and accessed through private local IPC. Unix sockets use owner-only permissions; Windows named pipes restrict access to the current operating-system user and reject remote clients. Processes running under that account remain trusted.
+- Reconnection now verifies the runtime's process identity before attaching.
+- Encrypted console replay and display state with AES-256-GCM, providing tamper detection and binding records to their session and workspace. Keys remain available only while their corresponding R processes are alive. Command history remains separately stored and is not covered by this encryption.
 - Live-session completion avoids evaluation side effects: inspecting members and function arguments does not evaluate expressions, invoke custom accessors or force deferred values. When safe inspection is unavailable, suggestions are omitted or inferred from source when static analysis is enabled.
 - Package monitoring validates library locations and their parent directories, suspending monitoring when a directory is replaced or a symbolic link or junction is redirected. New locations require review before monitoring resumes, and links inside package libraries are not followed. This boundary protects background monitoring; R code and package loading retain their normal filesystem access.
 

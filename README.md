@@ -94,8 +94,9 @@ Use `R Console: Manage Persistent Sessions...` to manage running R Console sessi
 - Attach to a detached R Console session.
 - Detach a console UI or close VS Code while leaving the R process running.
 - Detach and reattach a console to pick up startup-related setting changes.
-- Close a session and stop its R process.
 - Restore a dropped console UI after workspace folder changes or an extension host reload.
+- Close a session and stop its R process.
+- Close incompatible sessions that can no longer reconnect after a connection protocol update.
 
 After a connection protocol update, a one-time notice offers to close older sessions that can no longer reconnect.
 
