@@ -1036,6 +1036,39 @@ Expected:
 - reattached console restores visible state reasonably well
 - cancelling close keeps the running session alive
 
+### Unsubmitted input on detach
+
+In a fresh console, run `reattach_pid <- Sys.getpid()`, then type or paste
+`draft_was_submitted <- TRUE` without pressing Enter. Use
+**R Console: Manage Persistent Sessions...** to detach and reattach the session.
+
+Expected:
+
+- the input buffer is empty after reattachment
+- `Sys.getpid() == reattach_pid` returns `TRUE`
+- `exists("draft_was_submitted", envir = .GlobalEnv, inherits = FALSE)` returns
+  `FALSE` in a session where that name did not already exist
+- saved submitted output is restored when available
+
+Type or paste the same unsubmitted assignment again, then repeat with
+**Developer: Reload Window** in place of detach. Invoke
+**R Console: Manage Persistent Sessions...** after reload to reattach.
+Unsubmitted input should again be absent and should never execute.
+
+### Protocol upgrades
+
+With a detached R Console session from v0.5.6 still running, upgrade to v0.6.0
+and invoke **R Console: Manage Persistent Sessions...**. Cancel the offer to
+close the old session, create a new console, and reload the window.
+
+Expected:
+
+- opening the manager again still lists the old session as incompatible
+- the old session is available for **Close Session...**, but cannot be attached
+- creating a new console leaves the running old session's saved files intact
+- confirmed shutdown closes only the selected session; failed verification keeps
+  its record available and reports the failure
+
 ## 22. Two Concurrent Consoles
 
 Open two R Console instances.

@@ -11,7 +11,7 @@ Implementation details are documented in [docs/IMPLEMENTATION.md](docs/IMPLEMENT
 - A local R installation. R Console resolves `r.executablePath`, then deprecated `r.rpath.*`, then `PATH`, with the Windows registry as the final Windows fallback.
 - [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r). R Console declares `REditorSupport.r` in `extensionDependencies` and depends on [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r) session bootstrap/configuration.
 - The R package `languageserver` for language-server completion during local testing.
-- Rust/Cargo and a C compiler toolchain for the target platform when building the sidecar from source. The runtime build compiles `sidecar/pty-host/src/runtime/member_guard.c` alongside the Rust code.
+- Rust/Cargo and a C compiler toolchain for the target platform when building the sidecar from source. The runtime build compiles `sidecar/pty-host/src/runtime/r_api_guard.c` alongside the Rust code.
 
 ## Local Build
 

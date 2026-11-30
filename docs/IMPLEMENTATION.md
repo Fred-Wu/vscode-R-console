@@ -988,8 +988,9 @@ and reuses it on reload. Existing unversioned historical files remain in place.
 The live runtime broker holds the session connection identity and original launch
 options, including R executable, arguments, working directory and bracketed-paste
 behavior. The disk registry holds encrypted UI replay: output, dimensions, prompt
-and input state, cursor, terminal name and panel or editor location. Non-secret
-session UUID and PID fields identify the runtime associated with each record.
+state, terminal name and panel or editor location. Editable input and its cursor
+are excluded from new snapshots. Non-secret session UUID and PID fields identify
+the runtime associated with each record.
 
 `PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
 socket directories or the Windows named-pipe namespace. Each candidate supplies
@@ -1020,8 +1021,8 @@ The current protocol's versioned JSON file stores encrypted replay/UI payloads a
 non-secret identities. Each session uses its own AES-256-GCM key, fresh 96-bit nonces,
 and 128-bit authentication tags. The registry path, format version, session UUID and
 runtime PID form authenticated associated data. The cleartext JSON envelope contains
-the format version, UUID, PID and encryption framing. Terminal location, name, replay,
-pending input and metadata are encrypted. Connection credentials and encryption keys
+the format version, UUID, PID and encryption framing. Terminal location, name, replay
+and prompt metadata are encrypted. Connection credentials and encryption keys
 are held exclusively in process memory. Broker access trusts processes running
 as the same operating-system user; encryption protects saved replay without
 providing isolation from code executing under that account. Command history uses
