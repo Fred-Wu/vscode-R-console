@@ -566,7 +566,7 @@ for (const saved of ['missing', 'encrypted']) test(`startup inspection leaves ${
 });
 
 
-test('startup shutdown selection survives new-console retirement until the offer completes', async t => {
+test('dismissed startup session stays visible and closable after new-console retirement and Refresh', async t => {
   const f = fixture(t), old = session({ protocolVersion: 2 });
   fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
   const registry = f.create();
@@ -578,10 +578,16 @@ test('startup shutdown selection survives new-console retirement until the offer
   assert.equal(selected.terminal.runtime.authToken, undefined);
   assert.equal((await registry.resolveLegacySession(structuredClone(selected))).terminal.runtime.authToken, old.terminal.runtime.authToken);
   registry.releaseStartupLegacySessions();
-  await assert.rejects(registry.resolveLegacySession(selected), /identity has changed/);
+  await registry.discover();
+  const [managed] = registry.legacySessions;
+  assert.equal(managed.terminal.runtime.authToken, undefined);
+  assert.equal(managed.terminal.options.cwd, old.terminal.options.cwd);
+  assert.equal(managed.terminalName, old.terminalName);
+  assert.equal((await registry.resolveLegacySession(managed)).terminal.runtime.authToken, old.terminal.runtime.authToken);
+  assert.equal(fs.existsSync(f.file), false, 'retained shutdown data is never written to disk');
 });
 
-for (const retirement of [false, true]) test(`pending protocol-1 offer retains bootstrap until release (retirement=${retirement})`, async t => {
+for (const retirement of [false, true]) test(`dismissed protocol-1 session retains bootstrap for manager shutdown (retirement=${retirement})`, async t => {
   const f = fixture(t), old = session({ legacy: true });
   fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
   const bootstrap = historicalBootstrap(t, old, 'required identity evidence');
@@ -590,17 +596,18 @@ for (const retirement of [false, true]) test(`pending protocol-1 offer retains b
   if (retirement) assert.equal(await registry.beginNewSession(), true);
   assert.equal(fs.readFileSync(bootstrap, 'utf8'), 'required identity evidence');
   registry.releaseStartupLegacySessions();
-  assert.equal(fs.existsSync(bootstrap), !retirement);
+  assert.equal(fs.existsSync(bootstrap), true);
   assert.equal(fs.existsSync(f.file), !retirement);
 });
 
 
 test('deferred bootstrap deletion failure remains retryable after retiring the old registry', async t => {
-  const f = fixture(t), old = session({ legacy: true }), registry = f.create();
+  const f = fixture(t), runtime = await runtimeProcess(t), old = session({ legacy: true, pid: runtime.pid }), registry = f.create();
   fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
   const bootstrap = historicalBootstrap(t, old);
   await registry.inspectLegacySessions(true);
   assert.equal(await registry.beginNewSession(), true);
+  await runtime.stop();
   const unlink = fs.unlinkSync;
   fs.unlinkSync = target => {
     if (target === bootstrap) throw Object.assign(new Error('locked'), { code: 'EACCES' });
@@ -608,6 +615,8 @@ test('deferred bootstrap deletion failure remains retryable after retiring the o
   };
   try {
     registry.releaseStartupLegacySessions();
+    assert.equal(registry.hasLegacyPersistence, true, "deferred bootstrap cleanup remains scheduled after process exit");
+    await registry.cleanup();
     assert.equal(registry.hasPendingCleanup, true);
     assert.equal(fs.existsSync(bootstrap), true);
     assert.ok(f.errors.some(message => /EACCES/.test(message)));
@@ -626,6 +635,22 @@ test('disposal releases startup shutdown credentials and deferred bootstrap file
   assert.equal(await registry.beginNewSession(), true);
   registry.dispose();
   assert.equal(fs.existsSync(bootstrap), false);
-  assert.equal(registry.startupShutdownRecords.size, 0);
+  assert.equal(registry.legacyShutdownRecords.size, 0);
   await assert.rejects(registry.resolveLegacySession(selected), /Invalid old session/);
+});
+
+
+test('retained incompatible sessions disappear only after verified process exit', async t => {
+  const f = fixture(t), runtime = await runtimeProcess(t), old = session({ protocolVersion: 2, pid: runtime.pid });
+  fs.writeFileSync(f.file, JSON.stringify({ sessions: [old] }));
+  const registry = f.create();
+  await registry.inspectLegacySessions(true);
+  registry.releaseStartupLegacySessions();
+  await registry.beginNewSession();
+  assert.equal(await registry.forgetLegacySession(old), false);
+  assert.equal(registry.legacySessions.length, 1);
+  await runtime.stop();
+  assert.equal(await registry.forgetLegacySession(old), true);
+  assert.equal(registry.legacySessions.length, 0);
+  assert.equal(registry.legacyShutdownRecords.size, 0);
 });

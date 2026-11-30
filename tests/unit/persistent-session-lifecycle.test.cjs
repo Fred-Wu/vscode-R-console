@@ -32,9 +32,9 @@ async function fixture(t, initialSessions = [], startup = {}) {
     vscode,
     './Terminal/rTerminal': { RTerminal: class { constructor() { events.push('start'); throw new Error('runtime constructor reached'); } }, resolveRTerminalOptions: () => options },
     './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: () => shutdown() }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
-    './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid },
+    './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid, isProcessAlive: pid => { try { process.kill(pid, 0); return true; } catch { return false; } } },
     './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
-    './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); } },
+    './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); }, closeSelectedLegacySession: async (_registry, entry) => { events.push('legacy-close'); registry.legacySessions = registry.legacySessions.filter(item => item !== entry); } },
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
   }, {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord']);
@@ -343,4 +343,78 @@ test('deactivation suppresses a late startup shutdown offer', async t => {
   release([require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 })]);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(f.events, []);
+});
+
+
+for (const action of ['close', 'closeAll', 'refresh', 'attach']) test(`manager includes incompatible sessions only in close actions (${action})`, async t => {
+  const { session } = require('../helpers/persistent-session.cjs');
+  const current = session(), old = session({ protocolVersion: 2, cwd: '/old/project' });
+  const f = await fixture(t, [current]);
+  f.registry.legacySessions = [old];
+  f.vscode.window.showWarningMessage = async message => { f.warnings.push(message); return 'Close'; };
+  f.setShutdown(() => { f.events.push('current-close'); });
+  let menus = 0;
+  f.vscode.window.showQuickPick = async (items, options) => {
+    if (!options.canPickMany) {
+      menus++;
+      assert.equal(items.some(item => item.action === 'legacy'), false);
+      assert.equal(items.find(item => item.action === 'close').description, '2 running · 1 incompatible');
+      assert.equal(items.find(item => item.action === 'closeAll').description, '2 running · 1 incompatible');
+      assert.equal(items.find(item => item.action === 'attach').description, '1 detached');
+      assert.equal(items.some(item => item.action === 'detach'), false);
+      return menus === 1 ? items.find(item => item.action === action) : undefined;
+    }
+    if (action === 'attach') {
+      assert.equal(items.length, 1);
+      assert.equal(items[0].session.sessionId, current.terminal.runtime.sessionId);
+      return [];
+    }
+    assert.equal(items.length, 2);
+    const incompatible = items.find(item => item.session.sessionId === old.terminal.runtime.sessionId);
+    assert.equal(incompatible.description, 'Incompatible — cannot attach; shutdown recommended.');
+    assert.equal(incompatible.detail, `cwd: /old/project | session: ${old.terminal.runtime.sessionId}`);
+    return [incompatible];
+  };
+  await f.managePersistentSessions(f.context);
+  assert.equal(f.events.includes('legacy-offer'), false, 'manager never repeats the startup popup');
+  assert.equal(f.events.includes('legacy-close'), ['close', 'closeAll'].includes(action));
+  assert.equal(f.events.includes('current-close'), action === 'closeAll');
+  if (action === 'closeAll') assert.match(f.warnings[0], /2.*1 incompatible/);
+});
+
+test('incompatible-only manager retains Close, Close All and Refresh after dismissal', async t => {
+  const f = await fixture(t), old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
+  f.registry.legacySessions = [old];
+  let menus = 0;
+  f.vscode.window.showQuickPick = async items => {
+    menus++;
+    assert.deepEqual(items.map(item => item.action), ['close', 'closeAll', 'refresh']);
+    assert.equal(items[0].description, '1 running · 1 incompatible');
+    return menus === 1 ? items.find(item => item.action === 'refresh') : undefined;
+  };
+  await f.managePersistentSessions(f.context);
+  assert.equal(menus, 2);
+  assert.deepEqual(f.events, ['discover', 'discover']);
+});
+
+
+test('mixed attached and incompatible sessions retain compatible-only detach actions', async t => {
+  const f = await fixture(t), { session } = require('../helpers/persistent-session.cjs');
+  const current = session(), old = session({ protocolVersion: 2 });
+  f.registry.legacySessions = [old];
+  const terminal = { isRunning: () => true, exportPersistentState: () => current.terminal };
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: current.location });
+  f.vscode.window.showQuickPick = async (items, options) => {
+    if (!options.canPickMany) {
+      assert.equal(items.find(item => item.action === 'detach').description, '1 attached');
+      assert.equal(items.find(item => item.action === 'detachAll').description, '1 attached');
+      assert.equal(items.some(item => item.action === 'attach'), false);
+      assert.equal(items.find(item => item.action === 'closeAll').description, '2 running · 1 incompatible');
+      return items.find(item => item.action === 'detach');
+    }
+    assert.equal(items.length, 1);
+    assert.equal(items[0].session.sessionId, current.terminal.runtime.sessionId);
+    return [];
+  };
+  await f.managePersistentSessions(f.context);
 });

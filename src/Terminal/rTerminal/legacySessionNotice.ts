@@ -55,7 +55,8 @@ async function offerLegacySessions(
 const closing = new Map<string, Promise<void>>();
 const confirming = new Set<string>();
 
-async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry: LegacyConsoleRecord): Promise<void> {
+/** The caller has already obtained explicit shutdown confirmation. */
+export async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry: LegacyConsoleRecord): Promise<void> {
   const id = entry.terminal.runtime.sessionId;
   const pending = closing.get(id);
   if (pending) return pending;

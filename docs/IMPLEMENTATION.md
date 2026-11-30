@@ -1165,19 +1165,26 @@ affected work. **Retry Saving and Cleanup** explicitly resumes affected persiste
 using current snapshots and envelope metadata. It performs no discovery or historical
 replay decryption. Locking and digest checks protect every replacement and deletion.
 
-Broker discovery and historical plaintext metadata identify incompatible runtimes
-for explicit legacy management. The manager retains only shutdown identity metadata;
-manual confirmation resolves the selected historical credential from the original
-file. The automatic startup offer retains its historical shutdown credentials in
-memory until the offer completes, so a concurrent new console can retire obsolete
-persistence without invalidating the offered shutdown. Credentials are used only
-after explicit shutdown confirmation and released on dismissal, completion or
-extension disposal. Concurrent startup and manual management share one pending
-shutdown offer. Protocol-1 bootstrap identity evidence remains available until the
-offer completes; retirement then removes any deferred bootstrap files.
-Historical plaintext records remain available for verified shutdown until a new
-console successfully starts. Historical encrypted rows retain their ciphertext until their
-runtime exits. Extension activation and manager discovery leave historical files alone.
+Broker discovery and historical plaintext metadata identify incompatible runtimes.
+Historical shutdown identity, display name, working directory and credentials are
+retained in extension-host memory until the runtime exits or the extension is
+disposed. Credentials are used only after explicit shutdown confirmation. A new
+console can retire obsolete plaintext persistence while the old session remains
+available for verified shutdown in the same window. Protocol-1 bootstrap identity
+evidence is retained for that shutdown and removed after exit or extension disposal.
+Historical encrypted rows retain their ciphertext until their runtime exits.
+Extension activation and manager discovery leave historical files alone.
+
+The startup notification retains its existing Close Old Session and Cancel actions.
+After dismissal, Manage Persistent Sessions includes incompatible runtimes under
+Close Session and Close All Sessions, with incompatible counts in the action menu.
+Their first-line description is “Incompatible — cannot attach; shutdown recommended.”
+The detail line retains the working directory and session ID. Attach and Detach
+operations select only compatible sessions. Refresh updates the list without
+repeating the startup notification. Close All confirms the incompatible count and
+uses each selected runtime's verified shutdown path. These retained historical
+records are never saved into current replay; protocol-2 shutdown credentials cannot
+be recovered after extension reload once their original file has been retired.
 
 Confirmed shutdown uses the saved port and session-specific credential for mutual
 authentication. The backend must report the recorded PID, protocol version,

@@ -233,7 +233,7 @@ test("folderless windows preserve separate sessions across saves and reloads", a
 
 function shutdownRecord(entry) {
   const { sessionId, pid, port, protocolVersion, authToken } = entry.terminal.runtime;
-  return { terminal: { runtime: { sessionId, pid, port, protocolVersion,
+  return { terminalName: entry.terminalName, terminal: { options: { cwd: entry.terminal.options.cwd }, runtime: { sessionId, pid, port, protocolVersion,
     ...(authToken ? { authToken } : {}) } } };
 }
 

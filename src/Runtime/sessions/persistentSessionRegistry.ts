@@ -97,13 +97,17 @@ export async function getPersistentSessionRegistryPath(
 }
 
 export type LegacyConsoleRecord = {
+  terminalName?: string;
   terminal: {
+    options?: { cwd?: string };
     runtime: { sessionId: string; pid?: number; port: number; protocolVersion?: number; authToken?: string };
     ui?: { backendChildPid?: number };
   };
 };
 type ShutdownRecord = {
+  terminalName?: string;
   terminal: {
+    options?: { cwd?: string };
     runtime: SessionRegistryIdentity & { port: number; protocolVersion: number; authToken?: string };
   };
 };
@@ -126,8 +130,12 @@ function shutdownRecord(value: unknown): ShutdownRecord | undefined {
   const identity = { sessionId: runtime.sessionId, pid: runtime.pid ?? ui?.backendChildPid };
   if (!credentialsValid || !isSessionRegistryIdentity(identity) ||
       !isPositiveInteger(runtime.port) || runtime.port > 65535) return;
-  return { terminal: { runtime: { ...identity, port: runtime.port, protocolVersion: version,
-    ...(version >= 2 && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
+  const cwd = isObjectRecord(value.terminal.options) && typeof value.terminal.options.cwd === "string"
+    ? value.terminal.options.cwd : undefined;
+  return { ...(typeof value.terminalName === "string" ? { terminalName: value.terminalName } : {}),
+    terminal: { ...(cwd !== undefined ? { options: { cwd } } : {}),
+      runtime: { ...identity, port: runtime.port, protocolVersion: version,
+        ...(version >= 2 && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
 }
 
 /** Read historical shutdown metadata without decoding encrypted replay or opening bootstraps. */
@@ -203,7 +211,7 @@ export class PersistentSessionRegistry {
   }
 
   get hasLegacyPersistence(): boolean {
-    return this.plaintextIdentities !== undefined || this.legacyRecords.length > 0;
+    return this.plaintextIdentities !== undefined || this.legacyRecords.length > 0 || this.deferredBootstraps.size > 0;
   }
 
   get hasPendingCleanup(): boolean { return this.cleanupPending; }
@@ -452,6 +460,7 @@ export class PersistentSessionRegistry {
     try { fs.unlinkSync(file); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     this.deferredBootstraps.delete(id);
+    this.retainedBootstraps.delete(id);
   }
 
   private async cleanupPlaintext(): Promise<boolean> {
@@ -765,7 +774,7 @@ export class PersistentSessionStorage {
   private readonly scope: string;
   private readonly registered = new Set<string>();
   private legacyFileRecords: ShutdownRecord[] = [];
-  private readonly startupShutdownRecords = new Map<string, ShutdownRecord>();
+  private readonly legacyShutdownRecords = new Map<string, ShutdownRecord>();
   private startupInspection: Promise<LegacyConsoleRecord[]> | undefined;
   private readonly legacyRuntimeRecords = new Map<string, ShutdownRecord>();
   private readonly reportedErrors = new Set<string>();
@@ -807,13 +816,15 @@ export class PersistentSessionStorage {
   }
 
   get legacySessions(): LegacyConsoleRecord[] {
-    const entries = [...this.replay.legacySessions, ...this.legacyFileRecords, ...this.legacyRuntimeRecords.values()]
+    this.pruneLegacySessions();
+    const entries = [...this.replay.legacySessions, ...this.legacyFileRecords, ...this.legacyRuntimeRecords.values(), ...this.legacyShutdownRecords.values()]
       .filter(entry => { const id = identityOf(entry); return id !== undefined && isProcessAlive(id.pid); });
     return [...new Map(entries.map(entry => [identityKey(identityOf(entry)!), shutdownMetadata(entry)])).values()];
   }
 
   get hasLegacyPersistence(): boolean {
-    return this.replay.hasLegacyPersistence || this.legacyFileRecords.length > 0 || this.legacyRuntimeRecords.size > 0;
+    this.pruneLegacySessions();
+    return this.replay.hasLegacyPersistence || this.legacyFileRecords.length > 0 || this.legacyRuntimeRecords.size > 0 || this.legacyShutdownRecords.size > 0;
   }
 
   get hasPendingCleanup(): boolean { return this.replay.hasPendingCleanup; }
@@ -836,10 +847,10 @@ export class PersistentSessionStorage {
   async resolveLegacySession(entry: LegacyConsoleRecord): Promise<LegacyConsoleRecord> {
     const selected = shutdownRecord(entry);
     if (!selected || this.disposed) throw new Error("Invalid old session identity");
-    const startupRecord = this.startupShutdownRecords.get(identityKey(selected.terminal.runtime));
-    if (startupRecord && identityKey(startupRecord.terminal.runtime) === identityKey(selected.terminal.runtime)
-      && startupRecord.terminal.runtime.port === selected.terminal.runtime.port
-      && startupRecord.terminal.runtime.protocolVersion === selected.terminal.runtime.protocolVersion) return shutdownRecord(startupRecord)!;
+    const retainedRecord = this.legacyShutdownRecords.get(identityKey(selected.terminal.runtime));
+    if (retainedRecord && identityKey(retainedRecord.terminal.runtime) === identityKey(selected.terminal.runtime)
+      && retainedRecord.terminal.runtime.port === selected.terminal.runtime.port
+      && retainedRecord.terminal.runtime.protocolVersion === selected.terminal.runtime.protocolVersion) return shutdownRecord(retainedRecord)!;
     if (this.legacyRuntimeRecords.has(identityKey(selected.terminal.runtime))) return shutdownMetadata(selected);
     let records: ShutdownRecord[];
     try { records = await readHistoricalSessions(this.filePath); }
@@ -889,6 +900,7 @@ export class PersistentSessionStorage {
         const identity = identityOf(entry);
         if (identity) {
           this.legacyRuntimeRecords.delete(identityKey(identity));
+          this.legacyShutdownRecords.delete(identityKey(identity));
           this.legacyFileRecords = this.legacyFileRecords.filter(item => identityKey(item.terminal.runtime) !== identityKey(identity));
         }
         return true;
@@ -899,33 +911,40 @@ export class PersistentSessionStorage {
   }
 
   /** Metadata-only upgrade check, independent of broker discovery and replay work. */
-  inspectLegacySessions(retainForStartupOffer = false): Promise<LegacyConsoleRecord[]> {
+  inspectLegacySessions(startup = false): Promise<LegacyConsoleRecord[]> {
     const inspection = (async () => {
       if (this.disposed) return [];
       const historical = await readHistoricalSessions(this.filePath);
       if (this.disposed) return [];
       this.legacyFileRecords = historical.map(shutdownMetadata);
       const live = this.legacyFileRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
-      if (retainForStartupOffer) {
-        for (const entry of live) {
-          const original = historical.find(row => identityKey(row.terminal.runtime) === identityKey(entry.terminal.runtime));
-          if (original) {
-            this.startupShutdownRecords.set(identityKey(entry.terminal.runtime), original);
-            this.replay.retainLegacyBootstrap(original);
-          }
-        }
+      this.pruneLegacySessions();
+      for (const original of historical) {
+        if (!isProcessAlive(original.terminal.runtime.pid)) continue;
+        const id = identityKey(original.terminal.runtime);
+        if (!this.legacyShutdownRecords.has(id) && this.legacyShutdownRecords.size >= MAX_REGISTRY_SESSIONS) continue;
+        this.legacyShutdownRecords.set(id, original);
+        this.replay.retainLegacyBootstrap(original);
       }
       return live;
     })();
-    if (retainForStartupOffer) this.startupInspection = inspection;
+    if (startup) this.startupInspection = inspection;
     return inspection;
   }
 
-  /** Historical credentials exist only in memory while the startup offer is pending. */
+  /** Dismissal ends the startup check; surviving sessions remain manageable in memory. */
   releaseStartupLegacySessions(): void {
-    this.startupShutdownRecords.clear();
     this.startupInspection = undefined;
-    this.replay.releaseLegacyBootstraps();
+  }
+
+  private pruneLegacySessions(): void {
+    for (const [id, entry] of this.legacyShutdownRecords) {
+      if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyShutdownRecords.delete(id);
+    }
+    this.legacyFileRecords = this.legacyFileRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
+    for (const [id, entry] of this.legacyRuntimeRecords) {
+      if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyRuntimeRecords.delete(id);
+    }
   }
 
   /** Enumerate brokers only for an explicit manager open or refresh. */
@@ -934,9 +953,7 @@ export class PersistentSessionStorage {
     this.reconnectStore.retry?.();
     this.pruneRegistrations();
     const records = new Map<string, PersistedConsoleRecord>();
-    for (const [id, entry] of this.legacyRuntimeRecords) {
-      if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyRuntimeRecords.delete(id);
-    }
+    this.pruneLegacySessions();
     try {
       const discovered = await this.reconnectStore.load(this.scope);
       if (this.disposed) return [];
@@ -1035,9 +1052,7 @@ export class PersistentSessionStorage {
           this.registrationReports.add(failure.message);
           this.onError(message);
         });
-        for (const [id, entry] of this.legacyRuntimeRecords) {
-          if (!isProcessAlive(entry.terminal.runtime.pid)) this.legacyRuntimeRecords.delete(id);
-        }
+        this.pruneLegacySessions();
         const replaySaved = batch.records !== undefined && await this.replay.save(batch.records.filter(entry => {
           const identity = identityOf(entry);
           return identity !== undefined && this.registered.has(identityKey(identity));
@@ -1106,6 +1121,8 @@ export class PersistentSessionStorage {
     this.legacyRuntimeRecords.clear();
     this.legacyFileRecords = [];
     this.releaseStartupLegacySessions();
+    this.legacyShutdownRecords.clear();
+    this.replay.releaseLegacyBootstraps();
     this.replay.dispose();
   }
 }
