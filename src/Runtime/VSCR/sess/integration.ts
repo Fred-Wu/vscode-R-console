@@ -6,6 +6,7 @@ import type {
   WorkspaceData,
 } from "../types";
 import { SessProxy } from "./sessProxy";
+import { SessionFailure, sessionFailure, captureNativeHostRetry } from "../../sessions/sessionFailure";
 
 type VscodeRSessionInfo = {
   endpoint?: unknown;
@@ -163,6 +164,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private connectionGeneration = 0;
   private proxy: SessProxy | undefined;
   private reconnectInFlight = false;
+  private retryLaunch = captureNativeHostRetry();
   private reconnectOperation: object | undefined;
   private reconnectAttempts = 0;
   private reconnectNoiseUntil = 0;
@@ -249,16 +251,16 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     delete env.SESS_TOKEN;
     delete env.SESS_HOST;
 
-    const connection = await this.createProxiedConnection();
-    if (!connection) {
-      this.reconnectPending = true;
-      this.reconnectRetryBlocked = true;
-      void vscode.window.showWarningMessage(
-        "R Console requires a compatible vscode-R installation to attach its session. The console will start without session integration."
-      );
-      return;
-    }
     try {
+      const connection = await this.createProxiedConnection();
+      if (!connection) {
+        this.reconnectPending = true;
+        this.reconnectRetryBlocked = true;
+        void vscode.window.showWarningMessage(
+          "R Console requires a compatible vscode-R installation to attach its session. The console will start without session integration."
+        );
+        return;
+      }
       const preparation = await connection.prepareAttachment(connection.pipePath);
       if (!preparation || this.disposed || this.connection !== connection) {
         preparation?.dispose();
@@ -278,10 +280,13 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       env.SESS_PLOT_BACKEND = connection.plotBackend;
       env.SESS_RSTUDIOAPI = getRStudioApiEnvValue();
     } catch (error) {
+      if (error instanceof SessionFailure && error.stage === "launch") throw error;
       this.reconnectPending = true;
       this.reconnectRetryBlocked = true;
       void vscode.window.showWarningMessage(
-        `R Console could not prepare its vscode-R connection: ${String(error)}`
+        error instanceof SessionFailure
+          ? `R Console will start without vscode-R session features. ${error.message}`
+          : `R Console could not prepare its vscode-R connection: ${String(error)}`
       );
     }
   }
@@ -321,6 +326,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override requestAttachment(): void {
+    this.retryLaunch = captureNativeHostRetry();
     this.managedRequest = true;
     this.reconnectPending = true;
     this.reconnectRetryBlocked = false;
@@ -521,8 +527,9 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         proxiesByRuntimeSession.set(sessionId, proxy);
       }
       return this.connection;
-    } catch {
+    } catch (error) {
       proxy.dispose();
+      if (error instanceof SessionFailure) throw error;
       return undefined;
     }
   }
@@ -552,7 +559,23 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     }
 
     if (!this.connectionRefresh) {
-      this.connectionRefresh = this.createProxiedConnection().finally(() => {
+      this.connectionRefresh = this.retryLaunch(() => this.createProxiedConnection()).catch(error => {
+        if (this.disposed) return undefined;
+        this.reconnectPending = true;
+        this.reconnectRetryBlocked = true;
+        const failure = sessionFailure(error, "attachment");
+        const message = `${failure.message} The R console remains usable. Retry through Manage Persistent Sessions.`;
+        if (this.host.attachment?.failure?.message !== message) {
+          this.host.attachment?.fail("vscode-r", message);
+          if (!failure.reported && !this.host.attachment?.managed && !this.host.attachment?.onFailure) {
+            void vscode.window.showWarningMessage(message);
+          }
+        }
+        failure.reported = true;
+        this.managedRequest = false;
+        this.finishManualAttach(false);
+        return undefined;
+      }).finally(() => {
         this.connectionRefresh = undefined;
       });
     }
@@ -738,6 +761,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private cancelAttachmentWait(): void {
+    this.retryLaunch = action => action();
     this.reconnectGeneration++;
     this.completeAttachmentWait(false);
   }
@@ -772,6 +796,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         try {
           const connection = await this.resolveCurrentConnection();
           if (!current()) return;
+          if (this.reconnectRetryBlocked) return;
           if (!connection) throw new Error("vscode-R session connection unavailable");
           if (this.currentReference()) {
             this.reconnectAttempts = 0;

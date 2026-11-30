@@ -15,7 +15,9 @@ fn main() {
         } else { Err(std::io::Error::other("--lock-session-registry requires a lock path")) };
         if let Err(error) = result {
             eprintln!("R_CONSOLE_HOST error: {error}");
-            std::process::exit(1);
+            // Fixed status for positively identified lock contention. Other
+            // failures must not authorize automatic retries in the extension.
+            std::process::exit(if error.kind() == std::io::ErrorKind::WouldBlock { 75 } else { 1 });
         }
         return;
     }

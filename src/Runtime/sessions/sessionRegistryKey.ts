@@ -3,10 +3,28 @@ import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
-import { execFile, execFileSync } from "child_process";
+import { execFileSync } from "child_process";
+import { execNativeHost, SessionFailure, sessionFailure, type SessionOperation } from "./sessionFailure";
 
 export type SessionRegistryIdentity = { sessionId: string; pid: number };
 export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer>;
+export class SessionScopeUnavailableError extends Error {}
+export class SessionForeignUserError extends BackendAuthenticationError {}
+
+function classifyBrokerFailure(stderr: Buffer, operation: SessionOperation): Error | undefined {
+  const diagnostic = stderr.toString("utf8");
+  if (/session record is unavailable in this scope/.test(diagnostic)) return new SessionScopeUnavailableError();
+  // The Windows verifier reports a vanished pipe as ERROR_FILE_NOT_FOUND.
+  // This is a normal discovery exclusion only after successful process creation.
+  if (/\(os error 2\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "transport", "ENOENT");
+  if (/session key pipe belongs to a different user/.test(diagnostic)) return new SessionForeignUserError("Session broker belongs to a different user");
+  if (/session key pipe belongs to a different process|invalid session (key identity|broker response)|session record too large/.test(diagnostic)) {
+    return new BackendAuthenticationError("Session key broker could not be authenticated");
+  }
+  if (/session key transfer timed out|\(os error (258|1460)\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "timeout");
+  if (/\(os error (109|232|233)\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "transport", "EPIPE");
+  if (/\(os error 231\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "helper", "EBUSY");
+}
 
 export function isSessionRegistryIdentity(value: unknown): value is SessionRegistryIdentity {
   const item = value as SessionRegistryIdentity | undefined;
@@ -65,26 +83,38 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
   if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session key identity");
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session key verification is unavailable");
-    return new Promise((resolve, reject) => {
-      // The packaged helper owns the pipe handle through verification and read.
-      // Its anonymous stdout pipe carries only the key, with no shell involved.
-      execFile(nativeHelper, [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)],
-        { encoding: "buffer", timeout: 3500, maxBuffer: 4096, windowsHide: true }, (error, stdout, stderr) => {
-          const invalidIdentity = invalidBrokerIdentity(stderr);
-          stderr.fill(0);
-          if (error || stdout.length !== 32) {
-            stdout.fill(0);
-            reject(new BackendAuthenticationError("Session key broker could not be authenticated or read", !!error && !invalidIdentity));
-          } else resolve(stdout);
-        });
-    });
+    const secret = await execNativeHost(nativeHelper,
+      [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)], "key", 4096, undefined, classifyBrokerFailure);
+    if (secret.length !== 32) {
+      secret.fill(0);
+      throw new BackendAuthenticationError("Invalid session key response");
+    }
+    return secret;
   }
   const request = Buffer.alloc(37);
   request.write(credential ? "RCA1" : "RCK1", "ascii");
   return exchangeUnixBroker(identity, request);
 }
 
+/** A refused discovery connection can leave a pathname after an unclean process exit. */
+function removeStaleUnixBroker(endpoint: string, directory: fs.Stats, socket: fs.Stats): void {
+  // Allow the bind/listen startup window, and never remove a replaced endpoint or parent.
+  if (Date.now() - socket.ctimeMs < 30_000 || !Number.isFinite(socket.ctimeMs)) return;
+  try {
+    const currentDirectory = fs.lstatSync(path.dirname(endpoint));
+    const currentSocket = fs.lstatSync(endpoint);
+    const uid = process.getuid!();
+    if (!currentDirectory.isDirectory() || currentDirectory.uid !== uid || (currentDirectory.mode & 0o077) !== 0 ||
+        currentDirectory.dev !== directory.dev || currentDirectory.ino !== directory.ino ||
+        !currentSocket.isSocket() || currentSocket.uid !== uid || (currentSocket.mode & 0o077) !== 0 ||
+        currentSocket.dev !== socket.dev || currentSocket.ino !== socket.ino || currentSocket.ctimeMs !== socket.ctimeMs) return;
+    fs.unlinkSync(endpoint);
+  } catch { /* Cleanup is best effort; discovery still reports the original connection result. */ }
+}
+
 async function exchangeUnixBroker(identity: { sessionId: string; pid?: number }, request: Buffer, retryUnavailable = true): Promise<Buffer> {
+  const command = request.subarray(0, 4).toString("ascii");
+  const operation: SessionOperation = command === "RCP3" ? "registration" : ["RCI1", "RCG3"].includes(command) ? "discovery" : "key";
   const endpoints = sessionRegistryKeyEndpoints({ ...identity, pid: identity.pid ?? 1 });
   const deadline = Date.now() + 3000;
   while (true) {
@@ -115,7 +145,14 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
             }
             connectPath = `/proc/self/fd/${directoryFd}/${path.basename(endpoint)}`;
           }
-          return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()));
+          try {
+            return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()), operation);
+          } catch (error) {
+            if (command === "RCI1" && (error as NodeJS.ErrnoException).code === "ECONNREFUSED") {
+              removeStaleUnixBroker(endpoint, directory, socket);
+            }
+            throw error;
+          }
         } finally {
           if (directoryFd !== undefined) fs.closeSync(directoryFd);
         }
@@ -128,17 +165,20 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
         retryable &&= ["ENOENT", "ECONNREFUSED", "EBUSY", "EPIPE"].includes(code ?? "");
       }
     }
-    if (!retryUnavailable || !retryable || Date.now() >= deadline) throw failure;
+    if (!retryUnavailable || !retryable || Date.now() >= deadline) {
+      if (failure instanceof BackendAuthenticationError || failure instanceof SessionScopeUnavailableError) throw failure;
+      throw sessionFailure(failure, operation, "transport");
+    }
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
 
-function receiveBrokerResponse(endpoint: string, pid: number | undefined, request: Buffer, timeout: number): Promise<Buffer> {
+function receiveBrokerResponse(endpoint: string, pid: number | undefined, request: Buffer, timeout: number, operation: SessionOperation): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ path: endpoint });
     let bytes = Buffer.alloc(0);
     let settled = false;
-    const timer = setTimeout(() => finish(new Error("Session key request timed out")), timeout);
+    const timer = setTimeout(() => finish(new SessionFailure(operation, "timeout")), timeout);
     socket.once("connect", () => socket.write(request));
     function finish(error?: Error, key?: Buffer): void {
       if (settled) { key?.fill(0); return; }
@@ -149,7 +189,7 @@ function receiveBrokerResponse(endpoint: string, pid: number | undefined, reques
       if (error) reject(error); else resolve(key!);
     }
     socket.on("error", error => finish(error));
-    socket.on("close", () => { if (!settled) finish(new Error("Session key connection closed")); });
+    socket.on("close", () => { if (!settled) finish(new SessionFailure(operation, "transport", "ECONNRESET")); });
     socket.on("data", chunk => {
       if (settled) { chunk.fill(0); return; }
       const isKey = ["RCK1", "RCA1"].includes(request.subarray(0, 4).toString("ascii"));
@@ -169,7 +209,8 @@ function receiveBrokerResponse(endpoint: string, pid: number | undefined, reques
         return;
       }
       if (bytes[8] !== 0) {
-        finish(new BackendAuthenticationError("Invalid session key response"));
+        finish(bytes[8] === 1 && request.subarray(0, 4).toString("ascii") === "RCG3"
+          ? new SessionScopeUnavailableError() : new BackendAuthenticationError("Invalid session key response"));
         return;
       }
       if (request.subarray(0, 4).toString("ascii") === "RCI1") {
@@ -200,16 +241,8 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
   try {
     if (process.platform === "win32") {
       if (!nativeHelper) throw new Error("Native session verification is unavailable");
-      response = await new Promise<Buffer>((resolve, reject) => {
-        const child = execFile(nativeHelper, ["--session-record", identity.sessionId, String(identity.pid)],
-          { encoding: "buffer", timeout: 3500, maxBuffer: MAX_SESSION_RECORD_BYTES, windowsHide: true }, (error, stdout, stderr) => {
-            stderr.fill(0);
-            if (error) { stdout.fill(0); reject(new Error("Session reconnect broker could not be authenticated or read")); }
-            else resolve(stdout);
-          });
-        child.stdin?.on("error", () => {});
-        child.stdin?.end(request);
-      });
+      response = await execNativeHost(nativeHelper, ["--session-record", identity.sessionId, String(identity.pid)],
+        record === undefined ? "discovery" : "registration", MAX_SESSION_RECORD_BYTES, request, classifyBrokerFailure);
     } else response = await exchangeUnixBroker(identity, request, record !== undefined);
     return record === undefined ? JSON.parse(response.toString("utf8")) : undefined;
   } finally { request.fill(0); response?.fill(0); }
@@ -229,15 +262,7 @@ export async function readSessionConnection(sessionId: string, nativeHelper?: st
   let response: Buffer;
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session verification is unavailable");
-    response = await new Promise<Buffer>((resolve, reject) => {
-      execFile(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)],
-        { encoding: "buffer", timeout: 3500, maxBuffer: 4096, windowsHide: true }, (error, stdout, stderr) => {
-          const invalidIdentity = invalidBrokerIdentity(stderr);
-          stderr.fill(0);
-          if (error) { stdout.fill(0); reject(new BackendAuthenticationError("Session connection broker unavailable", !invalidIdentity)); }
-          else resolve(stdout);
-        });
-    });
+    response = await execNativeHost(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)], "discovery", 4096, undefined, classifyBrokerFailure);
   } else {
     const request = Buffer.alloc(37); request.write("RCI1");
     response = await exchangeUnixBroker({ sessionId, pid }, request, false);
@@ -251,9 +276,4 @@ export async function readSessionConnection(sessionId: string, nativeHelper?: st
     }
     return info;
   } finally { response.fill(0); }
-}
-
-/** Classify fixed native-helper identity errors without exposing its diagnostics or secrets. */
-function invalidBrokerIdentity(stderr: Buffer): boolean {
-  return /session key pipe belongs to a different (process|user)|invalid session (key identity|broker response)|session record too large/.test(stderr.toString("utf8"));
 }

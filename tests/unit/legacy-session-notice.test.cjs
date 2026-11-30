@@ -8,6 +8,7 @@ function fixture({ answer, selection, failClose = false } = {}) {
   const old = [session({ legacy: true, cwd: "/project-a" }), session({ legacy: true, cwd: "/project-b" })];
   const registry = {
     legacySessions: old,
+    resolveLegacySession: async entry => entry,
     forgetLegacySession(entry) { calls.push(["forget", entry]); return true; },
   };
   const values = new Map();
@@ -38,20 +39,9 @@ function fixture({ answer, selection, failClose = false } = {}) {
   return { ...api, registry, state, calls, old };
 }
 
-test("notice is shown once per detected session even when dismissed; new old sessions still notify", async () => {
-  const f = fixture();
-  await f.showLegacySessionNotice(f.state, f.registry);
-  await f.showLegacySessionNotice(f.state, f.registry);
-  assert.equal(f.calls.filter(([kind]) => kind === "warning").length, 1);
-  assert.equal(f.calls.some(([kind]) => kind === "close" || kind === "forget"), false);
-  f.registry.legacySessions.push(session({ legacy: true }));
-  await f.showLegacySessionNotice(f.state, f.registry);
-  assert.equal(f.calls.filter(([kind]) => kind === "warning").length, 2);
-});
-
 test("close selects the saved session regardless of editor focus without a second confirmation", async () => {
   const f = fixture({ selection: 1, answer: () => "Close Old Session" });
-  await f.showLegacySessionNotice(f.state, f.registry);
+  await f.manageLegacySessions(f.registry);
   assert.deepEqual(f.calls.filter(([kind]) => kind === "close" || kind === "forget"), [["close", f.old[1]], ["forget", f.old[1]]]);
   assert.equal(f.calls.filter(([kind]) => kind === "warning").length, 1);
   const items = f.calls.find(([kind]) => kind === "pick")[1];
@@ -67,7 +57,7 @@ test("Cancel leaves the process and registry alone without opening a picker", as
 
 test("multiple old sessions are all preselected and confirmation closes them all", async () => {
   const f = fixture({ answer: () => "Close Old Session" });
-  await f.showLegacySessionNotice(f.state, f.registry);
+  await f.manageLegacySessions(f.registry);
   const [, items, options] = f.calls.find(([kind]) => kind === "pick");
   assert.equal(options.canPickMany, true);
   assert.equal(items.length, 2);
@@ -90,17 +80,6 @@ test("one failed shutdown retains that record and does not prevent closing the o
   assert.equal(f.calls.filter(([kind]) => kind === "error").length, 1);
 });
 
-test("a newly detected session opens a picker including previously dismissed old sessions", async () => {
-  let close = false;
-  const f = fixture({ answer: () => close ? "Close Old Session" : "Cancel" });
-  await f.showLegacySessionNotice(f.state, f.registry);
-  f.old.push(session({ legacy: true }));
-  close = true;
-  await f.showLegacySessionNotice(f.state, f.registry);
-  assert.equal(f.calls.find(([kind]) => kind === "pick")[1].length, 3);
-  assert.equal(f.calls.filter(([kind]) => kind === "close").length, 3);
-});
-
 test("cancelling session selection leaves every old session untouched", async () => {
   const f = fixture({ selection: -1, answer: () => "Close Old Session" });
   await f.manageLegacySessions(f.registry);
@@ -114,24 +93,36 @@ test("a failed shutdown retains the record", async () => {
   assert.ok(f.calls.some(([kind]) => kind === "error"));
 });
 
+test('confirmed legacy shutdown reports cleanup once without claiming R could not close', async () => {
+  const f = fixture({ selection: 0, answer: () => 'Close Old Session' });
+  f.registry.forgetLegacySession = (_entry, reportErrors = true) => {
+    if (reportErrors) f.calls.push(['error', 'Saved session cleanup failed (EACCES).']);
+    return false;
+  };
+  await f.manageLegacySessions(f.registry);
+  const errors = f.calls.filter(([kind]) => kind === 'error');
+  assert.equal(errors.length, 1);
+  assert.doesNotMatch(errors[0][1], /Could not close/);
+  assert.match(errors[0][1], /has stopped; saved-file cleanup is pending/);
+});
+
 test("a single old session needs only the protocol-change popup with Close and Cancel", async () => {
   const f = fixture({ answer: () => "Close Old Session" });
   f.registry.legacySessions = [f.old[0]];
-  await f.showLegacySessionNotice(f.state, f.registry);
+  await f.manageLegacySessions(f.registry);
   const warnings = f.calls.filter(([kind]) => kind === "warning");
   assert.equal(warnings.length, 1);
-  assert.equal(warnings[0][1], "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or start a new R Console to discard their saved session files.");
+  assert.equal(warnings[0][1], "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or leave them running and start a new R Console.");
   assert.deepEqual(warnings[0].slice(2), ["Close Old Session", "Cancel"]);
   assert.equal(f.calls.some(([kind]) => kind === "pick"), false);
   assert.deepEqual(f.calls.filter(([kind]) => kind === "close" || kind === "forget"), [["close", f.old[0]], ["forget", f.old[0]]]);
 });
 
-test("an authenticated older session gets the same one-time popup and close action", async () => {
+test("an authenticated older session gets the same management popup and close action", async () => {
   const f = fixture({ answer: () => "Close Old Session" });
   const old = session({ protocolVersion: 2 });
   f.registry.legacySessions = [old];
-  await f.showLegacySessionNotice(f.state, f.registry);
-  await f.showLegacySessionNotice(f.state, f.registry);
+  await f.manageLegacySessions(f.registry);
   assert.equal(f.calls.filter(([kind]) => kind === "warning").length, 1);
   assert.deepEqual(f.calls.find(([kind]) => kind === "warning").slice(2), ["Close Old Session", "Cancel"]);
   assert.deepEqual(f.calls.filter(([kind]) => kind === "close" || kind === "forget"), [["close", old], ["forget", old]]);
@@ -141,7 +132,7 @@ test("declining upgrade then closing the old console view runs verified shutdown
   let close = false;
   const f = fixture({ answer: () => close ? "Close Old Session" : "Cancel" });
   f.registry.legacySessions = [f.old[0]];
-  await f.showLegacySessionNotice(f.state, f.registry);
+  await f.manageLegacySessions(f.registry);
   assert.equal(f.calls.some(([kind]) => kind === "close"), false);
   close = true;
   await f.closeLegacyConsoleView(f.registry, f.old[0].terminal.runtime.pid);
@@ -172,4 +163,18 @@ test("failed manual shutdown retains credentials and reports error", async () =>
   assert.equal(f.calls.filter(([kind]) => kind === "close").length, 1);
   assert.equal(f.calls.some(([kind]) => kind === "forget"), false);
   assert.ok(f.calls.some(([kind]) => kind === "error"));
+});
+
+
+test('historical credentials are resolved only after explicit shutdown confirmation', async () => {
+  let confirmed = false;
+  const f = fixture({ answer: () => confirmed ? 'Close Old Session' : 'Cancel' });
+  f.registry.legacySessions = [f.old[0]];
+  let resolutions = 0;
+  f.registry.resolveLegacySession = async entry => { resolutions++; return entry; };
+  await f.manageLegacySessions(f.registry);
+  assert.equal(resolutions, 0);
+  confirmed = true;
+  await f.manageLegacySessions(f.registry);
+  assert.equal(resolutions, 1);
 });

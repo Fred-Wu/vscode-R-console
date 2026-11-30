@@ -1,4 +1,5 @@
 import type { SessionAttachment } from "../../Runtime/sessions/sessionAttachment";
+import { retryNativeHost, SessionFailure } from "../../Runtime/sessions/sessionFailure";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
@@ -236,7 +237,11 @@ export function closeRuntimeVscodeRIntegration(host: RuntimeHost): void {
   vscodeRIntegration(host).handleRuntimeExit();
 }
 
-export async function startRuntime(host: RuntimeHost): Promise<void> {
+export function startRuntime(host: RuntimeHost): Promise<void> {
+  return retryNativeHost(getBundledRustSidecarPath(host.extensionPath), () => startRuntimeInternal(host));
+}
+
+async function startRuntimeInternal(host: RuntimeHost): Promise<void> {
   if (host.attachment && host.attachment.state !== "pending") host.attachment.begin("runtime", false);
   pendingRuntimeRewrites.delete(host);
   const integration = vscodeRIntegration(host);
@@ -301,10 +306,15 @@ export async function startRuntime(host: RuntimeHost): Promise<void> {
 
     updateRuntimeTerminalName(host);
   } catch (err) {
+    if (err instanceof SessionFailure) {
+      err.reported = true;
+      err = new Error(`${err.message} Automatic retries are paused. Start a new R Console or use Retry in Manage Persistent Sessions.`);
+    }
     host.writeEmitter.fire(
       `${ANSI.red}Failed to start R: ${String(err)}${ANSI.reset}\r\n`
     );
     integration.handleRuntimeExit();
+    host.attachment?.fail("runtime", err);
     host.rProcess = null;
     host.mode = "closed";
   }
@@ -352,6 +362,10 @@ export function attachRuntimeSession(host: RuntimeHost, showStartupErrors: boole
     },
     onError: (err) => {
       if (!isCurrent()) return;
+      if (err instanceof SessionFailure) {
+        err.reported = true;
+        err = new Error(`${err.message} Automatic retries are paused. Start a new R Console or use Retry in Manage Persistent Sessions.`);
+      }
       if (showStartupErrors) {
         host.writeEmitter.fire(
           `${ANSI.red}R runtime connection failed: ${err.message}${ANSI.reset}\r\n`

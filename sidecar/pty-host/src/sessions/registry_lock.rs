@@ -13,7 +13,10 @@ fn acquire(path: &Path) -> io::Result<File> {
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() { return Err(io::Error::other("registry lock is not a regular file")); }
-    file.try_lock().map_err(io::Error::other)?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
     Ok(file)
 }
 
@@ -38,7 +41,7 @@ mod tests {
             .iter().map(|byte| format!("{byte:02x}")).collect();
         let path = std::env::temp_dir().join(format!("r-console-registry-{name}.lock"));
         let first = acquire(&path).unwrap();
-        assert!(acquire(&path).is_err());
+        assert_eq!(acquire(&path).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(first);
         drop(acquire(&path).unwrap());
         std::fs::remove_file(path).unwrap();

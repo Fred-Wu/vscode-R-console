@@ -2,11 +2,13 @@ import * as vscode from "vscode";
 import { closeLegacySession } from "../../Runtime/sessions/legacySession";
 import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type PersistentSessionStorage } from "../../Runtime/sessions/persistentSessionRegistry";
 
-type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession"> & { readonly nativeHelper?: string };
+type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession" | "resolveLegacySession"> & {
+  readonly nativeHelper?: string;
+  readonly failure?: PersistentSessionStorage["failure"];
+};
 
-const NOTICE_KEY = "rConsole.legacySessionUpgradeNotice";
 const CLOSE = "Close Old Session";
-const MESSAGE = "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or start a new R Console to discard their saved session files.";
+const MESSAGE = "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or leave them running and start a new R Console.";
 
 function label(entry: LegacyConsoleRecord): string {
   return `R Console (${getPersistedRuntimePid(entry.terminal) ?? "unknown PID"})`;
@@ -15,18 +17,6 @@ function label(entry: LegacyConsoleRecord): string {
 function processDescription(entry: LegacyConsoleRecord): string {
   const pid = getPersistedRuntimePid(entry.terminal);
   return pid ? `Recorded PID ${pid}: ${isProcessAlive(pid) ? "running" : "not running"}` : "No recorded PID";
-}
-
-export async function showLegacySessionNotice(state: vscode.Memento, registry: LegacySessionRegistry): Promise<void> {
-  const seen = state.get<string[]>(NOTICE_KEY, []);
-  const unseen = registry.legacySessions.filter((entry) => {
-    const pid = getPersistedRuntimePid(entry.terminal);
-    return !seen.includes(entry.terminal.runtime.sessionId) && (!pid || isProcessAlive(pid));
-  });
-  if (!unseen.length) return;
-  // Remember detection even when the user dismisses the notification.
-  await state.update(NOTICE_KEY, [...new Set([...seen, ...unseen.map((entry) => entry.terminal.runtime.sessionId)])]);
-  await manageLegacySessions(registry);
 }
 
 export async function manageLegacySessions(
@@ -51,18 +41,22 @@ export async function manageLegacySessions(
 const closing = new Map<string, Promise<void>>();
 const confirming = new Set<string>();
 
-async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry: LegacyConsoleRecord): Promise<void> {
+/** The caller has already obtained explicit shutdown confirmation. */
+export async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry: LegacyConsoleRecord): Promise<void> {
   const id = entry.terminal.runtime.sessionId;
   const pending = closing.get(id);
   if (pending) return pending;
   const operation = (async () => {
+    let stopped = false;
     try {
-      await closeLegacySession(entry, registry.nativeHelper);
-      if (!await registry.forgetLegacySession(entry)) {
-        throw new Error("The process has stopped, but its saved shutdown credentials could not be removed.");
+      await closeLegacySession(await registry.resolveLegacySession(entry), registry.nativeHelper);
+      stopped = true;
+      if (!await registry.forgetLegacySession(entry, false)) {
+        throw registry.failure ?? new Error("Saved-file cleanup is pending. Retry through Manage Persistent Sessions.");
       }
     } catch (error) {
-      void vscode.window.showErrorMessage(`Could not close ${label(entry)}: ${error instanceof Error ? error.message : String(error)}`);
+      const result = stopped ? `${label(entry)} has stopped; saved-file cleanup is pending.` : `Could not close ${label(entry)}:`;
+      void vscode.window.showErrorMessage(`${result} ${error instanceof Error ? error.message : String(error)}`);
     }
   })();
   closing.set(id, operation);

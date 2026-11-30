@@ -230,7 +230,10 @@ test("Windows key reads require the native verifier and clear rejected output", 
     child_process: { execFile: (file, args, options, callback) => {
       calls.push({ file, args, options });
       output = Buffer.alloc(32, 42);
-      callback(fail ? new Error("wrong server identity") : null, output, Buffer.alloc(0));
+      const child = new (require('node:events').EventEmitter)();
+      queueMicrotask(() => { child.emit('spawn'); callback(fail ? new Error("wrong server identity") : null, output,
+        Buffer.from(fail ? 'session key pipe belongs to a different process' : '')); });
+      return child;
     } },
     net: { createConnection: () => { throw new Error("must not accept an unverified pipe response"); } },
   }, { "process.platform": '"win32"' });
@@ -333,17 +336,68 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
 }
 
 for (const method of ['readSessionCredential', 'readSessionConnection']) {
-  for (const reason of ['session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out']) {
+  for (const reason of ['session key pipe belongs to a different user', 'session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out', 'All pipe instances are busy. (os error 231)', 'The system cannot find the file specified. (os error 2)', 'The pipe has been ended. (os error 109)']) {
     test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
       const output = Buffer.alloc(32, 42), diagnostics = Buffer.from(reason);
       const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
-        child_process: { execFile: (_file, _args, _options, callback) => callback(new Error('helper failed'), output, diagnostics) },
+        child_process: { execFile: (_file, _args, _options, callback) => {
+          const child = new (require('node:events').EventEmitter)();
+          queueMicrotask(() => { child.emit('spawn'); callback(new Error('helper failed'), output, diagnostics); });
+          return child;
+        } },
       }, { 'process.platform': '"win32"' });
       const identity = { sessionId: randomUUID(), pid: process.pid };
       const pending = method === 'readSessionCredential' ? api[method](identity, '/helper') : api[method](identity.sessionId, '/helper', identity.pid);
-      await assert.rejects(pending, error => error.name === 'BackendAuthenticationError' && error.retryable === reason.includes('timed out'));
+      await assert.rejects(pending, error => reason.includes('timed out') ? error.stage === 'timeout' && error.runtimeRetryable :
+        reason.includes('os error 231') ? error.code === 'EBUSY' && error.runtimeRetryable :
+        /os error (2|109)\)/.test(reason) ? error.stage === 'transport' && error.runtimeRetryable : error.name === 'BackendAuthenticationError' && !error.retryable);
+      if (reason.includes('different user')) await assert.rejects(pending, error => error instanceof api.SessionForeignUserError);
       assert.ok(output.every(byte => byte === 0));
       assert.ok(diagnostics.every(byte => byte === 0));
     });
   }
+}
+
+for (const scenario of ['stale', 'new', 'replaced socket', 'replaced directory', 'permission failure', 'timeout', 'authentication failure', 'symlink', 'foreign socket', 'unsafe directory']) {
+  test(`Unix discovery cleanup preserves safety for ${scenario}`, { skip: process.platform === 'win32' }, async t => {
+    const { EventEmitter } = require('node:events');
+    const identity = { sessionId: randomUUID(), pid: process.pid }, removed = [];
+    let socketStats = 0, directoryStats = 0;
+    const now = Date.now();
+    const stat = (directory, inode) => ({
+      isDirectory: () => directory, isSocket: () => !directory && scenario !== 'symlink',
+      uid: process.getuid() + (!directory && scenario === 'foreign socket' ? 1 : 0),
+      mode: directory ? (scenario === 'unsafe directory' ? 0o777 : 0o700) : 0o600,
+      dev: 1, ino: inode, ctimeMs: now - (scenario === 'new' ? 0 : 60000),
+    });
+    const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
+      child_process: { execFileSync: () => '/private' },
+      fs: { ...fs, realpathSync: { ...fs.realpathSync, native: target => target },
+        lstatSync: target => {
+          if (target.endsWith(identity.sessionId.replaceAll('-', ''))) {
+            return stat(false, scenario === 'replaced socket' && ++socketStats > 1 ? 3 : 2);
+          }
+          if (target.endsWith('.r-console')) {
+            return stat(true, scenario === 'replaced directory' && ++directoryStats > 1 ? 4 : 1);
+          }
+          return stat(true, 1);
+        },
+        unlinkSync: target => removed.push(target),
+      },
+      net: { createConnection: () => {
+        const socket = new EventEmitter();
+        socket.destroy = () => {}; socket.write = () => {};
+        queueMicrotask(() => {
+          if (scenario === 'authentication failure') socket.emit('data', Buffer.alloc(80));
+          else socket.emit('error', Object.assign(new Error('unavailable'), {
+            code: scenario === 'permission failure' ? 'EACCES' : scenario === 'timeout' ? 'ETIMEDOUT' : 'ECONNREFUSED',
+          }));
+        });
+        return socket;
+      } },
+    }, { 'process.platform': '"darwin"' });
+    await assert.rejects(api.readSessionConnection(identity.sessionId));
+    assert.equal(removed.length, scenario === 'stale' ? 1 : 0);
+    if (removed.length) assert.equal(removed[0], `/private/.r-console/${identity.sessionId.replaceAll('-', '')}`);
+  });
 }

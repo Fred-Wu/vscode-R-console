@@ -978,9 +978,12 @@ The handle is used for all protocol commands and for exporting reconnect state.
 ### 4.2 Persisted Console Records
 
 Workspaces store self-managed console records in
-`context.storageUri/persistent-sessions.json`. A window without a folder stores
-its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions.json`.
-The extension saves the window ID in `context.workspaceState` and reuses it on reload.
+`context.storageUri/persistent-sessions-v<protocol>.json`. A window without a folder stores
+its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions-v<protocol>.json`.
+The protocol suffix comes from `BACKEND_PROTOCOL_VERSION`; protocol 4 uses
+`persistent-sessions-v4.json`. The JSON envelope retains its separate storage-format
+`version`, currently 1. The extension saves the window ID in `context.workspaceState`
+and reuses it on reload. Existing unversioned historical files remain in place.
 
 The live runtime broker holds the session connection identity and original launch
 options, including R executable, arguments, working directory and bracketed-paste
@@ -991,14 +994,29 @@ session UUID and PID fields identify the runtime associated with each record.
 `PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
 socket directories or the Windows named-pipe namespace. Each candidate supplies
 its connection record through the same protected broker used for credentials.
-Discovery queries at most 256 candidates with four concurrent requests and a
-five-second scheduling budget; subsequent refreshes continue from the next candidate. The broker retains the original terminal options and session identity,
-bound to the SHA-256 digest of the absolute registry path. A live runtime can restore
+Discovery checks the enumerated candidates with four concurrent requests and a
+five-second scheduling budget. Stale endpoints do not impose a count-based cutoff.
+When the scheduling budget expires, explicit Refresh continues from the next candidate. The broker retains the original terminal options and session identity,
+bound to the SHA-256 digest of the absolute unversioned workspace registry path.
+The scope remains stable across protocol-specific replay filenames. A live runtime can restore
 an empty console view when replay is missing, malformed or cannot be decrypted.
 Valid replay restores its saved UI state after matching a runtime in the same scope.
-Older runtimes without credential-broker support require a new R session.
+Historical incompatible runtimes remain available for manual shutdown.
 
-The single `persistent-sessions.json` stores encrypted replay/UI payloads and their
+On Unix, the broker registers a process-exit handler so normal R shutdown removes
+its socket even when R exits without unwinding Rust stack frames. Rust destruction
+also removes the endpoint. Cleanup checks the creating process and socket identity;
+forked R children leave the parent's endpoint intact. Windows closes named-pipe
+endpoints when the owning runtime exits.
+
+Discovery removes abandoned Unix socket paths after a refused connection. A
+30-second startup grace and revalidation of the private socket and parent-directory
+identities protect recent or replaced endpoints. Permission errors, timeouts and
+authentication failures preserve the endpoint. Abrupt termination can leave a socket
+until a subsequent explicit discovery scan confirms it is stale.
+
+
+The current protocol's versioned JSON file stores encrypted replay/UI payloads and their
 non-secret identities. Each session uses its own AES-256-GCM key, fresh 96-bit nonces,
 and 128-bit authentication tags. The registry path, format version, session UUID and
 runtime PID form authenticated associated data. The cleartext JSON envelope contains
@@ -1040,12 +1058,8 @@ connection-credential (`RCA1`) requests return independent session secrets. Reco
 registration (`RCP3`) and retrieval (`RCG3`) bind immutable terminal options to one
 window scope and allow at most 64 KiB. Requests and responses have bounded deadlines. The
 Windows client acknowledges receipt before the server disconnects the pipe.
-Runtime initialization registers these options and the workspace scope before the
-first authenticated runtime connection. Registration uses the existing broker and
-runs independently of the replay save queue. A failed registration consumes a
-startup connection attempt; until it succeeds, reconnect state is unavailable and
-the host retains its bounded initial connection lifetime. Replay saving also checks
-registration before encrypting a session's display state.
+Runtime registration uses the existing broker independently of the replay save
+queue. Registration is required before persistent attachment and replay saving.
 Windows key reads run through the bundled native helper, which holds the connected
 pipe while verifying `GetNamedPipeServerProcessId` against the expected runtime PID
 and comparing the server's process-token user SID with its own. It requests only
@@ -1065,8 +1079,13 @@ save before detaching. Encryption failures are isolated per session: healthy rec
 are committed, and failed sessions retain their last saved ciphertext when available.
 A new session with an unavailable key remains pending for a later save. An incomplete
 save returns failure and reports the affected persistence limitation while preserving
-successful updates. Explicitly removed sessions are pruned; opaque records retained
-during loading remain available for retry. VS Code reloads retrieve keys from the surviving runtimes.
+successful updates. Confirmed terminated sessions are pruned. Other live sessions
+retain their ciphertext, including sessions whose replay has not been requested. Permanent key failures stay paused while
+their session or retained ciphertext remains, until explicit retry, confirmed shutdown,
+or record removal.
+Saves with unchanged encrypted rows verify the registry without launching the lock
+helper or rewriting it. Healthy sessions continue saving through the normal locked path.
+Selected reattachments retrieve replay keys from their surviving runtimes.
 R exit, crash or reboot ends the key lifetime and makes the associated encrypted
 replay unrecoverable. Session persistence requires a living runtime.
 
@@ -1074,11 +1093,9 @@ Registry reads accept regular files up to 64 MiB and at most 256 session records
 Encrypted session identities must be unique before any key retrieval or decryption.
 An ambiguous registry remains intact with saving disabled. Duplicate identities in
 an outgoing snapshot reject that save while preserving the existing file.
-Registry verification and replacement/deletion run under an exclusive OS file lock
-held by the bundled native helper. The helper acknowledges acquisition over stdout
-and holds the lock until its parent closes stdin. Acquisition fails promptly when
-another writer owns the lock. Conflicting snapshots retain the existing file;
-reloading the registry permits a subsequent save of the combined current records.
+Registry replacement and deletion verify the current file under an exclusive OS lock
+held by the bundled native helper. Conflicting snapshots preserve the existing file
+until an explicit retry reloads the current records.
 The OS releases locks on process exit, including crashes. A stable empty `.lock`
 file remains beside a previously persisted registry; it contains no session data
 and is never unlinked during normal operation. A window that has never persisted
@@ -1087,47 +1104,101 @@ Reads stop at the byte limit even if a file grows after its initial size check.
 The same limits protect reads before replacement and newly encoded registry writes.
 An oversized or invalid registry remains intact, disables saving for that registry,
 and reports the problem while ordinary console creation remains available.
-Loading and saving process at most four records concurrently. Each operation admits
-new key requests for five seconds; already-started requests retain their transport
-timeouts (three seconds on Unix and 3.5 seconds for the Windows helper). Unread records
-retain their ciphertext, failed saves retain previous ciphertext where available,
-and disposal stops queued key requests. These limits apply before ciphertext authentication.
-Records skipped when the retrieval budget expires receive priority on the next
-load. Saves place those unread records before previously attempted unread records,
-preserving that priority across registry reopen. Decrypted records are returned in
-registry order, independently of key retrieval order.
+Selected reattachment retrieves one replay key. Saves process at most four records
+concurrently and admit new key requests for five seconds. Already-started requests
+retain their transport timeouts (three seconds on Unix and 3.5 seconds for the
+Windows helper). Unrequested records retain their ciphertext, failed saves retain
+previous ciphertext where available, and disposal stops queued key requests.
+These limits apply before ciphertext authentication.
 
 Ctrl+L clears captured console output from the in-memory replay. The next
 successful registry save records that cleared replay, normally within the
-five-second heartbeat or during detach/deactivation. The current draft input
-and reconnect record remain available. Command history has its own storage
-and deletion command.
+five-second heartbeat or during detach/deactivation. Unsubmitted typed or pasted
+input stays in the active console only. Detach discards it before capturing replay,
+without submitting it or interrupting running commands. Reattachment starts with an
+empty input buffer and cursor; historical draft fields are ignored. Previously
+submitted commands and output provide optional visual continuity. Command history
+has its own storage and deletion command.
 
 ### 4.3 Registry Loading And Pruning
 
-On activation, `extension.ts` discovers its live sessions through
-`src/Runtime/sessions/sessionReconnectStore.ts`, then loads matching replay from
-`persistent-sessions.json` through `src/Runtime/sessions/persistentSessionRegistry.ts`.
+Extension activation creates the storage infrastructure and registers commands.
+Contributed R Console commands activate the extension on demand. VS Code startup,
+editor language and file type have no console activation event. Activation starts
+one background broker discovery pass for surviving sessions and
+automatically offers verified shutdown of incompatible runtimes. The requested command runs independently
+of discovery and the notification response. Discovery reads workspace-scoped
+runtime metadata without retrieving credentials, decrypting replay or reading
+bootstraps. Windows uses the native broker helper. The manager shares a pending
+activation discovery pass; later openings and Refresh start a new pass.
 
-Live session discovery validates the broker's session identity, PID, protocol and
-workspace-scoped launch options before reattachment. Saved replay is validated
-independently and applied only to its matching live runtime. Missing or invalid
-replay permits an empty console view; it does not prevent runtime recovery.
+Opening **Manage Persistent Sessions** or choosing **Refresh** enumerates broker
+endpoints through `src/Runtime/sessions/sessionReconnectStore.ts`. Concurrent
+requests share one bounded discovery pass. The manager merges discovered identities
+with live views and retained detach snapshots. It also reads bounded historical
+plaintext registry metadata to identify incompatible sessions. This read performs no
+replay decryption or bootstrap access. Incomplete discovery appears in the
+picker, where Refresh can retry; available sessions remain actionable.
 
-Entries with dead runtime PIDs are pruned when the registry is saved. Each file
-holds the sessions for its workspace or folderless window. Removing one session
-preserves the remaining records; removing the last record deletes the file.
-Activation saves the pruned registry, cleaning up records left after a crash or
-reboot. An empty window keeps its registry absent. Live entries
-whose keys are temporarily unavailable or whose authentication fails retain their
-original ciphertext for retry; other sessions remain usable. Decrypted incompatible
-records are retained for authenticated shutdown only, not for reattachment.
-Unreadable or malformed registry files are preserved and saving is disabled.
+Creating a console launches its own runtime directly and registers its identity
+through its startup transport. Historical replay and cleanup are independent of
+runtime startup. A replay save reads bounded envelope metadata to preserve existing
+ciphertext; it retrieves keys only for the current snapshots being saved.
 
-Protocol incompatibility ends the old persistent-session lifecycle. Activation reads
-the existing registry, identifies incompatible records and checks PID liveness. It
-warns once per detected old session and offers **Close Old Session** and **Cancel**.
-With multiple old sessions, Close opens a picker for selecting which to shut down.
+Selecting a detached discovered session retrieves optional replay for that identity
+through `src/Runtime/sessions/persistentSessionRegistry.ts`. Only that session's key
+is requested. Live session discovery validates identity, PID, protocol and scoped
+launch options; replay is independently validated against that identity. Missing,
+invalid or unavailable replay permits an empty console view. A discovered record
+carries an explicit runtime-only marker and cannot overwrite historical output.
+After attachment, snapshots exported by the live terminal can update saved replay.
+
+Each registry belongs to a workspace or folderless window. Saves preserve live
+ciphertext outside the current snapshots. Confirmed terminated runtimes are pruned
+without decrypting other records; removing the last record deletes the file.
+Malformed and unreadable files remain intact with saving paused. Idle activation,
+manager discovery and deactivation without console snapshots leave replay untouched.
+
+Persistence uses structured, sanitized failures and deduplicates unresolved errors.
+A shared launch guard pauses a failed native executable until explicit recovery.
+Cleanup has independent retry state and precedes replay encoding. Confirmed temporary
+contention permits five retries at five-second intervals; other failures pause the
+affected work. **Retry Saving and Cleanup** explicitly resumes affected persistence
+using current snapshots and envelope metadata. It performs no discovery or historical
+replay decryption. Locking and digest checks protect every replacement and deletion.
+
+Broker-backed sessions retain discovery metadata in runtime memory. Activation
+compares discovered protocols with the current protocol and offers shutdown of
+incompatible runtimes, including sessions surviving a protocol upgrade. Both
+compatible and incompatible broker metadata stay in extension-host memory while
+the extension is active.
+
+Pre-broker historical sessions use a bounded workspace-state fallback containing
+UUID, PID, protocol, port, working directory and available display names, without
+credentials or replay. This preserves their visibility when historical credentials
+are unavailable; attempted shutdown then reports an actionable error. Fallback
+writes merge successfully read saved metadata before persisting, so recovery from
+a read failure preserves entries whose original historical file is unavailable.
+
+The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
+while any recorded historical session remains alive or unidentified. Its credentials
+are used only after explicit shutdown confirmation. Historical bootstrap identity
+evidence also remains until that session exits. New consoles save to their own
+protocol-versioned file without modifying the historical file. No migration occurs.
+An existing unversioned encrypted file can supply optional replay for a selected
+compatible runtime; fresh snapshots are saved to the current protocol's file.
+Historical encrypted files retain live ciphertext and are cleaned after runtime exit.
+
+The startup notification retains its existing Close Old Session and Cancel actions.
+After dismissal, Manage Persistent Sessions includes incompatible runtimes under
+Close Session and Close All Sessions, with incompatible counts in the action menu.
+Their first-line description is “Incompatible — cannot attach; shutdown recommended.”
+The detail line retains the working directory and session ID. Attach and Detach
+operations select only compatible sessions. Refresh updates the list without
+repeating the startup notification. Close All confirms the incompatible count and
+uses each selected runtime's verified shutdown path. The retained historical
+records stay separate from current replay, so declining shutdown continues to leave
+the same entry and verified Close actions available after reload.
 
 Confirmed shutdown uses the saved port and session-specific credential for mutual
 authentication. The backend must report the recorded PID, protocol version,
@@ -1135,6 +1206,13 @@ embedded-R identity and shutdown capability before receiving the sole command,
 `shutdown`. After process exit is confirmed, cleanup unlinks that session's
 bootstrap. The old registry is removed when all its recorded sessions have exited.
 Partial shutdown preserves the remaining old registry and live sessions' files.
+Permanent shutdown uses cleanup-only persistence operations, preserving surviving
+encrypted rows without exporting snapshots or retrieving their replay keys.
+Historical shutdown cleanup operates on historical files independently of current
+replay availability. Each historical file is attempted even when another file has
+failed; affected files retain their failure and retry state.
+Successful bootstrap cleanup clears its failure state even while that registry is
+retained for other sessions.
 Authentication or shutdown failure is reported and never triggers process killing.
 
 Cancel leaves the old process and files untouched. The existing persistence
@@ -1142,14 +1220,10 @@ heartbeat also runs while obsolete persistence remains, even with no current con
 If an old R session subsequently exits, the heartbeat removes its bootstrap and
 removes the registry once the remaining sessions have exited.
 
-Creating a new R Console begins a new persistent-session lifecycle. After validating
-the R launch options and before starting the runtime, the extension discards the
-obsolete registry and known old bootstrap files, including those of old processes
-still running. Those processes continue independently. Current-protocol encrypted
-records sharing a registry remain intact; incompatible rows are discarded. The new
-console uses ordinary runtime-memory registration and encrypted replay saving.
-Reattachment does not reset persistence. File deletion failures report an error and
-prevent creation until cleanup can be retried.
+A successfully started new R Console schedules cleanup of already-ended sessions.
+Living incompatible sessions keep their historical files, bootstraps and indexed
+metadata. File deletion failures preserve the affected data and remain available for
+explicit retry. Current runtime startup and versioned replay saving remain independent.
 
 Old replay and credentials are never migrated or written to SecretStorage. Registry
 changes remain protected by the file lock and digest check. Bootstrap cleanup uses
@@ -1217,8 +1291,9 @@ continuation boundaries, including literal newlines and cursor positions.
 
 Attaching a detached console follows this implementation path:
 
-1. The existing persistent-session manager loads the selected runtime records and
-   combines current settings with persisted launch options.
+1. The persistent-session manager uses the selected in-memory session record and
+   combines current settings with its retained launch options. Authentication runs
+   for that runtime when the user selects Attach.
 2. `RTerminal` rebuilds the frontend and terminal replay, then starts runtime IPC
    reattachment with three sequential attempts. The terminal retains its restoration
    mode throughout its lifetime, so opening its view can only use the original runtime.
@@ -1229,7 +1304,7 @@ Attaching a detached console follows this implementation path:
    submitting its command only at an empty main prompt.
 
 Input changes schedule one deferred readiness check after the complete edit.
-Clearing a restored draft resumes pending attachment when live prompt state and
+Clearing input typed during attachment resumes it when live prompt state and
 the existing submission guards permit it. Buffered paste, queued input, running
 commands, and nested prompts defer attachment. The check preserves the current
 attempt count and leaves an exhausted attempt sequence blocked until recovery

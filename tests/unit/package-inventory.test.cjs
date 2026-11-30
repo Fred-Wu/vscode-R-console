@@ -895,8 +895,11 @@ test("a renamed library stays suspended when its original path is recreated", as
   await settle(() => matchesDescription(changes.at(-1).packages.get("example"), path.join(library, "example")));
 });
 
+// Control notifications so ancestor events cannot restore the failed watcher
+// before these tests observe its recovery backoff.
 test("healthy library events refresh during a different library's recovery backoff", async t => {
-  const { libraries: [first, second], inventory, changes, install, settle } = fixture(t);
+  const control = controlledWatches();
+  const { libraries: [first, second], inventory, changes, install, settle } = fixture(t, 0, { watch: control.watch });
   install(first);
   install(second);
   inventory.setLibraryPaths([first, second]);
@@ -907,6 +910,7 @@ test("healthy library events refresh during a different library's recovery backo
   assert.ok(inventory.retryTimer);
   fs.rmSync(path.join(second, "example"), { recursive: true });
   install(second, "2.0");
+  control.handles.get(second).trigger("rename", "example");
   const deadline = Date.now() + 3000;
   while (!matchesDescription(changes.at(-1).libraries[1].packages.get("example"), path.join(second, "example"))) {
     assert.ok(Date.now() < deadline, "healthy library must refresh before recovery retry");
@@ -917,7 +921,8 @@ test("healthy library events refresh during a different library's recovery backo
 });
 
 test("a queued healthy scan is not cancelled by another library's watcher failure", async t => {
-  const { libraries: [first, second], inventory, changes, install, settle } = fixture(t);
+  const control = controlledWatches();
+  const { libraries: [first, second], inventory, changes, install, settle } = fixture(t, 0, { watch: control.watch });
   install(first);
   install(second);
   inventory.setLibraryPaths([first, second]);
@@ -925,6 +930,7 @@ test("a queued healthy scan is not cancelled by another library's watcher failur
   inventory.retryDelay = 10000;
   fs.rmSync(path.join(second, "example"), { recursive: true });
   install(second, "2.0");
+  control.handles.get(second).trigger("rename", "example");
   const eventDeadline = Date.now() + 2000;
   while (!inventory.timer) {
     assert.ok(Date.now() < eventDeadline, "healthy library must schedule a scan");

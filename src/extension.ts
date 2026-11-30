@@ -21,12 +21,15 @@ import {
   getPersistentSessionRegistryPath,
   getPersistedRuntimePid,
   hasLivePersistedRuntime,
+  isProcessAlive,
+  type LegacyConsoleRecord,
   type PersistedConsoleRecord,
   type TerminalContext,
 } from "./Runtime/sessions/persistentSessionRegistry";
-import { showLegacySessionNotice, manageLegacySessions, closeLegacyConsoleView } from "./Terminal/rTerminal/legacySessionNotice";
+import { manageLegacySessions, closeLegacyConsoleView, closeSelectedLegacySession } from "./Terminal/rTerminal/legacySessionNotice";
 import { readSessionRegistryKey } from "./Runtime/sessions/sessionRegistryKey";
 import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
+import { retryNativeHost, sessionFailure } from "./Runtime/sessions/sessionFailure";
 
 type ConsoleRecord = {
   rTerminal: RTerminal;
@@ -39,6 +42,7 @@ type ConsoleRecord = {
 };
 
 type ManagedPersistentSession = {
+  incompatible?: false;
   sessionId: string;
   entry: PersistedConsoleRecord;
   attachedRecord?: ConsoleRecord;
@@ -46,12 +50,22 @@ type ManagedPersistentSession = {
   attached: boolean;
 };
 
+type ManagedLegacySession = {
+  incompatible: true;
+  sessionId: string;
+  entry: LegacyConsoleRecord;
+  pid?: number;
+  attached: false;
+};
+type ManagedSession = ManagedPersistentSession | ManagedLegacySession;
+const isCompatibleSession = (session: ManagedSession): session is ManagedPersistentSession => !session.incompatible;
+
 type ManageAction = vscode.QuickPickItem & {
-  action: "attach" | "attachAll" | "detach" | "detachAll" | "close" | "closeAll" | "refresh" | "legacy";
+  action: "attach" | "attachAll" | "detach" | "detachAll" | "close" | "closeAll" | "refresh" | "retryPersistence";
 };
 
-type ManagedSessionPick = vscode.QuickPickItem & {
-  session: ManagedPersistentSession;
+type ManagedSessionPick<T extends ManagedSession> = vscode.QuickPickItem & {
+  session: T;
 };
 
 const terminalToRecord: Map<vscode.Terminal, ConsoleRecord> = new Map();
@@ -74,6 +88,7 @@ let persistentRegistry: PersistentSessionStorage | undefined;
 let persistDebounceTimer: NodeJS.Timeout | undefined;
 let persistHeartbeatTimer: NodeJS.Timeout | undefined;
 let extensionHostDeactivating = false;
+let persistentCleanupRequested = false;
 
 function trackTerminalCleanup(cleanup: Promise<void>): void {
   pendingTerminalCleanups.add(cleanup);
@@ -105,8 +120,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   persistentRegistry = new PersistentSessionStorage(await getPersistentSessionRegistryPath(context),
     identity => readSessionRegistryKey(identity, getBundledRustSidecarPath(context.extensionUri.fsPath)),
     message => { void vscode.window.showErrorMessage(message); },
-    getBundledRustSidecarPath(context.extensionUri.fsPath));
-  await initializePersistentSessionRegistry();
+    getBundledRustSidecarPath(context.extensionUri.fsPath), undefined, context.workspaceState);
+  persistentSessionRecords.clear();
+  persistentCleanupRequested = false;
   startPersistentSessionRegistry(context);
   context.subscriptions.push(
     vscode.commands.registerCommand("r-console.createTerminal", () => {
@@ -151,23 +167,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  disposeStalePersistentTerminalViews();
   syncTerminalRecordsFromWindow();
   setRConsoleActiveContext(vscode.window.activeTerminal);
-  void showLegacySessionNotice(context.workspaceState, persistentRegistry).catch(() => {});
+  void offerLegacySessionsAtStartup(persistentRegistry);
 }
 
-async function initializePersistentSessionRegistry(): Promise<void> {
-  persistentSessionRecords.clear();
-  const records = await loadPersistentSessionsFromDisk();
-  for (const entry of records) {
-    persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+async function offerLegacySessionsAtStartup(registry: PersistentSessionStorage): Promise<void> {
+  try {
+    await discoverManagedPersistentSessions();
+    if (extensionHostDeactivating || persistentRegistry !== registry) return;
+    if (!registry.discovery.complete) {
+      const detail = registry.discovery.failure ? ` ${registry.discovery.failure.message}` : "";
+      void vscode.window.showErrorMessage(`Could not check all running R Console sessions.${detail} Open Manage Persistent Sessions and select Refresh to retry.`);
+    }
+    const entries = registry.legacySessions;
+    if (!entries.length) return;
+    await manageLegacySessions(registry, entries);
+  } catch (error) {
+    if (extensionHostDeactivating || persistentRegistry !== registry) return;
+    const failure = sessionFailure(error, "read", error instanceof SyntaxError ? "invalid" : "file");
+    void vscode.window.showErrorMessage(`Could not check older R Console sessions. ${failure.message} Open Manage Persistent Sessions to retry.`);
   }
-  await persistPersistentSessions();
-}
-
-async function loadPersistentSessionsFromDisk(): Promise<PersistedConsoleRecord[]> {
-  return await persistentRegistry?.load() ?? [];
 }
 
 function normalizeRExecutablePathForComparison(rPath: string): string {
@@ -261,8 +281,6 @@ async function createRTerminal(
     return;
   }
 
-  if (persistentRegistry && !await persistentRegistry.beginNewSession()) return;
-
   const rTerminal = new RTerminal(options, context.extensionPath, undefined, undefined, {
     folder: context.globalStorageUri.fsPath,
     state: context.globalState,
@@ -274,7 +292,8 @@ async function createRTerminal(
     rTerminal,
     inSideEditor
       ? { kind: "editor", viewColumn: vscode.ViewColumn.Beside }
-      : { kind: "panel" }
+      : { kind: "panel" },
+    true
   );
 
   attachTerminal(record);
@@ -335,14 +354,14 @@ function setRConsoleActiveContext(
 }
 
 async function managePersistentSessions(context: vscode.ExtensionContext, review?: RecoveryReview): Promise<void> {
-  let sessions = await refreshManagedPersistentSessions();
+  let sessions = review ? refreshManagedPersistentSessions() : await discoverManagedPersistentSessions();
   if (review && (review.action === "retry" || review.action === "close") && Array.isArray(review.sessionIds)) {
     const requested = new Set(review.sessionIds);
     const failed = sessions.filter(session => requested.has(session.sessionId) && currentAttachmentFailure(session));
     const selected = await pickPersistentSessions(failed,
       review.action === "retry" ? "Review failed sessions to retry" : "Review failed R runtimes to close permanently", true);
     // Revalidate after the review; a background success must never be closed by a stale notification.
-    const refreshed = await refreshManagedPersistentSessions();
+    const refreshed = refreshManagedPersistentSessions();
     const chosen = new Set(selected.map(session => session.sessionId));
     const remaining = refreshed.filter(session => chosen.has(session.sessionId) && currentAttachmentFailure(session));
     if (remaining.length) {
@@ -351,47 +370,35 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
     }
     return;
   }
-  if (sessions.length === 0) {
-    if (persistentRegistry?.legacySessions.length) {
-      await manageLegacySessions(persistentRegistry);
-    } else {
-      void vscode.window.showInformationMessage("No persistent R console sessions are running.");
-    }
-    return;
-  }
-
+  if (showPersistentSessionStatus(sessions)) return;
   while (true) {
+    const compatible = sessions.filter(isCompatibleSession);
     const action = await pickManageAction(sessions);
     if (!action) {
       return;
     }
 
-    if (action.action === "legacy" && persistentRegistry) {
-      await manageLegacySessions(persistentRegistry);
-      return;
+    if (action.action === "retryPersistence" && persistentRegistry) {
+      persistentRegistry.retry();
+      await retryNativeHost(persistentRegistry.nativeHelper, () => flushPersistPersistentSessions(true));
+      sessions = includeLegacySessions(refreshManagedPersistentSessions());
+      continue;
     }
 
     if (action.action === "refresh") {
-      sessions = await refreshManagedPersistentSessions();
-      if (sessions.length === 0) {
-        if (persistentRegistry?.legacySessions.length) {
-          await manageLegacySessions(persistentRegistry);
-        } else {
-          void vscode.window.showInformationMessage("No persistent R console sessions are running.");
-        }
-        return;
-      }
+      sessions = await discoverManagedPersistentSessions();
+      if (showPersistentSessionStatus(sessions)) return;
       continue;
     }
 
     if (action.action === "attachAll") {
-      await attachPersistentSessions(sessions.filter((session) => !session.attached), context);
+      await attachPersistentSessions(compatible.filter((session) => !session.attached), context);
       return;
     }
 
     if (action.action === "attach") {
       const selected = await pickPersistentSessions(
-        sessions.filter((session) => !session.attached || currentAttachmentFailure(session)),
+        compatible.filter((session) => !session.attached || currentAttachmentFailure(session)),
         "Select persistent R console sessions to attach"
       );
       if (selected.length > 0) {
@@ -401,13 +408,13 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
     }
 
     if (action.action === "detachAll") {
-      detachPersistentSessions(sessions.filter((session) => session.attached));
+      detachPersistentSessions(compatible.filter((session) => session.attached));
       return;
     }
 
     if (action.action === "detach") {
       const selected = await pickPersistentSessions(
-        sessions.filter((session) => session.attached),
+        compatible.filter((session) => session.attached),
         "Select persistent R console sessions to detach"
       );
       if (selected.length > 0) {
@@ -432,14 +439,44 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
   }
 }
 
-async function refreshManagedPersistentSessions(): Promise<ManagedPersistentSession[]> {
-  for (const entry of await loadPersistentSessionsFromDisk()) {
-    persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+async function discoverManagedPersistentSessions(): Promise<ManagedSession[]> {
+  const registry = persistentRegistry;
+  if (registry) {
+    await retryNativeHost(registry.nativeHelper, async () => {
+      const entries = await registry.discover();
+      if (extensionHostDeactivating || persistentRegistry !== registry) return;
+      for (const entry of entries) {
+        const id = entry.terminal.runtime.sessionId;
+        // Locally captured output and names take precedence over discovery metadata.
+        if (!persistentSessionRecords.has(id) || persistentSessionRecords.get(id)?.runtimeOnly) {
+          persistentSessionRecords.set(id, entry);
+        }
+      }
+    });
   }
+  disposeStalePersistentTerminalViews();
+  return includeLegacySessions(refreshManagedPersistentSessions());
+}
+
+function includeLegacySessions(current: ManagedPersistentSession[]): ManagedSession[] {
+  const identities = new Set(current.map(session => session.sessionId));
+  const legacy = (persistentRegistry?.legacySessions ?? []).filter(entry => !identities.has(entry.terminal.runtime.sessionId));
+  return [...current, ...legacy.map((entry): ManagedLegacySession => ({
+    incompatible: true, sessionId: entry.terminal.runtime.sessionId, entry,
+    pid: getPersistedRuntimePid(entry.terminal), attached: false,
+  }))];
+}
+
+function showPersistentSessionStatus(sessions: readonly ManagedSession[]): boolean {
+  if (sessions.length > 0 || persistentRegistry?.legacySessions.length) return false;
+  if (persistentRegistry?.discovery.complete === false || persistentRegistry?.failure || persistentRegistry?.hasPendingCleanup) return false;
+  void vscode.window.showInformationMessage("No persistent R Console sessions were found for this workspace.");
+  return true;
+}
+
+function refreshManagedPersistentSessions(): ManagedPersistentSession[] {
   prunePersistentSessionRegistry();
-  const sessions = collectManagedPersistentSessions();
-  void persistPersistentSessions();
-  return sessions;
+  return collectManagedPersistentSessions();
 }
 
 function collectManagedPersistentSessions(): ManagedPersistentSession[] {
@@ -459,8 +496,9 @@ function collectManagedPersistentSessions(): ManagedPersistentSession[] {
     if (!record.rTerminal.isRunning()) {
       continue;
     }
-    const terminal = record.rTerminal.exportPersistentState() ??
-      (record.sessionId ? persistentSessionRecords.get(record.sessionId)?.terminal : undefined);
+    const exported = record.rTerminal.exportPersistentState();
+    const retained = record.sessionId ? persistentSessionRecords.get(record.sessionId) : undefined;
+    const terminal = exported ?? retained?.terminal;
     if (!terminal) continue;
     const sessionId = terminal.runtime.sessionId;
     const terminalName = captureCustomConsoleName(record);
@@ -469,6 +507,7 @@ function collectManagedPersistentSessions(): ManagedPersistentSession[] {
       terminal,
       location: record.location,
       terminalName,
+      ...(!exported && retained?.runtimeOnly ? { runtimeOnly: true as const } : {}),
     };
     persistentSessionRecords.set(sessionId, entry);
     sessions.set(sessionId, {
@@ -489,20 +528,21 @@ function prunePersistentSessionRegistry(): void {
   for (const [sessionId, entry] of persistentSessionRecords) {
     if (!hasLivePersistedRuntime(entry)) {
       persistentSessionRecords.delete(sessionId);
+      persistentCleanupRequested = true;
     }
   }
 }
 
 async function pickManageAction(
-  sessions: readonly ManagedPersistentSession[]
+  sessions: readonly ManagedSession[]
 ): Promise<ManageAction | undefined> {
-  const detachedCount = sessions.filter((session) => !session.attached).length;
-  const attachedCount = sessions.length - detachedCount;
+  const compatible = sessions.filter(isCompatibleSession);
+  const incompatibleCount = sessions.length - compatible.length;
+  const runningDescription = `${sessions.length} running${incompatibleCount ? ` · ${incompatibleCount} incompatible` : ""}`;
+  const detachedCount = compatible.filter((session) => !session.attached).length;
+  const attachedCount = compatible.length - detachedCount;
   const retryCount = sessions.filter(session => session.attached && currentAttachmentFailure(session)).length;
   const actions: ManageAction[] = [];
-  if (persistentRegistry?.legacySessions.length) {
-    actions.push({ label: "Close Old Session...", description: "Sessions using an older connection protocol", action: "legacy" });
-  }
 
   if (detachedCount > 0) {
     actions.push(
@@ -541,12 +581,12 @@ async function pickManageAction(
   actions.push(
     {
       label: "Close Session...",
-      description: `${sessions.length} running`,
+      description: runningDescription,
       action: "close",
     },
     {
       label: "Close All Sessions",
-      description: `${sessions.length} running`,
+      description: runningDescription,
       action: "closeAll",
     },
     {
@@ -555,24 +595,32 @@ async function pickManageAction(
     }
   );
 
+  if (persistentRegistry?.failure || persistentRegistry?.hasPendingCleanup) {
+    actions.push({ label: "Retry Saving and Cleanup", action: "retryPersistence",
+      detail: persistentRegistry.failure?.message ?? "Saved-file cleanup is pending." });
+  }
+
   return vscode.window.showQuickPick(actions, {
-    placeHolder: "Manage persistent R console sessions",
+    placeHolder: persistentRegistry?.discovery.complete === false
+      ? "Session discovery incomplete. Refresh to retry."
+      : "Manage persistent R console sessions",
   });
 }
 
-async function pickPersistentSessions(
-  sessions: readonly ManagedPersistentSession[],
+async function pickPersistentSessions<T extends ManagedSession>(
+  sessions: readonly T[],
   placeHolder: string,
   preselect = false
-): Promise<ManagedPersistentSession[]> {
+): Promise<T[]> {
   if (sessions.length === 0) {
     void vscode.window.showInformationMessage("No matching persistent R console sessions are running.");
     return [];
   }
 
-  const picks = sessions.map((session): ManagedSessionPick => ({
+  const picks = sessions.map((session): ManagedSessionPick<T> => ({
     label: formatManagedSessionLabel(session),
-    description: currentAttachmentFailure(session)?.stage === "runtime" ? "runtime connection failed"
+    description: session.incompatible ? "Incompatible — cannot attach; shutdown recommended."
+      : currentAttachmentFailure(session)?.stage === "runtime" ? "runtime connection failed"
       : currentAttachmentFailure(session)?.stage === "vscode-r" ? "console usable; vscode-R attachment failed"
       : session.attached ? "attached" : "detached",
     picked: preselect,
@@ -587,8 +635,8 @@ async function pickPersistentSessions(
   return selected?.map((pick) => pick.session) ?? [];
 }
 
-function currentAttachmentFailure(session: ManagedPersistentSession): Extract<AttachmentResult, { status: "failed" }> | undefined {
-  if (attachmentOperations.has(session.sessionId)) return;
+function currentAttachmentFailure(session: ManagedSession): Extract<AttachmentResult, { status: "failed" }> | undefined {
+  if (session.incompatible || attachmentOperations.has(session.sessionId)) return;
   const state = session.attachedRecord?.rTerminal.attachment;
   if (state) return state.failure;
   return attachmentFailures.get(session.sessionId);
@@ -616,6 +664,7 @@ async function reportAttachmentFailures(sessions: readonly ManagedPersistentSess
 }
 
 async function attachPersistentSessions(sessions: readonly ManagedPersistentSession[], context: vscode.ExtensionContext): Promise<void> {
+  if (sessions.length) persistentRegistry?.retry();
   const liveViews = new Map(collectManagedPersistentSessions().map(session => [session.sessionId, session]));
   const unique = [...new Map(sessions.map(session => [session.sessionId, liveViews.get(session.sessionId) ?? session])).values()];
   let completed: ManagedPersistentSession[] = [];
@@ -638,7 +687,8 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
     let operation = attachmentOperations.get(session.sessionId);
     if (operation) { await operation; return; }
     attachmentFailures.delete(session.sessionId);
-    operation = attachPersistentSession(session, context).catch((error): AttachmentResult => ({
+    const attach = () => attachPersistentSession(session, context);
+    operation = (persistentRegistry ? retryNativeHost(persistentRegistry.nativeHelper, attach) : attach()).catch((error): AttachmentResult => ({
       status: "failed", stage: "runtime", message: error instanceof Error ? error.message : String(error),
     }));
     attachmentOperations.set(session.sessionId, operation);
@@ -667,6 +717,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
   }
   if (!hasLivePersistedRuntime(session.entry)) {
     persistentSessionRecords.delete(session.sessionId);
+    persistentCleanupRequested = true;
     return { status: "cancelled" };
   }
   const currentOptions = resolveRTerminalOptions();
@@ -702,6 +753,10 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     ...persistedOptions,
     rArgs: [...persistedOptions.rArgs],
   };
+
+  if (persistentRegistry && session.entry.runtimeOnly) {
+    session.entry = await persistentRegistry.restoreReplay(session.entry);
+  }
 
   const terminalName =
     session.entry.terminalName &&
@@ -772,18 +827,20 @@ function revealConsoleRecord(record: ConsoleRecord): void {
 }
 
 async function closePersistentSessions(
-  sessions: readonly ManagedPersistentSession[],
+  sessions: readonly ManagedSession[],
   context: vscode.ExtensionContext,
   failedOnly = false
 ): Promise<void> {
-  let liveSessions = sessions.filter((session) => hasLivePersistedRuntime(session.entry));
+  let liveSessions = sessions.filter(session => session.incompatible
+    ? session.pid !== undefined && isProcessAlive(session.pid) : hasLivePersistedRuntime(session.entry));
   if (liveSessions.length === 0) {
     void vscode.window.showInformationMessage("No selected persistent R console sessions are still running.");
     return;
   }
 
+  const incompatibleCount = liveSessions.filter(session => session.incompatible).length;
   const result = await vscode.window.showWarningMessage(
-    `Close ${liveSessions.length} persistent R console session${liveSessions.length === 1 ? "" : "s"} permanently?`,
+    `Close ${liveSessions.length} persistent R console session${liveSessions.length === 1 ? "" : "s"} permanently?${incompatibleCount ? ` Includes ${incompatibleCount} incompatible.` : ""}`,
     { modal: true },
     "Close"
   );
@@ -793,21 +850,23 @@ async function closePersistentSessions(
 
   if (failedOnly) {
     const selected = new Set(liveSessions.map(session => session.sessionId));
-    liveSessions = (await refreshManagedPersistentSessions()).filter(session =>
+    liveSessions = refreshManagedPersistentSessions().filter(session =>
       selected.has(session.sessionId) && currentAttachmentFailure(session));
   }
-  const detachedSessions = liveSessions.filter((session) => !session.attachedRecord);
+  for (const session of liveSessions) {
+    if (session.incompatible && persistentRegistry) await closeSelectedLegacySession(persistentRegistry, session.entry);
+  }
+  const compatible = liveSessions.filter(isCompatibleSession);
+  const detachedSessions = compatible.filter((session) => !session.attachedRecord);
   await closeDetachedPersistentSessions(detachedSessions, context);
 
-  for (const session of liveSessions) {
+  for (const session of compatible) {
     if (session.attachedRecord) {
       if (await closeConsoleRecordPermanently(session.attachedRecord)) {
         attachmentFailures.delete(session.sessionId);
       }
     }
   }
-
-  void persistPersistentSessions();
 }
 
 async function closeDetachedPersistentSessions(
@@ -831,13 +890,14 @@ async function closeDetachedPersistentSessions(
       disposeVscodeRIntegrationForRuntimeSession(session.sessionId);
       persistentSessionRecords.delete(session.sessionId);
       attachmentFailures.delete(session.sessionId);
+      await cleanupPersistentSessions();
     } catch (error) {
       void vscode.window.showErrorMessage(`Could not close ${formatManagedSessionLabel(session)}: ${String(error)}. Its session record has been kept.`);
     }
   }
 }
 
-function formatManagedSessionLabel(session: ManagedPersistentSession): string {
+function formatManagedSessionLabel(session: ManagedSession): string {
   if (
     session.entry.terminalName &&
     !isDefaultRuntimeTerminalName(session.entry.terminalName)
@@ -849,8 +909,8 @@ function formatManagedSessionLabel(session: ManagedPersistentSession): string {
     : `R Console (${session.sessionId.slice(0, 8)})`;
 }
 
-function formatManagedSessionDetail(session: ManagedPersistentSession): string {
-  const cwd = session.entry.terminal.options.cwd || "default working directory";
+function formatManagedSessionDetail(session: ManagedSession): string {
+  const cwd = session.entry.terminal.options?.cwd || "default working directory";
   return `cwd: ${cwd} | session: ${session.sessionId}`;
 }
 
@@ -887,7 +947,8 @@ function getBracketedPasteConfigScope(): vscode.ConfigurationScope | undefined {
 
 function createConsoleRecord(
   rTerminal: RTerminal,
-  location: TerminalContext
+  location: TerminalContext,
+  newSession = false
 ): ConsoleRecord {
   const record: ConsoleRecord = {
     rTerminal,
@@ -900,11 +961,18 @@ function createConsoleRecord(
     schedulePersistPersistentSessions();
   });
 
+  const cleanupEndedSessions = (): void => {
+    if (!newSession || !rTerminal.attachment.runtimeReady) return;
+    newSession = false;
+    void persistentRegistry?.cleanup();
+  };
   rTerminal.attachment.onReady = () => {
+    cleanupEndedSessions();
     const id = getPersistentSessionIdForRecord(record);
     if (id) attachmentFailures.delete(id);
   };
   rTerminal.attachment.onFailure = failure => {
+    cleanupEndedSessions();
     const id = getPersistentSessionIdForRecord(record);
     if (!id) {
       void vscode.window.showErrorMessage(failure.message);
@@ -993,6 +1061,7 @@ async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boo
   if (terminalToDispose) {
     terminalToDispose.dispose();
   }
+  await cleanupPersistentSessions();
   return true;
 }
 
@@ -1000,6 +1069,7 @@ function forgetPersistentSessionForRecord(record: ConsoleRecord): void {
   const sessionId = getPersistentSessionIdForRecord(record);
   if (sessionId) {
     persistentSessionRecords.delete(sessionId);
+    persistentCleanupRequested = true;
     attachmentFailures.delete(sessionId);
   }
 }
@@ -1359,7 +1429,7 @@ export async function deactivate(): Promise<void> {
 
 function startPersistentSessionRegistry(context: vscode.ExtensionContext): void {
   persistHeartbeatTimer = setInterval(() => {
-    if (!extensionHostDeactivating && (rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0 || persistentRegistry?.hasLegacyPersistence)) {
+    if (!extensionHostDeactivating && (persistentCleanupRequested || rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0 || persistentRegistry?.hasLegacyPersistence || persistentRegistry?.cleanupRetryable)) {
       void persistPersistentSessions();
     }
   }, PERSIST_HEARTBEAT_MS);
@@ -1387,15 +1457,24 @@ function schedulePersistPersistentSessions(): void {
   }, PERSIST_DEBOUNCE_MS);
 }
 
-async function flushPersistPersistentSessions(): Promise<void> {
+async function cleanupPersistentSessions(): Promise<void> {
   if (persistDebounceTimer) {
     clearTimeout(persistDebounceTimer);
     persistDebounceTimer = undefined;
   }
-  await persistPersistentSessions();
+  persistentCleanupRequested = false;
+  await persistentRegistry?.cleanup();
 }
 
-async function persistPersistentSessions(): Promise<void> {
+async function flushPersistPersistentSessions(cleanup = false): Promise<void> {
+  if (persistDebounceTimer) {
+    clearTimeout(persistDebounceTimer);
+    persistDebounceTimer = undefined;
+  }
+  await persistPersistentSessions(cleanup);
+}
+
+async function persistPersistentSessions(cleanup = false): Promise<void> {
   if (!persistentRegistry) {
     return;
   }
@@ -1419,10 +1498,15 @@ async function persistPersistentSessions(): Promise<void> {
   }
 
   const persisted = [...sessionMap.values()].filter(hasLivePersistedRuntime);
+  cleanup ||= persistentCleanupRequested || persisted.length !== sessionMap.size;
+  persistentCleanupRequested = false;
   persistentSessionRecords.clear();
   for (const entry of persisted) {
     persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
   }
 
-  await persistentRegistry.save(persisted);
+  const snapshots = persisted.filter(entry => !entry.runtimeOnly);
+  if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
+    await persistentRegistry.save(snapshots);
+  }
 }

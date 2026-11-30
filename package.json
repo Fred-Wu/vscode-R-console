@@ -32,11 +32,6 @@
     "statistics",
     "data-science"
   ],
-  "activationEvents": [
-    "onStartupFinished",
-    "onLanguage:r",
-    "onLanguage:rmd"
-  ],
   "files": [
     "dist/**",
     "images/**",
