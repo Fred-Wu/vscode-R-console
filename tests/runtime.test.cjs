@@ -67,10 +67,10 @@ test('library-path R errors discard partial snapshots and recover in the same se
   const original = snapshots.at(-1);
   // Ordinary .libPaths() rejects bytes-encoded paths. Inject private R state
   // solely to exercise a native conversion error after one valid copied path.
-  await submit(`saved_paths <- .libPaths(); good_path <- ${JSON.stringify(extra.replaceAll('\\', '/'))}; bad_path <- rawToChar(as.raw(255L)); Encoding(bad_path) <- "bytes"`);
+  await submit(`saved_paths <- .libPaths(); good_path <- ${JSON.stringify(extra.replaceAll('\\', '/'))}; bad_path <- rawToChar(as.raw(255L)); Encoding(bad_path) <- "bytes"; lib_env <- environment(base::.libPaths); error_hits <- 0L; global_error_hits <- 0L; options(error = function() { error_hits <<- error_hits + 1L; cat("USER_ERROR_HANDLER_EXECUTED\\n") }); globalCallingHandlers(error = function(e) { global_error_hits <<- global_error_hits + 1L })`);
   const before = snapshots.length;
   await submit('assign(".lib.loc", c(good_path, bad_path), envir = environment(base::.libPaths))');
-  assert.match(output, /translating strings with "bytes" encoding is not allowed/);
+  assert.doesNotMatch(output, /USER_ERROR_HANDLER_EXECUTED|translating strings with "bytes"/);
   assert.equal(snapshots.length, before, 'a valid prefix must not replace the previous snapshot');
   assert.deepEqual(snapshots.at(-1), original);
   await submit('cat("LIBRARY_BOUNDARY_ALIVE:", 6 * 7, "\\n")');
@@ -82,6 +82,17 @@ test('library-path R errors discard partial snapshots and recover in the same se
   await submit('.libPaths(saved_paths)');
   assert.deepEqual(snapshots.at(-1), original);
   const restored = snapshots.length;
+  // Evaluation failures need the same isolation as native conversion failures.
+  // A nested R_tryEval would clear the calling handler around the outer guard.
+  await submit('rm(".lib.loc", envir = lib_env); makeActiveBinding(".lib.loc", function(value) stop("INTERNAL_LIBRARY_EVAL"), lib_env)');
+  assert.equal(snapshots.length, restored);
+  assert.doesNotMatch(output, /USER_ERROR_HANDLER_EXECUTED|INTERNAL_LIBRARY_EVAL/);
+  await submit('rm(".lib.loc", envir = lib_env); assign(".lib.loc", saved_paths, envir = lib_env); cat("INTERNAL_ERROR_HOOKS:", error_hits, global_error_hits, "\\n")');
+  assert.match(output, /INTERNAL_ERROR_HOOKS: 0 0/);
+  await submit('stop("USER_LIBRARY_GUARD_CONTROL")');
+  await submit('cat("USER_ERROR_HOOKS:", error_hits, global_error_hits, "\\n"); options(error = NULL); globalCallingHandlers(NULL)');
+  assert.match(output, /USER_ERROR_HANDLER_EXECUTED/);
+  assert.match(output, /USER_ERROR_HOOKS: 1 1/);
   await submit('invisible(gc())');
   assert.equal(snapshots.length, restored, 'unchanged paths remain quiet after recovery');
 });

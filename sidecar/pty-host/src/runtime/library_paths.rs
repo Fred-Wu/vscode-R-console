@@ -5,14 +5,18 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
 type Sexp = *mut c_void;
+type WithErrorHandler = unsafe extern "C" fn(
+    unsafe extern "C" fn(*mut c_void) -> Sexp, *mut c_void,
+    unsafe extern "C" fn(Sexp, *mut c_void) -> Sexp, *mut c_void,
+) -> Sexp;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-// Keep the layout in sync with RlpApi in library_paths_guard.c.
+// Keep the layout in sync with RlpApi in r_api_guard.c.
 pub(crate) struct LibraryPathsApi {
     pub install: unsafe extern "C" fn(*const c_char) -> Sexp,
     pub lang1: unsafe extern "C" fn(Sexp) -> Sexp,
-    pub try_eval: unsafe extern "C" fn(Sexp, Sexp, *mut c_int) -> Sexp,
+    pub eval: unsafe extern "C" fn(Sexp, Sexp) -> Sexp,
     pub protect: unsafe extern "C" fn(Sexp) -> Sexp,
     pub unprotect: unsafe extern "C" fn(c_int),
     pub length: unsafe extern "C" fn(Sexp) -> c_int,
@@ -23,6 +27,9 @@ pub(crate) struct LibraryPathsApi {
     pub base_env: usize,
     pub vmax_get: unsafe extern "C" fn() -> *mut c_void,
     pub vmax_set: unsafe extern "C" fn(*const c_void),
+    pub with_error_handler: WithErrorHandler,
+    pub jump_to_toplevel: unsafe extern "C" fn(),
+    pub nil: usize,
 }
 
 extern "C" {
@@ -107,11 +114,19 @@ pub(crate) fn publish_latest(output: &OutputSink) {
 mod tests {
     use super::Snapshot;
 
-    extern "C" { fn rlp_test_error_and_recovery() -> std::ffi::c_int; }
+    extern "C" {
+        fn rlp_test_error_and_recovery() -> std::ffi::c_int;
+        fn r_api_test_feature_isolation() -> std::ffi::c_int;
+    }
 
     #[test]
     fn library_path_errors_and_interrupts_stay_inside_c_and_recover() {
         assert_eq!(unsafe { rlp_test_error_and_recovery() }, 1);
+    }
+
+    #[test]
+    fn library_path_failures_leave_member_inspection_state_untouched() {
+        assert_eq!(unsafe { r_api_test_feature_isolation() }, 1);
     }
 
     #[test]
