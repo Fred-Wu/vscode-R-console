@@ -6,7 +6,7 @@
 #include <R_ext/ObjectTable.h>
 #include <R_ext/Rdynload.h>
 #include <string.h>
-#include "member_guard.c"
+#include "r_api_guard.c"
 
 /* This public embedding function is exported by R on all supported systems,
    but its declaring header, Rinterface.h, is not shipped by Windows R. */

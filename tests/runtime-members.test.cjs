@@ -270,7 +270,7 @@ test("real embedded R completion inspects nested storage without running user co
   // missing compilers or callback support fail the safety test, never skip it.
   const fixture = `member_safety${process.platform === "win32" ? ".dll" : ".so"}`;
   fs.copyFileSync(path.join(__dirname, "fixtures", "member_safety.c"), path.join(cwd, "member_safety.c"));
-  fs.copyFileSync(path.join(root, "sidecar", "pty-host", "src", "runtime", "member_guard.c"), path.join(cwd, "member_guard.c"));
+  fs.copyFileSync(path.join(root, "sidecar", "pty-host", "src", "runtime", "r_api_guard.c"), path.join(cwd, "r_api_guard.c"));
   execFileSync(rPath, ["CMD", "SHLIB", "-o", fixture, "member_safety.c"],
     { cwd, env, encoding: "utf8", timeout: 60000 });
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);

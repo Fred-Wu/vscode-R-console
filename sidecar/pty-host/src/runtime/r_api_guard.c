@@ -1,11 +1,62 @@
-// R uses non-local jumps for errors and interrupts. All potentially
-// erroring R API calls used by the Rust member inspector execute entirely in
-// a C callback inside R_ToplevelExec. A calling error handler exits before
-// global R error hooks can run. No jump can cross a Rust stack frame.
+// Shared C-only R error boundary for member inspection and library paths.
+// Each invocation installs a calling handler inside R_ToplevelExec and exits
+// before global error hooks run. Feature state stays with its own caller.
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <setjmp.h>
+
+#if defined(_MSC_VER)
+#define R_API_THREAD_LOCAL __declspec(thread)
+#else
+#define R_API_THREAD_LOCAL _Thread_local
+#endif
+
+typedef void *RApiSexp;
+typedef int (*RApiToplevel)(void (*)(void *), void *);
+typedef RApiSexp (*RApiWithErrorHandler)(RApiSexp (*)(void *), void *,
+                                       RApiSexp (*)(RApiSexp, void *), void *);
+typedef struct {
+  RApiToplevel toplevel;
+  RApiWithErrorHandler with_error_handler;
+  void (*jump_to_toplevel)(void);
+  RApiSexp nil;
+} RApiBoundary;
+
+typedef struct {
+  const RApiBoundary *boundary;
+  void (*body)(void *);
+  void *data;
+  int failed;
+} RApiInvocation;
+
+static RApiSexp r_api_body(void *opaque) {
+  RApiInvocation *invocation = (RApiInvocation *)opaque;
+  invocation->body(invocation->data);
+  return invocation->boundary->nil;
+}
+
+static RApiSexp r_api_error(RApiSexp condition, void *opaque) {
+  (void)condition;
+  RApiInvocation *invocation = (RApiInvocation *)opaque;
+  invocation->failed = 1;
+  // This public R API skips options(error) and restores R's stacks at the
+  // enclosing C boundary. The production jump never returns.
+  invocation->boundary->jump_to_toplevel();
+  return invocation->boundary->nil;
+}
+
+static void r_api_with_error_handler(void *opaque) {
+  RApiInvocation *invocation = (RApiInvocation *)opaque;
+  invocation->boundary->with_error_handler(r_api_body, opaque, r_api_error, opaque);
+}
+
+static int r_api_execute(const RApiBoundary *boundary, void (*body)(void *), void *data) {
+  if (!boundary->toplevel || !boundary->with_error_handler || !boundary->jump_to_toplevel)
+    return 0;
+  RApiInvocation invocation = {boundary, body, data, 0};
+  return boundary->toplevel(r_api_with_error_handler, &invocation) && !invocation.failed;
+}
 
 enum {
   RMG_INSTALL, RMG_FIND, RMG_EXISTS, RMG_ACTIVE, RMG_TYPEOF, RMG_ALTREP,
@@ -16,32 +67,21 @@ enum {
   RMG_CHAR_CE, RMG_ENCLOS, RMG_PRVALUE, RMG_PREXPR, RMG_PRENV, RMG_FORMALS, RMG_BODY, RMG_LOGICAL_ELT, RMG_IS_NA, RMG_CLOSURE_ENV, RMG_COUNT
 };
 
-typedef void *RmgSexp;
-typedef int (*RmgToplevel)(void (*)(void *), void *);
-typedef RmgSexp (*RmgWithErrorHandler)(RmgSexp (*)(void *), void *,
-                                     RmgSexp (*)(RmgSexp, void *), void *);
+typedef RApiSexp RmgSexp;
 // Preserved values survive separate R_ToplevelExec calls. Each call to
 // R_ToplevelExec uses its own PROTECT stack entries; ordinary PROTECT must
 // never remain outstanding when that call returns.
 enum { RMG_MAX_PRESERVED = 32 };
 typedef struct {
-  RmgToplevel toplevel;
+  RApiBoundary boundary;
   uintptr_t funcs[RMG_COUNT];
   uintptr_t raw_protect, raw_unprotect;
-  RmgWithErrorHandler with_error_handler;
-  void (*jump_to_toplevel)(void);
-  RmgSexp nil;
   RmgSexp preserved[RMG_MAX_PRESERVED];
   int preserved_count;
   int failed;
   int initialized;
 } RmgGuard;
-#if defined(_MSC_VER)
-#define RMG_THREAD_LOCAL __declspec(thread)
-#else
-#define RMG_THREAD_LOCAL _Thread_local
-#endif
-static RMG_THREAD_LOCAL RmgGuard rmg_guard;
+static R_API_THREAD_LOCAL RmgGuard rmg_guard;
 
 typedef struct {
   int method;
@@ -140,33 +180,8 @@ static void rmg_invoke(void *opaque) {
   }
 }
 
-typedef struct {
-  void (*body)(void *);
-  void *data;
-} RmgInvocation;
-
-static RmgSexp rmg_body(void *opaque) {
-  RmgInvocation *invocation = (RmgInvocation *)opaque;
-  invocation->body(invocation->data);
-  return rmg_guard.nil;
-}
-
-static RmgSexp rmg_error(RmgSexp condition, void *unused) {
-  (void)condition; (void)unused;
-  rmg_guard.failed = 1;
-  // Unlike an unhandled error, this public R API skips options(error).
-  // R restores its handler/protection stacks at the enclosing C-only boundary.
-  rmg_guard.jump_to_toplevel();
-  return rmg_guard.nil; // The production jump never returns.
-}
-
-static void rmg_with_error_handler(void *opaque) {
-  rmg_guard.with_error_handler(rmg_body, opaque, rmg_error, NULL);
-}
-
 static int rmg_execute(void (*body)(void *), void *data) {
-  RmgInvocation invocation = {body, data};
-  return rmg_guard.toplevel(rmg_with_error_handler, &invocation);
+  return r_api_execute(&rmg_guard.boundary, body, data);
 }
 
 void rmg_begin(uintptr_t toplevel, const uintptr_t *funcs, size_t count,
@@ -177,13 +192,13 @@ void rmg_begin(uintptr_t toplevel, const uintptr_t *funcs, size_t count,
     rmg_guard.failed = 1;
     return;
   }
-  rmg_guard.toplevel = (RmgToplevel)toplevel;
+  rmg_guard.boundary.toplevel = (RApiToplevel)toplevel;
   memcpy(rmg_guard.funcs, funcs, sizeof(rmg_guard.funcs));
   rmg_guard.raw_protect = raw_protect;
   rmg_guard.raw_unprotect = raw_unprotect;
-  rmg_guard.with_error_handler = (RmgWithErrorHandler)with_error_handler;
-  rmg_guard.jump_to_toplevel = (void (*)(void))jump_to_toplevel;
-  rmg_guard.nil = nil;
+  rmg_guard.boundary.with_error_handler = (RApiWithErrorHandler)with_error_handler;
+  rmg_guard.boundary.jump_to_toplevel = (void (*)(void))jump_to_toplevel;
+  rmg_guard.boundary.nil = nil;
   rmg_guard.initialized = 1;
 }
 
@@ -233,7 +248,7 @@ static void rmg_release_remaining(void *opaque) {
 int rmg_end(void) {
   int failed = rmg_guard.failed;
   if (rmg_guard.preserved_count > 0 &&
-      (!rmg_guard.toplevel || !rmg_guard.funcs[RMG_UNPROTECT] ||
+      (!rmg_guard.boundary.toplevel || !rmg_guard.funcs[RMG_UNPROTECT] ||
        !rmg_execute(rmg_release_remaining, NULL))) {
     failed = 1;
   }
@@ -245,8 +260,8 @@ int rmg_end(void) {
 // Also verify the guard works on the next request after an error.
 // Rust runs tests in parallel: fake jump targets and all fixture state must
 // remain private to each thread, just like the production guard.
-static RMG_THREAD_LOCAL jmp_buf rmg_test_jmp;
-static RMG_THREAD_LOCAL int rmg_test_inside_callback;
+static R_API_THREAD_LOCAL jmp_buf rmg_test_jmp;
+static R_API_THREAD_LOCAL int rmg_test_inside_callback;
 static int rmg_test_toplevel(void (*fn)(void *), void *data) {
   if (setjmp(rmg_test_jmp)) { rmg_test_inside_callback = 0; return 0; }
   rmg_test_inside_callback = 1;
@@ -286,8 +301,8 @@ int rmg_test_error_and_recovery(void) {
 /* Test-only native functions check that PROTECT/UNPROTECT are balanced inside
    one C callback, that the returned vector remains preserved across calls,
    and that rmg_end releases any outstanding values after an error. */
-static RMG_THREAD_LOCAL int rmg_test_temp_protects, rmg_test_temp_unprotects;
-static RMG_THREAD_LOCAL int rmg_test_preserves, rmg_test_releases, rmg_test_order_error;
+static R_API_THREAD_LOCAL int rmg_test_temp_protects, rmg_test_temp_unprotects;
+static R_API_THREAD_LOCAL int rmg_test_preserves, rmg_test_releases, rmg_test_order_error;
 static RmgSexp rmg_test_ls2(RmgSexp env, int all) {
   (void)env; (void)all;
   return (RmgSexp)(uintptr_t)0x5678;
@@ -360,8 +375,8 @@ int rmg_test_enumeration_protection(void) {
 // Exercise transient R_alloc cleanup without requiring a linked R runtime.
 // A fake translator invalidates its scratch buffer when vmaxset restores it:
 // the returned bytes must already be copied into caller-owned storage.
-static RMG_THREAD_LOCAL int rmg_test_vmax_gets, rmg_test_vmax_sets;
-static RMG_THREAD_LOCAL char rmg_test_utf8_scratch[32];
+static R_API_THREAD_LOCAL int rmg_test_vmax_gets, rmg_test_vmax_sets;
+static R_API_THREAD_LOCAL char rmg_test_utf8_scratch[32];
 static void *rmg_test_vmaxget(void) {
   ++rmg_test_vmax_gets;
   return rmg_test_utf8_scratch;
@@ -398,4 +413,195 @@ int rmg_test_utf8_copy_and_transient_cleanup(void) {
     return 0;
   return !rmg_end() && !rmg_test_order_error &&
     rmg_test_vmax_gets == 129 && rmg_test_vmax_sets == 129;
+}
+
+// Library-path evaluation and bounded snapshot copying.
+typedef RApiSexp RlpSexp;
+// Keep the layout in sync with LibraryPathsApi in library_paths.rs.
+typedef struct {
+  RlpSexp (*install)(const char *);
+  RlpSexp (*lang1)(RlpSexp);
+  RlpSexp (*eval)(RlpSexp, RlpSexp);
+  RlpSexp (*protect)(RlpSexp);
+  void (*unprotect)(int);
+  int (*length)(RlpSexp);
+  int (*is_string)(RlpSexp);
+  RlpSexp (*string_elt)(RlpSexp, ptrdiff_t);
+  const char *(*translate_utf8)(RlpSexp);
+  int (*top_level_exec)(void (*)(void *), void *);
+  uintptr_t base_env;
+  void *(*vmax_get)(void);
+  void (*vmax_set)(const void *);
+  RApiWithErrorHandler with_error_handler;
+  void (*jump_to_toplevel)(void);
+  uintptr_t nil;
+} RlpApi;
+
+typedef struct {
+  const RlpApi *api;
+  unsigned char *bytes;
+  size_t capacity;
+  size_t *lengths;
+  size_t max_paths;
+  size_t count;
+  int success;
+} RlpRead;
+
+static void rlp_read_paths(void *opaque) {
+  RlpRead *read = (RlpRead *)opaque;
+  const RlpApi *api = read->api;
+  RlpSexp call = (api->protect)((api->lang1)((api->install)(".libPaths")));
+  // Rf_eval keeps this boundary's calling handler active throughout the read.
+  RlpSexp paths = (api->protect)((api->eval)(call, *(RlpSexp *)api->base_env));
+  int valid = 0;
+  if ((api->is_string)(paths)) {
+    int count = (api->length)(paths);
+    if (count >= 0 && (size_t)count <= read->max_paths) {
+      size_t used = 0;
+      valid = 1;
+      for (int index = 0; index < count; ++index) {
+        // Copy each transient translation before releasing its R_alloc arena.
+        void *mark = (api->vmax_get)();
+        const char *text = (api->translate_utf8)((api->string_elt)(paths, index));
+        size_t length = 0, remaining = read->capacity - used;
+        if (text) {
+          while (length <= remaining && text[length]) ++length;
+        }
+        if (!text || length > remaining) {
+          valid = 0;
+        } else {
+          memcpy(read->bytes + used, text, length);
+          read->lengths[index] = length;
+          used += length;
+        }
+        (api->vmax_set)(mark);
+        if (!valid) break;
+      }
+      read->count = (size_t)count;
+    }
+  }
+  (api->unprotect)(2);
+  read->success = valid;
+}
+
+int rlp_read(const RlpApi *api, unsigned char *bytes, size_t capacity,
+             size_t *lengths, size_t max_paths, size_t *count) {
+  RlpRead read = {api, bytes, capacity, lengths, max_paths, 0, 0};
+  *count = 0;
+  RApiBoundary boundary = {api->top_level_exec, api->with_error_handler,
+    api->jump_to_toplevel, *(RlpSexp *)api->nil};
+  if (!r_api_execute(&boundary, rlp_read_paths, &read) || !read.success) return 0;
+  *count = read.count;
+  return 1;
+}
+
+// Native fault injection exercises a non-local exit at every R API call,
+// including conversion after a copied prefix. Every jump target stays in C.
+static R_API_THREAD_LOCAL jmp_buf rlp_test_jump;
+static R_API_THREAD_LOCAL int rlp_test_step, rlp_test_fail_at, rlp_test_inside;
+static R_API_THREAD_LOCAL int rlp_test_protected, rlp_test_mode;
+static R_API_THREAD_LOCAL char rlp_test_scratch[8];
+
+static void rlp_test_tick(void) {
+  if (!rlp_test_inside || ++rlp_test_step == rlp_test_fail_at)
+    longjmp(rlp_test_jump, 1);
+}
+static int rlp_test_toplevel(void (*body)(void *), void *data) {
+  rlp_test_step = rlp_test_protected = 0;
+  if (setjmp(rlp_test_jump)) {
+    rlp_test_inside = rlp_test_protected = 0;
+    return 0;
+  }
+  rlp_test_inside = 1;
+  body(data);
+  rlp_test_inside = 0;
+  return rlp_test_protected == 0;
+}
+static RlpSexp rlp_test_install(const char *name) { rlp_test_tick(); return (RlpSexp)name; }
+static RlpSexp rlp_test_lang1(RlpSexp value) { rlp_test_tick(); return value; }
+static RlpSexp rlp_test_eval(RlpSexp call, RlpSexp env) {
+  (void)env;
+  rlp_test_tick();
+  if (rlp_test_mode == 1) longjmp(rlp_test_jump, 1);
+  return call;
+}
+static RlpSexp rlp_test_protect(RlpSexp value) {
+  rlp_test_tick(); ++rlp_test_protected; return value;
+}
+static void rlp_test_unprotect(int count) { rlp_test_tick(); rlp_test_protected -= count; }
+static int rlp_test_length(RlpSexp value) {
+  (void)value; rlp_test_tick(); return rlp_test_mode == 3 ? 0 : 2;
+}
+static int rlp_test_is_string(RlpSexp value) {
+  (void)value; rlp_test_tick(); return rlp_test_mode != 2;
+}
+static RlpSexp rlp_test_elt(RlpSexp value, ptrdiff_t index) {
+  (void)value; rlp_test_tick(); return (RlpSexp)(index ? "two" : "one");
+}
+static const char *rlp_test_utf8(RlpSexp value) {
+  rlp_test_tick();
+  if (rlp_test_mode == 4) return NULL;
+  strcpy(rlp_test_scratch, (const char *)value);
+  return rlp_test_scratch;
+}
+static void *rlp_test_vmax_get(void) { rlp_test_tick(); return NULL; }
+static void rlp_test_vmax_set(const void *mark) {
+  (void)mark; rlp_test_tick(); memset(rlp_test_scratch, '!', sizeof(rlp_test_scratch));
+}
+
+static RlpSexp rlp_test_with_error_handler(RlpSexp (*body)(void *), void *data,
+    RlpSexp (*handler)(RlpSexp, void *), void *handler_data) {
+  (void)handler; (void)handler_data;
+  return body(data);
+}
+static void rlp_test_jump_to_toplevel(void) { longjmp(rlp_test_jump, 1); }
+
+int rlp_test_error_and_recovery(void) {
+  RlpSexp base = NULL;
+  RlpApi api = {rlp_test_install, rlp_test_lang1, rlp_test_eval,
+    rlp_test_protect, rlp_test_unprotect, rlp_test_length, rlp_test_is_string,
+    rlp_test_elt, rlp_test_utf8, rlp_test_toplevel, (uintptr_t)&base,
+    rlp_test_vmax_get, rlp_test_vmax_set, rlp_test_with_error_handler,
+    rlp_test_jump_to_toplevel, (uintptr_t)&base};
+  unsigned char bytes[7];
+  size_t lengths[2], count;
+  rlp_test_fail_at = rlp_test_mode = 0;
+  bytes[6] = 0x7f;
+  if (!rlp_read(&api, bytes, 6, lengths, 2, &count) || bytes[6] != 0x7f) return 0;
+  int steps = rlp_test_step;
+  for (int fail = 1; fail <= steps; ++fail) {
+    rlp_test_fail_at = fail;
+    count = 99;
+    if (rlp_read(&api, bytes, 6, lengths, 2, &count) || count != 0) return 0;
+    rlp_test_fail_at = 0;
+    if (!rlp_read(&api, bytes, 6, lengths, 2, &count) || count != 2 ||
+        lengths[0] != 3 || lengths[1] != 3 || memcmp(bytes, "onetwo", 6)) return 0;
+  }
+  // Exact capacity succeeds; oversized snapshots never publish a prefix.
+  bytes[5] = bytes[6] = 0x7f;
+  if (rlp_read(&api, bytes, 5, lengths, 2, &count) || count ||
+      bytes[5] != 0x7f || bytes[6] != 0x7f) return 0;
+  if (rlp_read(&api, bytes, 0, lengths, 2, &count) || count) return 0;
+  if (rlp_read(&api, bytes, 6, lengths, 1, &count) || count) return 0;
+  for (int mode = 1; mode <= 4; ++mode) {
+    rlp_test_mode = mode;
+    int ok = rlp_read(&api, bytes, 6, lengths, 2, &count);
+    if ((mode == 3 ? !ok : ok) || count) return 0;
+  }
+  rlp_test_mode = 0;
+  return rlp_read(&api, bytes, 6, lengths, 2, &count) && count == 2;
+}
+
+// A library read, including failed reads, must leave an active member request
+// usable. Only the invocation-local shared boundary state is temporary.
+int r_api_test_feature_isolation(void) {
+  uintptr_t funcs[RMG_COUNT] = {0};
+  uint64_t result = 0;
+  funcs[RMG_INSTALL] = (uintptr_t)rmg_test_good;
+  rmg_begin((uintptr_t)rmg_test_toplevel, funcs, RMG_COUNT, 0, 0,
+            (uintptr_t)rmg_test_with_error_handler, (uintptr_t)rmg_test_jump, NULL);
+  int library_ok = rlp_test_error_and_recovery();
+  int member_ok = rmg_call(RMG_INSTALL, (uintptr_t)"after_library_read", 0, 0, &result);
+  int failed = rmg_end();
+  return library_ok && member_ok && !failed && result == 0x1234;
 }

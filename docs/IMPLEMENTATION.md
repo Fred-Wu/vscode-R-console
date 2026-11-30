@@ -52,8 +52,9 @@ watching, and publication. The language client consumes the monitoring API in
 focused unit tests use those implementation paths.
 
 Rust `main.rs` declares the `runtime` and `sessions` modules alongside the shared
-wire protocol. The C build and native safety fixture use
-`runtime/member_guard.c`. The R launcher resolves its adapter directory relative
+wire protocol. Member inspection and library-path reads share the C error
+boundary compiled by the build and native fixture from
+`runtime/r_api_guard.c`. The R launcher resolves its adapter directory relative
 to its own script path. Build entry points produce `dist/historyWorker.js` and
 `dist/packageInventoryWorker.js`, and packaging includes the entire
 `resources/r/` tree. Tests retain the existing unit, integration, helper, and
@@ -132,7 +133,8 @@ The backend loads R symbols with `libloading`. Important symbols include:
 - `setup_Rmainloop`
 - `run_Rmainloop`
 - `R_ParseVector`
-- `R_tryEval`
+- `Rf_eval`
+- `R_ToplevelExec`, `R_withCallingErrorHandler`, and `Rf_jump_to_toplevel`
 - `R_interrupts_pending`
 - `R_CheckUserInterrupt`
 - `R_ExpandFileName`
@@ -841,6 +843,18 @@ and reports the conflict. Unchanged inventory is verified without repeated
 restarts; changed libraries or installations allow another replacement. Successful
 verification resumes completion. A request interrupted by replacement can reopen
 its document and retry once.
+
+Library-path evaluation and UTF-8 conversion run inside the shared C-only
+`R_ToplevelExec` boundary in `runtime/r_api_guard.c`. Its calling-error handler
+prevents internal errors from invoking user error hooks. Evaluation uses
+`Rf_eval`, keeping that handler active throughout the read. Library-path reads
+and member inspection retain independent state.
+
+The reader copies up to 256 paths into caller-owned buffers within the
+control-frame byte budget, releasing temporary translation allocations after
+copying. Rust constructs strings only after a successful read and checks the
+resulting UTF-8 byte budget. Errors, interrupts and invalid or oversized results
+preserve the previous snapshot; the next main prompt can retry.
 
 #### Package Monitoring And Refresh
 
