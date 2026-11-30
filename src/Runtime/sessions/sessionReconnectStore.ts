@@ -59,7 +59,8 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
     for (const id of this.failedCandidates.keys()) if (!ids.has(id)) this.failedCandidates.delete(id);
     const candidates = [...ids].sort();
     const start = this.nextCandidate % Math.max(1, candidates.length);
-    const count = Math.min(256, candidates.length), deadline = Date.now() + 5000;
+    // Stale endpoints must not consume a page that hides a live runtime on first open.
+    const count = candidates.length, deadline = Date.now() + 5000;
     const records: unknown[] = [];
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(4, count) }, async () => {

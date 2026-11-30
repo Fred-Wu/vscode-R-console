@@ -47,7 +47,7 @@ test('unavailable and mismatched brokers do not hide another healthy runtime', a
   assert.deepEqual(((await f.store.load('a'.repeat(64))).records).map(row => row.terminal.runtime.sessionId), [ids[2]]);
 });
 
-test('discovery continues past the candidate limit on the next refresh', async () => {
+test('one discovery checks every responsive candidate with four concurrent requests', async () => {
   const ids = Array.from({ length: 260 }, () => randomUUID()).sort();
   const seen = new Set(); let active = 0, peak = 0;
   const f = fixture(ids, async identity => {
@@ -55,10 +55,11 @@ test('discovery continues past the candidate limit on the next refresh', async (
     await new Promise(resolve => setTimeout(resolve, 1)); active--;
     return { terminal: { runtime: identity } };
   });
-  assert.equal(((await f.store.load('a'.repeat(64))).records).length, 256);
-  assert.equal(seen.size, 256);
-  (await f.store.load('a'.repeat(64))).records;
+  const result = await f.store.load('a'.repeat(64));
+  assert.equal(result.records.length, 260);
+  assert.equal(result.complete, true);
   assert.equal(seen.size, 260); assert.equal(peak, 4);
+  assert.equal(f.calls.length, 1);
 });
 
 test('unsafe Unix broker directories are never enumerated', async () => {
@@ -111,9 +112,37 @@ test('ENOENT while launching the final discovery helper is an incomplete check',
   assert.equal(result.failure.stage, 'launch');
 });
 
-test('a bounded candidate scan is incomplete until every endpoint was checked', async () => {
-  const f = fixture(Array.from({ length: 257 }, () => randomUUID()));
+test('discovery stops scheduling at its deadline and explicit refresh continues from the next candidate', async t => {
+  const ids = Array.from({ length: 10 }, () => randomUUID()).sort(), seen = [];
+  const clock = Date.now; let now = clock();
+  Date.now = () => now; t.after(() => { Date.now = clock; });
+  const f = fixture(ids, undefined, { readConnection: async id => {
+    seen.push(id); now += 1300;
+    return { sessionId: id, pid: process.pid, port: 12345, protocolVersion: 4 };
+  } });
+  const first = await f.store.load('a'.repeat(64));
+  assert.equal(first.records.length, 4);
+  assert.equal(first.complete, false);
+  assert.deepEqual(seen, ids.slice(0, 4));
+  const second = await f.store.load('a'.repeat(64));
+  assert.equal(second.records.length, 4);
+  assert.equal(second.complete, false);
+  assert.deepEqual(seen, ids.slice(0, 8));
+  assert.equal(f.calls.length, 2);
+});
+
+for (const windows of [false, true]) test(`first discovery reaches a live ${windows ? 'pipe' : 'socket'} after hundreds of stale endpoints`, async () => {
+  const ids = Array.from({ length: 581 }, (_, index) => `00000000-0000-0000-0000-${index.toString(16).padStart(12, '0')}`);
+  const live = ids.at(-1);
+  let probes = 0;
+  const f = fixture(ids, undefined, { windows, readConnection: async id => {
+    probes++;
+    if (id !== live) throw Object.assign(new Error('stale endpoint'), { code: 'ECONNREFUSED' });
+    return { sessionId: id, pid: process.pid, port: 12345, protocolVersion: 4 };
+  } });
   const result = await f.store.load('a'.repeat(64));
-  assert.equal(result.records.length, 256);
-  assert.equal(result.complete, false);
+  assert.deepEqual(result.records.map(row => row.terminal.runtime.sessionId), [live]);
+  assert.equal(result.complete, true);
+  assert.equal(probes, ids.length);
+  assert.equal(f.calls.length, 1, 'one enumeration, with no automatic rescan');
 });

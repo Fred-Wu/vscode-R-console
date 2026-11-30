@@ -991,8 +991,9 @@ session UUID and PID fields identify the runtime associated with each record.
 `PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
 socket directories or the Windows named-pipe namespace. Each candidate supplies
 its connection record through the same protected broker used for credentials.
-Discovery queries at most 256 candidates with four concurrent requests and a
-five-second scheduling budget; subsequent refreshes continue from the next candidate. The broker retains the original terminal options and session identity,
+Discovery checks the enumerated candidates with four concurrent requests and a
+five-second scheduling budget. Stale endpoints do not impose a count-based cutoff.
+When the scheduling budget expires, explicit Refresh continues from the next candidate. The broker retains the original terminal options and session identity,
 bound to the SHA-256 digest of the absolute registry path. A live runtime can restore
 an empty console view when replay is missing, malformed or cannot be decrypted.
 Valid replay restores its saved UI state after matching a runtime in the same scope.

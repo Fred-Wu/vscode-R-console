@@ -140,8 +140,8 @@ test('runtime initialization registers discovery before authentication and any r
   // Losing the client without ever saving replay must leave a discoverable runtime.
   backend.detach(handle);
   assert.equal(fs.existsSync(file), false);
-  const recovered = await discoverSession(reader, handle.sessionId);
-  assert.equal(recovered.length, 1);
+  const recovered = await reader.discover();
+  assert.equal(recovered.length, 1, "first discovery after detach must find the runtime without Refresh");
   assert.deepEqual(recovered[0].terminal.runtime, connection);
   assert.deepEqual(recovered[0].terminal.options, options);
   assert.deepEqual(recovered[0].terminal.ui.replay.lines, []);
