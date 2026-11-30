@@ -2,7 +2,10 @@ import * as vscode from "vscode";
 import { closeLegacySession } from "../../Runtime/sessions/legacySession";
 import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type PersistentSessionStorage } from "../../Runtime/sessions/persistentSessionRegistry";
 
-type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession"> & { readonly nativeHelper?: string };
+type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession"> & {
+  readonly nativeHelper?: string;
+  readonly failure?: PersistentSessionStorage["failure"];
+};
 
 const NOTICE_KEY = "rConsole.legacySessionUpgradeNotice";
 const CLOSE = "Close Old Session";
@@ -56,13 +59,16 @@ async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry
   const pending = closing.get(id);
   if (pending) return pending;
   const operation = (async () => {
+    let stopped = false;
     try {
       await closeLegacySession(entry, registry.nativeHelper);
-      if (!await registry.forgetLegacySession(entry)) {
-        throw new Error("The process has stopped, but its saved shutdown credentials could not be removed.");
+      stopped = true;
+      if (!await registry.forgetLegacySession(entry, false)) {
+        throw registry.failure ?? new Error("Saved-file cleanup is pending. Retry through Manage Persistent Sessions.");
       }
     } catch (error) {
-      void vscode.window.showErrorMessage(`Could not close ${label(entry)}: ${error instanceof Error ? error.message : String(error)}`);
+      const result = stopped ? `${label(entry)} has stopped; saved-file cleanup is pending.` : `Could not close ${label(entry)}:`;
+      void vscode.window.showErrorMessage(`${result} ${error instanceof Error ? error.message : String(error)}`);
     }
   })();
   closing.set(id, operation);

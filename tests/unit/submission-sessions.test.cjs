@@ -79,6 +79,7 @@ for (const attachmentState of ['pending', 'ready']) test(`socket loss settles ${
 
 test('terminal startup forwards its workspace runtime registration to the backend', async () => {
   const { terminal } = createTerminal();
+  terminal.extensionPath = require('node:path').resolve(__dirname, '../..');
   const register = async () => {};
   terminal.registerRuntime = register;
   terminal.options.rPath = '/R'; terminal.options.rArgs = [];

@@ -3,11 +3,13 @@ const { test } = require('node:test');
 const { randomUUID } = require('node:crypto');
 globalThis.memoryDiscoveryUid = () => 123;
 const loadSource = require('../helpers/load-source.cjs');
+const failures = loadSource('src/Runtime/sessions/sessionFailure.ts');
 
 function fixture(ids, exchange, { windows = false, privateDirectory = true, readConnection } = {}) {
   const connection = id => ({ sessionId: id, pid: process.pid, port: 12345, protocolVersion: 4 });
   const calls = [];
   const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessions/sessionReconnectStore.ts', {
+    './sessionFailure': failures,
     fs: { promises: {
       lstat: async () => ({ isDirectory: () => true, uid: 123, mode: privateDirectory ? 0o700 : 0o755 }),
       readdir: async (directory) => {
@@ -98,6 +100,14 @@ test('known stale endpoints are a complete empty result', async () => {
   } });
   const result = await f.store.load('a'.repeat(64));
   assert.equal(result.complete, true); assert.deepEqual(result.records, []);
+});
+
+test('ENOENT while launching the final discovery helper is an incomplete check', async () => {
+  const failure = new failures.SessionFailure('discovery', 'launch', 'ENOENT');
+  const f = fixture([randomUUID()], undefined, { windows: true, readConnection: async () => { throw failure; } });
+  const result = await f.store.load('a'.repeat(64));
+  assert.equal(result.complete, false);
+  assert.equal(result.failure.stage, 'launch');
 });
 
 test('a bounded candidate scan is incomplete until every endpoint was checked', async () => {

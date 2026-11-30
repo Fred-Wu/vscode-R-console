@@ -112,14 +112,12 @@ test('Windows helper launch failures are shared across operations; a successful 
   await assert.rejects(native.execNativeHost('/host.exe', [], 'registration', 4096), error => error === first);
   assert.equal(launches, 1);
   assert.ok(buffers.every(buffer => buffer.every(byte => byte === 0)));
-  native.retryNativeHost('/host.exe');
-  await assert.rejects(native.execNativeHost('/host.exe', [], 'discovery', 4096));
+  await assert.rejects(native.retryNativeHost('/host.exe', () => native.execNativeHost('/host.exe', [], 'discovery', 4096)));
   assert.equal(launches, 2);
   blocked = false;
   await assert.rejects(native.execNativeHost('/host.exe', [], 'key', 4096));
   assert.equal(launches, 2, 'permission recovery alone cannot restart a previous request');
-  native.retryNativeHost('/host.exe');
-  (await native.execNativeHost('/host.exe', [], 'key', 4096)).fill(0);
+  (await native.retryNativeHost('/host.exe', () => native.execNativeHost('/host.exe', [], 'key', 4096))).fill(0);
   assert.equal(native.nativeHostLaunchFailure('/host.exe'), undefined);
   spawnedFailure = true;
   await assert.rejects(native.execNativeHost('/host.exe', [], 'key', 4096), error => error.stage === 'helper' && error.exitCode === 9);
@@ -209,4 +207,113 @@ test('native lock contention has a specific exit status and does not pause execu
   const competitor = cp.spawn(helper, ['--lock-session-registry', file + '.lock'], { stdio: ['pipe', 'pipe', 'ignore'] });
   assert.equal((await once(competitor, 'exit'))[0], 75);
   const exited = once(owner, 'exit'); owner.stdin.end(); await exited;
+});
+
+test('Start rereads a recovered registry and resumes saving replay', async t => {
+  const file = path.join(directory(t), 'registry.json');
+  const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  t.after(() => registry.dispose());
+  fs.writeFileSync(file, 'invalid JSON');
+  await registry.load();
+  assert.equal(await registry.save([session()]), false);
+  fs.unlinkSync(file);
+  assert.equal(await registry.beginNewSession(), true);
+  assert.equal(await registry.save([session()]), true);
+});
+
+test('Start retains an unresolved read failure while allowing independent runtime startup', async t => {
+  const file = path.join(directory(t), 'registry.json');
+  const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  t.after(() => registry.dispose()); fs.writeFileSync(file, 'invalid JSON');
+  await registry.load();
+  assert.equal(await registry.beginNewSession(), true);
+  assert.equal(registry.failure?.operation, 'read');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'invalid JSON');
+});
+
+test('a temporary broker timeout keeps the existing bounded runtime connection retry', async () => {
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', { '../sessions/sessionFailure': native });
+  const backend = new RustSidecarRuntimeBackend('/host');
+  const handle = backend.reconnect({ sessionId: require('node:crypto').randomUUID(), pid: process.pid, port: 12345, protocolVersion: 4 });
+  const state = backend.sessionStates.get(handle); state.attachGeneration = 1;
+  let attempts = 0;
+  backend.resolveReconnectInfo = async () => {
+    if (++attempts === 1) throw new native.SessionFailure('discovery', 'timeout');
+    return state.reconnectInfo;
+  };
+  backend.connectSocket = async () => ({ destroy() {} });
+  backend.waitForRuntimeState = async socket => socket;
+  await backend.connectSocketWithRetry(state, 1);
+  assert.equal(attempts, 2);
+});
+
+for (const recover of [false, true]) test(`explicit retry stays with Start while background persistence waits (recovery: ${recover})`, async () => {
+  const calls = [];
+  let blocked = true;
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
+    execFile(_file, args, _options, callback) {
+      calls.push(args[0]);
+      const child = new EventEmitter();
+      queueMicrotask(() => {
+        if (!blocked) child.emit('spawn');
+        const error = blocked ? Object.assign(new Error('denied'), { code: 'EACCES' }) : null;
+        callback(error, Buffer.alloc(0), Buffer.alloc(0));
+        if (error) child.emit('error', error);
+      });
+      return child;
+    },
+  } });
+  const run = operation => native.execNativeHost('/host', [operation], operation, 4096);
+  await assert.rejects(run('key'));
+  let release;
+  const ready = new Promise(resolve => { release = resolve; });
+  const start = native.retryNativeHost('/host', async () => {
+    await ready;
+    if (recover) await run('runtime');
+    else {
+      await assert.rejects(run('runtime'));
+      await assert.rejects(run('runtime'), 'one explicit action cannot repeatedly probe a failed launch');
+    }
+  });
+  await assert.rejects(run('lock'));
+  assert.deepEqual(calls, ['key'], 'background persistence cannot consume Start permission');
+  blocked = !recover;
+  release(); await start;
+  assert.deepEqual(calls, ['key', 'runtime']);
+  if (recover) { await run('lock'); assert.deepEqual(calls, ['key', 'runtime', 'lock']); }
+  else { await assert.rejects(run('lock')); assert.equal(calls.length, 2); }
+});
+
+for (const [stage, code, expected] of [['helper', 'EBUSY', 3], ['timeout', undefined, 3],
+  ['launch', 'EACCES', 1], ['helper', 'EACCES', 1], ['invalid', undefined, 1]]) {
+  test(`runtime broker ${stage}/${code} stops after ${expected} attempts`, async () => {
+    const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
+    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', { '../sessions/sessionFailure': native });
+    const backend = new RustSidecarRuntimeBackend('/host');
+    const handle = backend.reconnect({ sessionId: require('node:crypto').randomUUID(), pid: process.pid, port: 12345, protocolVersion: 4 });
+    const state = backend.sessionStates.get(handle); state.attachGeneration = 1;
+    let attempts = 0;
+    const failure = new native.SessionFailure('discovery', stage, code);
+    backend.resolveReconnectInfo = async () => { attempts++; throw failure; };
+    await assert.rejects(backend.connectSocketWithRetry(state, 1), error => error === failure);
+    assert.equal(attempts, expected);
+  });
+}
+
+test('temporary registration failure can recover on the next runtime connection attempt', async t => {
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native });
+  let attempts = 0;
+  const store = { async save() { if (++attempts === 1) throw new native.SessionFailure('registration', 'timeout'); } };
+  const registry = new PersistentSessionStorage(path.join(directory(t), 'registry.json'), undefined, undefined, '/host', store);
+  t.after(() => registry.dispose());
+  const entry = session();
+  await assert.rejects(registry.registerRuntime(entry.terminal.runtime, entry.terminal.options));
+  await registry.save([entry]); await registry.save([entry]);
+  assert.equal(attempts, 1, 'background persistence cannot replay the failed runtime request');
+  await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+  assert.equal(attempts, 2);
 });

@@ -1,5 +1,5 @@
 import type { SessionAttachment } from "../../Runtime/sessions/sessionAttachment";
-import { SessionFailure } from "../../Runtime/sessions/sessionFailure";
+import { retryNativeHost, SessionFailure } from "../../Runtime/sessions/sessionFailure";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
@@ -237,7 +237,11 @@ export function closeRuntimeVscodeRIntegration(host: RuntimeHost): void {
   vscodeRIntegration(host).handleRuntimeExit();
 }
 
-export async function startRuntime(host: RuntimeHost): Promise<void> {
+export function startRuntime(host: RuntimeHost): Promise<void> {
+  return retryNativeHost(getBundledRustSidecarPath(host.extensionPath), () => startRuntimeInternal(host));
+}
+
+async function startRuntimeInternal(host: RuntimeHost): Promise<void> {
   if (host.attachment && host.attachment.state !== "pending") host.attachment.begin("runtime", false);
   pendingRuntimeRewrites.delete(host);
   const integration = vscodeRIntegration(host);

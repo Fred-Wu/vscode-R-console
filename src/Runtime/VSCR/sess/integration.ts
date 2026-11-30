@@ -6,7 +6,7 @@ import type {
   WorkspaceData,
 } from "../types";
 import { SessProxy } from "./sessProxy";
-import { SessionFailure } from "../../sessions/sessionFailure";
+import { SessionFailure, sessionFailure } from "../../sessions/sessionFailure";
 
 type VscodeRSessionInfo = {
   endpoint?: unknown;
@@ -250,16 +250,16 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     delete env.SESS_TOKEN;
     delete env.SESS_HOST;
 
-    const connection = await this.createProxiedConnection();
-    if (!connection) {
-      this.reconnectPending = true;
-      this.reconnectRetryBlocked = true;
-      void vscode.window.showWarningMessage(
-        "R Console requires a compatible vscode-R installation to attach its session. The console will start without session integration."
-      );
-      return;
-    }
     try {
+      const connection = await this.createProxiedConnection();
+      if (!connection) {
+        this.reconnectPending = true;
+        this.reconnectRetryBlocked = true;
+        void vscode.window.showWarningMessage(
+          "R Console requires a compatible vscode-R installation to attach its session. The console will start without session integration."
+        );
+        return;
+      }
       const preparation = await connection.prepareAttachment(connection.pipePath);
       if (!preparation || this.disposed || this.connection !== connection) {
         preparation?.dispose();
@@ -279,10 +279,13 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       env.SESS_PLOT_BACKEND = connection.plotBackend;
       env.SESS_RSTUDIOAPI = getRStudioApiEnvValue();
     } catch (error) {
+      if (error instanceof SessionFailure && error.stage === "launch") throw error;
       this.reconnectPending = true;
       this.reconnectRetryBlocked = true;
       void vscode.window.showWarningMessage(
-        `R Console could not prepare its vscode-R connection: ${String(error)}`
+        error instanceof SessionFailure
+          ? `R Console will start without vscode-R session features. ${error.message}`
+          : `R Console could not prepare its vscode-R connection: ${String(error)}`
       );
     }
   }
@@ -554,7 +557,23 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     }
 
     if (!this.connectionRefresh) {
-      this.connectionRefresh = this.createProxiedConnection().finally(() => {
+      this.connectionRefresh = this.createProxiedConnection().catch(error => {
+        if (this.disposed) return undefined;
+        this.reconnectPending = true;
+        this.reconnectRetryBlocked = true;
+        const failure = sessionFailure(error, "attachment");
+        const message = `${failure.message} The R console remains usable. Retry through Manage Persistent Sessions.`;
+        if (this.host.attachment?.failure?.message !== message) {
+          this.host.attachment?.fail("vscode-r", message);
+          if (!failure.reported && !this.host.attachment?.managed && !this.host.attachment?.onFailure) {
+            void vscode.window.showWarningMessage(message);
+          }
+        }
+        failure.reported = true;
+        this.managedRequest = false;
+        this.finishManualAttach(false);
+        return undefined;
+      }).finally(() => {
         this.connectionRefresh = undefined;
       });
     }
@@ -767,7 +786,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.reconnectOperation = operation;
     this.reconnectInFlight = true;
     this.reconnectNoiseUntil = Date.now() + 10000;
-    let nativeFailure: SessionFailure | undefined;
     try {
       while (this.reconnectAttempts < MAX_ATTACHMENT_ATTEMPTS) {
         if (!current() || !this.reconnectPending || !this.canSubmitHiddenCommand()) return;
@@ -775,6 +793,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         try {
           const connection = await this.resolveCurrentConnection();
           if (!current()) return;
+          if (this.reconnectRetryBlocked) return;
           if (!connection) throw new Error("vscode-R session connection unavailable");
           if (this.currentReference()) {
             this.reconnectAttempts = 0;
@@ -809,13 +828,9 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
             this.completeAttachmentWait(false);
           }
           if (await accepted) return;
-        } catch (error) {
+        } catch {
           // Preparation/transport failure consumes this attempt; R stays available.
           this.completeAttachmentWait(false);
-          if (error instanceof SessionFailure) {
-            nativeFailure = error;
-            this.reconnectAttempts = MAX_ATTACHMENT_ATTEMPTS;
-          }
         }
         if (!current()) return;
         this.releasePreparation();
@@ -824,10 +839,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       }
       if (current() && this.reconnectPending) {
         this.reconnectRetryBlocked = true;
-        if (nativeFailure) nativeFailure.reported = true;
-        const message = nativeFailure
-          ? `${nativeFailure.message} Automatic retries are paused. The R console remains usable.`
-          : "Could not attach to vscode-R after 3 attempts. The R console remains usable without vscode-R session features.";
+        const message = "Could not attach to vscode-R after 3 attempts. The R console remains usable without vscode-R session features.";
         this.host.attachment?.fail("vscode-r", message);
         this.managedRequest = false;
         if (!this.host.attachment?.managed && !this.host.attachment?.onFailure) void vscode.window.showWarningMessage(`${message} Retry through Manage Persistent Sessions later.`);

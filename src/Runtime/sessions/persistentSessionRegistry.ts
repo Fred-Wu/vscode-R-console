@@ -151,6 +151,7 @@ export class PersistentSessionRegistry {
   private readonly writeRetry = new SessionRetryState();
   private cleanupPending = false;
   private readFailure: SessionFailure | undefined;
+  private rereadRequested = false;
   private readonly scope: string;
   private readonly notify = (message: string): void => { if (!this.disposed) this.onError(message); };
 
@@ -177,9 +178,8 @@ export class PersistentSessionRegistry {
   }
 
   retry(): void {
-    retryNativeHost(this.nativeHelper);
     this.writeRetry.retry();
-    this.readFailure = undefined;
+    this.rereadRequested = true;
     this.failedKeys.clear();
     this.reportedErrors.clear();
   }
@@ -202,9 +202,10 @@ export class PersistentSessionRegistry {
     return pending;
   }
 
-  private async loadInternal(): Promise<PersistedConsoleRecord[]> {
+  private async loadInternal(cleanup = true): Promise<PersistedConsoleRecord[]> {
     if (this.disposed) return [];
-    if (this.readFailure) return [];
+    if (this.readFailure && !this.rereadRequested) return [];
+    this.rereadRequested = false;
     this.writable = false;
     this.generation++;
     for (const [id, failure] of this.failedKeys) if (typeof failure === "number") this.failedKeys.delete(id);
@@ -287,11 +288,12 @@ export class PersistentSessionRegistry {
       }
       this.legacyRecords = records.map(shutdownRecord).filter((entry): entry is ShutdownRecord => entry !== undefined);
       if (this.disposed) return [];
+      this.readFailure = undefined;
       if (plaintext) {
         // The original file is the retry source. Keep it byte-for-byte until
         // every recorded session is known to have ended, including mixed versions.
         this.plaintextIdentities = records.map(identityOf);
-        if (this.writeRetry.allowed) {
+        if (cleanup && this.writeRetry.allowed) {
           try { if (await this.cleanupPlaintext()) this.writeSucceeded(); }
           catch (error) { this.writeFailed(error, "cleanup"); }
         }
@@ -349,9 +351,10 @@ export class PersistentSessionRegistry {
 
   /** Starting a new console ends the obsolete persistence lifecycle. */
   beginNewSession(additional: LegacyConsoleRecord[] = []): Promise<boolean> {
-    const pending = this.queue.then(async () => {
+    const pending = this.queue.then(() => retryNativeHost(this.nativeHelper, async () => {
       if (this.disposed) return false;
       this.retry();
+      if (this.readFailure) await this.loadInternal(false);
       try {
         if (this.plaintextIdentities) {
           const cleaned = await this.cleanupPlaintext(true);
@@ -374,7 +377,7 @@ export class PersistentSessionRegistry {
         this.writeFailed(error, "cleanup", true);
         return false;
       }
-    });
+    }));
     this.queue = pending.catch(() => false);
     return pending;
   }
@@ -722,12 +725,15 @@ export class PersistentSessionStorage {
     return pending;
   }
 
-  forgetLegacySession(entry: LegacyConsoleRecord): Promise<boolean> {
+  forgetLegacySession(entry: LegacyConsoleRecord, reportErrors = true): Promise<boolean> {
     const pending = this.queue.then(async () => {
-      if (this.disposed || !await this.replay.forgetLegacySession(entry)) return false;
-      const identity = identityOf(entry);
-      if (identity) this.legacyRuntimeRecords.delete(identityKey(identity));
-      return true;
+      this.reporting = reportErrors;
+      try {
+        if (this.disposed || !await this.replay.forgetLegacySession(entry)) return false;
+        const identity = identityOf(entry);
+        if (identity) this.legacyRuntimeRecords.delete(identityKey(identity));
+        return true;
+      } finally { this.reporting = true; }
     });
     this.queue = pending.catch(() => false);
     return pending;
@@ -812,6 +818,7 @@ export class PersistentSessionStorage {
           const id = identityKey(identity);
           if (this.registered.has(id)) return;
           try {
+            if (this.registrationFailures.has(id)) throw this.registrationFailures.get(id);
             if (this.disposed || Date.now() >= deadline) throw new Error("Runtime registration budget exhausted");
             await this.registerRuntime(entry.terminal.runtime, entry.terminal.options);
           } catch (error) {
@@ -841,7 +848,8 @@ export class PersistentSessionStorage {
     const identity = identityOf(entry)!;
     const id = identityKey(identity);
     if (this.registered.has(id)) return;
-    if (this.registrationFailures.has(id)) throw this.registrationFailures.get(id);
+    const previous = this.registrationFailures.get(id);
+    if (previous && !previous.runtimeRetryable) throw previous;
     try {
       await this.reconnectStore.save(identity, this.scope, { terminal: {
         runtime: entry.terminal.runtime, options: entry.terminal.options,
@@ -852,6 +860,7 @@ export class PersistentSessionStorage {
       throw failure;
     }
     if (this.disposed) throw new Error("Session registration storage has been disposed");
+    this.registrationFailures.delete(id);
     this.registered.add(id);
   }
 

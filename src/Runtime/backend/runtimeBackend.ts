@@ -712,7 +712,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         return socket;
       } catch (error) {
         if (cancelled()) throw new Error("Backend reconnect was cancelled.");
-        if (error instanceof SessionFailure || error instanceof BackendProtocolVersionError ||
+        if ((error instanceof SessionFailure && !error.runtimeRetryable) || error instanceof BackendProtocolVersionError ||
             (error instanceof BackendAuthenticationError && !error.retryable) || attempt >= MAX_CONNECTION_ATTEMPTS) throw error;
       }
       await new Promise(resolve => setTimeout(resolve, RECONNECT_SOCKET_RETRY_MS));

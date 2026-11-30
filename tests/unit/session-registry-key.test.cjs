@@ -336,7 +336,7 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
 }
 
 for (const method of ['readSessionCredential', 'readSessionConnection']) {
-  for (const reason of ['session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out']) {
+  for (const reason of ['session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out', 'All pipe instances are busy. (os error 231)']) {
     test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
       const output = Buffer.alloc(32, 42), diagnostics = Buffer.from(reason);
       const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
@@ -348,7 +348,8 @@ for (const method of ['readSessionCredential', 'readSessionConnection']) {
       }, { 'process.platform': '"win32"' });
       const identity = { sessionId: randomUUID(), pid: process.pid };
       const pending = method === 'readSessionCredential' ? api[method](identity, '/helper') : api[method](identity.sessionId, '/helper', identity.pid);
-      await assert.rejects(pending, error => reason.includes('timed out') ? error.stage === 'helper' : error.name === 'BackendAuthenticationError' && !error.retryable);
+      await assert.rejects(pending, error => reason.includes('timed out') ? error.stage === 'timeout' && error.runtimeRetryable :
+        reason.includes('os error 231') ? error.code === 'EBUSY' && error.runtimeRetryable : error.name === 'BackendAuthenticationError' && !error.retryable);
       assert.ok(output.every(byte => byte === 0));
       assert.ok(diagnostics.every(byte => byte === 0));
     });

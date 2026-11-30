@@ -114,6 +114,19 @@ test("a failed shutdown retains the record", async () => {
   assert.ok(f.calls.some(([kind]) => kind === "error"));
 });
 
+test('confirmed legacy shutdown reports cleanup once without claiming R could not close', async () => {
+  const f = fixture({ selection: 0, answer: () => 'Close Old Session' });
+  f.registry.forgetLegacySession = (_entry, reportErrors = true) => {
+    if (reportErrors) f.calls.push(['error', 'Saved session cleanup failed (EACCES).']);
+    return false;
+  };
+  await f.manageLegacySessions(f.registry);
+  const errors = f.calls.filter(([kind]) => kind === 'error');
+  assert.equal(errors.length, 1);
+  assert.doesNotMatch(errors[0][1], /Could not close/);
+  assert.match(errors[0][1], /has stopped; saved-file cleanup is pending/);
+});
+
 test("a single old session needs only the protocol-change popup with Close and Cancel", async () => {
   const f = fixture({ answer: () => "Close Old Session" });
   f.registry.legacySessions = [f.old[0]];

@@ -27,6 +27,7 @@ import {
 import { showLegacySessionNotice, manageLegacySessions, closeLegacyConsoleView } from "./Terminal/rTerminal/legacySessionNotice";
 import { readSessionRegistryKey } from "./Runtime/sessions/sessionRegistryKey";
 import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
+import { retryNativeHost } from "./Runtime/sessions/sessionFailure";
 
 type ConsoleRecord = {
   rTerminal: RTerminal;
@@ -447,7 +448,7 @@ async function showPersistentSessionStatus(context: vscode.ExtensionContext, ses
   const action = await vscode.window.showWarningMessage(`${status}${cleanup}${detail}`, "Retry");
   if (action === "Retry" && persistentRegistry) {
     persistentRegistry.retry();
-    await managePersistentSessions(context);
+    await retryNativeHost(persistentRegistry.nativeHelper, () => managePersistentSessions(context));
     return true;
   }
   return empty;
@@ -660,7 +661,8 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
     let operation = attachmentOperations.get(session.sessionId);
     if (operation) { await operation; return; }
     attachmentFailures.delete(session.sessionId);
-    operation = attachPersistentSession(session, context).catch((error): AttachmentResult => ({
+    const attach = () => attachPersistentSession(session, context);
+    operation = (persistentRegistry ? retryNativeHost(persistentRegistry.nativeHelper, attach) : attach()).catch((error): AttachmentResult => ({
       status: "failed", stage: "runtime", message: error instanceof Error ? error.message : String(error),
     }));
     attachmentOperations.set(session.sessionId, operation);

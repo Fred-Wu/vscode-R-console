@@ -1134,6 +1134,37 @@ test('console-owned proxy launch failure ends startup without an additional inte
   assert.deepEqual(fixture.preparations, []);
 });
 
+for (const stage of ['helper', 'timeout']) test(`optional proxy ${stage} failure still permits R startup`, async t => {
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {}, {
+    '../../sessions/sessionFailure': native,
+    './sessProxy': { SessProxy: class { async start() { throw new native.SessionFailure('attachment', stage); } dispose() {} } },
+  });
+  await fixture.create().prepareStart({});
+  assert.equal(fixture.warnings.length, 1);
+  assert.match(fixture.warnings[0], /without.*session|remains usable/);
+});
+
+for (const trigger of ['attachRuntime', 'handleHostConnected', 'setActive']) test(`${trigger} consumes launch rejection and records only an integration failure`, async t => {
+  const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {}, {
+    '../../sessions/sessionFailure': native,
+    './sessProxy': { SessProxy: class { async start() { throw new native.SessionFailure('attachment', 'launch', 'EACCES'); } dispose() {} } },
+  });
+  fixture.host.attachment = new SessionAttachment();
+  fixture.host.attachment.runtimeReady = true;
+  const integration = fixture.create();
+  integration.reconnectPending = trigger !== 'attachRuntime';
+  if (trigger === 'handleHostConnected') integration.active = true;
+  integration[trigger](true);
+  await waitFor(() => fixture.host.attachment.failure);
+  assert.equal(fixture.warnings.length, 1);
+  assert.equal(fixture.host.attachment.failure.stage, 'vscode-r');
+  assert.equal(fixture.host.attachment.runtimeReady, true);
+  assert.equal(integration.reconnectRetryBlocked, true);
+});
+
 test("CI cancels superseded branch builds instead of retaining a queue", () => {
   const fs = require("node:fs");
   const path = require("node:path");

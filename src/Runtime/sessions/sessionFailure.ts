@@ -1,5 +1,6 @@
 import { spawn, execFile, type ChildProcess, type SpawnOptions } from "child_process";
 import * as path from "path";
+import { AsyncLocalStorage } from "async_hooks";
 
 export type SessionOperation = "runtime" | "lock" | "discovery" | "key" | "registration" | "attachment" | "read" | "save" | "cleanup";
 export type SessionFailureStage = "launch" | "helper" | "timeout" | "file" | "invalid" | "changed";
@@ -34,6 +35,10 @@ export class SessionFailure extends Error {
     this.name = "SessionFailure";
   }
   get temporary(): boolean { return this.stage !== "launch" && ["EBUSY", "EAGAIN", "EWOULDBLOCK"].includes(this.code ?? ""); }
+  get runtimeRetryable(): boolean {
+    return ["discovery", "key", "registration"].includes(this.operation) &&
+      (this.stage === "timeout" || (this.stage === "helper" && this.temporary));
+  }
   report(onError: (message: string) => void, retrying = false, prefix = ""): void {
     if (this.reported) return;
     this.reported = true;
@@ -47,8 +52,9 @@ export function sessionFailure(error: unknown, operation: SessionOperation, stag
   return error instanceof SessionFailure ? error : new SessionFailure(operation, stage, sessionErrorCode(error));
 }
 
-type LaunchPause = { failure: SessionFailure; retry: boolean; attempting: boolean };
+type LaunchPause = { failure: SessionFailure; attempting: boolean };
 const pausedLaunches = new Map<string, LaunchPause>();
+const launchRetry = new AsyncLocalStorage<{ executable: string; pause: LaunchPause | undefined }>();
 function executableKey(file: string): string {
   const resolved = path.resolve(file);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -58,19 +64,19 @@ export function nativeHostLaunchFailure(file: string): SessionFailure | undefine
 }
 export function nativeHostLaunchPaused(file: string): boolean {
   const pause = pausedLaunches.get(executableKey(file));
-  return !!pause && (!pause.retry || pause.attempting);
+  const request = launchRetry.getStore();
+  return !!pause && (request?.executable !== executableKey(file) || request.pause !== pause || pause.attempting);
 }
-/** Grants one probe; timer ticks and management refreshes never call this. */
-export function retryNativeHost(file: string): void {
-  const pause = pausedLaunches.get(executableKey(file));
-  if (pause && !pause.attempting) pause.retry = true;
+/** Only work belonging to this explicit action may probe the paused executable. */
+export function retryNativeHost<T>(file: string, action: () => T): T {
+  const executable = executableKey(file);
+  return launchRetry.run({ executable, pause: pausedLaunches.get(executable) }, action);
 }
 
 function beginLaunch(file: string): LaunchPause | undefined {
   const pause = pausedLaunches.get(executableKey(file));
   if (!pause) return;
-  if (!pause.retry || pause.attempting) throw pause.failure;
-  pause.retry = false;
+  if (nativeHostLaunchPaused(file)) throw pause.failure;
   pause.attempting = true;
   return pause;
 }
@@ -79,7 +85,7 @@ function launchSucceeded(file: string, probe: LaunchPause | undefined): void {
 }
 function launchFailed(file: string, operation: SessionOperation, error: unknown): SessionFailure {
   const failure = new SessionFailure(operation, "launch", sessionErrorCode(error));
-  pausedLaunches.set(executableKey(file), { failure, retry: false, attempting: false });
+  pausedLaunches.set(executableKey(file), { failure, attempting: false });
   return failure;
 }
 
@@ -96,7 +102,7 @@ export function spawnNativeHost(file: string, args: string[], options: SpawnOpti
 
 /** Windows broker operations retain bounded output, anonymous pipes and no shell. */
 export function execNativeHost(file: string, args: string[], operation: SessionOperation,
-  maxBuffer: number, input?: Buffer, classify?: (stderr: Buffer) => Error | undefined): Promise<Buffer> {
+  maxBuffer: number, input?: Buffer, classify?: (stderr: Buffer, operation: SessionOperation) => Error | undefined): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const probe = beginLaunch(file);
     let spawned = false;
@@ -104,12 +110,12 @@ export function execNativeHost(file: string, args: string[], operation: SessionO
     let child: ChildProcess;
     try {
       child = execFile(file, args, { encoding: "buffer", timeout: 3500, maxBuffer, windowsHide: true }, (error, stdout, stderr) => {
-        const classified = error && spawned ? classify?.(stderr) : undefined;
+        const classified = error && spawned ? classify?.(stderr, operation) : undefined;
         stderr.fill(0);
         if (!error) { resolve(stdout); return; }
         stdout.fill(0);
         const failure = !spawned ? launchError ??= launchFailed(file, operation, error)
-          : new SessionFailure(operation, error.killed ? "timeout" : "helper", sessionErrorCode(error),
+          : new SessionFailure(operation, error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "invalid" : error.killed ? "timeout" : "helper", sessionErrorCode(error),
             typeof error.code === "number" ? error.code : undefined);
         reject(classified ?? failure);
       });

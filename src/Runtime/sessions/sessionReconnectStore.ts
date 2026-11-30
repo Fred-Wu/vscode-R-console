@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { exchangeSessionRecord, readSessionConnection, sessionRegistryKeyEndpoints, SessionScopeUnavailableError, type SessionRegistryIdentity } from "./sessionRegistryKey";
-import { nativeHostLaunchFailure, nativeHostLaunchPaused, sessionFailure, type SessionFailure } from "./sessionFailure";
+import { nativeHostLaunchFailure, nativeHostLaunchPaused, sessionFailure, SessionFailure } from "./sessionFailure";
 
 export type SessionDiscovery = { records: unknown[]; complete: boolean; failure?: SessionFailure };
 
@@ -77,8 +77,8 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
             records.push({ ...record as object, terminal: { ...terminal, runtime: identity } });
           } else failed(new Error("Invalid session record identity"));
         } catch (error) {
-          if (!(error instanceof SessionScopeUnavailableError) &&
-              !["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) failed(error);
+          if (error instanceof SessionFailure || (!(error instanceof SessionScopeUnavailableError) &&
+              !["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? ""))) failed(error);
         }
       }
     }));

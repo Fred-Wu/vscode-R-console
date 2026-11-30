@@ -598,3 +598,32 @@ test('a new lifecycle discards replay identified by an incompatible runtime-memo
   assert.equal(await registry.save([current]), true);
   assert.equal(JSON.parse(fs.readFileSync(file)).sessions.length, 1);
 });
+
+test('legacy shutdown reports one cleanup error through production storage and preserves the file', async t => {
+  const { file, keys, store } = fixture(t);
+  const old = await oldProcess(t), entry = session({ protocolVersion: 2, pid: old.pid });
+  const original = JSON.stringify({ sessions: [entry] });
+  fs.writeFileSync(file, original);
+  const errors = [];
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { fs: {
+    ...fs, rmSync(target, options) {
+      if (target === file) throw Object.assign(new Error('private path'), { code: 'EACCES' });
+      return fs.rmSync(target, options);
+    },
+  } });
+  const registry = new PersistentSessionStorage(file, keys.readKey, message => errors.push(message), undefined, store);
+  t.after(() => registry.dispose()); await registry.load();
+  const { manageLegacySessions } = loadSource('src/Terminal/rTerminal/legacySessionNotice.ts', {
+    vscode: { window: { showWarningMessage: async () => 'Close Old Session', showErrorMessage: message => errors.push(message) } },
+    '../../Runtime/sessions/legacySession': { closeLegacySession: old.stop },
+  });
+  await manageLegacySessions(registry);
+  assert.equal(registry.legacySessions.length, 0, 'the old process was stopped');
+  assert.equal(registry.hasPendingCleanup, true);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /has stopped; saved-file cleanup is pending.*EACCES/);
+  assert.doesNotMatch(errors[0], /Could not close|private path/);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  await registry.save([]);
+  assert.equal(errors.length, 1, 'background persistence must remain paused and quiet');
+});

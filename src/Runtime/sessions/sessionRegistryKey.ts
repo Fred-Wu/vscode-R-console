@@ -4,13 +4,13 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { execFileSync } from "child_process";
-import { execNativeHost } from "./sessionFailure";
+import { execNativeHost, SessionFailure, type SessionOperation } from "./sessionFailure";
 
 export type SessionRegistryIdentity = { sessionId: string; pid: number };
 export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer>;
 export class SessionScopeUnavailableError extends Error {}
 
-function classifyBrokerFailure(stderr: Buffer): Error | undefined {
+function classifyBrokerFailure(stderr: Buffer, operation: SessionOperation): Error | undefined {
   const diagnostic = stderr.toString("utf8");
   if (/session record is unavailable in this scope/.test(diagnostic)) return new SessionScopeUnavailableError();
   // The Windows verifier reports a vanished pipe as ERROR_FILE_NOT_FOUND.
@@ -19,6 +19,8 @@ function classifyBrokerFailure(stderr: Buffer): Error | undefined {
   if (/session key pipe belongs to a different (process|user)|invalid session (key identity|broker response)|session record too large/.test(diagnostic)) {
     return new BackendAuthenticationError("Session key broker could not be authenticated");
   }
+  if (/session key transfer timed out|\(os error (258|1460)\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "timeout");
+  if (/\(os error 231\)\s*$/.test(diagnostic)) return new SessionFailure(operation, "helper", "EBUSY");
 }
 
 export function isSessionRegistryIdentity(value: unknown): value is SessionRegistryIdentity {
