@@ -367,6 +367,17 @@ of vscode-R's `sess` integration protocol. Runtime release versions are tracked
 separately in `sidecar/pty-host/runtime-versions.json`; all supported targets use
 0.2.11. The release workflow rebuilds changed runtime versions or Rust inputs.
 
+The runtime build workflow attests freshly staged sidecar binaries on pushes and
+manual runs across all six platform targets. The release packaging workflow also
+attests each freshly built sidecar before packaging it into the VSIX. Both use
+`actions/attest@v4` to publish signed build provenance to GitHub, with `id-token:
+write` and `attestations: write` permissions scoped to the build or packaging job.
+Pull-request builds skip attestation. Reused binaries retain any attestation from
+their original build; binaries restored from releases predating attestation can
+remain unattested until rebuilt. Verify an extracted binary with
+`gh attestation verify R_CONSOLE_HOST -R Fred-Wu/vscode-R-console`, using
+`R_CONSOLE_HOST.exe` on Windows.
+
 ### 2.2 Reconnect Transport
 
 Reconnect uses `RuntimeSessionReconnectInfo`:

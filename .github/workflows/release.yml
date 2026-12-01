@@ -34,6 +34,10 @@ jobs:
 
   package:
     needs: test
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -207,6 +211,12 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           node -e "const fs=require('fs'); const expected=process.env.TARGET.startsWith('win32-')?'R_CONSOLE_HOST.exe':'R_CONSOLE_HOST'; const dir='bundled/bin'; const files=fs.readdirSync(dir,{withFileTypes:true}).filter(e=>e.isFile()).map(e=>e.name).sort(); if(files.length!==1||files[0]!==expected){throw new Error('Expected exactly one bundled sidecar (' + expected + ') in ' + dir + '; found: ' + files.join(', '));} console.log(dir + '/' + files[0]);"
+
+      - name: Attest sidecar build provenance
+        if: steps.restore-sidecar.outputs.restored != 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: bundled/bin/${{ startsWith(matrix.target, 'win32-') && 'R_CONSOLE_HOST.exe' || 'R_CONSOLE_HOST' }}
 
       - name: Package extension
         run: node scripts/package-vsix.js --target ${{ matrix.target }}
