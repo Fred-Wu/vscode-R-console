@@ -34,6 +34,13 @@ jobs:
 
   package:
     needs: test
+    env:
+      # These refs feed the existing development and stable publication jobs.
+      ATTEST_ARTIFACTS: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -180,6 +187,18 @@ jobs:
           echo "Restored bundled/bin/${executable} from ${previous_tag}/$(basename "${vsix}")."
           restored=true
 
+      - name: Verify restored sidecar provenance
+        if: env.ATTEST_ARTIFACTS == 'true' && steps.restore-sidecar.outputs.restored == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIDECAR_PATH: bundled/bin/${{ startsWith(matrix.target, 'win32-') && 'R_CONSOLE_HOST.exe' || 'R_CONSOLE_HOST' }}
+        run: |
+          gh attestation verify "$SIDECAR_PATH" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --deny-self-hosted-runners
+
       - name: Setup Rust
         if: steps.restore-sidecar.outputs.restored != 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -208,8 +227,20 @@ jobs:
         run: |
           node -e "const fs=require('fs'); const expected=process.env.TARGET.startsWith('win32-')?'R_CONSOLE_HOST.exe':'R_CONSOLE_HOST'; const dir='bundled/bin'; const files=fs.readdirSync(dir,{withFileTypes:true}).filter(e=>e.isFile()).map(e=>e.name).sort(); if(files.length!==1||files[0]!==expected){throw new Error('Expected exactly one bundled sidecar (' + expected + ') in ' + dir + '; found: ' + files.join(', '));} console.log(dir + '/' + files[0]);"
 
+      - name: Attest sidecar build provenance
+        if: env.ATTEST_ARTIFACTS == 'true' && steps.restore-sidecar.outputs.restored != 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: bundled/bin/${{ startsWith(matrix.target, 'win32-') && 'R_CONSOLE_HOST.exe' || 'R_CONSOLE_HOST' }}
+
       - name: Package extension
         run: node scripts/package-vsix.js --target ${{ matrix.target }}
+
+      - name: Attest VSIX build provenance
+        if: env.ATTEST_ARTIFACTS == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: vsc-r-console-*-${{ matrix.target }}.vsix
 
       - name: Upload VSIX
         uses: actions/upload-artifact@v7
