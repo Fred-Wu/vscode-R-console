@@ -365,18 +365,35 @@ library-path notifications, native inspection and persistent reconnection. The
 extension also checks the live `backend-ready` version. This version is independent
 of vscode-R's `sess` integration protocol. Runtime release versions are tracked
 separately in `sidecar/pty-host/runtime-versions.json`; all supported targets use
-0.2.11. The release workflow rebuilds changed runtime versions or Rust inputs.
+0.2.12. The release workflow rebuilds changed runtime versions or Rust inputs.
 
-The runtime build workflow attests freshly staged sidecar binaries on pushes and
-manual runs across all six platform targets. The release packaging workflow also
-attests each freshly built sidecar before packaging it into the VSIX. Both use
-`actions/attest@v4` to publish signed build provenance to GitHub, with `id-token:
-write` and `attestations: write` permissions scoped to the build or packaging job.
-Pull-request builds skip attestation. Reused binaries retain any attestation from
-their original build; binaries restored from releases predating attestation can
-remain unattested until rebuilt. Verify an extracted binary with
-`gh attestation verify R_CONSOLE_HOST -R Fred-Wu/vscode-R-console`, using
-`R_CONSOLE_HOST.exe` on Windows.
+For development publications from `main` and stable `v*` tags, `release.yml`
+uses `actions/attest@v4` to attest each freshly built, staged sidecar and each
+final platform-specific VSIX before upload. Signing permissions (`id-token:
+write` and `attestations: write`) belong to the packaging job. Restored sidecars
+must pass the reviewed SHA-256 check and `gh attestation verify`, constrained to
+this repository, its `release.yml` signing workflow and GitHub-hosted runners.
+Verification failure stops packaging. Reuse preserves the original binary's
+attestation; GitHub stores and retrieves it by digest. The existing publication
+jobs distribute the attested VSIX bytes to GitHub Releases, Marketplace and Open
+VSX. Ordinary validation builds run without attestation, and the extension does
+not perform provenance checks during activation, console launch or reattachment.
+
+Runtime 0.2.12 establishes the attested baseline through a fresh build on all six
+targets. After its first stable publication, verify the sidecars extracted from
+those published VSIX files and record their reviewed SHA-256 values in
+`sidecar/pty-host/runtime-checksums.json` before the next publication attempts
+reuse. The restore path selects stable releases. Baseline hashes must come from
+the actual stable-release binaries, whose bytes can differ from development
+builds. Release preparation manages the extension version independently.
+
+Users can verify an extracted sidecar or a downloaded VSIX with:
+
+```sh
+gh attestation verify PATH_TO_ARTIFACT --repo Fred-Wu/vscode-R-console \
+  --signer-workflow Fred-Wu/vscode-R-console/.github/workflows/release.yml \
+  --deny-self-hosted-runners
+```
 
 ### 2.2 Reconnect Transport
 
