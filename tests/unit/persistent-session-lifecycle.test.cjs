@@ -6,7 +6,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
   const registry = {
-    hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
+    hasLegacyPersistence: true, canSaveReplay: true, legacySessions: [], nativeHelper: "/helper",
     discovery: startup.discovery ?? { complete: true },
     discover: async () => {
       events.push('discover');
@@ -187,11 +187,12 @@ test('heartbeat retries pending current-protocol cleanup without treating the st
   f.registry.hasLegacyPersistence = false;
   f.registry.hasPendingCleanup = true;
   f.registry.cleanupRetryable = true;
+  f.registry.canSaveReplay = false;
   f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['save']);
+  assert.deepEqual(f.events, ['cleanup']);
   f.registry.cleanupRetryable = false;
   f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['save'], 'pending but paused cleanup cannot schedule more attempts');
+  assert.deepEqual(f.events, ['cleanup'], 'pending but paused cleanup cannot schedule more attempts');
 });
 
 test('empty discovery reports no sessions', async t => {
@@ -253,6 +254,65 @@ test('only contributed console commands activate the extension', () => {
   assert.equal(manifest.activationEvents, undefined);
   assert.ok(manifest.contributes.commands.some(entry => entry.command === 'r-console.createTerminal'));
   assert.ok(manifest.contributes.commands.some(entry => entry.command === 'r-console.managePersistentSessions'));
+});
+
+test('paused replay saving and retained legacy runtimes do not rebuild unchanged snapshots', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  let snapshots = 0;
+  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0,
+    exportPersistentState: () => { snapshots++; return entry.terminal; } };
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
+  await f.persistPersistentSessions(false, true);
+  for (let i = 0; i < 3; i++) await f.persistPersistentSessions(false, true);
+  assert.equal(snapshots, 1);
+  assert.deepEqual(f.events, ['save', 'cleanup', 'cleanup', 'cleanup']);
+
+  terminal.getPersistenceRevision = () => 1;
+  f.registry.save = async () => { f.registry.canSaveReplay = false; return false; };
+  await f.persistPersistentSessions(false, true);
+  assert.equal(snapshots, 2);
+  for (let i = 0; i < 3; i++) await f.persistPersistentSessions(false, true);
+  assert.equal(snapshots, 2, 'paused saves must stop before exporting replay');
+  assert.equal(f.events.filter(event => event === 'cleanup').length, 6, 'cleanup remains independent');
+  f.registry.canSaveReplay = true;
+  f.registry.save = async () => true;
+  await f.persistPersistentSessions(false, true);
+  assert.equal(snapshots, 3, 'Retry makes the unsaved revision eligible again');
+});
+
+test('native panel rename is detected without rebuilding unchanged replay at every heartbeat', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  f.registry.hasLegacyPersistence = false;
+  let snapshots = 0, savedName;
+  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0,
+    preserveTerminalName() {}, exportPersistentState: () => { snapshots++; return entry.terminal; } };
+  const panel = { name: 'R Console' };
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, terminal: panel, location: { kind: 'panel' } });
+  f.registry.save = async entries => { savedName = entries[0].terminalName; return true; };
+  await f.persistPersistentSessions(false, true);
+  panel.name = 'Analysis';
+  await f.persistPersistentSessions(false, true);
+  assert.equal(savedName, 'Analysis');
+  await f.persistPersistentSessions(false, true);
+  assert.equal(snapshots, 2);
+});
+
+test('an automatic save guard observes execution starting after the snapshot', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  const { terminal } = require('../helpers/submission-terminal.cjs').createTerminal();
+  terminal.isRunning = () => true;
+  terminal.exportPersistentState = () => entry.terminal;
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
+  f.registry.save = async (_entries, canContinue) => {
+    assert.equal(canContinue(), true);
+    await new Promise(resolve => setImmediate(resolve));
+    terminal.mode = 'executing';
+    assert.equal(canContinue(), false);
+    return false;
+  };
+  await f.persistPersistentSessions(false, true);
+  f.registry.save = async (_entries, canContinue) => { assert.equal(canContinue, undefined); return true; };
+  await f.persistPersistentSessions();
 });
 
 test('selected attachment requests only its optional replay', async t => {

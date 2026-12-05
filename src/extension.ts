@@ -1488,14 +1488,31 @@ async function persistPersistentSessions(cleanup = false, automatic = false): Pr
   }
 
   const live = [...new Set(rTerminalToRecord.values())].filter(record => record.rTerminal.isRunning());
-  if (automatic && live.some(record => !record.rTerminal.canAutosave())) return;
+  const canContinue = automatic ? () => !extensionHostDeactivating &&
+    [...rTerminalToRecord.values()].every(record => !record.rTerminal.isRunning() || record.rTerminal.canAutosave()) : undefined;
+  if (canContinue && !canContinue()) return;
+  for (const record of live) {
+    const terminalName = captureCustomConsoleName(record);
+    if (terminalName !== record.terminalName) {
+      record.terminalName = terminalName;
+      persistenceGeneration++;
+    }
+  }
   const generation = persistenceGeneration;
   const revisions = live.map(record => [record.rTerminal, record.rTerminal.getPersistenceRevision()] as const);
   const changed = generation !== savedPersistenceGeneration ||
     revisions.some(([terminal, revision]) => savedPersistenceRevisions.get(terminal) !== revision);
   cleanup ||= [...persistentSessionRecords.values()].some(entry => !hasLivePersistedRuntime(entry));
-  if (automatic && !changed && !cleanup && !persistentCleanupRequested &&
-      !persistentRegistry.hasLegacyPersistence && !persistentRegistry.cleanupRetryable) return;
+  if (automatic && (!changed || !persistentRegistry.canSaveReplay)) {
+    if (cleanup || persistentCleanupRequested || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
+      persistentCleanupRequested = false;
+      for (const [id, entry] of persistentSessionRecords) {
+        if (!hasLivePersistedRuntime(entry)) persistentSessionRecords.delete(id);
+      }
+      await persistentRegistry.cleanup(canContinue);
+    }
+    return;
+  }
 
   const sessionMap = new Map(persistentSessionRecords);
   for (const record of live) {
@@ -1503,12 +1520,10 @@ async function persistPersistentSessions(cleanup = false, automatic = false): Pr
     if (!terminal) {
       continue;
     }
-    const terminalName = captureCustomConsoleName(record);
-    record.terminalName = terminalName;
     sessionMap.set(terminal.runtime.sessionId, {
       terminal,
       location: record.location,
-      terminalName,
+      terminalName: record.terminalName,
     });
   }
 
@@ -1522,7 +1537,7 @@ async function persistPersistentSessions(cleanup = false, automatic = false): Pr
 
   const snapshots = persisted.filter(entry => !entry.runtimeOnly);
   if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-    if (!await persistentRegistry.save(snapshots)) return;
+    if (!await persistentRegistry.save(snapshots, canContinue)) return;
   }
   savedPersistenceGeneration = generation;
   for (const [terminal, revision] of revisions) savedPersistenceRevisions.set(terminal, revision);

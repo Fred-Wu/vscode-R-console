@@ -54,6 +54,61 @@ async function runtimeProcess(t) {
   return { pid: child.pid, async stop() { const exited = once(child, 'exit'); child.kill(); await exited; } };
 }
 
+for (const stage of ['prepare', 'registration', 'key', 'verification']) test(`automatic replay defers when R resumes during ${stage}`, { timeout: 10000 }, async t => {
+  const f = fixture(t), entry = session();
+  let idle = true, pause = true, release, entered, encodes = 0;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const suspend = async () => { if (pause) { entered(); await gate; } };
+  const registry = f.create(async identity => {
+    if (stage === 'key') await suspend();
+    return f.keys.readKey(identity);
+  });
+  if (stage === 'registration') {
+    const register = f.store.save.bind(f.store);
+    f.store.save = async (...args) => { await suspend(); return register(...args); };
+  } else if (stage === 'prepare' || stage === 'verification') {
+    const method = stage === 'prepare' ? 'prepare' : 'assertRegistryUnchanged';
+    const original = registry.replay[method].bind(registry.replay);
+    registry.replay[method] = async (...args) => { await original(...args); await suspend(); };
+  }
+  const encode = registry.replay.codec.encode;
+  registry.replay.codec.encode = record => { encodes++; assert.equal(idle, true); return encode(record); };
+  const saving = registry.save([entry], () => idle);
+  await waiting;
+  idle = false;
+  release();
+  assert.equal(await saving, false);
+  assert.equal(encodes, stage === 'verification' ? 1 : 0);
+  assert.equal(fs.existsSync(f.file), false, 'a deferred save does not replace replay');
+  assert.deepEqual(f.errors, [], 'resuming execution is not a persistence failure');
+  assert.equal(registry.canSaveReplay, true, 'deferral must not pause retries');
+  idle = true; pause = false;
+  assert.equal(await registry.save([entry], () => idle), true);
+  assert.equal(encodes, stage === 'verification' ? 2 : 1);
+  assert.ok(fs.existsSync(f.file));
+});
+
+test('disk-full replay saving is ineligible until explicit Retry, while cleanup remains available', async t => {
+  const f = fixture(t), entry = session(), registry = f.create();
+  const write = registry.replay.writeRegistryRows.bind(registry.replay);
+  registry.replay.writeRegistryRows = async () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); };
+  assert.equal(await registry.save([entry]), false);
+  assert.equal(registry.canSaveReplay, false);
+  let clones = 0;
+  entry.toJSON = () => { clones++; throw new Error('paused replay must not be cloned'); };
+  assert.equal(await registry.save([entry], () => true), false);
+  assert.equal(clones, 0);
+  assert.equal(await registry.cleanup(), true);
+  assert.equal(registry.canSaveReplay, false);
+  delete entry.toJSON;
+  registry.replay.writeRegistryRows = write;
+  registry.retry();
+  assert.equal(registry.canSaveReplay, true);
+  assert.equal(await registry.save([entry], () => true), true);
+});
+
 test('discovery bypasses blocked replay work and never decodes replay, retrieves keys, or launches a helper', async t => {
   const f = fixture(t), entry = session(), writer = f.create();
   await writer.save([entry]);

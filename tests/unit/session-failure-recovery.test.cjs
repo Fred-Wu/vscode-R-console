@@ -262,15 +262,13 @@ async function shutdownFixture(t, survivors = []) {
     writes++;
     if (fault) throw Object.assign(new Error('write unavailable'), { code: fault });
   };
-  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native, fs: {
-    ...fs,
-    promises: { ...fs.promises,
-      async rename(from, to) { if (to === file) beforeWrite(); return fs.promises.rename(from, to); },
-      async rm(target, options) { if (target === file) beforeWrite(); return fs.promises.rm(target, options); },
-    },
-  } });
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native });
   const registry = new api.PersistentSessionStorage(file, async () => { keyReads++; return Buffer.alloc(32, 7); }, message => messages.push(message), undefined,
     { load: async () => ({ records: [], complete: true }), save: async () => {} });
+  const lock = registry.replay.withFileLock.bind(registry.replay);
+  registry.replay.withFileLock = action => lock(async () => {
+    const command = await action(); beforeWrite(); return command;
+  });
   t.after(() => registry.dispose());
   const entry = session({ pid: child.pid });
   assert.equal(await registry.save([entry, ...survivors]), true);

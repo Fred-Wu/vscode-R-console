@@ -3,12 +3,12 @@ const loadSource = require("./load-source.cjs");
 const [file, gate] = process.argv.slice(2);
 const { PersistentSessionRegistry } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", { fs: {
   ...fs,
-  promises: { ...fs.promises, async rename(from, to) {
-    if (gate && to === file) {
+  promises: { ...fs.promises, async writeFile(target, ...args) {
+    if (gate && target.startsWith(file + '.') && target.endsWith('.tmp')) {
       process.send({ type: "locked" });
       while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10));
     }
-    return fs.promises.rename(from, to);
+    return fs.promises.writeFile(target, ...args);
   } },
 } });
 const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
