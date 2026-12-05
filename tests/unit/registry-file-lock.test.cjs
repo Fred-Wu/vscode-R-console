@@ -186,3 +186,73 @@ test('native commit reports a filesystem failure without replacing the registry'
   assert.deepEqual(fs.readFileSync(file), original);
   assert.equal(await registry.save([session()]), true, 'a failed commit releases the lock');
 });
+
+for (const automatic of [true, false]) test(`replay commit rechecks idle after its temporary write (automatic=${automatic})`, { timeout: 10000 }, async t => {
+  const { file, root, registry } = fixture(t), entry = session();
+  await registry.prepare();
+  assert.equal(await registry.save([entry]), true);
+  const original = fs.readFileSync(file);
+  let idle = true, pause = true, entered, release;
+  const writing = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { fs: {
+    ...fs, promises: { ...fs.promises, async writeFile(target, ...args) {
+      await fs.promises.writeFile(target, ...args);
+      if (pause && target.startsWith(file + '.') && target.endsWith('.tmp')) { entered(); await gate; }
+    } },
+  } });
+  const writer = new api.PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  t.after(() => writer.dispose());
+  await writer.prepare();
+  entry.terminal.ui.replay.lines.push('new output');
+  const saving = writer.save([entry], automatic ? () => idle : undefined);
+  await writing;
+  idle = false; release();
+  assert.equal(await saving, !automatic);
+  if (automatic) assert.deepEqual(fs.readFileSync(file), original);
+  else assert.deepEqual(await writer.load(entry.terminal.runtime), [entry]);
+  assert.equal(writer.failure, undefined);
+  assert.equal(fs.readdirSync(root).some(name => name.endsWith('.tmp')), false);
+  idle = true; pause = false;
+  assert.equal(await writer.save([entry], () => idle), true);
+  assert.deepEqual(await writer.load(entry.terminal.runtime), [entry]);
+});
+
+test('Windows file contention keeps cleanup retryable and recovers after release', { skip: process.platform !== 'win32', timeout: 15000 }, async t => {
+  const { file, registry } = fixture(t);
+  const runtime = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => { if (runtime.exitCode === null && runtime.signalCode === null) runtime.kill(); });
+  await once(runtime, 'spawn');
+  await registry.prepare();
+  assert.equal(await registry.save([session({ pid: runtime.pid })]), true);
+  const exited = once(runtime, 'exit'); runtime.kill(); await exited;
+  const original = fs.readFileSync(file);
+  const command = "$stream = [System.IO.File]::Open($env:R_CONSOLE_TEST_REGISTRY, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { [Console]::WriteLine('held'); [Console]::ReadLine() | Out-Null } finally { $stream.Dispose() }";
+  const holder = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+    windowsHide: true, env: { ...process.env, R_CONSOLE_TEST_REGISTRY: file }, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let holderError = '';
+  holder.stderr.on('data', data => { holderError += data; });
+  try {
+    const [ready] = await Promise.race([once(holder.stdout, 'data'), once(holder, 'exit').then(() => {
+      throw new Error(holderError || 'file holder exited before acquiring the handle');
+    })]);
+    assert.match(String(ready), /held/);
+    assert.equal(await registry.cleanup(), false);
+    assert.equal(registry.failure.code, 'EBUSY');
+    assert.equal(registry.cleanupRetryable, true);
+    assert.deepEqual(fs.readFileSync(file), original);
+    const released = once(holder, 'exit'); holder.stdin.end('\n'); await released;
+    assert.equal(await registry.cleanup(), false, 'contention retries retain the five-second delay');
+    await new Promise(resolve => setTimeout(resolve, 5100));
+    assert.equal(await registry.cleanup(), true, 'released files recover without explicit Retry');
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(registry.hasPendingCleanup, false);
+    assert.equal(registry.failure, undefined);
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) {
+      const closed = once(holder, 'exit'); holder.kill(); await closed;
+    }
+  }
+});

@@ -195,6 +195,37 @@ test('heartbeat retries pending current-protocol cleanup without treating the st
   assert.deepEqual(f.events, ['cleanup'], 'pending but paused cleanup cannot schedule more attempts');
 });
 
+for (const idleOnReturn of [false, true]) test(`deferred cleanup resumes at the next idle heartbeat while replay saving is paused (idleOnReturn=${idleOnReturn})`, async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  f.registry.hasLegacyPersistence = false;
+  f.registry.canSaveReplay = false;
+  f.registry.failure = { code: 'ENOSPC' };
+  f.persistentSessionRecords.set(entry.terminal.runtime.sessionId, { ...entry, live: false });
+  let idle = true, attempts = 0;
+  const terminal = { isRunning: () => true, canAutosave: () => idle, getPersistenceRevision: () => 0,
+    exportPersistentState() { throw new Error('paused replay must not be rebuilt'); } };
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
+  f.registry.cleanup = async canContinue => {
+    attempts++;
+    if (attempts === 1) {
+      await new Promise(resolve => setImmediate(resolve));
+      idle = false;
+      assert.equal(canContinue(), false);
+      idle = idleOnReturn;
+      return false;
+    }
+    assert.equal(canContinue(), true);
+    return true;
+  };
+  await f.persistPersistentSessions(false, true);
+  assert.equal(attempts, 1);
+  idle = true;
+  await f.persistPersistentSessions(false, true);
+  assert.equal(attempts, 2, 'deferral must retain the cleanup request despite the paused save');
+  await f.persistPersistentSessions(false, true);
+  assert.equal(attempts, 2, 'successful cleanup must retire the request');
+});
+
 test('empty discovery reports no sessions', async t => {
   const f = await fixture(t);
   await f.managePersistentSessions(f.context);

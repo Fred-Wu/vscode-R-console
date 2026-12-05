@@ -1488,8 +1488,13 @@ async function persistPersistentSessions(cleanup = false, automatic = false): Pr
   }
 
   const live = [...new Set(rTerminalToRecord.values())].filter(record => record.rTerminal.isRunning());
-  const canContinue = automatic ? () => !extensionHostDeactivating &&
-    [...rTerminalToRecord.values()].every(record => !record.rTerminal.isRunning() || record.rTerminal.canAutosave()) : undefined;
+  let deferred = false;
+  const canContinue = automatic ? () => {
+    const idle = !extensionHostDeactivating &&
+      [...rTerminalToRecord.values()].every(record => !record.rTerminal.isRunning() || record.rTerminal.canAutosave());
+    deferred ||= !idle;
+    return idle;
+  } : undefined;
   if (canContinue && !canContinue()) return;
   for (const record of live) {
     const terminalName = captureCustomConsoleName(record);
@@ -1509,7 +1514,7 @@ async function persistPersistentSessions(cleanup = false, automatic = false): Pr
       for (const [id, entry] of persistentSessionRecords) {
         if (!hasLivePersistedRuntime(entry)) persistentSessionRecords.delete(id);
       }
-      await persistentRegistry.cleanup(canContinue);
+      if (!await persistentRegistry.cleanup(canContinue) && deferred) persistentCleanupRequested = true;
     }
     return;
   }
@@ -1537,7 +1542,10 @@ async function persistPersistentSessions(cleanup = false, automatic = false): Pr
 
   const snapshots = persisted.filter(entry => !entry.runtimeOnly);
   if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-    if (!await persistentRegistry.save(snapshots, canContinue)) return;
+    if (!await persistentRegistry.save(snapshots, canContinue)) {
+      if (cleanup && deferred) persistentCleanupRequested = true;
+      return;
+    }
   }
   savedPersistenceGeneration = generation;
   for (const [terminal, revision] of revisions) savedPersistenceRevisions.set(terminal, revision);

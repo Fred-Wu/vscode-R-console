@@ -429,9 +429,8 @@ export class PersistentSessionRegistry {
       await this.assertRegistryUnchanged(canContinue);
       if (!stopped()) throw new Error("An old session process is still running");
       for (const entry of this.legacyRecords) await this.removeLegacyBootstrap(entry);
-      checkPersistence(canContinue);
       return null;
-    });
+    }, canContinue);
     this.originalDigest = undefined;
     this.plaintextIdentities = undefined;
     this.legacyRecords = [];
@@ -508,7 +507,7 @@ export class PersistentSessionRegistry {
     try { this.onError(message); } catch { /* Reporting must not interrupt persistence. */ }
   }
 
-  private withFileLock(action: () => Promise<string | null>): Promise<void> {
+  private withFileLock(action: () => Promise<string | null>, canContinue?: PersistenceCheck): Promise<void> {
     return withNativeHostLaunch(this.nativeHelper, () => new Promise<void>((resolve, reject) => {
       if (this.disposed) { reject(new Error("Registry disposed before locking")); return; }
       const child = spawnNativeHost(this.nativeHelper, ["--lock-session-registry", this.filePath + ".lock"],
@@ -541,6 +540,7 @@ export class PersistentSessionRegistry {
           work = Promise.resolve().then(async () => {
             assertLocked();
             const temporary = await action();
+            checkPersistence(canContinue);
             assertLocked();
             completed = true;
             child.stdin!.end(temporary === null ? "D" : "R" + temporary);
@@ -605,7 +605,7 @@ export class PersistentSessionRegistry {
           await fs.promises.writeFile(temporary, encoded, { encoding: "utf8", mode: 0o600, flag: "wx" });
           return temporary;
         }
-      });
+      }, canContinue);
       this.originalDigest = nextDigest;
     } finally { try { await fs.promises.rm(temporary, { force: true }); } catch {} }
   }
