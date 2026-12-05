@@ -89,6 +89,9 @@ let persistDebounceTimer: NodeJS.Timeout | undefined;
 let persistHeartbeatTimer: NodeJS.Timeout | undefined;
 let extensionHostDeactivating = false;
 let persistentCleanupRequested = false;
+let persistenceGeneration = 0;
+let savedPersistenceGeneration = -1;
+let savedPersistenceRevisions = new WeakMap<RTerminal, number>();
 
 function trackTerminalCleanup(cleanup: Promise<void>): void {
   pendingTerminalCleanups.add(cleanup);
@@ -123,6 +126,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     getBundledRustSidecarPath(context.extensionUri.fsPath), undefined, context.workspaceState);
   persistentSessionRecords.clear();
   persistentCleanupRequested = false;
+  persistenceGeneration = 0;
+  savedPersistenceGeneration = -1;
+  savedPersistenceRevisions = new WeakMap();
   startPersistentSessionRegistry(context);
   context.subscriptions.push(
     vscode.commands.registerCommand("r-console.createTerminal", () => {
@@ -1430,7 +1436,7 @@ export async function deactivate(): Promise<void> {
 function startPersistentSessionRegistry(context: vscode.ExtensionContext): void {
   persistHeartbeatTimer = setInterval(() => {
     if (!extensionHostDeactivating && (persistentCleanupRequested || rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0 || persistentRegistry?.hasLegacyPersistence || persistentRegistry?.cleanupRetryable)) {
-      void persistPersistentSessions();
+      void persistPersistentSessions(false, true);
     }
   }, PERSIST_HEARTBEAT_MS);
   context.subscriptions.push(
@@ -1448,12 +1454,14 @@ function startPersistentSessionRegistry(context: vscode.ExtensionContext): void 
 }
 
 function schedulePersistPersistentSessions(): void {
-  if (extensionHostDeactivating || !persistentRegistry || persistDebounceTimer) {
+  persistenceGeneration++;
+  if (extensionHostDeactivating || !persistentRegistry) {
     return;
   }
+  if (persistDebounceTimer) clearTimeout(persistDebounceTimer);
   persistDebounceTimer = setTimeout(() => {
     persistDebounceTimer = undefined;
-    void persistPersistentSessions();
+    void persistPersistentSessions(false, true);
   }, PERSIST_DEBOUNCE_MS);
 }
 
@@ -1474,16 +1482,23 @@ async function flushPersistPersistentSessions(cleanup = false): Promise<void> {
   await persistPersistentSessions(cleanup);
 }
 
-async function persistPersistentSessions(cleanup = false): Promise<void> {
+async function persistPersistentSessions(cleanup = false, automatic = false): Promise<void> {
   if (!persistentRegistry) {
     return;
   }
 
+  const live = [...new Set(rTerminalToRecord.values())].filter(record => record.rTerminal.isRunning());
+  if (automatic && live.some(record => !record.rTerminal.canAutosave())) return;
+  const generation = persistenceGeneration;
+  const revisions = live.map(record => [record.rTerminal, record.rTerminal.getPersistenceRevision()] as const);
+  const changed = generation !== savedPersistenceGeneration ||
+    revisions.some(([terminal, revision]) => savedPersistenceRevisions.get(terminal) !== revision);
+  cleanup ||= [...persistentSessionRecords.values()].some(entry => !hasLivePersistedRuntime(entry));
+  if (automatic && !changed && !cleanup && !persistentCleanupRequested &&
+      !persistentRegistry.hasLegacyPersistence && !persistentRegistry.cleanupRetryable) return;
+
   const sessionMap = new Map(persistentSessionRecords);
-  for (const record of new Set(rTerminalToRecord.values())) {
-    if (!record.rTerminal.isRunning()) {
-      continue;
-    }
+  for (const record of live) {
     const terminal = record.rTerminal.exportPersistentState();
     if (!terminal) {
       continue;
@@ -1507,6 +1522,8 @@ async function persistPersistentSessions(cleanup = false): Promise<void> {
 
   const snapshots = persisted.filter(entry => !entry.runtimeOnly);
   if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-    await persistentRegistry.save(snapshots);
+    if (!await persistentRegistry.save(snapshots)) return;
   }
+  savedPersistenceGeneration = generation;
+  for (const [terminal, revision] of revisions) savedPersistenceRevisions.set(terminal, revision);
 }

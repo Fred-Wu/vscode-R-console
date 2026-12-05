@@ -210,6 +210,44 @@ test('idle heartbeat and deactivation perform no discovery or replay IO', async 
   assert.deepEqual(f.events, []);
 });
 
+test('autosave waits for a quiet main prompt, postpones subsequent execution, and skips unchanged idle state', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  const { terminal } = require('../helpers/submission-terminal.cjs').createTerminal();
+  f.registry.hasLegacyPersistence = false;
+  let snapshots = 0;
+  terminal.isRunning = () => true;
+  terminal.exportPersistentState = () => { snapshots++; return entry.terminal; };
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
+  const autosave = () => f.persistPersistentSessions(false, true);
+  await autosave();
+  assert.equal(snapshots, 1);
+  await autosave();
+  assert.equal(snapshots, 1, 'unchanged idle consoles must not rebuild their history');
+
+  for (const state of [{ mode: 'executing' }, { promptReady: false }, { promptKind: 'cont' },
+    { mode: 'reply' }, { submissionPending: true }, { awaitingExecutionStart: true },
+    { submissionQueue: [{}] }, { pendingConsoleInputLines: ['x'] }, { pendingProgrammaticInput: 'x' }]) {
+    const original = Object.fromEntries(Object.keys(state).map(key => [key, terminal[key]]));
+    Object.assign(terminal, state);
+    terminal.persistenceRevision++;
+    await autosave();
+    assert.equal(snapshots, 1, `must defer for ${JSON.stringify(state)}`);
+    Object.assign(terminal, original);
+  }
+  terminal.runtimeHostAdapter.promptReady = false;
+  terminal.runtimeHostAdapter.promptReady = true;
+  await autosave();
+  assert.equal(snapshots, 1, 'the prompt must settle before saving');
+  terminal.persistenceChangedAt = Date.now() - 1001;
+  await autosave();
+  assert.equal(snapshots, 2, 'save the updated snapshot after execution settles');
+  await autosave();
+  assert.equal(snapshots, 2);
+  terminal.mode = 'executing';
+  await f.persistPersistentSessions();
+  assert.equal(snapshots, 3, 'an explicit final save can capture a busy console');
+});
+
 test('only contributed console commands activate the extension', () => {
   const manifest = require('../../package.json');
   assert.equal(manifest.activationEvents, undefined);
@@ -248,7 +286,7 @@ test('pending attachment keeps discovered replay out of the save pipeline', asyn
   entry.terminal.ui.replay.lines = [];
   const id = entry.terminal.runtime.sessionId;
   f.persistentSessionRecords.set(id, entry);
-  const terminal = { isRunning: () => true, exportPersistentState: () => undefined };
+  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0, exportPersistentState: () => undefined };
   f.rTerminalToRecord.set(terminal, { sessionId: id, rTerminal: terminal, location: entry.location });
   const [managed] = f.collectManagedPersistentSessions();
   assert.equal(managed.entry.runtimeOnly, true);
@@ -409,7 +447,7 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
   const f = await fixture(t), { session } = require('../helpers/persistent-session.cjs');
   const current = session(), old = session({ protocolVersion: 2 });
   f.registry.legacySessions = [old];
-  const terminal = { isRunning: () => true, exportPersistentState: () => current.terminal };
+  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0, exportPersistentState: () => current.terminal };
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: current.location });
   f.vscode.window.showQuickPick = async (items, options) => {
     if (!options.canPickMany) {
