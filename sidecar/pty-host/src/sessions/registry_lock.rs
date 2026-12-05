@@ -25,11 +25,43 @@ pub(crate) fn hold(path: &Path) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout.write_all(b"locked\n")?;
     stdout.flush()?;
-    // The parent closes this pipe after its synchronous verification/write.
-    // Parent termination also closes it, allowing the OS to release the lock.
-    let mut byte = [0u8];
-    io::stdin().read(&mut byte)?;
+    let mut command = Vec::new();
+    io::stdin().take(65537).read_to_end(&mut command)?;
+    if command.is_empty() { return Ok(()); }
+    // The process owning the lock also owns the final filesystem operation.
+    // Killing it cannot leave a parent-side rename/delete queued without a lock.
+    match commit(&path.with_extension(""), &command) {
+        Ok(()) => stdout.write_all(b"committed\n")?,
+        Err(error) => {
+            let code = match error.kind() {
+                io::ErrorKind::NotFound => "ENOENT",
+                io::ErrorKind::PermissionDenied => "EACCES",
+                io::ErrorKind::StorageFull => "ENOSPC",
+                io::ErrorKind::ReadOnlyFilesystem => "EROFS",
+                io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy => "EBUSY",
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "EINVAL",
+                _ => "EIO",
+            };
+            writeln!(stdout, "error:{code}")?;
+            return Err(error);
+        }
+    }
     Ok(())
+}
+
+fn commit(registry: &Path, command: &[u8]) -> io::Result<()> {
+    if command == b"D" {
+        return match std::fs::remove_file(registry) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    if command.first() != Some(&b'R') || command.len() > 65536 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let temporary = std::str::from_utf8(&command[1..])
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    std::fs::rename(temporary, registry)
 }
 
 #[cfg(test)]
