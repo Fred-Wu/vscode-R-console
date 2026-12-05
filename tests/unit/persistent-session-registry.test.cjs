@@ -243,13 +243,13 @@ for (const pid of [undefined, -1]) {
 test("locked obsolete plaintext is left intact until deletion can safely retry", async t => {
   const { registry, file } = fixture(t, { sessions: [] }, { plaintext: true });
   const original = fs.readFileSync(file);
-  const remove = fs.rmSync;
-  fs.rmSync = (target, options) => {
+  const remove = fs.promises.rm;
+  fs.promises.rm = async (target, options) => {
     if (target === file) throw new Error("File locked");
     return remove(target, options);
   };
   try { await registry.prepare(); assert.equal(await registry.cleanup(), false); }
-  finally { fs.rmSync = remove; }
+  finally { fs.promises.rm = remove; }
   assert.deepEqual(fs.readFileSync(file), original);
   registry.retry();
   assert.equal(await registry.save([]), true);

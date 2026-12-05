@@ -421,13 +421,13 @@ for (const recovery of ['heartbeat', 'forget']) {
     let blocked = true, removals = 0, now = Date.now();
     const clock = Date.now; Date.now = () => now; t.after(() => { Date.now = clock; });
     const { PersistentSessionStorage: Storage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { fs: {
-      ...fs, unlinkSync(target) {
+      ...fs, promises: { ...fs.promises, async unlink(target) {
         if (target === bootstraps[0]) {
           removals++;
           if (blocked) throw Object.assign(new Error('bootstrap locked'), { code: 'EBUSY' });
         }
-        return fs.unlinkSync(target);
-      },
+        return fs.promises.unlink(target);
+      } },
     } });
     const messages = [];
     const registry = new Storage(f.file, f.keys.readKey, message => messages.push(message), undefined, f.store);
@@ -461,8 +461,8 @@ test('failed bootstrap deletion retains the registry and retries cleanup after p
   fs.writeFileSync(file, original);
   const registry = create(); await registry.save([]);
   await process.stop();
-  const unlink = fs.unlinkSync;
-  fs.unlinkSync = target => {
+  const unlink = fs.promises.unlink;
+  fs.promises.unlink = async target => {
     if (target === bootstrap) throw Object.assign(new Error('bootstrap locked'), { code: 'EACCES' });
     return unlink(target);
   };
@@ -471,7 +471,7 @@ test('failed bootstrap deletion retains the registry and retries cleanup after p
     assert.equal(await registry.save([]), false);
     assert.equal(fs.readFileSync(file, 'utf8'), original);
     assert.equal(fs.existsSync(bootstrap), true);
-  } finally { fs.unlinkSync = unlink; }
+  } finally { fs.promises.unlink = unlink; }
   registry.retry();
   assert.equal(await registry.save([]), true);
   assert.equal(fs.existsSync(file), false);

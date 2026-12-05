@@ -89,3 +89,49 @@ for (const release of ["parent exit", "helper exit"]) {
     assert.deepEqual(await registry.load(base.terminal.runtime), [base]);
   });
 }
+
+for (const outcome of ['saved', 'disk full', 'lock lost']) test(`async replay write preserves the registry: ${outcome}`, async t => {
+  const { file, root, registry } = fixture(t);
+  const entry = session();
+  await registry.prepare();
+  assert.equal(await registry.save([entry]), true);
+  const original = fs.readFileSync(file);
+  let release, entered;
+  const writing = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  let helper;
+  const childProcess = require('node:child_process');
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { child_process: {
+    ...childProcess, spawn(...args) { helper = childProcess.spawn(...args); return helper; },
+  }, fs: {
+    ...fs, promises: { ...fs.promises, async writeFile(target, ...args) {
+      if (target.startsWith(file + '.') && target.endsWith('.tmp')) {
+        entered(); await gate;
+        if (outcome === 'disk full') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      }
+      return fs.promises.writeFile(target, ...args);
+    } },
+  } });
+  const messages = [];
+  const writer = new api.PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7), message => messages.push(message));
+  t.after(() => writer.dispose());
+  await writer.prepare();
+  entry.terminal.ui.replay.lines.push('new output');
+  const saving = writer.save([entry]);
+  await writing;
+  // The lock acquisition deadline must not expire during an asynchronous write.
+  if (outcome === 'saved') await new Promise(resolve => setTimeout(resolve, 3100));
+  assert.equal(await registry.save([session()]), false, 'the writer must hold the lock while disk IO is pending');
+  assert.deepEqual(fs.readFileSync(file), original);
+  if (outcome === 'lock lost') {
+    const exited = once(helper, 'exit'); helper.kill(); await exited;
+  }
+  release();
+  assert.equal(await saving, outcome === 'saved');
+  if (outcome !== 'saved') {
+    assert.deepEqual(fs.readFileSync(file), original);
+    assert.match(messages.join('\n'), outcome === 'disk full' ? /ENOSPC/ : /could not lock/);
+  } else assert.deepEqual(await writer.load(entry.terminal.runtime), [entry]);
+  assert.equal(fs.readdirSync(root).some(name => name.endsWith('.tmp')), false);
+});

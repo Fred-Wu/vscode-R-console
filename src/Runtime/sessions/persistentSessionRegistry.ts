@@ -387,19 +387,19 @@ export class PersistentSessionRegistry {
     return pending;
   }
 
-  private removeLegacyBootstrap(entry: ShutdownRecord): void {
+  private async removeLegacyBootstrap(entry: ShutdownRecord): Promise<void> {
     // Protocol 4 introduced memory-only discovery. Historical paths are derived
     // from validated UUIDs; unlink never reads or follows a bootstrap symlink.
     if (entry.terminal.runtime.protocolVersion >= 4) return;
     const file = path.join(os.tmpdir(), `r-console-session-${entry.terminal.runtime.sessionId}.json`);
-    try { fs.unlinkSync(file); }
+    try { await fs.promises.unlink(file); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
 
   private async cleanupPlaintext(): Promise<boolean> {
     if (this.disposed) return false;
     for (const entry of this.legacyRecords) {
-      if (!isProcessAlive(entry.terminal.runtime.pid)) this.removeLegacyBootstrap(entry);
+      if (!isProcessAlive(entry.terminal.runtime.pid)) await this.removeLegacyBootstrap(entry);
     }
     if (!this.plaintextIdentities) return this.writable;
     const stopped = () => this.plaintextIdentities!.every(identity => identity !== undefined && !isProcessAlive(identity.pid));
@@ -409,11 +409,12 @@ export class PersistentSessionRegistry {
       this.cleanupSucceeded();
       return false;
     }
-    await this.withFileLock(() => {
-      this.assertRegistryUnchanged();
+    await this.withFileLock(async assertLocked => {
+      await this.assertRegistryUnchanged();
       if (!stopped()) throw new Error("An old session process is still running");
-      for (const entry of this.legacyRecords) this.removeLegacyBootstrap(entry);
-      fs.rmSync(this.filePath, { force: true });
+      for (const entry of this.legacyRecords) await this.removeLegacyBootstrap(entry);
+      assertLocked();
+      await fs.promises.rm(this.filePath, { force: true });
       this.originalDigest = undefined;
     });
     this.plaintextIdentities = undefined;
@@ -432,7 +433,7 @@ export class PersistentSessionRegistry {
       if (!this.legacyRecords.some(item => identityKey(item.terminal.runtime) === id)) return this.cleanupInternal();
       if (!this.cleanupRetry.allowed) return false;
       try {
-        this.removeLegacyBootstrap(selected);
+        await this.removeLegacyBootstrap(selected);
         // Other live or unidentifiable rows keep the original file available.
         await this.cleanupPlaintext();
         if (!this.plaintextIdentities && !await this.cleanupRecords()) return false;
@@ -491,12 +492,21 @@ export class PersistentSessionRegistry {
     try { this.onError(message); } catch { /* Reporting must not interrupt persistence. */ }
   }
 
-  private withFileLock(action: () => void): Promise<void> {
+  private withFileLock(action: (assertLocked: () => void) => Promise<void>): Promise<void> {
     return withNativeHostLaunch(this.nativeHelper, () => new Promise<void>((resolve, reject) => {
       if (this.disposed) { reject(new Error("Registry disposed before locking")); return; }
       const child = spawnNativeHost(this.nativeHelper, ["--lock-session-registry", this.filePath + ".lock"],
         { stdio: ["pipe", "pipe", "ignore"], shell: false, windowsHide: true }, "lock");
       let ready = "", ran = false, failure: unknown;
+      let work: Promise<void> = Promise.resolve();
+      let completed = false;
+      const assertLocked = (): void => {
+        if (failure) throw failure;
+        if (child.exitCode !== null || child.signalCode !== null || child.killed) {
+          throw new SessionFailure("lock", "helper");
+        }
+        if (this.disposed) throw new Error("Registry disposed before saving");
+      };
       const timer = setTimeout(() => {
         failure = new SessionFailure("lock", "timeout");
         child.kill();
@@ -510,65 +520,72 @@ export class PersistentSessionRegistry {
           child.kill();
         } else if (ready === "locked\n") {
           ran = true;
-          try {
-            if (this.disposed) throw new Error("Registry disposed before saving");
-            action();
-          } catch (error) { failure = error; }
-          child.stdin!.end();
+          clearTimeout(timer);
+          work = Promise.resolve().then(async () => {
+            assertLocked();
+            await action(assertLocked);
+          }).catch(error => { failure ??= error; }).finally(() => {
+            completed = true;
+            child.stdin!.end();
+          });
         }
       });
       child.once("error", error => { clearTimeout(timer); reject(nativeHostLaunchFailure(this.nativeHelper) ?? sessionFailure(error, "lock", "helper")); });
-      child.once("exit", code => {
+      child.once("exit", async code => {
         clearTimeout(timer);
+        if (ran && !completed) failure ??= new SessionFailure("lock", "helper");
+        await work;
         if (failure || !ran || code !== 0) reject(failure ?? new SessionFailure("lock", "helper", code === 75 ? "EBUSY" : undefined, code ?? undefined));
         else resolve();
       });
     }));
   }
 
-  private assertRegistryUnchanged(): void {
-    let fd: number | undefined;
-    try { fd = fs.openSync(this.filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
+  private async assertRegistryUnchanged(): Promise<void> {
+    let file: fs.promises.FileHandle | undefined;
+    try { file = await fs.promises.open(this.filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     let current: string | undefined;
-    if (fd !== undefined) {
+    if (file !== undefined) {
       try {
-        const stat = fs.fstatSync(fd);
+        const stat = await file.stat();
         if (!stat.isFile() || stat.size > MAX_REGISTRY_BYTES) throw new RegistryLimitError();
         const hash = createHash("sha256"), buffer = Buffer.alloc(64 * 1024);
         let size = 0;
         for (;;) {
-          const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, MAX_REGISTRY_BYTES + 1 - size), null);
+          const { bytesRead: count } = await file.read(buffer, 0, Math.min(buffer.length, MAX_REGISTRY_BYTES + 1 - size), null);
           if (!count) break;
           size += count;
           if (size > MAX_REGISTRY_BYTES) throw new RegistryLimitError();
           hash.update(buffer.subarray(0, count));
         }
         current = hash.digest("hex");
-      } finally { fs.closeSync(fd); }
+      } finally { await file.close(); }
     }
     if (current !== this.originalDigest) throw new SessionFailure("save", "changed");
   }
 
   private async writeRegistryRows(rows: EncryptedSession[]): Promise<void> {
-    if (!rows.length && this.originalDigest === undefined) { this.assertRegistryUnchanged(); return; }
+    if (!rows.length && this.originalDigest === undefined) { await this.assertRegistryUnchanged(); return; }
     const temporary = `${this.filePath}.${randomUUID()}.tmp`;
     try {
-      fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-      await this.withFileLock(() => {
-        this.assertRegistryUnchanged();
+      await fs.promises.mkdir(path.dirname(this.filePath), { recursive: true });
+      await this.withFileLock(async assertLocked => {
+        await this.assertRegistryUnchanged();
+        assertLocked();
         if (!rows.length) {
-          fs.rmSync(this.filePath, { force: true });
+          await fs.promises.rm(this.filePath, { force: true });
           this.originalDigest = undefined;
         } else {
           const encoded = JSON.stringify({ format: REGISTRY_FORMAT, version: 1, sessions: rows });
           if (Buffer.byteLength(encoded) > MAX_REGISTRY_BYTES) throw new RegistryLimitError();
-          fs.writeFileSync(temporary, encoded, { encoding: "utf8", mode: 0o600, flag: "wx" });
-          fs.renameSync(temporary, this.filePath);
+          await fs.promises.writeFile(temporary, encoded, { encoding: "utf8", mode: 0o600, flag: "wx" });
+          assertLocked();
+          await fs.promises.rename(temporary, this.filePath);
           this.originalDigest = digest(encoded);
         }
       });
-    } finally { try { fs.rmSync(temporary, { force: true }); } catch {} }
+    } finally { try { await fs.promises.rm(temporary, { force: true }); } catch {} }
   }
 
   /** Cleanup retains other sessions' ciphertext and has its own retry lifecycle. */
@@ -648,7 +665,7 @@ export class PersistentSessionRegistry {
       const previousRows = [...this.encryptedRecords.values()];
       if (nextRows.length !== previousRows.length || nextRows.some((row, index) => row !== previousRows[index])) {
         await this.writeRegistryRows(nextRows);
-      } else this.assertRegistryUnchanged();
+      } else await this.assertRegistryUnchanged();
       this.writeRetry.retry();
       this.legacyRecords = this.legacyRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
       const retained = new Set([...rows, ...opaque].map(identityKey));

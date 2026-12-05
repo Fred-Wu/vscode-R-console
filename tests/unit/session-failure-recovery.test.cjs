@@ -264,8 +264,10 @@ async function shutdownFixture(t, survivors = []) {
   };
   const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native, fs: {
     ...fs,
-    renameSync(from, to) { if (to === file) beforeWrite(); return fs.renameSync(from, to); },
-    rmSync(target, options) { if (target === file) beforeWrite(); return fs.rmSync(target, options); },
+    promises: { ...fs.promises,
+      async rename(from, to) { if (to === file) beforeWrite(); return fs.promises.rename(from, to); },
+      async rm(target, options) { if (target === file) beforeWrite(); return fs.promises.rm(target, options); },
+    },
   } });
   const registry = new api.PersistentSessionStorage(file, async () => { keyReads++; return Buffer.alloc(32, 7); }, message => messages.push(message), undefined,
     { load: async () => ({ records: [], complete: true }), save: async () => {} });

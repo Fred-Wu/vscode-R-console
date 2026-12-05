@@ -3,14 +3,13 @@ const loadSource = require("./load-source.cjs");
 const [file, gate] = process.argv.slice(2);
 const { PersistentSessionRegistry } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", { fs: {
   ...fs,
-  renameSync(from, to) {
+  promises: { ...fs.promises, async rename(from, to) {
     if (gate && to === file) {
       process.send({ type: "locked" });
-      const wait = new Int32Array(new SharedArrayBuffer(4));
-      while (!fs.existsSync(gate)) Atomics.wait(wait, 0, 0, 10);
+      while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10));
     }
-    return fs.renameSync(from, to);
-  },
+    return fs.promises.rename(from, to);
+  } },
 } });
 const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
 process.on("message", async message => {
