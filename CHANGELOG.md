@@ -2,6 +2,30 @@
 
 All notable changes to R Console will be documented in this file.
 
+## [0.6.1] - 2026-12-06
+
+### Fixed
+
+- Fixed potential console delays caused by persistent console saving for session reconnection. Saves now wait until R is idle and only run when there are changes to save.
+
+### Added
+
+- Added GitHub build attestations for release packages and bundled runtime binaries, allowing their build origin to be verified.
+
+### Recent major update: v0.6.0
+
+For users upgrading from v0.5.x, v0.6.0 introduced:
+
+- **Enhanced security:** Session credentials and encryption keys stay in runtime memory, reconnection verifies the runtime's identity, and saved console output is encrypted. Live completion avoids executing inspected expressions, and package monitoring checks library folders for unexpected changes.
+- **Optional static analysis:** Enable `r.console.completion.staticAnalysis` to get suggestions inferred from unsubmitted code and supported function-call results without executing that code. This uses R's `languageserver` package and is disabled by default.
+- **Live completion and package monitoring:** Suggestions use live R objects and function arguments, and follow changes to R's library paths and installed packages.
+- **Session recovery:** Running sessions can reconnect even when saved console output is missing or damaged, with options to retry failed connections, saving and cleanup.
+- **Pasting and saved output:** Pasted code stays editable until Enter is pressed. Unsubmitted input is excluded from saved console output.
+
+**Upgrade note:** Persistent sessions from v0.5.x cannot reconnect after the connection protocol change. Create new sessions after upgrading. Legacy vscode-R session integration is no longer supported.
+
+See the [full v0.6.0 release notes](https://github.com/Fred-Wu/vscode-R-console/releases/tag/v0.6.0) for details.
+
 ## [0.6.0] - 2026-12-01
 
 ### Breaking Changes
