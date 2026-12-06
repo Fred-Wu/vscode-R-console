@@ -360,40 +360,10 @@ possession of the session secret using HMAC-SHA256 and fresh nonces. The
 authentication implementation is in
 [`src/Runtime/backend/backendAuthentication.ts`](../src/Runtime/backend/backendAuthentication.ts).
 
-The current backend uses protocol version 4 for authenticated session control,
+The backend uses protocol version 4 for authenticated session control,
 library-path notifications, native inspection and persistent reconnection. The
 extension also checks the live `backend-ready` version. This version is independent
-of vscode-R's `sess` integration protocol. Runtime release versions are tracked
-separately in `sidecar/pty-host/runtime-versions.json`; all supported targets use
-0.2.12. The release workflow rebuilds changed runtime versions or Rust inputs.
-
-For development publications from `main` and stable `v*` tags, `release.yml`
-uses `actions/attest@v4` to attest each freshly built, staged sidecar and each
-final platform-specific VSIX before upload. Signing permissions (`id-token:
-write` and `attestations: write`) belong to the packaging job. Restored sidecars
-must pass the reviewed SHA-256 check and `gh attestation verify`, constrained to
-this repository, its `release.yml` signing workflow and GitHub-hosted runners.
-Verification failure stops packaging. Reuse preserves the original binary's
-attestation; GitHub stores and retrieves it by digest. The existing publication
-jobs distribute the attested VSIX bytes to GitHub Releases, Marketplace and Open
-VSX. Ordinary validation builds run without attestation, and the extension does
-not perform provenance checks during activation, console launch or reattachment.
-
-Runtime 0.2.12 establishes the attested baseline through a fresh build on all six
-targets. After its first stable publication, verify the sidecars extracted from
-those published VSIX files and record their reviewed SHA-256 values in
-`sidecar/pty-host/runtime-checksums.json` before the next publication attempts
-reuse. The restore path selects stable releases. Baseline hashes must come from
-the actual stable-release binaries, whose bytes can differ from development
-builds. Release preparation manages the extension version independently.
-
-Users can verify an extracted sidecar or a downloaded VSIX with:
-
-```sh
-gh attestation verify PATH_TO_ARTIFACT --repo Fred-Wu/vscode-R-console \
-  --signer-workflow Fred-Wu/vscode-R-console/.github/workflows/release.yml \
-  --deny-self-hosted-runners
-```
+of vscode-R's `sess` integration protocol.
 
 ### 2.2 Reconnect Transport
 
@@ -1488,7 +1458,30 @@ from other windows to respect deletions while accepting later commands.
 Deletion rules remain until a newer rule subsumes them, since another window
 may replay a delayed submission with its original timestamp.
 
-## 5. Files To Read First
+## 5. Packaging And Artifact Provenance
+
+`.github/workflows/release.yml` packages x64 and ARM64 VSIX files for Windows,
+macOS and Linux. `sidecar/pty-host/runtime-versions.json` records runtime release
+versions independently of the connection protocol. Sidecar reuse selects stable
+releases and requires matching runtime versions and build inputs. The extracted
+binary must match its entry in `sidecar/pty-host/runtime-checksums.json` and pass
+`gh attestation verify` for this repository, its release workflow and
+GitHub-hosted runners. Verification failures stop packaging.
+
+For publications from `main` and `v*` tags, the packaging job generates GitHub
+attestations recording the build origin of each sidecar it compiles and each
+final VSIX. Reused sidecars retain their original attestations. Publishing jobs
+distribute the same VSIX files to GitHub Releases, Marketplace and Open VSX.
+Attestation verification belongs to packaging; console startup and reconnection
+do not depend on GitHub. Ordinary validation workflows run without attestation.
+
+The packaging job holds `id-token: write` and `attestations: write` permissions.
+Registry publishing jobs use the `marketplace` and `open-vsx` environments,
+respectively. Each registry's trusted-publishing policy must require its matching
+environment to isolate publishing access from the packaging job. All three jobs
+install dependencies with `npm ci --ignore-scripts`.
+
+## 6. Files To Read First
 
 1. [`src/extension.ts`](../src/extension.ts)
 2. [`src/Runtime/backend/runtimeBackend.ts`](../src/Runtime/backend/runtimeBackend.ts)

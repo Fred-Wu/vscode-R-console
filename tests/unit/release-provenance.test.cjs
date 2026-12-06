@@ -63,13 +63,13 @@ test("runtime and PR validation workflows do not request signing permissions or 
   }
 });
 
-test("all six baseline targets build fresh when the previous stable runtime is 0.2.11", (t) => {
+test("all six targets build fresh when the runtime version changes", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-baseline-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   fs.mkdirSync(path.join(directory, "sidecar/pty-host"), { recursive: true });
   const versions = require("../../sidecar/pty-host/runtime-versions.json");
   fs.writeFileSync(path.join(directory, "sidecar/pty-host/runtime-versions.json"), JSON.stringify(versions));
-  const previous = Object.fromEntries(Object.keys(versions).map((target) => [target, "0.2.11"]));
+  const previous = Object.fromEntries(Object.keys(versions).map((target) => [target, "0.0.0"]));
   const script = `
     git() {
       case "$1" in
@@ -80,7 +80,7 @@ test("all six baseline targets build fresh when the previous stable runtime is 0
     }
     gh() {
       if [[ "$1 $2" == "release list" ]]; then
-        echo v0.6.0
+        echo v0.0.0
       else
         echo "Unexpected reuse command: gh $*" >&2; return 91
       fi
