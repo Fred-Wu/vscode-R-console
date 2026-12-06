@@ -28,5 +28,5 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [build-dependencies]
-cc = "=1.11.3"
+cc = "=1.12.0"
 winresource = "0.1"
