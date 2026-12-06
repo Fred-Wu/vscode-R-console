@@ -125,14 +125,26 @@ test('Windows helper launch failures are shared across operations; a successful 
   assert.equal(native.nativeHostLaunchFailure('/host.exe'), undefined, 'a nonzero exit is not a launch denial');
 });
 
-test('native lock contention has a specific exit status and does not pause executable launches', async t => {
+test('native lock contention reports EBUSY and saving recovers automatically after release', { timeout: 15000 }, async t => {
   const root = directory(t), file = path.join(root, 'registry.json');
   const helper = path.resolve(__dirname, '../../bundled/bin', process.platform === 'win32' ? 'R_CONSOLE_HOST.exe' : 'R_CONSOLE_HOST');
+  const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  t.after(() => registry.dispose()); await registry.prepare();
   const owner = cp.spawn(helper, ['--lock-session-registry', file + '.lock'], { stdio: ['pipe', 'pipe', 'ignore'] });
   t.after(() => owner.kill()); await once(owner.stdout, 'data');
   const competitor = cp.spawn(helper, ['--lock-session-registry', file + '.lock'], { stdio: ['pipe', 'pipe', 'ignore'] });
   assert.equal((await once(competitor, 'exit'))[0], 75);
+  const entry = session();
+  assert.equal(await registry.save([entry]), false);
+  assert.equal(registry.failure.code, 'EBUSY');
+  assert.equal(registry.failure.temporary, true);
   const exited = once(owner, 'exit'); owner.stdin.end(); await exited;
+  assert.equal(await registry.save([entry]), false, 'contention retries retain the five-second delay');
+  await new Promise(resolve => setTimeout(resolve, 5100));
+  assert.equal(await registry.save([entry]), true, 'released locks recover without explicit Retry');
+  assert.equal(registry.failure, undefined);
+  assert.deepEqual(await registry.load(entry.terminal.runtime), [entry]);
 });
 
 test('Explicit persistence retry rereads a recovered registry and resumes saving replay', async t => {
@@ -262,13 +274,13 @@ async function shutdownFixture(t, survivors = []) {
     writes++;
     if (fault) throw Object.assign(new Error('write unavailable'), { code: fault });
   };
-  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native, fs: {
-    ...fs,
-    renameSync(from, to) { if (to === file) beforeWrite(); return fs.renameSync(from, to); },
-    rmSync(target, options) { if (target === file) beforeWrite(); return fs.rmSync(target, options); },
-  } });
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native });
   const registry = new api.PersistentSessionStorage(file, async () => { keyReads++; return Buffer.alloc(32, 7); }, message => messages.push(message), undefined,
     { load: async () => ({ records: [], complete: true }), save: async () => {} });
+  const lock = registry.replay.withFileLock.bind(registry.replay);
+  registry.replay.withFileLock = action => lock(async () => {
+    const command = await action(); beforeWrite(); return command;
+  });
   t.after(() => registry.dispose());
   const entry = session({ pid: child.pid });
   assert.equal(await registry.save([entry, ...survivors]), true);
