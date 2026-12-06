@@ -280,6 +280,64 @@ test('autosave waits for a quiet main prompt, postpones subsequent execution, an
   assert.equal(snapshots, 3, 'an explicit final save can capture a busy console');
 });
 
+for (const outcome of ['unchanged', 'changed', 'deferred', 'error']) {
+  test(`slow automatic persistence skips overlapping heartbeats and recovers after ${outcome}`, async t => {
+    const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+    f.registry.hasLegacyPersistence = false;
+    let snapshots = 0, revision = 0, release, saves = 0;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.after(() => release());
+    const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => revision,
+      exportPersistentState: () => { snapshots++; return entry.terminal; } };
+    f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
+    f.registry.save = async () => {
+      if (++saves > 1) return true;
+      await gate;
+      if (outcome === 'error') throw new Error('save failed');
+      return outcome !== 'deferred';
+    };
+    const saving = f.persistPersistentSessions(false, true).catch(error => error);
+    for (let i = 0; i < 3; i++) f.heartbeat();
+    assert.equal(snapshots, 1, 'pending persistence must not rebuild the same replay');
+    assert.equal(saves, 1);
+    if (outcome === 'changed') revision++;
+    release();
+    const result = await saving;
+    if (outcome === 'error') assert.match(result.message, /save failed/);
+    else assert.equal(result, undefined);
+    await f.persistPersistentSessions(false, true);
+    const expected = outcome === 'unchanged' ? 1 : 2;
+    assert.equal(snapshots, expected, 'only changed or unsaved replay needs another snapshot');
+    assert.equal(saves, expected);
+  });
+}
+
+test('explicit saves proceed during automatic persistence without allowing another automatic save', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  f.registry.hasLegacyPersistence = false;
+  let snapshots = 0, revision = 0, release, saves = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => revision,
+    exportPersistentState: () => { snapshots++; return entry.terminal; } };
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
+  f.registry.save = async (_entries, canContinue) => {
+    if (++saves === 1) { await gate; return true; }
+    if (saves === 2) assert.equal(canContinue, undefined);
+    return true;
+  };
+  const saving = f.persistPersistentSessions(false, true);
+  revision++;
+  await f.persistPersistentSessions();
+  assert.equal(snapshots, 2, 'an explicit save must not wait for automatic persistence');
+  revision++;
+  await f.persistPersistentSessions(false, true);
+  assert.equal(snapshots, 2, 'finishing an explicit save must not release the automatic guard');
+  release(); await saving;
+  await f.persistPersistentSessions(false, true);
+  assert.equal(snapshots, 3, 'changes during persistence remain eligible for the next idle save');
+});
+
 test('only contributed console commands activate the extension', () => {
   const manifest = require('../../package.json');
   assert.equal(manifest.activationEvents, undefined);

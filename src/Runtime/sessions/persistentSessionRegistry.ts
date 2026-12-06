@@ -385,7 +385,7 @@ export class PersistentSessionRegistry {
     catch { this.reportError("R Console could not encode its saved sessions. The existing file has been preserved."); return Promise.resolve(false); }
     if (this.scheduledSave?.generation === this.generation) {
       this.scheduledSave.records = records;
-      this.scheduledSave.canContinue = canContinue;
+      if (this.scheduledSave.canContinue) this.scheduledSave.canContinue = canContinue;
       return this.scheduledSave.result;
     }
     const generation = this.generation;
@@ -1058,7 +1058,7 @@ export class PersistentSessionStorage {
     if (this.scheduledSave) {
       this.scheduledSave.records = records;
       this.scheduledSave.runtimes = runtimes;
-      this.scheduledSave.canContinue = canContinue;
+      if (this.scheduledSave.canContinue) this.scheduledSave.canContinue = canContinue;
       return this.scheduledSave.result;
     }
     const batch = { records, runtimes, canContinue, result: Promise.resolve(false) };

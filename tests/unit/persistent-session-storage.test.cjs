@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 const { registryKeys } = require('../helpers/registry-keys.cjs');
 const { session } = require('../helpers/persistent-session.cjs');
-const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+const { PersistentSessionRegistry, PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-memory-session-'));
@@ -52,6 +52,30 @@ async function runtimeProcess(t) {
   await once(child, 'spawn');
   t.after(() => child.kill());
   return { pid: child.pid, async stop() { const exited = once(child, 'exit'); child.kill(); await exited; } };
+}
+
+for (const layer of ['storage', 'registry']) {
+  for (const automatic of [[false, true], [true, false, true], [true, true]]) {
+    const order = automatic.map(value => value ? 'automatic' : 'explicit').join(' then ');
+    test(`${layer} coalesces ${order} without downgrading explicit saves`, async t => {
+      const f = fixture(t), entry = session();
+      const registry = layer === 'storage' ? f.create() : new PersistentSessionRegistry(f.file, f.keys.readKey);
+      t.after(() => registry.dispose());
+      if (layer === 'registry') await registry.prepare();
+      let idle = true;
+      const pending = automatic.map((value, index) => {
+        entry.terminal.ui.replay.lines = [`snapshot ${index}`];
+        return registry.save([entry], value ? () => idle : undefined);
+      });
+      assert.ok(pending.every(result => result === pending[0]), 'queued saves must still coalesce');
+      idle = false;
+      const expected = automatic.includes(false);
+      assert.deepEqual(await Promise.all(pending), automatic.map(() => expected));
+      assert.equal(fs.existsSync(f.file), expected);
+      if (expected) assert.deepEqual(f.keys.read(f.file).sessions[0].terminal.ui, entry.terminal.ui);
+      assert.deepEqual(f.errors, []);
+    });
+  }
 }
 
 for (const stage of ['prepare', 'registration', 'key', 'verification']) test(`automatic replay defers when R resumes during ${stage}`, { timeout: 10000 }, async t => {

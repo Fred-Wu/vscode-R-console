@@ -89,6 +89,7 @@ let persistDebounceTimer: NodeJS.Timeout | undefined;
 let persistHeartbeatTimer: NodeJS.Timeout | undefined;
 let extensionHostDeactivating = false;
 let persistentCleanupRequested = false;
+let automaticPersistenceInProgress = false;
 let persistenceGeneration = 0;
 let savedPersistenceGeneration = -1;
 let savedPersistenceRevisions = new WeakMap<RTerminal, number>();
@@ -126,6 +127,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     getBundledRustSidecarPath(context.extensionUri.fsPath), undefined, context.workspaceState);
   persistentSessionRecords.clear();
   persistentCleanupRequested = false;
+  automaticPersistenceInProgress = false;
   persistenceGeneration = 0;
   savedPersistenceGeneration = -1;
   savedPersistenceRevisions = new WeakMap();
@@ -1483,70 +1485,74 @@ async function flushPersistPersistentSessions(cleanup = false): Promise<void> {
 }
 
 async function persistPersistentSessions(cleanup = false, automatic = false): Promise<void> {
-  if (!persistentRegistry) {
+  if (!persistentRegistry || (automatic && automaticPersistenceInProgress)) {
     return;
   }
-
-  const live = [...new Set(rTerminalToRecord.values())].filter(record => record.rTerminal.isRunning());
-  let deferred = false;
-  const canContinue = automatic ? () => {
-    const idle = !extensionHostDeactivating &&
-      [...rTerminalToRecord.values()].every(record => !record.rTerminal.isRunning() || record.rTerminal.canAutosave());
-    deferred ||= !idle;
-    return idle;
-  } : undefined;
-  if (canContinue && !canContinue()) return;
-  for (const record of live) {
-    const terminalName = captureCustomConsoleName(record);
-    if (terminalName !== record.terminalName) {
-      record.terminalName = terminalName;
-      persistenceGeneration++;
-    }
-  }
-  const generation = persistenceGeneration;
-  const revisions = live.map(record => [record.rTerminal, record.rTerminal.getPersistenceRevision()] as const);
-  const changed = generation !== savedPersistenceGeneration ||
-    revisions.some(([terminal, revision]) => savedPersistenceRevisions.get(terminal) !== revision);
-  cleanup ||= [...persistentSessionRecords.values()].some(entry => !hasLivePersistedRuntime(entry));
-  if (automatic && (!changed || !persistentRegistry.canSaveReplay)) {
-    if (cleanup || persistentCleanupRequested || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-      persistentCleanupRequested = false;
-      for (const [id, entry] of persistentSessionRecords) {
-        if (!hasLivePersistedRuntime(entry)) persistentSessionRecords.delete(id);
+  if (automatic) automaticPersistenceInProgress = true;
+  try {
+    const live = [...new Set(rTerminalToRecord.values())].filter(record => record.rTerminal.isRunning());
+    let deferred = false;
+    const canContinue = automatic ? () => {
+      const idle = !extensionHostDeactivating &&
+        [...rTerminalToRecord.values()].every(record => !record.rTerminal.isRunning() || record.rTerminal.canAutosave());
+      deferred ||= !idle;
+      return idle;
+    } : undefined;
+    if (canContinue && !canContinue()) return;
+    for (const record of live) {
+      const terminalName = captureCustomConsoleName(record);
+      if (terminalName !== record.terminalName) {
+        record.terminalName = terminalName;
+        persistenceGeneration++;
       }
-      if (!await persistentRegistry.cleanup(canContinue) && deferred) persistentCleanupRequested = true;
     }
-    return;
-  }
-
-  const sessionMap = new Map(persistentSessionRecords);
-  for (const record of live) {
-    const terminal = record.rTerminal.exportPersistentState();
-    if (!terminal) {
-      continue;
-    }
-    sessionMap.set(terminal.runtime.sessionId, {
-      terminal,
-      location: record.location,
-      terminalName: record.terminalName,
-    });
-  }
-
-  const persisted = [...sessionMap.values()].filter(hasLivePersistedRuntime);
-  cleanup ||= persistentCleanupRequested || persisted.length !== sessionMap.size;
-  persistentCleanupRequested = false;
-  persistentSessionRecords.clear();
-  for (const entry of persisted) {
-    persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
-  }
-
-  const snapshots = persisted.filter(entry => !entry.runtimeOnly);
-  if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-    if (!await persistentRegistry.save(snapshots, canContinue)) {
-      if (cleanup && deferred) persistentCleanupRequested = true;
+    const generation = persistenceGeneration;
+    const revisions = live.map(record => [record.rTerminal, record.rTerminal.getPersistenceRevision()] as const);
+    const changed = generation !== savedPersistenceGeneration ||
+      revisions.some(([terminal, revision]) => savedPersistenceRevisions.get(terminal) !== revision);
+    cleanup ||= [...persistentSessionRecords.values()].some(entry => !hasLivePersistedRuntime(entry));
+    if (automatic && (!changed || !persistentRegistry.canSaveReplay)) {
+      if (cleanup || persistentCleanupRequested || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
+        persistentCleanupRequested = false;
+        for (const [id, entry] of persistentSessionRecords) {
+          if (!hasLivePersistedRuntime(entry)) persistentSessionRecords.delete(id);
+        }
+        if (!await persistentRegistry.cleanup(canContinue) && deferred) persistentCleanupRequested = true;
+      }
       return;
     }
+
+    const sessionMap = new Map(persistentSessionRecords);
+    for (const record of live) {
+      const terminal = record.rTerminal.exportPersistentState();
+      if (!terminal) {
+        continue;
+      }
+      sessionMap.set(terminal.runtime.sessionId, {
+        terminal,
+        location: record.location,
+        terminalName: record.terminalName,
+      });
+    }
+
+    const persisted = [...sessionMap.values()].filter(hasLivePersistedRuntime);
+    cleanup ||= persistentCleanupRequested || persisted.length !== sessionMap.size;
+    persistentCleanupRequested = false;
+    persistentSessionRecords.clear();
+    for (const entry of persisted) {
+      persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+    }
+
+    const snapshots = persisted.filter(entry => !entry.runtimeOnly);
+    if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
+      if (!await persistentRegistry.save(snapshots, canContinue)) {
+        if (cleanup && deferred) persistentCleanupRequested = true;
+        return;
+      }
+    }
+    savedPersistenceGeneration = generation;
+    for (const [terminal, revision] of revisions) savedPersistenceRevisions.set(terminal, revision);
+  } finally {
+    if (automatic) automaticPersistenceInProgress = false;
   }
-  savedPersistenceGeneration = generation;
-  for (const [terminal, revision] of revisions) savedPersistenceRevisions.set(terminal, revision);
 }
