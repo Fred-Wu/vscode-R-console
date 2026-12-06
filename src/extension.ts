@@ -342,9 +342,14 @@ function captureCustomConsoleName(record: ConsoleRecord): string | undefined {
   if (terminalName) {
     record.rTerminal.preserveTerminalName(terminalName);
   }
-  return terminalName && !isDefaultRuntimeTerminalName(terminalName)
+  const customName = terminalName && !isDefaultRuntimeTerminalName(terminalName)
     ? terminalName
     : undefined;
+  if (customName !== record.terminalName) {
+    record.terminalName = customName;
+    persistenceGeneration++;
+  }
+  return customName;
 }
 
 function setRConsoleActiveContext(
@@ -510,7 +515,6 @@ function collectManagedPersistentSessions(): ManagedPersistentSession[] {
     if (!terminal) continue;
     const sessionId = terminal.runtime.sessionId;
     const terminalName = captureCustomConsoleName(record);
-    record.terminalName = terminalName;
     const entry: PersistedConsoleRecord = {
       terminal,
       location: record.location,
@@ -1500,11 +1504,7 @@ async function persistPersistentSessions(cleanup = false, automatic = false): Pr
     } : undefined;
     if (canContinue && !canContinue()) return;
     for (const record of live) {
-      const terminalName = captureCustomConsoleName(record);
-      if (terminalName !== record.terminalName) {
-        record.terminalName = terminalName;
-        persistenceGeneration++;
-      }
+      captureCustomConsoleName(record);
     }
     const generation = persistenceGeneration;
     const revisions = live.map(record => [record.rTerminal, record.rTerminal.getPersistenceRevision()] as const);

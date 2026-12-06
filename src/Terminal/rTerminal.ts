@@ -1454,6 +1454,7 @@ export class RTerminal implements vscode.Pseudoterminal {
         // output cannot reappear on resize or terminal reattach.
         this.terminalState = this.createReplayTerminal();
         this.replayStartAbsoluteRow = 0;
+        this.markPersistenceChanged();
         this.lastWriteEndedWithNewline = true;
         this.pendingInitialPromptGap = false;
         this.renderer.renderedLineCount = 1;

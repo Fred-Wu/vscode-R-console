@@ -369,21 +369,63 @@ test('paused replay saving and retained legacy runtimes do not rebuild unchanged
   assert.equal(snapshots, 3, 'Retry makes the unsaved revision eligible again');
 });
 
-test('native panel rename is detected without rebuilding unchanged replay at every heartbeat', async t => {
+for (const openManager of [false, true]) test(`native panel rename is saved without repeated unchanged saves (openManager=${openManager})`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   f.registry.hasLegacyPersistence = false;
-  let snapshots = 0, savedName;
+  let snapshots = 0, saves = 0, savedName;
   const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0,
     preserveTerminalName() {}, exportPersistentState: () => { snapshots++; return entry.terminal; } };
   const panel = { name: 'R Console' };
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, terminal: panel, location: { kind: 'panel' } });
-  f.registry.save = async entries => { savedName = entries[0].terminalName; return true; };
+  f.registry.save = async entries => { saves++; savedName = entries[0].terminalName; return true; };
   await f.persistPersistentSessions(false, true);
   panel.name = 'Analysis';
+  if (openManager) f.collectManagedPersistentSessions();
   await f.persistPersistentSessions(false, true);
   assert.equal(savedName, 'Analysis');
+  assert.equal(saves, 2);
+  const exported = snapshots;
   await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, 2);
+  assert.equal(snapshots, exported);
+  assert.equal(saves, 2);
+  panel.name = 'R Console';
+  if (openManager) f.collectManagedPersistentSessions();
+  await f.persistPersistentSessions(false, true);
+  assert.equal(savedName, undefined, 'restoring the default name is saved too');
+  assert.equal(saves, 3);
+});
+
+test('Ctrl+L saves cleared replay at the next idle autosave and preserves the draft', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  const { terminal } = require('../helpers/submission-terminal.cjs').createTerminalWithScreen(t);
+  terminal.options = { ...terminal.options, ...entry.terminal.options };
+  terminal.runtimeBackend.getReconnectInfo = () => entry.terminal.runtime;
+  terminal.backendChildPid = process.pid;
+  terminal.replayStartAbsoluteRow = 0;
+  const initialReplay = terminal.terminalState = terminal.createReplayTerminal();
+  t.after(() => { initialReplay.dispose(); terminal.terminalState.dispose(); });
+  const display = terminal.writeEmitter.fire;
+  terminal.writeEmitter.fire = text => { terminal.captureTerminalWrite(text); display(text); };
+  terminal.captureTerminalWrite("R> print('old output')\r\nold output\r\n");
+  terminal.handleInput('draft <- ');
+  terminal.handleInput('\x1b[200~42\x1b[201~');
+  f.registry.hasLegacyPersistence = false;
+  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
+  let saved, saves = 0;
+  f.registry.save = async entries => { saves++; saved = structuredClone(entries[0]); return true; };
+  terminal.persistenceChangedAt = Date.now() - 1001;
+  await f.persistPersistentSessions(false, true);
+  assert.match(saved.terminal.ui.replay.lines.join('\n'), /old output/);
+  terminal.handleInput('\x0c');
+  await f.persistPersistentSessions(false, true);
+  assert.equal(saves, 1, 'clearing still waits for the quiet period');
+  terminal.persistenceChangedAt = Date.now() - 1001;
+  await f.persistPersistentSessions(false, true);
+  assert.equal(saves, 2);
+  assert.doesNotMatch(saved.terminal.ui.replay.lines.join('\n'), /old output|draft <- 42/);
+  assert.equal(terminal.inputState.text, 'draft <- 42');
+  await f.persistPersistentSessions(false, true);
+  assert.equal(saves, 2, 'unchanged cleared replay is not saved again');
 });
 
 test('an automatic save guard observes execution starting after the snapshot', async t => {

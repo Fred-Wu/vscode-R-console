@@ -220,18 +220,22 @@ for (const automatic of [true, false]) test(`replay commit rechecks idle after i
 });
 
 test('Windows file contention keeps cleanup retryable and recovers after release', { skip: process.platform !== 'win32', timeout: 15000 }, async t => {
+  const started = performance.now();
+  const stage = name => t.diagnostic(`${name}: ${Math.round(performance.now() - started)}ms`);
   const { file, registry } = fixture(t);
   const runtime = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   t.after(() => { if (runtime.exitCode === null && runtime.signalCode === null) runtime.kill(); });
   await once(runtime, 'spawn');
   await registry.prepare();
   assert.equal(await registry.save([session({ pid: runtime.pid })]), true);
+  stage('Registry saved');
   const exited = once(runtime, 'exit'); runtime.kill(); await exited;
   const original = fs.readFileSync(file);
   const command = "$stream = [System.IO.File]::Open($env:R_CONSOLE_TEST_REGISTRY, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { [Console]::WriteLine('held'); [Console]::ReadLine() | Out-Null } finally { $stream.Dispose() }";
   const holder = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
     windowsHide: true, env: { ...process.env, R_CONSOLE_TEST_REGISTRY: file }, stdio: ['pipe', 'pipe', 'pipe'],
   });
+  stage('File holder started');
   let holderError = '';
   holder.stderr.on('data', data => { holderError += data; });
   try {
@@ -239,14 +243,19 @@ test('Windows file contention keeps cleanup retryable and recovers after release
       throw new Error(holderError || 'file holder exited before acquiring the handle');
     })]);
     assert.match(String(ready), /held/);
+    stage('File handle acquired');
     assert.equal(await registry.cleanup(), false);
+    stage('Contended cleanup returned');
     assert.equal(registry.failure.code, 'EBUSY');
     assert.equal(registry.cleanupRetryable, true);
     assert.deepEqual(fs.readFileSync(file), original);
     const released = once(holder, 'exit'); holder.stdin.end('\n'); await released;
+    stage('File holder exited');
     assert.equal(await registry.cleanup(), false, 'contention retries retain the five-second delay');
     await new Promise(resolve => setTimeout(resolve, 5100));
+    stage('Retry delay elapsed');
     assert.equal(await registry.cleanup(), true, 'released files recover without explicit Retry');
+    stage('Cleanup recovered');
     assert.equal(fs.existsSync(file), false);
     assert.equal(registry.hasPendingCleanup, false);
     assert.equal(registry.failure, undefined);
