@@ -260,7 +260,7 @@ for (const discovered of [false, true]) test(`paused replay keys avoid unchanged
   const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
     '../backend/backendAuthentication': authentication,
     child_process: { ...cp, spawn(...args) { launches++; return cp.spawn(...args); } },
-    fs: { ...fs, renameSync(...args) { writes++; return fs.renameSync(...args); } },
+    fs: { ...fs, promises: { ...fs.promises, async writeFile(...args) { writes++; return fs.promises.writeFile(...args); } } },
   });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-paused-write-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

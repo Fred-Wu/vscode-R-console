@@ -89,3 +89,179 @@ for (const release of ["parent exit", "helper exit"]) {
     assert.deepEqual(await registry.load(base.terminal.runtime), [base]);
   });
 }
+
+for (const outcome of ['saved', 'disk full', 'lock lost']) test(`async replay write preserves the registry: ${outcome}`, async t => {
+  const { file, root, registry } = fixture(t);
+  const entry = session();
+  await registry.prepare();
+  assert.equal(await registry.save([entry]), true);
+  const original = fs.readFileSync(file);
+  let release, entered;
+  const writing = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  let helper;
+  const childProcess = require('node:child_process');
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { child_process: {
+    ...childProcess, spawn(...args) { helper = childProcess.spawn(...args); return helper; },
+  }, fs: {
+    ...fs, promises: { ...fs.promises, async writeFile(target, ...args) {
+      if (target.startsWith(file + '.') && target.endsWith('.tmp')) {
+        entered(); await gate;
+        if (outcome === 'disk full') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      }
+      return fs.promises.writeFile(target, ...args);
+    } },
+  } });
+  const messages = [];
+  const writer = new api.PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7), message => messages.push(message));
+  t.after(() => writer.dispose());
+  await writer.prepare();
+  entry.terminal.ui.replay.lines.push('new output');
+  const saving = writer.save([entry]);
+  await writing;
+  // The lock acquisition deadline must not expire during an asynchronous write.
+  if (outcome === 'saved') await new Promise(resolve => setTimeout(resolve, 3100));
+  assert.equal(await registry.save([session()]), false, 'the writer must hold the lock while disk IO is pending');
+  assert.deepEqual(fs.readFileSync(file), original);
+  if (outcome === 'lock lost') {
+    const exited = once(helper, 'exit'); helper.kill(); await exited;
+  }
+  release();
+  assert.equal(await saving, outcome === 'saved');
+  if (outcome !== 'saved') {
+    assert.deepEqual(fs.readFileSync(file), original);
+    assert.match(messages.join('\n'), outcome === 'disk full' ? /ENOSPC/ : /could not lock/);
+  } else assert.deepEqual(await writer.load(entry.terminal.runtime), [entry]);
+  assert.equal(fs.readdirSync(root).some(name => name.endsWith('.tmp')), false);
+});
+
+for (const operation of ['replace', 'delete']) test(`losing the helper with a pending ${operation} cannot change a newer registry`, async t => {
+  const { file, root, registry } = fixture(t);
+  const entry = session();
+  await registry.prepare();
+  assert.equal(await registry.save([entry]), true);
+  let helper, release, entered;
+  const committing = new Promise(resolve => { entered = resolve; });
+  const cp = require('node:child_process');
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { child_process: {
+    ...cp, spawn(...args) {
+      helper = cp.spawn(...args);
+      const end = helper.stdin.end.bind(helper.stdin);
+      helper.stdin.end = command => {
+        if (command) { release = () => end(command); entered(); return helper.stdin; }
+        return end();
+      };
+      return helper;
+    },
+  }, fs: { ...fs, promises: { ...fs.promises,
+    rename() { throw new Error('registry replacement must be owned by the lock helper'); },
+    rm(target, ...args) {
+      assert.notEqual(target, file, 'registry deletion must be owned by the lock helper');
+      return fs.promises.rm(target, ...args);
+    },
+  } } });
+  const writer = new api.PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  t.after(() => writer.dispose());
+  await writer.prepare();
+  const writing = writer.writeRegistryRows(operation === 'delete' ? [] : [...writer.encryptedRecords.values()]);
+  const rejected = assert.rejects(writing, /could not lock/);
+  await committing;
+  const exited = once(helper, 'exit'); helper.kill(); await exited;
+  await rejected;
+  assert.equal(await registry.save([entry, session()]), true);
+  const latest = fs.readFileSync(file);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fs.readFileSync(file), latest);
+  assert.equal(fs.readdirSync(root).some(name => name.endsWith('.tmp')), false);
+});
+
+test('native commit reports a filesystem failure without replacing the registry', async t => {
+  const { file, registry } = fixture(t);
+  await registry.prepare();
+  assert.equal(await registry.save([session()]), true);
+  const original = fs.readFileSync(file);
+  await assert.rejects(registry.withFileLock(async () => file + '.missing'), { code: 'ENOENT' });
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.equal(await registry.save([session()]), true, 'a failed commit releases the lock');
+});
+
+for (const automatic of [true, false]) test(`replay commit rechecks idle after its temporary write (automatic=${automatic})`, { timeout: 10000 }, async t => {
+  const { file, root, registry } = fixture(t), entry = session();
+  await registry.prepare();
+  assert.equal(await registry.save([entry]), true);
+  const original = fs.readFileSync(file);
+  let idle = true, pause = true, entered, release;
+  const writing = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { fs: {
+    ...fs, promises: { ...fs.promises, async writeFile(target, ...args) {
+      await fs.promises.writeFile(target, ...args);
+      if (pause && target.startsWith(file + '.') && target.endsWith('.tmp')) { entered(); await gate; }
+    } },
+  } });
+  const writer = new api.PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  t.after(() => writer.dispose());
+  await writer.prepare();
+  entry.terminal.ui.replay.lines.push('new output');
+  const saving = writer.save([entry], automatic ? () => idle : undefined);
+  await writing;
+  idle = false; release();
+  assert.equal(await saving, !automatic);
+  if (automatic) assert.deepEqual(fs.readFileSync(file), original);
+  else assert.deepEqual(await writer.load(entry.terminal.runtime), [entry]);
+  assert.equal(writer.failure, undefined);
+  assert.equal(fs.readdirSync(root).some(name => name.endsWith('.tmp')), false);
+  idle = true; pause = false;
+  assert.equal(await writer.save([entry], () => idle), true);
+  assert.deepEqual(await writer.load(entry.terminal.runtime), [entry]);
+});
+
+test('Windows file contention keeps cleanup retryable and recovers after release', { skip: process.platform !== 'win32', timeout: 15000 }, async t => {
+  const started = performance.now();
+  const stage = name => t.diagnostic(`${name}: ${Math.round(performance.now() - started)}ms`);
+  const { file, registry } = fixture(t);
+  const runtime = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => { if (runtime.exitCode === null && runtime.signalCode === null) runtime.kill(); });
+  await once(runtime, 'spawn');
+  await registry.prepare();
+  assert.equal(await registry.save([session({ pid: runtime.pid })]), true);
+  stage('Registry saved');
+  const exited = once(runtime, 'exit'); runtime.kill(); await exited;
+  const original = fs.readFileSync(file);
+  const command = "$stream = [System.IO.File]::Open($env:R_CONSOLE_TEST_REGISTRY, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { [Console]::WriteLine('held'); [Console]::ReadLine() | Out-Null } finally { $stream.Dispose() }";
+  const holder = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+    windowsHide: true, env: { ...process.env, R_CONSOLE_TEST_REGISTRY: file }, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  stage('File holder started');
+  let holderError = '';
+  holder.stderr.on('data', data => { holderError += data; });
+  try {
+    const [ready] = await Promise.race([once(holder.stdout, 'data'), once(holder, 'exit').then(() => {
+      throw new Error(holderError || 'file holder exited before acquiring the handle');
+    })]);
+    assert.match(String(ready), /held/);
+    stage('File handle acquired');
+    assert.equal(await registry.cleanup(), false);
+    stage('Contended cleanup returned');
+    assert.equal(registry.failure.code, 'EBUSY');
+    assert.equal(registry.cleanupRetryable, true);
+    assert.deepEqual(fs.readFileSync(file), original);
+    const released = once(holder, 'exit'); holder.stdin.end('\n'); await released;
+    stage('File holder exited');
+    assert.equal(await registry.cleanup(), false, 'contention retries retain the five-second delay');
+    await new Promise(resolve => setTimeout(resolve, 5100));
+    stage('Retry delay elapsed');
+    assert.equal(await registry.cleanup(), true, 'released files recover without explicit Retry');
+    stage('Cleanup recovered');
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(registry.hasPendingCleanup, false);
+    assert.equal(registry.failure, undefined);
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) {
+      const closed = once(holder, 'exit'); holder.kill(); await closed;
+    }
+  }
+});
