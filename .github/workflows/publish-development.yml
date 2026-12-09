@@ -43,32 +43,15 @@ jobs:
       - name: Extract development release notes
         if: steps.publication.outputs.publish == 'true'
         run: |
-          # Prefer Unreleased; otherwise use the most recent versioned section.
-          # Exclude section headings so the pre-release notes have no version or date.
-          awk '
-            /^## / {
-              if (found) exit
-              if ($0 == "## Unreleased") {
-                found = 1
-                next
-              }
-              next
-            }
-            found { print }
-          ' CHANGELOG.md > development-release-notes.md
-          if ! grep -q '[^[:space:]]' development-release-notes.md; then
-            awk '
-              /^## / {
-                if (found) exit
-                found = 1
-                next
-              }
-              found { print }
-            ' CHANGELOG.md > development-release-notes.md
-          fi
-          if ! grep -q '[^[:space:]]' development-release-notes.md; then
-            printf 'Development build from main.\n' > development-release-notes.md
-          fi
+          node <<'NODE'
+          const fs = require('node:fs');
+          const sections = fs.readFileSync('CHANGELOG.md', 'utf8').split(/^##[ \t]+/m).slice(1).map(section => {
+            const newline = section.indexOf('\n');
+            return newline < 0 ? '' : section.slice(newline + 1).trim();
+          });
+          const notes = sections.find(Boolean) ?? 'Development build from main.';
+          fs.writeFileSync('development-release-notes.md', notes + '\n');
+          NODE
 
       - name: Download VSIX artifacts
         if: steps.publication.outputs.publish == 'true'

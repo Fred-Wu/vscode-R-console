@@ -83,6 +83,9 @@ jobs:
         run: cargo test --locked --manifest-path sidecar/pty-host/Cargo.toml r_error_and_interrupt_jumps_are_caught_without_crossing_rust
       - name: Rust tests
         run: cargo test --locked --manifest-path sidecar/pty-host/Cargo.toml
+      - name: Windows replay batch helper integration
+        if: runner.os == 'Windows'
+        run: node --test tests/replay-runtime.test.cjs
       - name: Real R runtime, native callback safety, and frontend submission tests
         run: npm run test:runtime
       - name: Package VSIX

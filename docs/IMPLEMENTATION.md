@@ -41,7 +41,7 @@ Supporting directories group files by the responsibility they implement.
 | | `rendering/` | ANSI output, viewport layout, rendering, console syntax, and theme colors. |
 | | `rTerminal/` | Terminal runtime and language-service wiring, view management, options, and session notices. |
 | `sidecar/pty-host/src/` | `runtime/` | Embedded-R host, console input, library paths, native inspection, and its C error boundary. |
-| | `sessions/` | Session key broker, native credential client, registry locks, and Windows pipe security. |
+| | `sessions/` | Session key broker, native credential client, concurrent replay key delivery, and Windows pipe security. |
 | `resources/r/` | `console-language-server/` | R completion adapters loaded by `console-language-server.R`. |
 
 The completion root contains shared contracts (`types.ts`), orchestration
@@ -975,17 +975,16 @@ The handle is used for all protocol commands and for exporting reconnect state.
 
 ### 4.2 Persisted Console Records
 
-Workspaces store self-managed console records in
-`context.storageUri/persistent-sessions-v<protocol>.json`. A window without a folder stores
-its registry at `context.globalStorageUri/folderless/<window-id>/persistent-sessions-v<protocol>.json`.
-The protocol suffix comes from `BACKEND_PROTOCOL_VERSION`; protocol 4 uses
-`persistent-sessions-v4.json`. The JSON envelope retains its separate storage-format
-`version`, currently 1. The extension saves the window ID in `context.workspaceState`
-and reuses it on reload. Existing unversioned historical files remain in place.
+Workspaces store individual replay files in `context.storageUri`. A window without
+a folder uses `context.globalStorageUri/folderless/<window-id>`. The extension saves
+the window ID in `context.workspaceState` and reuses it on reload. The logical
+`persistent-sessions-v<protocol>.json` path remains the basis for deriving the
+existing broker scope; new saves do not create that shared file. Historical shared
+files remain available for cleanup. Each replay envelope has storage-format version 1.
 
 The live runtime broker holds the session connection identity and original launch
 options, including R executable, arguments, working directory and bracketed-paste
-behavior. The disk registry holds encrypted UI replay: output, dimensions, prompt
+behavior. Each replay file holds encrypted UI replay: output, dimensions, prompt
 state, terminal name and panel or editor location. Editable input and its cursor
 are excluded from new snapshots. Non-secret session UUID and PID fields identify
 the runtime associated with each record.
@@ -1206,10 +1205,11 @@ console launch or an explicit cleanup. There is no periodic cleanup heartbeat.
 A successfully started new R Console schedules cleanup of already-ended sessions.
 Living incompatible sessions keep their historical files, bootstraps and indexed
 metadata. File deletion failures preserve the affected data and remain available for
-explicit retry. Current runtime startup and versioned replay saving remain independent.
+explicit retry. Current runtime startup and individual replay saving remain independent.
 
-Old replay and credentials are never migrated or written to SecretStorage. Registry
-changes remain protected by the file lock and digest check. Bootstrap cleanup uses
+Old replay and credentials are never migrated or written to SecretStorage. Historical shared files
+are deleted only after confirming all recorded runtimes have ended and checking
+that the file contents have not changed. Bootstrap cleanup uses
 unlink with a validated session UUID, tolerates an absent file and leaves symlink
 targets untouched. Authenticated shutdown reads neither bootstrap metadata nor
 process environments. Broker-enabled sessions use the protected runtime-memory
@@ -1226,9 +1226,11 @@ Creating a console follows this implementation path:
 4. `RTerminal` calls the runtime backend to start a session
 5. `runtimeBackend.ts` starts `R_CONSOLE_HOST`
 6. the backend publishes connection details in memory and reports startup through its anonymous pipe
-7. TypeScript registers workspace-scoped reconnection information and connects to the loopback server
+7. TypeScript registers workspace-scoped reconnection information, creates an empty replay file and connects to the loopback server
 8. backend events update terminal state
-9. the extension schedules encrypted replay saving
+9. a successful runtime launch triggers cleanup of files left by ended sessions
+
+Output is saved on detach or graceful deactivation.
 
 #### Clipboard Paste
 
