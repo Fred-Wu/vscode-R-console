@@ -115,9 +115,10 @@ The package test inspects the generated VSIX for the current platform.
 
 CI runs on Linux, Windows and macOS for pull requests and pushes to `dev` when
 the changed files pass its path filters. Changes confined to Markdown files,
-`docs/` or `.github/workflows/release.yml` do not trigger that workflow. The
-release workflow invokes the same tests for eligible pushes to `main` and version
-tags; packaging and publishing depend on those tests passing.
+`docs/` or the release workflow files skip CI. Eligible pushes to `main` and
+version tags run the same tests before packaging. A newer push to `main`
+cancels older tests and packaging. Once a development release starts publishing,
+it finishes before another can replace it.
 The runtime build workflow checks all six target platforms when relevant files change in pull requests or pushes to `main` and `dev`.
 Native graphics, interactive VS Code UI behavior, and external package integrations
 remain covered by the manual checklist.

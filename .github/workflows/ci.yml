@@ -6,13 +6,17 @@ on:
       - '**/*.md'
       - 'docs/**'
       - '.github/workflows/release.yml'
+      - '.github/workflows/development-release.yml'
+      - '.github/workflows/publish-development.yml'
   push:
-    # main and version tags run this workflow through release.yml.
+    # The release workflows run these tests on main and version tags.
     branches: [dev]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
       - '.github/workflows/release.yml'
+      - '.github/workflows/development-release.yml'
+      - '.github/workflows/publish-development.yml'
   workflow_dispatch:
   workflow_call:
 

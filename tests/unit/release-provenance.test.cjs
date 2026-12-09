@@ -14,6 +14,7 @@ const bash = process.platform === "win32"
   ? path.join(process.env.ProgramFiles || "C:\\Program Files", "Git/bin/bash.exe")
   : "bash";
 const workflow = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8"));
+const development = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/development-release.yml"), "utf8"));
 const job = workflow.jobs.package;
 const step = (name) => job.steps.find((entry) => entry.name === name);
 
@@ -34,7 +35,8 @@ test("attestation follows every existing publication path and preserves runtime 
           github: { event_name, ref }, restored,
           inputs: { publish_marketplace: false, publish_open_vsx: false },
         };
-        const publishes = Object.entries(workflow.jobs)
+        const mainPush = event_name === "push" && development.on.push.branches.some(branch => ref === `refs/heads/${branch}`);
+        const publishes = mainPush || Object.entries(workflow.jobs)
           .filter(([name]) => name === "publish" || name.startsWith("publish-"))
           .some(([, publish]) => evaluate(publish.if, context));
         context.env = { ATTEST_ARTIFACTS: String(evaluate(job.env.ATTEST_ARTIFACTS, context)) };
