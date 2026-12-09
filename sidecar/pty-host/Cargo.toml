@@ -12,7 +12,7 @@ hmac = "0.13.0"
 sha2 = "0.11.1"
 libc = "0.2"
 libloading = "0.9"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Security",
