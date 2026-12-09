@@ -4,40 +4,17 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
+const legacyRegistry = (mocks = {}, define = {}) => loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', mocks, define);
 const { registryKeys } = require("../helpers/registry-keys.cjs");
 const { session } = require("../helpers/persistent-session.cjs");
-const { PersistentSessionRegistry, getPersistentSessionRegistryPath } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
-
-test("saving bounds simultaneous key reads and preserves session order", async t => {
-  const sessions = Array.from({ length: 24 }, () => session());
-  const { file, keys } = fixture(t, { sessions });
-  let active = 0, peak = 0, calls = 0;
-  const registry = new PersistentSessionRegistry(file, async identity => {
-    calls++;
-    peak = Math.max(peak, ++active);
-    await new Promise(resolve => setImmediate(resolve));
-    active--;
-    return keys.readKey(identity);
-  });
-  t.after(() => registry.dispose());
-  await registry.prepare();
-  assert.equal(calls, 0);
-  const added = Array.from({ length: 24 }, () => session());
-  assert.equal(await registry.save([...sessions, ...added]), true);
-  assert.equal(peak, 4);
-  assert.equal(calls, sessions.length + added.length);
-  assert.deepEqual(keys.read(file).sessions, [...sessions, ...added]);
-});
+const { PersistentSessionRegistry, getPersistentSessionRegistryPath } = legacyRegistry();
 
 for (const plaintext of [false, true]) {
   test(`too many ${plaintext ? "plaintext" : "encrypted"} records preserve the original without key reads`, async t => {
     const { registry, file } = fixture(t, { sessions: Array.from({ length: 257 }, () => session()) }, { plaintext });
     const original = fs.readFileSync(file, "utf8");
-    let calls = 0;
-    registry.readKey = async () => { calls++; throw new Error("must not retrieve keys"); };
     await registry.prepare();
-    assert.equal(calls, 0);
-    assert.equal(await registry.save([session()]), false);
+    assert.equal(await registry.cleanup(), false);
     assert.equal(fs.readFileSync(file, "utf8"), original);
   });
 }
@@ -47,7 +24,7 @@ test("oversized files are rejected before reading their contents and cannot be o
   fs.truncateSync(file, 64 * 1024 * 1024 + 1);
   const before = fs.statSync(file);
   await registry.prepare();
-  assert.equal(await registry.save([session()]), false);
+  assert.equal(await registry.cleanup(), false);
   assert.equal(fs.statSync(file).size, before.size);
   assert.equal(fs.statSync(file).mtimeMs, before.mtimeMs);
   assert.equal(errors.length, 1);
@@ -57,7 +34,7 @@ test("a growing file is bounded even when its initial stat is below the size lim
   const { file } = fixture(t, { sessions: [] });
   fs.truncateSync(file, 64 * 1024 * 1024 + 1);
   let closed = false, readBytes = 0;
-  const { PersistentSessionRegistry: Registry } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
+  const { PersistentSessionRegistry: Registry } = legacyRegistry({
     fs: { ...fs, promises: { ...fs.promises, open: async (...args) => {
       const handle = await fs.promises.open(...args);
       return {
@@ -71,62 +48,13 @@ test("a growing file is bounded even when its initial stat is below the size lim
       };
     } } },
   });
-  const registry = new Registry(file, async () => { throw new Error("must not retrieve keys"); });
+  const registry = new Registry(file);
   t.after(() => registry.dispose());
   await registry.prepare();
   assert.equal(closed, true);
   assert.equal(readBytes, 64 * 1024 * 1024 + 1);
-  assert.equal(await registry.save([session()]), false);
+  assert.equal(await registry.cleanup(), false);
 });
-
-test("over-limit saves and externally enlarged files preserve existing records", async t => {
-  const entry = session();
-  const { registry, file } = fixture(t, { sessions: [entry] });
-  await registry.prepare();
-  const original = fs.readFileSync(file, "utf8");
-  assert.equal(await registry.save(Array.from({ length: 257 }, () => session())), false);
-  assert.equal(fs.readFileSync(file, "utf8"), original);
-  fs.truncateSync(file, 64 * 1024 * 1024 + 1);
-  assert.equal(await registry.save([entry]), false);
-  assert.equal(fs.statSync(file).size, 64 * 1024 * 1024 + 1);
-});
-
-for (const stop of ["dispose", "budget"]) {
-  test(`${stop} stops queued key requests and preserves unread sessions`, async t => {
-    const sessions = Array.from({ length: 12 }, () => session());
-    const { file, keys } = fixture(t, { sessions });
-    const original = fs.readFileSync(file, "utf8");
-    let release, started, calls = 0;
-    const gate = new Promise(resolve => { release = resolve; });
-    const firstBatch = new Promise(resolve => { started = resolve; });
-    const registry = new PersistentSessionRegistry(file, async identity => {
-      if (++calls === 4) started();
-      await gate;
-      return keys.readKey(identity);
-    });
-    t.after(() => registry.dispose());
-    const realNow = Date.now;
-    let now = realNow();
-    if (stop === "budget") Date.now = () => now;
-    try {
-      await registry.prepare();
-      const pending = registry.save(sessions);
-      await firstBatch;
-      if (stop === "dispose") registry.dispose();
-      else now += 5000;
-      release();
-      const saved = await pending;
-      assert.equal(calls, 4);
-      assert.equal(saved, false);
-      if (stop === "dispose") assert.equal(fs.readFileSync(file, "utf8"), original);
-      if (stop === "budget") {
-        assert.equal(await registry.save([]), true);
-        assert.deepEqual(new Set(keys.read(file).sessions.map(value => value.terminal.runtime.sessionId)),
-          new Set(sessions.map(value => value.terminal.runtime.sessionId)));
-      }
-    } finally { Date.now = realNow; release(); }
-  });
-}
 
 function fixture(t, content, { plaintext = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-upgrade-test-"));
@@ -137,7 +65,7 @@ function fixture(t, content, { plaintext = false } = {}) {
     fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content));
   } else keys.seed(file, content);
   const errors = [];
-  const registry = new PersistentSessionRegistry(file, keys.readKey, error => errors.push(error));
+  const registry = new PersistentSessionRegistry(file, error => errors.push(error));
   t.after(() => registry.dispose());
   return { file, registry, read: () => keys.read(file), keys, errors };
 }
@@ -147,46 +75,6 @@ test("workspace replay path uses the backend protocol version", async () => {
   assert.equal(await getPersistentSessionRegistryPath({ storageUri: { fsPath: storagePath } }),
     path.join(storagePath, `persistent-sessions-v${loadSource("src/Runtime/backend/backendProtocol.ts").BACKEND_PROTOCOL_VERSION}.json`));
 });
-
-test("folderless windows preserve separate sessions across saves and reloads", async (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-folderless-test-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const stateA = new Map();
-  const stateB = new Map();
-  const context = (state) => ({
-    globalStorageUri: { fsPath: directory },
-    workspaceState: {
-      get: (key) => state.get(key),
-      update: async (key, value) => { state.set(key, value); },
-    },
-  });
-  const [fileA, fileB] = await Promise.all([
-    getPersistentSessionRegistryPath(context(stateA)),
-    getPersistentSessionRegistryPath(context(stateB)),
-  ]);
-  assert.notEqual(fileA, fileB);
-  const keys = registryKeys();
-  const registryA = new PersistentSessionRegistry(fileA, keys.readKey);
-  const registryB = new PersistentSessionRegistry(fileB, keys.readKey);
-  await registryA.prepare();
-  await registryB.prepare();
-  const sessionsA = [session(), session()];
-  const sessionsB = [session()];
-  assert.equal(await registryA.save(sessionsA), true);
-  assert.equal(await registryB.save(sessionsB), true);
-
-  // New contexts reuse persisted state, as after an extension host reload.
-  const reloadedFileA = await getPersistentSessionRegistryPath(context(new Map(stateA)));
-  const reloadedFileB = await getPersistentSessionRegistryPath(context(new Map(stateB)));
-  assert.equal(reloadedFileA, fileA);
-  assert.equal(reloadedFileB, fileB);
-  for (const [file, records] of [[reloadedFileA, sessionsA], [reloadedFileB, sessionsB]]) {
-    const reader = new PersistentSessionRegistry(file, keys.readKey);
-    t.after(() => reader.dispose());
-    for (const entry of records) assert.deepEqual(await reader.load(entry.terminal.runtime), [entry]);
-  }
-});
-
 
 function shutdownRecord(entry) {
   const { sessionId, pid, port, protocolVersion } = entry.terminal.runtime;
@@ -201,10 +89,10 @@ for (const protocolVersion of [2, 3]) {
     await registry.prepare();
     assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
     assert.equal(keys.runtimes.size, 0, "cleanup never requests the old runtime key");
-    assert.equal(await registry.save([session()]), false);
+    assert.equal(await registry.cleanup(), true);
     assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), false, "live sessions cannot be forgotten");
     assert.deepEqual(fs.readFileSync(file), original);
-    const reload = new PersistentSessionRegistry(file, keys.readKey);
+    const reload = new PersistentSessionRegistry(file);
     t.after(() => reload.dispose());
     await reload.prepare();
     assert.deepEqual(reload.legacySessions, [shutdownRecord(old)]);
@@ -221,7 +109,7 @@ for (const other of [session(), session({ protocolVersion: 99 }), null, session(
     const expected = [shutdownRecord(old)];
     if (other?.terminal.runtime.authToken === "bad") expected.push(shutdownRecord(other));
     assert.deepEqual(registry.legacySessions, expected, "invalid credentials cannot hide a known historical identity");
-    assert.equal(await registry.save([session()]), false);
+    assert.equal(await registry.cleanup(), true);
     assert.deepEqual(fs.readFileSync(file), original);
   });
 }
@@ -235,21 +123,20 @@ for (const pid of [undefined, -1]) {
     const original = fs.readFileSync(file);
     await registry.prepare();
     assert.deepEqual(registry.legacySessions, []);
-    assert.equal(await registry.save([]), false);
+    assert.equal(await registry.cleanup(), true);
     assert.deepEqual(fs.readFileSync(file), original);
   });
 }
 
-test("locked obsolete plaintext is left intact until deletion can safely retry", async t => {
+test("failed historical deletion preserves the file until explicit cleanup retry", async t => {
   const { registry, file } = fixture(t, { sessions: [] }, { plaintext: true });
-  const original = fs.readFileSync(file);
-  const lock = registry.withFileLock.bind(registry);
-  registry.withFileLock = action => lock(async () => { await action(); throw new Error("File locked"); });
+  const original = fs.readFileSync(file), unlink = fs.promises.unlink;
+  fs.promises.unlink = async target => { if (target === file) throw Object.assign(Error('denied'), { code: 'EACCES' }); return unlink(target); };
   try { await registry.prepare(); assert.equal(await registry.cleanup(), false); }
-  finally { registry.withFileLock = lock; }
+  finally { fs.promises.unlink = unlink; }
   assert.deepEqual(fs.readFileSync(file), original);
   registry.retry();
-  assert.equal(await registry.save([]), true);
+  assert.equal(await registry.cleanup(), true);
   assert.equal(fs.existsSync(file), false);
 });
 
@@ -257,276 +144,10 @@ for (const content of ['{"sessions":', '{"futureSchema":true}']) {
   test(`unreadable registry schema is not overwritten: ${content}`, async t => {
     const { registry, file } = fixture(t, content);
     await registry.prepare();
-    assert.equal(await registry.save([session()]), false);
+    assert.equal(await registry.cleanup(), false);
     assert.equal(fs.readFileSync(file, "utf8"), content);
   });
 }
-
-test("replay and metadata are encrypted while historical drafts are discarded", async t => {
-  const entry = session();
-  entry.terminal.ui.replay.lines.push("PRINTED_SECRET_123");
-  entry.terminal.ui.inputText = "TYPED_SECRET_456";
-  entry.terminal.ui.inputCursorPosition = 5;
-  const { registry, file, keys, read } = fixture(t, { sessions: [entry], environment: "METADATA_SECRET_789" });
-  const expected = structuredClone(entry); delete expected.terminal.ui.inputText; delete expected.terminal.ui.inputCursorPosition;
-  assert.deepEqual(await registry.load(entry.terminal.runtime), [expected]);
-  const first = fs.readFileSync(file, "utf8");
-  for (const secret of ["PRINTED_SECRET_123", "TYPED_SECRET_456", "METADATA_SECRET_789", entry.terminal.options.cwd]) {
-    assert.equal(first.includes(secret), false);
-  }
-  assert.equal(read().environment, "METADATA_SECRET_789");
-  assert.equal(await registry.save([entry]), true);
-  const second = fs.readFileSync(file, "utf8");
-  assert.notEqual(JSON.parse(first).sessions[0].iv, JSON.parse(second).sessions[0].iv);
-  registry.dispose();
-  const restored = new PersistentSessionRegistry(file, keys.readKey);
-  t.after(() => restored.dispose());
-  assert.deepEqual(await restored.load(entry.terminal.runtime), [expected]);
-  assert.equal(read().sessions[0].terminal.ui.inputText, undefined);
-});
-
-for (const field of ["ciphertext", "tag", "sessionId", "pid", "path"]) {
-  test(`authenticated records reject changed ${field} and preserve unreadable ciphertext`, async t => {
-    const entry = session();
-    const { registry, file, keys } = fixture(t, { sessions: [entry] });
-    await registry.prepare();
-    registry.dispose();
-    const value = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (["ciphertext", "tag"].includes(field)) {
-      const bytes = Buffer.from(value.sessions[0][field], "base64");
-      bytes[0] ^= 1;
-      value.sessions[0][field] = bytes.toString("base64");
-    } else if (field === "sessionId") value.sessions[0].sessionId = require("node:crypto").randomUUID();
-    else if (field === "pid") value.sessions[0].pid = process.ppid;
-    const target = field === "path" ? `${file}.copy` : file;
-    const encoded = JSON.stringify(value);
-    fs.writeFileSync(target, encoded);
-    const restored = new PersistentSessionRegistry(target, keys.readKey);
-    t.after(() => restored.dispose());
-    assert.deepEqual(await restored.load(value.sessions[0]), []);
-    assert.equal(await restored.save([]), true);
-    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")).sessions, value.sessions);
-  });
-}
-
-test("tampered plaintext never downgrades an already encrypted live session", async t => {
-  const entry = session();
-  const { registry, file, keys } = fixture(t, { sessions: [entry] });
-  assert.deepEqual(await registry.load(entry.terminal.runtime), [entry]);
-  registry.dispose();
-  const tampered = JSON.stringify({ sessions: [entry, null] });
-  fs.writeFileSync(file, tampered);
-  const replacement = new PersistentSessionRegistry(file, keys.readKey);
-  t.after(() => replacement.dispose());
-  await replacement.prepare();
-  assert.equal(await replacement.save([entry]), false);
-  assert.equal(fs.readFileSync(file, "utf8"), tampered);
-});
-
-test("concurrent saves finish in order and observe snapshots taken at request time", async t => {
-  const entry = session();
-  const { registry, read } = fixture(t, { sessions: [] });
-  await registry.prepare();
-  const first = registry.save([entry]);
-  entry.terminal.ui.replay.lines[0] = "latest input";
-  const second = registry.save([entry]);
-  assert.deepEqual(await Promise.all([first, second]), [true, true]);
-  assert.equal(read().sessions[0].terminal.ui.replay.lines[0], "latest input");
-});
-
-test("external registry changes are preserved and failed saves do not leave temporary files", async t => {
-  const { registry, file } = fixture(t, { sessions: [] });
-  await registry.prepare();
-  const external = '{"newerWriter":true}';
-  fs.writeFileSync(file, external);
-  assert.equal(await registry.save([session()]), false);
-  assert.equal(fs.readFileSync(file, "utf8"), external);
-  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file), path.basename(file) + ".lock"]);
-  assert.equal(fs.statSync(file + ".lock").size, 0, "the stable lock file contains no session data");
-});
-
-test("disposing a registry cancels pending key retrieval and clears the received key", async t => {
-  const { file } = fixture(t, { format: "r-console-session-records", version: 1, sessions: [] });
-  let release;
-  const transferred = Buffer.alloc(32, 42);
-  const registry = new PersistentSessionRegistry(file, () => new Promise(resolve => { release = resolve; }));
-  await registry.prepare();
-  const before = fs.readFileSync(file, "utf8");
-  const pending = registry.save([session()]);
-  await new Promise(resolve => setImmediate(resolve));
-  registry.dispose();
-  release(transferred);
-  assert.equal(await pending, false);
-  assert.deepEqual(transferred, Buffer.alloc(32));
-  assert.equal(fs.readFileSync(file, "utf8"), before);
-});
-
-test("queued snapshots coalesce while one runtime key request is in flight", async t => {
-  const { file, keys } = fixture(t, { sessions: [] });
-  let release;
-  let requests = 0;
-  const registry = new PersistentSessionRegistry(file, async identity => {
-    requests++;
-    if (requests === 1) await new Promise(resolve => { release = resolve; });
-    return keys.readKey(identity);
-  });
-  t.after(() => registry.dispose());
-  await registry.prepare();
-  const entry = session();
-  const first = registry.save([entry]);
-  await new Promise(resolve => setImmediate(resolve));
-  const pending = [];
-  for (let i = 0; i < 50; i++) {
-    entry.terminal.ui.replay.lines[0] = `snapshot ${i}`;
-    pending.push(registry.save([entry]));
-  }
-  assert.equal(pending[0], pending.at(-1), "queued saves share one pending write");
-  release();
-  assert.equal(await first, true);
-  assert.ok((await Promise.all(pending)).every(Boolean));
-  assert.equal(requests, 2);
-  assert.equal(keys.read(file).sessions[0].terminal.ui.replay.lines[0], "snapshot 49");
-});
-
-test("missing runtime keys back off across explicit save attempts", async t => {
-  const { file } = fixture(t, { sessions: [] });
-  let calls = 0;
-  const registry = new PersistentSessionRegistry(file, async () => { calls++; throw new Error("Missing runtime"); });
-  t.after(() => registry.dispose());
-  await registry.prepare();
-  const entry = session();
-  for (let i = 0; i < 5; i++) assert.equal(await registry.save([entry]), false);
-  assert.equal(calls, 1);
-});
-
-test("a new session with an unavailable key does not block healthy saves or replay clearing", async t => {
-  const healthy = session(), missing = session(), another = session();
-  const { registry, file, keys, read, errors } = fixture(t, { sessions: [healthy] });
-  await registry.prepare();
-  await keys.readKey(missing.terminal.runtime);
-  keys.runtimes.get(`${missing.terminal.runtime.sessionId}:${process.pid}`).unavailable = true;
-  healthy.terminal.ui.replay.lines = [];
-  missing.terminal.ui.inputText = "UNSAVED_SECRET";
-  assert.equal(await registry.save([healthy, missing, another]), false, "report the incomplete save");
-  assert.deepEqual(read().sessions, [healthy, another], "healthy records still commit");
-  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /UNSAVED_SECRET/);
-  assert.ok(errors.length);
-  keys.runtimes.get(`${missing.terminal.runtime.sessionId}:${process.pid}`).unavailable = false;
-  registry.failedKeys.clear();
-  assert.equal(await registry.save([healthy, missing, another]), true);
-  const expected = structuredClone(missing); delete expected.terminal.ui.inputText;
-  assert.deepEqual(read().sessions, [healthy, expected, another]);
-  assert.equal(missing.terminal.ui.inputText, "UNSAVED_SECRET", "saving leaves the active draft alone");
-});
-
-test("a failed re-encryption retains the last ciphertext while other records advance", async t => {
-  const healthy = session(), unavailable = session();
-  const { registry, file, keys, read } = fixture(t, { sessions: [healthy, unavailable] });
-  await registry.prepare();
-  const original = JSON.parse(fs.readFileSync(file, "utf8")).sessions[1];
-  keys.runtimes.get(`${unavailable.terminal.runtime.sessionId}:${process.pid}`).unavailable = true;
-  healthy.terminal.ui.replay.lines[0] = "healthy update";
-  const newer = structuredClone(unavailable);
-  newer.terminal.ui.replay.lines[0] = "unavailable update";
-  assert.equal(await registry.save([healthy, newer]), false);
-  assert.deepEqual(read().sessions, [healthy, unavailable]);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).sessions[1], original);
-  assert.equal(await registry.save([healthy]), true);
-  assert.deepEqual(read().sessions, [healthy, unavailable], "omitting a live runtime preserves its ciphertext");
-});
-
-test("unknown metadata stays with its record during partial recovery", async t => {
-  const original = session(), other = session();
-  const { registry, file, keys } = fixture(t, { sessions: [original], futureMetadata: "retain" });
-  await registry.prepare();
-  registry.dispose();
-  const runtime = keys.runtimes.get(`${original.terminal.runtime.sessionId}:${process.pid}`);
-  runtime.unavailable = true;
-  const partial = new PersistentSessionRegistry(file, keys.readKey);
-  await partial.prepare();
-  assert.equal(await partial.save([other]), true);
-  partial.dispose();
-  runtime.unavailable = false;
-  const restored = new PersistentSessionRegistry(file, keys.readKey);
-  t.after(() => restored.dispose());
-  assert.deepEqual(await restored.load(original.terminal.runtime), [original]);
-  assert.equal(await restored.save([original]), true);
-  assert.equal(keys.read(file).futureMetadata, "retain");
-});
-
-test("an empty window does not create a registry file or storage directory", async t => {
-  const { file, keys } = fixture(t, { sessions: [] });
-  const absentFile = path.join(path.dirname(file), "new-window", "persistent-sessions.json");
-  const registry = new PersistentSessionRegistry(absentFile, keys.readKey);
-  t.after(() => registry.dispose());
-  await registry.prepare();
-  assert.equal(await registry.save([]), true);
-  assert.equal(fs.existsSync(path.dirname(absentFile)), false);
-});
-
-test("an empty save preserves a live session whose key is unavailable", async t => {
-  const entry = session();
-  const { registry, file, keys } = fixture(t, { sessions: [entry] });
-  await registry.prepare();
-  const before = JSON.parse(fs.readFileSync(file, "utf8"));
-  registry.dispose();
-  const reloaded = new PersistentSessionRegistry(file, async () => { throw new Error("Temporarily unavailable"); });
-  t.after(() => reloaded.dispose());
-  assert.deepEqual(await reloaded.load(entry.terminal.runtime), []);
-  assert.equal(await reloaded.save([]), true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), before);
-});
-
-test("cleanup preserves a registry changed by another writer", async t => {
-  const { registry, file } = fixture(t, { sessions: [session()] });
-  await registry.prepare();
-  const external = '{"futureSchema":true}';
-  fs.writeFileSync(file, external);
-  assert.equal(await registry.save([]), false);
-  assert.equal(fs.readFileSync(file, "utf8"), external);
-});
-
-test("Ctrl+L clears saved output while keeping the draft only in the current console", async t => {
-  const { createTerminalWithScreen } = require("../helpers/submission-terminal.cjs");
-  const { terminal, history, screenLines } = createTerminalWithScreen(t);
-  const record = session();
-  terminal.options = { ...terminal.options, ...record.terminal.options };
-  terminal.runtimeBackend.getReconnectInfo = () => record.terminal.runtime;
-  terminal.backendChildPid = process.pid;
-  terminal.replyPromptText = "";
-  terminal.pendingInitialPromptGap = false;
-  terminal.hasReceivedOutput = true;
-  terminal.replayStartAbsoluteRow = 0;
-  const initialReplay = terminal.terminalState = terminal.createReplayTerminal();
-  t.after(() => { initialReplay.dispose(); terminal.terminalState.dispose(); });
-  const display = terminal.writeEmitter.fire;
-  terminal.writeEmitter.fire = text => { terminal.captureTerminalWrite(text); display(text); };
-  terminal.captureTerminalWrite("R> print('OLD_PRINTED_VALUE')\r\nOLD_PRINTED_VALUE\r\n");
-  terminal.handleInput("draft <- ");
-  terminal.handleInput("\x1b[200~42\x1b[201~");
-  assert.match(screenLines().join("\n"), /draft <- 42/);
-  terminal.rHistory.push("print('OLD_PRINTED_VALUE')");
-  const snapshot = () => ({ ...record, terminal: terminal.exportPersistentState() });
-  const { registry, file, read, keys } = fixture(t, { sessions: [] });
-  await registry.prepare();
-  assert.equal(await registry.save([snapshot()]), true);
-  assert.match(read().sessions[0].terminal.ui.replay.lines.join("\n"), /OLD_PRINTED_VALUE/);
-  assert.doesNotMatch(read().sessions[0].terminal.ui.replay.lines.join("\n"), /draft <- 42/);
-  assert.equal(read().sessions[0].terminal.ui.inputCursorPosition, undefined);
-  assert.equal(terminal.inputState.cursorPosition, "draft <- 42".length);
-  terminal.handleInput("\x0c");
-  assert.equal(await registry.save([snapshot()]), true);
-  const saved = read().sessions[0];
-  assert.doesNotMatch(saved.terminal.ui.replay.lines.join("\n"), /OLD_PRINTED_VALUE/);
-  assert.equal(saved.terminal.ui.inputText, undefined);
-  assert.equal(terminal.inputState.text, "draft <- 42");
-  assert.deepEqual(history, ["print('OLD_PRINTED_VALUE')"]);
-  assert.equal(fs.existsSync(file), true, "the living session still needs its reconnect record");
-  registry.dispose();
-  const restored = new PersistentSessionRegistry(file, keys.readKey);
-  t.after(() => restored.dispose());
-  assert.deepEqual(await restored.load(record.terminal.runtime), [saved]);
-});
 
 test("old replay restores history with empty input until the live runtime supplies its prompt", t => {
   const { createTerminal, runtime } = require("../helpers/submission-terminal.cjs");
@@ -565,23 +186,8 @@ for (const order of ["valid-first", "invalid-first", "both-valid"]) {
     data.sessions = order === "invalid-first" ? [duplicate, ...data.sessions] : [...data.sessions, duplicate];
     const original = JSON.stringify(data);
     fs.writeFileSync(file, original);
-    let reads = 0;
-    const read = registry.readKey;
-    registry.readKey = identity => { reads++; return read(identity); };
     await registry.prepare();
-    assert.equal(reads, 0, "reject ambiguity before contacting runtime key brokers");
-    assert.equal(await registry.save([entry]), false);
+    assert.equal(await registry.cleanup(), false);
     assert.equal(fs.readFileSync(file, "utf8"), original);
   });
 }
-
-test("duplicate outgoing identities cannot create an ambiguous registry", async t => {
-  const entry = session();
-  const { registry, file } = fixture(t, { sessions: [entry] });
-  await registry.prepare();
-  const original = fs.readFileSync(file, "utf8");
-  assert.equal(await registry.save([entry, entry]), false);
-  assert.equal(fs.readFileSync(file, "utf8"), original);
-  registry.retry();
-  assert.equal(await registry.save([entry]), true);
-});

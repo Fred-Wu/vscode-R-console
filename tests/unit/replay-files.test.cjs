@@ -1,0 +1,257 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { test } = require('node:test');
+const loadSource = require('../helpers/load-source.cjs');
+const { session } = require('../helpers/persistent-session.cjs');
+const { registryKeys } = require('../helpers/registry-keys.cjs');
+
+function fixture(t, mocks = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-replay-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'persistent-sessions-v4.json');
+  const memory = new Map(), errors = [], keys = registryKeys(), copies = [];
+  const broker = {
+    save: async (identity, scope, record) => memory.set(identity.sessionId, { scope, record }),
+    load: async scope => ({ complete: true, records: [...memory.values()].filter(row => row.scope === scope).map(row => row.record) }),
+  };
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', mocks);
+  const create = (readKey = async identity => { const key = await keys.readKey(identity); copies.push(key); return key; }, target = file) => {
+    const store = new PersistentSessionStorage(target, readKey, message => errors.push(message), undefined, broker);
+    t.after(() => store.dispose());
+    return store;
+  };
+  const register = async (store, entries) => {
+    for (const entry of entries) await store.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+  };
+  const restore = async (store, id) => store.restoreReplay((await store.discover()).find(row => row.terminal.runtime.sessionId === id));
+  return { directory, file, create, register, restore, keys, copies, memory, errors };
+}
+
+test('one private hashed file is created empty and reused for saving, clearing and saving again', async t => {
+  const f = fixture(t), entry = session(), store = f.create();
+  await f.register(store, [entry]);
+  const file = store.replay.filePath(entry.terminal.runtime), initial = fs.statSync(file);
+  assert.equal(initial.size, 0);
+  assert.equal(f.copies.length, 0, 'creation does not retrieve keys');
+  const scope = createHash('sha256').update(path.resolve(f.file).replace(/-v\d+(?=\.json$)/, '')).digest('hex');
+  const hash = createHash('sha256').update(`${scope}:${entry.terminal.runtime.sessionId}`).digest('hex');
+  assert.equal(path.basename(file), `${process.pid}-${hash}.replay`);
+  if (process.platform !== 'win32') assert.equal(initial.mode & 0o777, 0o600);
+  entry.terminal.ui.inputText = 'UNSUBMITTED'; entry.terminal.ui.inputCursorPosition = 3;
+  assert.equal(await store.save([entry]), true);
+  const encrypted = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(encrypted, new RegExp(entry.terminal.runtime.sessionId));
+  assert.ok(!encrypted.includes('R> x <- 42') && !encrypted.includes('UNSUBMITTED'));
+  assert.deepEqual(fs.readdirSync(f.directory), [path.basename(file)], 'no shared registry, lock or temporary file');
+  const reader = f.create(), restored = await f.restore(reader, entry.terminal.runtime.sessionId);
+  assert.deepEqual(restored.terminal.ui.replay, entry.terminal.ui.replay);
+  assert.equal(restored.terminal.ui.inputText, undefined);
+  await reader.clearReplay(restored);
+  assert.equal(fs.statSync(file).size, 0);
+  assert.equal(fs.statSync(file).ino, initial.ino, 'clearing preserves the original file');
+  restored.terminal.ui.replay.lines = ['short'];
+  assert.equal(await reader.save([restored]), true);
+  assert.equal(fs.statSync(file).ino, initial.ino, 'saving writes into the existing file');
+  assert.deepEqual((await f.restore(f.create(), entry.terminal.runtime.sessionId)).terminal.ui.replay.lines, ['short']);
+  assert.ok(f.copies.every(key => key.equals(Buffer.alloc(32))), 'operation key copies are erased');
+});
+
+for (const damaged of ['missing', 'empty', 'partial', 'tag', 'key', 'directory', 'oversized']) {
+  test(`unavailable replay (${damaged}) leaves runtime discovery and attachment data usable`, async t => {
+    const f = fixture(t), entry = session(), writer = f.create();
+    await f.register(writer, [entry]); await writer.save([entry]);
+    const file = writer.replay.filePath(entry.terminal.runtime);
+    if (damaged === 'missing' || damaged === 'directory') fs.unlinkSync(file);
+    if (damaged === 'directory') fs.mkdirSync(file);
+    if (damaged === 'empty') fs.truncateSync(file, 0);
+    if (damaged === 'partial') fs.truncateSync(file, 20);
+    if (damaged === 'oversized') fs.truncateSync(file, 64 * 1024 * 1024 + 1);
+    if (damaged === 'tag') {
+      const data = JSON.parse(fs.readFileSync(file)); data.tag = Buffer.alloc(16).toString('base64');
+      fs.writeFileSync(file, JSON.stringify(data));
+    }
+    f.errors.length = 0;
+    const reader = f.create(damaged === 'key' ? async () => { throw Error('unavailable'); } : undefined);
+    const restored = await f.restore(reader, entry.terminal.runtime.sessionId);
+    assert.equal(restored.runtimeOnly, true);
+    assert.deepEqual(restored.terminal.runtime, entry.terminal.runtime);
+    assert.deepEqual(restored.terminal.ui.replay.lines, []);
+    assert.equal(restored.terminal.ui.promptReady, false, 'wait for the live R prompt');
+    assert.equal(f.errors.length > 0, !['missing', 'empty'].includes(damaged));
+    if (!['missing', 'directory'].includes(damaged)) {
+      const before = fs.readFileSync(file);
+      assert.deepEqual(fs.readFileSync(file), before, 'reading alone does not consume a replay');
+      await reader.clearReplay(restored);
+      assert.equal(fs.statSync(file).size, 0);
+    }
+  });
+}
+
+test('healthy replay is written before another key finishes, and failed saving clears old content', async t => {
+  const f = fixture(t), slow = session(), fast = session(), writer = f.create();
+  await f.register(writer, [slow, fast]); await writer.save([slow, fast]);
+  let release, delivered;
+  const waiting = new Promise(resolve => { delivered = resolve; });
+  const store = f.create(identity => identity.sessionId === slow.terminal.runtime.sessionId
+    ? new Promise(resolve => { release = resolve; }) : f.keys.readKey(identity).then(key => { delivered(); return key; }));
+  await store.discover();
+  fast.terminal.ui.replay.lines = ['fresh'];
+  const deadline = Date.now() + 500;
+  const saving = store.save([slow, fast], Object.assign(() => Date.now() < deadline, { deadline }));
+  await waiting;
+  const fastFile = store.replay.filePath(fast.terminal.runtime);
+  let restored;
+  while (Date.now() < deadline) {
+    restored = await f.restore(f.create(), fast.terminal.runtime.sessionId);
+    if (restored.terminal.ui.replay.lines[0] === 'fresh') break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(restored.terminal.ui.replay.lines[0], 'fresh');
+  assert.equal(await saving, false);
+  assert.equal(fs.statSync(store.replay.filePath(slow.terminal.runtime)).size, 0);
+  assert.ok(fs.statSync(fastFile).size > 0);
+  const lateKey = await f.keys.readKey(slow.terminal.runtime); release(lateKey);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(lateKey.equals(Buffer.alloc(32)));
+});
+
+test('reattachment discards an unfinished save before reading and clearing replay', async t => {
+  const f = fixture(t), entry = session();
+  let release, began;
+  const started = new Promise(resolve => { began = resolve; });
+  const store = f.create(() => new Promise(resolve => { release = resolve; began(); }));
+  await f.register(store, [entry]);
+  const saving = store.save([entry]);
+  await started;
+  const restored = await f.restore(store, entry.terminal.runtime.sessionId);
+  assert.equal(restored.runtimeOnly, true);
+  assert.equal(await saving, false);
+  await store.clearReplay(restored);
+  const late = Buffer.alloc(32, 7); release(late);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(late.equals(Buffer.alloc(32)));
+  assert.equal(fs.statSync(store.replay.filePath(entry.terminal.runtime)).size, 0);
+});
+
+test('disk-full writes leave an empty file and do not affect discovery or a later lifecycle save', async t => {
+  let full = true;
+  const f = fixture(t, { fs: { ...fs, promises: { ...fs.promises, open: async (...args) => {
+    const handle = await fs.promises.open(...args), write = handle.writeFile.bind(handle);
+    handle.writeFile = async (...values) => {
+      if (full) { await write('incomplete'); throw Object.assign(Error('full'), { code: 'ENOSPC' }); }
+      return write(...values);
+    };
+    return handle;
+  } } } });
+  const entry = session(), store = f.create();
+  await f.register(store, [entry]);
+  assert.equal(await store.save([entry]), false);
+  const file = store.replay.filePath(entry.terminal.runtime);
+  assert.equal(fs.statSync(file).size, 0);
+  assert.match(f.errors.join('\n'), /ENOSPC/);
+  assert.equal((await f.restore(f.create(), entry.terminal.runtime.sessionId)).runtimeOnly, true);
+  full = false;
+  assert.equal(await store.save([entry]), true);
+});
+
+test('clearing errors are reported without removing runtime connection information', async t => {
+  let blocked = false;
+  const f = fixture(t, { fs: { ...fs, promises: { ...fs.promises, open: async (...args) => {
+    const handle = await fs.promises.open(...args), truncate = handle.truncate.bind(handle);
+    handle.truncate = async (...values) => {
+      if (blocked) throw Object.assign(Error('denied'), { code: 'EACCES' });
+      return truncate(...values);
+    };
+    return handle;
+  } } } });
+  const store = f.create(), entry = session();
+  await f.register(store, [entry]); await store.save([entry]); blocked = true;
+  await store.clearReplay(entry);
+  assert.match(f.errors.join('\n'), /EACCES/);
+  assert.equal((await store.discover()).length, 1);
+  assert.equal(store.hasPendingCleanup, true);
+  blocked = false;
+  assert.equal(await store.cleanup(undefined, true), true);
+  assert.equal(fs.statSync(store.replay.filePath(entry.terminal.runtime)).size, 0);
+  assert.equal(store.hasPendingCleanup, false);
+});
+
+test('orphan cleanup removes only confirmed dead runtime files without keys or helpers', async t => {
+  let alive = true;
+  const f = fixture(t, { './persistentSessionRegistry': { isProcessAlive: pid => pid === 4242 ? alive : true } }), store = f.create();
+  const dead = session({ pid: 4242 }), living = session();
+  await f.register(store, [dead, living]);
+  const unrelated = path.join(f.directory, 'unrelated.replay'); fs.writeFileSync(unrelated, 'keep');
+  alive = false;
+  assert.equal(await store.cleanup(), true);
+  assert.equal(fs.existsSync(store.replay.filePath(dead.terminal.runtime)), false);
+  assert.equal(fs.existsSync(store.replay.filePath(living.terminal.runtime)), true);
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
+  assert.equal(f.copies.length, 0);
+});
+
+test('runtime and workspace binding reject replay copied to another identity or scope', async t => {
+  const f = fixture(t), a = session(), b = session(), writer = f.create(async () => Buffer.alloc(32, 7));
+  await f.register(writer, [a, b]); await writer.save([a]);
+  const bytes = fs.readFileSync(writer.replay.filePath(a.terminal.runtime));
+  fs.writeFileSync(writer.replay.filePath(b.terminal.runtime), bytes);
+  assert.equal((await f.restore(writer, b.terminal.runtime.sessionId)).runtimeOnly, true);
+  const other = f.create(async () => Buffer.alloc(32, 7), path.join(f.directory, 'other', 'persistent-sessions-v4.json'));
+  await f.register(other, [a]); fs.writeFileSync(other.replay.filePath(a.terminal.runtime), bytes);
+  assert.equal((await f.restore(other, a.terminal.runtime.sessionId)).runtimeOnly, true);
+});
+
+test('old shared replay is never a fallback and save never modifies unrelated runtimes', async t => {
+  const f = fixture(t), a = session(), b = session(), writer = f.create();
+  await f.register(writer, [a, b]); await writer.save([b]);
+  f.keys.seed(f.file, { sessions: [a] });
+  const old = fs.readFileSync(f.file), untouched = fs.readFileSync(writer.replay.filePath(b.terminal.runtime));
+  const reader = f.create();
+  assert.equal((await f.restore(reader, a.terminal.runtime.sessionId)).runtimeOnly, true);
+  await reader.save([a]);
+  assert.deepEqual(fs.readFileSync(f.file), old);
+  assert.deepEqual(fs.readFileSync(writer.replay.filePath(b.terminal.runtime)), untouched);
+});
+
+test('invalid identities and credentials cannot enter replay storage; discovery still owns reconnection', async t => {
+  const f = fixture(t), entry = session(), store = f.create();
+  await f.register(store, [entry]);
+  assert.equal(await store.save([entry, entry]), false);
+  assert.equal(await store.save([session({ authToken: 'a'.repeat(64) })]), false);
+  assert.equal(await store.save([session()]), false, 'saving cannot register new runtimes');
+  assert.equal(await store.save(Array.from({ length: 257 }, () => session())), false);
+  assert.equal(f.copies.length, 0);
+  assert.equal(await store.save([entry]), true);
+  f.memory.clear();
+  assert.deepEqual(await f.create().discover(), [], 'replay alone cannot reconnect a runtime');
+});
+
+test('cancelling a write in progress clears partial content before reattachment can read it', async t => {
+  let release, started;
+  const began = new Promise(resolve => { started = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = fixture(t, { fs: { ...fs, promises: { ...fs.promises, open: async (...args) => {
+    const handle = await fs.promises.open(...args), write = handle.writeFile.bind(handle);
+    handle.writeFile = async (...values) => { await write('partial'); started(); await gate; return write(...values); };
+    return handle;
+  } } } });
+  const store = f.create(), entry = session();
+  await f.register(store, [entry]);
+  const saving = store.save([entry]); await began;
+  const clearing = store.clearReplay(entry);
+  release(); await clearing;
+  assert.equal(await saving, false);
+  assert.equal(fs.statSync(store.replay.filePath(entry.terminal.runtime)).size, 0);
+  assert.equal((await f.restore(store, entry.terminal.runtime.sessionId)).runtimeOnly, true);
+});
+
+test('failed runtime registration creates no replay file', async t => {
+  const f = fixture(t), store = f.create(), entry = session();
+  store.reconnectStore.save = async () => { throw Error('registration failed'); };
+  await assert.rejects(store.registerRuntime(entry.terminal.runtime, entry.terminal.options));
+  assert.deepEqual(fs.readdirSync(f.directory), []);
+  assert.equal(f.copies.length, 0);
+});

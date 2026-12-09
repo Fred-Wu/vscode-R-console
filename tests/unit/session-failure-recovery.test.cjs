@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { EventEmitter, once } = require('node:events');
+const { EventEmitter } = require('node:events');
 const loadSource = require('../helpers/load-source.cjs');
 const { session } = require('../helpers/persistent-session.cjs');
 
@@ -13,41 +13,6 @@ function directory(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return root;
 }
-
-test('unavailable helper reports the actual operation and pauses load, save, and other helper callers until explicit retry', async t => {
-  const root = directory(t), file = path.join(root, 'persistent-sessions.json');
-  const executable = path.join(root, 'missing-R_CONSOLE_HOST');
-  let launches = 0;
-  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', {
-    child_process: { ...cp, spawn(...args) { launches++; return cp.spawn(...args); } },
-  });
-  const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native });
-  const original = JSON.stringify({ sessions: [] });
-  fs.writeFileSync(file, original);
-  const messages = [];
-  const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32), message => messages.push(message), executable);
-  t.after(() => registry.dispose());
-  await registry.prepare(); await registry.cleanup();
-  assert.equal(launches, 1);
-  assert.equal(messages.length, 1);
-  assert.match(messages[0], /could not be launched to lock the session registry \(ENOENT\)/);
-  assert.doesNotMatch(messages[0], /could not read|policy|firewall|antivirus/i);
-  assert.equal(registry.hasPendingCleanup, true);
-  for (let i = 0; i < 8; i++) { await registry.save([]); await registry.prepare(); }
-  for (const operation of ['key', 'discovery', 'registration']) {
-    await assert.rejects(native.execNativeHost(executable, [], operation, 4096), error => error.stage === 'launch');
-  }
-  assert.equal(launches, 1);
-  assert.equal(messages.length, 1);
-  registry.retry();
-  assert.equal(await native.retryNativeHost(executable, () => registry.cleanup()), false);
-  assert.equal(launches, 2);
-  assert.equal(messages.length, 2);
-  assert.match(messages[1], /could not be launched to lock/);
-  for (let i = 0; i < 8; i++) await registry.save([]);
-  assert.equal(launches, 2, 'the failed Start request must never be replayed in the background');
-  assert.equal(fs.readFileSync(file, 'utf8'), original);
-});
 
 test('a runtime spawn failure is delivered once and survives backend retry/error propagation', async t => {
   const executable = path.join(directory(t), 'missing-runtime');
@@ -125,46 +90,24 @@ test('Windows helper launch failures are shared across operations; a successful 
   assert.equal(native.nativeHostLaunchFailure('/host.exe'), undefined, 'a nonzero exit is not a launch denial');
 });
 
-test('native lock contention reports EBUSY and saving recovers automatically after release', { timeout: 15000 }, async t => {
-  const root = directory(t), file = path.join(root, 'registry.json');
-  const helper = path.resolve(__dirname, '../../bundled/bin', process.platform === 'win32' ? 'R_CONSOLE_HOST.exe' : 'R_CONSOLE_HOST');
-  const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
-  const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
-  t.after(() => registry.dispose()); await registry.prepare();
-  const owner = cp.spawn(helper, ['--lock-session-registry', file + '.lock'], { stdio: ['pipe', 'pipe', 'ignore'] });
-  t.after(() => owner.kill()); await once(owner.stdout, 'data');
-  const competitor = cp.spawn(helper, ['--lock-session-registry', file + '.lock'], { stdio: ['pipe', 'pipe', 'ignore'] });
-  assert.equal((await once(competitor, 'exit'))[0], 75);
-  const entry = session();
-  assert.equal(await registry.save([entry]), false);
-  assert.equal(registry.failure.code, 'EBUSY');
-  assert.equal(registry.failure.temporary, true);
-  const exited = once(owner, 'exit'); owner.stdin.end(); await exited;
-  assert.equal(await registry.save([entry]), false, 'contention retries retain the five-second delay');
-  await new Promise(resolve => setTimeout(resolve, 5100));
-  assert.equal(await registry.save([entry]), true, 'released locks recover without explicit Retry');
-  assert.equal(registry.failure, undefined);
-  assert.deepEqual(await registry.load(entry.terminal.runtime), [entry]);
-});
-
-test('Explicit persistence retry rereads a recovered registry and resumes saving replay', async t => {
+test('Explicit cleanup retry rereads a recovered historical registry', async t => {
   const file = path.join(directory(t), 'registry.json');
   const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
-  const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  const registry = new PersistentSessionRegistry(file);
   t.after(() => registry.dispose());
   fs.writeFileSync(file, 'invalid JSON');
   await registry.prepare();
-  assert.equal(await registry.save([session()]), false);
+  assert.equal(await registry.cleanup(), false);
   fs.unlinkSync(file);
   registry.retry();
   await registry.prepare();
-  assert.equal(await registry.save([session()]), true);
+  assert.equal(await registry.cleanup(), true);
 });
 
 test('Explicit persistence retry retains an unresolved read failure while allowing independent runtime startup', async t => {
   const file = path.join(directory(t), 'registry.json');
   const { PersistentSessionRegistry } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
-  const registry = new PersistentSessionRegistry(file, async () => Buffer.alloc(32, 7));
+  const registry = new PersistentSessionRegistry(file);
   t.after(() => registry.dispose()); fs.writeFileSync(file, 'invalid JSON');
   await registry.prepare();
   registry.retry();
@@ -218,13 +161,13 @@ for (const recover of [false, true]) test(`explicit retry stays with Start while
       await assert.rejects(run('runtime'), 'one explicit action cannot repeatedly probe a failed launch');
     }
   });
-  await assert.rejects(run('lock'));
+  await assert.rejects(run('key'));
   assert.deepEqual(calls, ['key'], 'background persistence cannot consume Start permission');
   blocked = !recover;
   release(); await start;
   assert.deepEqual(calls, ['key', 'runtime']);
-  if (recover) { await run('lock'); assert.deepEqual(calls, ['key', 'runtime', 'lock']); }
-  else { await assert.rejects(run('lock')); assert.equal(calls.length, 2); }
+  if (recover) { await run('key'); assert.deepEqual(calls, ['key', 'runtime', 'key']); }
+  else { await assert.rejects(run('key')); assert.equal(calls.length, 2); }
 });
 
 for (const [stage, code, expected] of [['helper', 'EBUSY', 3], ['timeout', undefined, 3],
@@ -256,135 +199,4 @@ test('temporary registration failure can recover on the next runtime connection 
   assert.equal(attempts, 1, 'background persistence cannot replay the failed runtime request');
   await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
   assert.equal(attempts, 2);
-});
-
-async function shutdownFixture(t, survivors = []) {
-  const child = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-  await once(child, 'spawn');
-  t.after(() => child.kill());
-  const file = path.join(directory(t), 'registry.json'), messages = [];
-  let fault, writes = 0, keyReads = 0, denied = false, launches = 0;
-  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
-    ...cp, spawn(executable, args, options) {
-      launches++;
-      return cp.spawn(denied ? path.join(path.dirname(file), 'missing-host') : executable, args, options);
-    },
-  } });
-  const beforeWrite = () => {
-    writes++;
-    if (fault) throw Object.assign(new Error('write unavailable'), { code: fault });
-  };
-  const api = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': native });
-  const registry = new api.PersistentSessionStorage(file, async () => { keyReads++; return Buffer.alloc(32, 7); }, message => messages.push(message), undefined,
-    { load: async () => ({ records: [], complete: true }), save: async () => {} });
-  const lock = registry.replay.withFileLock.bind(registry.replay);
-  registry.replay.withFileLock = action => lock(async () => {
-    const command = await action(); beforeWrite(); return command;
-  });
-  t.after(() => registry.dispose());
-  const entry = session({ pid: child.pid });
-  assert.equal(await registry.save([entry, ...survivors]), true);
-  return { registry, file, entry, messages, native, launches: () => launches, blockLaunch: value => { denied = value; },
-    writes: () => writes, keyReads: () => keyReads,
-    fault: value => { fault = value; },
-    async stop() { const exited = once(child, 'exit'); child.kill(); await exited; },
-  };
-}
-
-for (const survivors of [[], [session()]]) test(`shutdown cleanup bypasses a paused replay save with ${survivors.length} surviving sessions`, async t => {
-  const f = await shutdownFixture(t, survivors);
-  const previous = JSON.parse(fs.readFileSync(f.file)).sessions;
-  f.fault('EACCES'); assert.equal(await f.registry.save([f.entry, ...survivors]), false);
-  const reads = f.keyReads();
-  await f.stop(); f.fault(undefined);
-  await f.registry.cleanup();
-  assert.equal(f.registry.hasPendingCleanup, false);
-  assert.equal(f.keyReads(), reads, 'cleanup retains surviving ciphertext without retrieving keys');
-  if (survivors.length) assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions,
-    previous.filter(row => row.pid !== f.entry.terminal.runtime.pid));
-  else { assert.equal(fs.existsSync(f.file), false); assert.equal(f.registry.failure, undefined); }
-});
-
-test('shutdown receives five fresh cleanup retries after replay save exhausts its allowance', async t => {
-  const f = await shutdownFixture(t), originalNow = Date.now;
-  let now = Date.now(); Date.now = () => now; t.after(() => { Date.now = originalNow; });
-  f.fault('EBUSY');
-  for (let attempt = 0; attempt < 6; attempt++) { await f.registry.save([f.entry]); now += 5000; }
-  const before = f.writes(); await f.stop();
-  await f.registry.cleanup();
-  assert.equal(f.writes(), before + 1, 'shutdown immediately starts its own operation');
-  assert.equal(f.registry.hasPendingCleanup, true);
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    await f.registry.cleanup(); assert.equal(f.writes(), before + attempt);
-    now += 5000; await f.registry.cleanup();
-  }
-  assert.equal(f.writes(), before + 6);
-  assert.equal(f.registry.cleanupRetryable, false);
-  assert.equal(f.registry.hasPendingCleanup, true);
-  assert.equal(f.messages.length, 2, 'save and cleanup each report their failure once');
-  now += 60000; await f.registry.cleanup(); assert.equal(f.writes(), before + 6);
-  f.fault(undefined); f.registry.retry(); await f.registry.cleanup();
-  assert.equal(f.registry.hasPendingCleanup, false); assert.equal(fs.existsSync(f.file), false);
-});
-
-test('permanent shutdown cleanup failure remains pending after a replay save failure', async t => {
-  const f = await shutdownFixture(t);
-  f.fault('EACCES'); await f.registry.save([f.entry]); await f.stop();
-  const before = f.writes(); await f.registry.cleanup();
-  assert.equal(f.writes(), before + 1);
-  for (let attempt = 0; attempt < 8; attempt++) await f.registry.cleanup();
-  assert.equal(f.writes(), before + 1);
-  assert.equal(f.registry.hasPendingCleanup, true);
-  assert.equal(f.registry.cleanupRetryable, false);
-  assert.equal(f.messages.length, 2);
-  assert.match(f.messages[1], /remove saved session data.*EACCES/);
-});
-
-test('shutdown preserves pending cleanup behind a blocked native executable until explicit recovery', async t => {
-  const f = await shutdownFixture(t);
-  f.blockLaunch(true); assert.equal(await f.registry.save([f.entry]), false);
-  const launches = f.launches(); await f.stop();
-  for (let attempt = 0; attempt < 8; attempt++) await f.registry.cleanup();
-  assert.equal(f.launches(), launches);
-  assert.equal(f.registry.hasPendingCleanup, true);
-  assert.equal(f.registry.cleanupRetryable, false);
-  assert.equal(f.messages.length, 1, 'the shared launch failure was already reported');
-  f.blockLaunch(false); f.registry.retry();
-  await f.native.retryNativeHost(f.registry.nativeHelper, () => f.registry.cleanup());
-  assert.equal(f.launches(), launches + 1);
-  assert.equal(fs.existsSync(f.file), false);
-  assert.equal(f.registry.hasPendingCleanup, false);
-});
-
-test('queued replay snapshots cannot restore a runtime after its confirmed shutdown', async t => {
-  const survivor = session(), f = await shutdownFixture(t, [survivor]);
-  let release;
-  f.registry.queue = new Promise(resolve => { release = resolve; });
-  const staleSave = f.registry.save([f.entry, survivor]);
-  await f.stop();
-  const cleanup = f.registry.cleanup();
-  release(); await staleSave; await cleanup;
-  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions.map(row => row.sessionId), [survivor.terminal.runtime.sessionId]);
-  assert.equal(f.registry.hasPendingCleanup, false);
-});
-
-test('shutdown cleanup proceeds even when a surviving console replay cannot be encoded', async t => {
-  const survivor = session(), f = await shutdownFixture(t, [survivor]);
-  const retained = JSON.parse(fs.readFileSync(f.file)).sessions.filter(row => row.pid !== f.entry.terminal.runtime.pid);
-  survivor.terminal.ui.cycle = survivor;
-  await f.stop(); await f.registry.save([survivor]);
-  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)).sessions, retained);
-  assert.equal(f.registry.hasPendingCleanup, false);
-});
-
-test('queued storage work retires registration for a runtime that shuts down before it starts', async t => {
-  const f = await shutdownFixture(t);
-  let release, registrations = 0;
-  f.registry.queue = new Promise(resolve => { release = resolve; });
-  f.registry.reconnectStore.save = async () => { registrations++; };
-  const pending = f.registry.save([f.entry]);
-  await f.stop(); release(); await pending;
-  assert.equal(registrations, 0);
-  assert.equal(fs.existsSync(f.file), false);
-  assert.equal(f.registry.failure, undefined);
 });

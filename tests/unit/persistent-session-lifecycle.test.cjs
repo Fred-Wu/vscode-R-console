@@ -6,13 +6,14 @@ async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
   const registry = {
-    hasLegacyPersistence: true, canSaveReplay: true, legacySessions: [], nativeHelper: "/helper",
+    hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
     discovery: startup.discovery ?? { complete: true },
     discover: async () => {
       events.push('discover');
       if (!discovered) { discovered = true; registry.legacySessions = await startup.discover?.() ?? []; }
       return initialSessions;
     },
+    clearReplay: async () => { events.push('clear-replay'); },
     restoreReplay: async entry => { events.push('replay'); return entry; },
     save: async () => { events.push('save'); return true; },
     cleanup: async () => { events.push('cleanup'); return true; },
@@ -229,7 +230,7 @@ test('deactivation captures a busy console immediately and does not resave an un
   const saved = [];
   f.registry.save = async (entries, canContinue) => {
     assert.ok(canContinue());
-    assert.ok(canContinue.deadline - Date.now() <= 3500, 'save leaves disposal time within VS Code deactivation');
+    assert.ok(canContinue.deadline - Date.now() <= 4500, 'save and disposal share the deactivation deadline');
     saved.push(entries.map(row => row.terminal.runtime.sessionId));
     return true;
   };
@@ -251,7 +252,7 @@ test('only contributed console commands activate the extension', () => {
   assert.ok(manifest.contributes.commands.some(entry => entry.command === 'r-console.managePersistentSessions'));
 });
 
-for (const openManager of [false, true]) test(`native panel rename is saved without repeated unchanged saves (openManager=${openManager})`, async t => {
+for (const openManager of [false, true]) test(`native panel rename is saved at each eligible lifecycle event (openManager=${openManager})`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   f.registry.hasLegacyPersistence = false;
   let snapshots = 0, saves = 0, savedName;
@@ -268,13 +269,13 @@ for (const openManager of [false, true]) test(`native panel rename is saved with
   assert.equal(saves, 2);
   const exported = snapshots;
   await f.persistPersistentSessions();
-  assert.equal(snapshots, exported + 1, 'lifecycle capture precedes duplicate detection');
-  assert.equal(saves, 2, 'unchanged replay must not launch another save');
+  assert.equal(snapshots, exported + 1, 'each lifecycle event captures current replay');
+  assert.equal(saves, 3, 'each new lifecycle event saves its current snapshot');
   panel.name = 'R Console';
   if (openManager) f.collectManagedPersistentSessions();
   await f.persistPersistentSessions();
   assert.equal(savedName, undefined, 'restoring the default name is saved too');
-  assert.equal(saves, 3);
+  assert.equal(saves, 4);
 });
 
 test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the draft', async t => {
@@ -304,7 +305,7 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
   assert.doesNotMatch(saved.terminal.ui.replay.lines.join('\n'), /old output|draft <- 42/);
   assert.equal(terminal.inputState.text, 'draft <- 42');
   await f.persistPersistentSessions();
-  assert.equal(saves, 2, 'unchanged cleared replay is not saved again');
+  assert.equal(saves, 3, 'the next lifecycle event saves cleared replay too');
 });
 
 test('selected attachment requests only its optional replay', async t => {
@@ -320,14 +321,14 @@ test('selected attachment requests only its optional replay', async t => {
   assert.deepEqual(f.events, ['replay', 'start']);
 });
 
-test('pending persistence failure stays inside management and retries only on explicit action', async t => {
+test('pending cleanup stays inside management and retries only on explicit action', async t => {
   const f = await fixture(t);
-  f.registry.failure = { message: 'saved replay unavailable' };
-  f.registry.retry = () => { f.events.push('retry'); f.registry.failure = undefined; };
+  f.registry.failure = { message: 'file cleanup unavailable' };
+  f.registry.hasPendingCleanup = true;
   let picks = 0;
-  f.vscode.window.showQuickPick = async items => ++picks === 1 ? items.find(item => item.action === 'retryPersistence') : undefined;
+  f.vscode.window.showQuickPick = async items => ++picks === 1 ? items.find(item => item.action === 'retryCleanup') : undefined;
   await f.managePersistentSessions(f.context);
-  assert.deepEqual(f.events, ['discover', 'retry', 'cleanup']);
+  assert.deepEqual(f.events, ['discover', 'cleanup']);
   assert.deepEqual(f.warnings, []);
 });
 

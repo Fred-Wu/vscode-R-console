@@ -28,7 +28,7 @@ import {
 } from "./Runtime/sessions/persistentSessionRegistry";
 import { manageLegacySessions, closeLegacyConsoleView, closeSelectedLegacySession } from "./Terminal/rTerminal/legacySessionNotice";
 import { readSessionRegistryKey } from "./Runtime/sessions/sessionRegistryKey";
-import { ReplayLifecycle, REPLAY_SAVE_BUDGET_MS } from "./Runtime/sessions/replayLifecycle";
+import { ReplayLifecycle, DEACTIVATION_BUDGET_MS, beforeDeadline } from "./Runtime/sessions/replayLifecycle";
 import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
 import { retryNativeHost, sessionFailure } from "./Runtime/sessions/sessionFailure";
 
@@ -62,7 +62,7 @@ type ManagedSession = ManagedPersistentSession | ManagedLegacySession;
 const isCompatibleSession = (session: ManagedSession): session is ManagedPersistentSession => !session.incompatible;
 
 type ManageAction = vscode.QuickPickItem & {
-  action: "attach" | "attachAll" | "detach" | "detachAll" | "close" | "closeAll" | "refresh" | "retryPersistence";
+  action: "attach" | "attachAll" | "detach" | "detachAll" | "close" | "closeAll" | "refresh" | "retryCleanup";
 };
 
 type ManagedSessionPick<T extends ManagedSession> = vscode.QuickPickItem & {
@@ -382,12 +382,8 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
       return;
     }
 
-    if (action.action === "retryPersistence" && persistentRegistry) {
-      persistentRegistry.retry();
-      await retryNativeHost(persistentRegistry.nativeHelper, async () => {
-        await cleanupPersistentSessions();
-        await flushPendingReplay();
-      });
+    if (action.action === "retryCleanup" && persistentRegistry) {
+      await cleanupPersistentSessions(true);
       sessions = includeLegacySessions(refreshManagedPersistentSessions());
       continue;
     }
@@ -604,8 +600,8 @@ async function pickManageAction(
     }
   );
 
-  if (persistentRegistry?.failure || persistentRegistry?.hasPendingCleanup) {
-    actions.push({ label: "Retry Saving and Cleanup", action: "retryPersistence",
+  if (persistentRegistry?.cleanupRetryable || persistentRegistry?.hasPendingCleanup) {
+    actions.push({ label: "Retry Cleanup", action: "retryCleanup",
       detail: persistentRegistry.failure?.message ?? "Saved-file cleanup is pending." });
   }
 
@@ -763,7 +759,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     rArgs: [...persistedOptions.rArgs],
   };
 
-  if (persistentRegistry && session.entry.runtimeOnly) {
+  if (persistentRegistry) {
     session.entry = await persistentRegistry.restoreReplay(session.entry);
   }
 
@@ -773,6 +769,11 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
       ? session.entry.terminalName
       : undefined;
   const attachment = new SessionAttachment(true);
+  attachment.onRuntimeReady = () => {
+    attachment.onRuntimeReady = undefined;
+    replayLifecycle.forget(session.sessionId);
+    if (persistentRegistry) trackTerminalCleanup(persistentRegistry.clearReplay(session.entry));
+  };
   const rTerminal = new RTerminal(
     options,
     context.extensionPath,
@@ -1031,6 +1032,7 @@ function disposeConsoleRecord(record: ConsoleRecord): void {
   record.pidSubscription.dispose();
   record.rTerminal.attachment.onFailure = undefined;
   record.rTerminal.attachment.onReady = undefined;
+  record.rTerminal.attachment.onRuntimeReady = undefined;
   record.rTerminal.setVscodeRSessionTerminal(undefined);
   rTerminalToRecord.delete(record.rTerminal);
 
@@ -1409,19 +1411,20 @@ function findEditorTabByPid(pid: number): vscode.Tab | undefined {
 
 export async function deactivate(): Promise<void> {
   extensionHostDeactivating = true;
-  await persistPersistentSessions();
+  const deadline = Date.now() + DEACTIVATION_BUDGET_MS;
+  const replay = persistPersistentSessions(deadline);
   for (const record of new Set(rTerminalToRecord.values())) {
     record.pidSubscription.dispose();
     record.rTerminal.attachment.onFailure = undefined;
     record.rTerminal.attachment.onReady = undefined;
+    record.rTerminal.attachment.onRuntimeReady = undefined;
     trackTerminalCleanup(record.rTerminal.dispose());
   }
   terminalToRecord.clear();
   rTerminalToRecord.clear();
   pidToRecord.clear();
   editorTabToRecord.clear();
-  await Promise.allSettled([...pendingTerminalCleanups]);
-  await disposeHistoryWorker();
+  await beforeDeadline(Promise.allSettled([replay, ...pendingTerminalCleanups, disposeHistoryWorker()]), deadline);
   persistentRegistry?.dispose();
   persistentRegistry = undefined;
   disposeConsoleLspOutputChannel();
@@ -1434,7 +1437,7 @@ async function cleanupPersistentSessions(retry = false): Promise<void> {
   }
 }
 
-/** A retry may finish a failed lifecycle save, but never captures live replay. */
+/** Only detach and graceful deactivation flush captured replay. */
 function flushPendingReplay(deadline?: number): Promise<void> {
   const registry = persistentRegistry;
   if (!registry) return Promise.resolve();
@@ -1442,8 +1445,7 @@ function flushPendingReplay(deadline?: number): Promise<void> {
 }
 
 /** Called only on extension deactivation (restart, reload or shutdown). */
-async function persistPersistentSessions(): Promise<void> {
-  const deadline = Date.now() + REPLAY_SAVE_BUDGET_MS;
+async function persistPersistentSessions(deadline = Date.now() + DEACTIVATION_BUDGET_MS): Promise<void> {
   for (const record of new Set(rTerminalToRecord.values())) {
     if (Date.now() >= deadline) {
       void vscode.window.showErrorMessage("R Console could not capture all optional console replay before shutdown. The R sessions remain available.");

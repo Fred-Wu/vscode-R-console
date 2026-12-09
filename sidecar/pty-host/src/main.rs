@@ -3,32 +3,16 @@ mod runtime;
 mod sessions;
 
 use runtime::host;
-use sessions::registry_lock;
 #[cfg(windows)]
 use sessions::{registry_key_client, windows_pipe_security};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--lock-session-registry") {
-        let result = if args.len() == 2 {
-            registry_lock::hold(std::path::Path::new(&args[1]))
-        } else { Err(std::io::Error::other("--lock-session-registry requires a lock path")) };
-        if let Err(error) = result {
-            eprintln!("R_CONSOLE_HOST error: {error}");
-            // Fixed status for positively identified lock contention. Other
-            // failures must not authorize automatic retries in the extension.
-            std::process::exit(if error.kind() == std::io::ErrorKind::WouldBlock { 75 } else { 1 });
-        }
-        return;
-    }
     #[cfg(windows)]
-    if args.first().map(String::as_str) == Some("--save-session-registry") {
-        let result = if args.len() == 2 {
-            registry_lock::save(std::path::Path::new(&args[1]))
-        } else { Err(std::io::Error::other("--save-session-registry requires a lock path")) };
-        if let Err(error) = result {
+    if args.first().map(String::as_str) == Some("--replay-keys") {
+        if let Err(error) = sessions::replay_keys::read() {
             eprintln!("R_CONSOLE_HOST error: {error}");
-            std::process::exit(if error.kind() == std::io::ErrorKind::WouldBlock { 75 } else { 1 });
+            std::process::exit(1);
         }
         return;
     }

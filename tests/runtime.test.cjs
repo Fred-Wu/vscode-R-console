@@ -532,9 +532,11 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const saved = savedSession({ ...reconnect, cwd: dir });
   saved.terminal.ui.replay.lines = [output];
   saved.terminal.ui.inputText = "SENSITIVE_UNSUBMITTED_INPUT";
+  await registry.registerRuntime(saved.terminal.runtime, saved.terminal.options);
   assert.equal(await registry.save([saved]), true);
+  const replayFile = registry.replay.filePath(saved.terminal.runtime);
   registry.dispose();
-  const encrypted = fs.readFileSync(registryFile, "utf8");
+  const encrypted = fs.readFileSync(replayFile, "utf8");
   for (const secret of ["SENSITIVE_UNSUBMITTED_INPUT", "REPLY: 中文 café 🙂", dir]) {
     assert.equal(encrypted.includes(secret), false, "session secrets must be encrypted on disk");
   }
@@ -566,8 +568,8 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   assert.deepEqual(await wrongScope.discover(), [], "a different window cannot discover this runtime");
   wrongScope.dispose();
   for (const replay of ['damaged', 'missing']) {
-    if (replay === 'damaged') fs.writeFileSync(registryFile, '{damaged');
-    else fs.unlinkSync(registryFile);
+    if (replay === 'damaged') fs.writeFileSync(replayFile, '{damaged');
+    else fs.unlinkSync(replayFile);
     const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
     t.after(() => credentialsOnlyRegistry.dispose());
     const credentialsOnly = await discoverSession(credentialsOnlyRegistry, session.sessionId);
@@ -598,7 +600,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     assert.doesNotMatch(output, /Error.*UNSUBMITTED_DRAFT_EXECUTED/);
     assert.equal(backend.getPid(session), pid);
     if (replay === 'damaged') {
-      assert.equal(fs.readFileSync(registryFile, 'utf8'), '{damaged');
+      assert.equal(fs.readFileSync(replayFile, 'utf8'), '{damaged');
       backend.detach(session);
     }
     credentialsOnlyRegistry.dispose();
@@ -609,8 +611,8 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const endedRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   t.after(() => endedRegistry.dispose());
   assert.deepEqual(await endedRegistry.discover(), [], "ended R sessions have no replay to reattach");
-  assert.equal(await endedRegistry.save([]), true);
-  assert.equal(fs.existsSync(registryFile), false, "the last ended session must remove the registry file");
+  assert.equal(await endedRegistry.cleanup(), true);
+  assert.equal(fs.existsSync(replayFile), false, "the ended session must remove its replay file");
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "the last ended session must remove the credential file");
 });
 

@@ -5,7 +5,13 @@ export type AttachmentResult =
   | { status: "failed"; stage: AttachmentStage; message: string };
 
 export class SessionAttachment {
-  runtimeReady = false;
+  private connected = false;
+  onRuntimeReady: (() => void) | undefined;
+  get runtimeReady(): boolean { return this.connected; }
+  set runtimeReady(value: boolean) {
+    this.connected = value;
+    if (value) this.onRuntimeReady?.();
+  }
   state: "pending" | "ready" | "failed" | "cancelled" = "pending";
   failure: Extract<AttachmentResult, { status: "failed" }> | undefined;
   managed = false;
@@ -40,7 +46,7 @@ export class SessionAttachment {
     if (!this.managed) this.onFailure?.(failure);
   }
 
-  cancel(): void { this.finish({ status: "cancelled" }); }
+  cancel(): void { this.onRuntimeReady = undefined; this.finish({ status: "cancelled" }); }
 
   private finish(result: AttachmentResult): void {
     this.state = result.status;

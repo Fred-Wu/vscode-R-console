@@ -1015,11 +1015,11 @@ authentication failures preserve the endpoint. Abrupt termination can leave a so
 until a subsequent explicit discovery scan confirms it is stale.
 
 
-The current protocol's versioned JSON file stores encrypted replay/UI payloads and their
-non-secret identities. Each session uses its own AES-256-GCM key, fresh 96-bit nonces,
-and 128-bit authentication tags. The registry path, format version, session UUID and
-runtime PID form authenticated associated data. The cleartext JSON envelope contains
-the format version, UUID, PID and encryption framing. Terminal location, name, replay
+Individual replay files store encrypted console output and display state. Each
+session uses its own AES-256-GCM key, fresh 96-bit nonces, and 128-bit authentication
+tags. The workspace scope, format version, session UUID and runtime PID form
+authenticated associated data. The cleartext envelope contains the format version,
+PID and encryption framing. Terminal location, name, replay
 and prompt metadata are encrypted. Connection credentials and encryption keys
 are held exclusively in process memory. Broker access trusts processes running
 as the same operating-system user; encryption protects saved replay without
@@ -1071,51 +1071,34 @@ cancellation. Connections similarly acquire and clear a credential copy per hand
 Subsequent saves, reconnects and detached shutdowns retrieve new operation copies.
 No key or credential is retained in the extension's session records or replay cache.
 Writable transport buffers are cleared; JavaScript garbage collection prevents a
-guarantee of immediate erasure of every internal copy. Registry writes use exclusive mode-0600 temporary files followed by
-atomic replacement, check for intervening changes on disk, and serialize saves.
-Only detach and graceful extension deactivation capture new replay; ordinary R
-execution and idle prompts never save. Lifecycle saves are bounded and optional;
-failure never prevents detaching. An unexpected VS Code crash may lose recent
-console output without ending the runtime. Encryption failures are isolated per session: healthy records
-are committed, and failed sessions retain their last saved ciphertext when available.
-A new session with an unavailable key remains pending for a later save. An incomplete
-save returns failure and reports the affected persistence limitation while preserving
-successful updates. Confirmed terminated sessions are pruned. Other live sessions
-retain their ciphertext, including sessions whose replay has not been requested. Permanent key failures stay paused while
-their session or retained ciphertext remains, until explicit retry, confirmed shutdown,
-or record removal.
-Saves with unchanged encrypted rows verify the registry without launching the lock
-helper or rewriting it. Healthy sessions continue saving through the normal locked path.
-Selected reattachments retrieve replay keys from their surviving runtimes.
-R exit, crash or reboot ends the key lifetime and makes the associated encrypted
-replay unrecoverable. Session persistence requires a living runtime.
+guarantee of immediate erasure of every internal copy.
 
-Registry reads accept regular files up to 64 MiB and at most 256 session records.
-Encrypted session identities must be unique before any key retrieval or decryption.
-An ambiguous registry remains intact with saving disabled. Duplicate identities in
-an outgoing snapshot reject that save while preserving the existing file.
-Registry replacement and deletion verify the current file under an exclusive OS lock
-held by the bundled native helper. Conflicting snapshots preserve the existing file
-until an explicit retry reloads the current records.
-The OS releases locks on process exit, including crashes. A stable empty `.lock`
-file remains beside a previously persisted registry; it contains no session data
-and is never unlinked during normal operation. A window that has never persisted
-sessions creates no storage or lock file.
-Reads stop at the byte limit even if a file grows after its initial size check.
-The same limits protect reads before replacement and newly encoded registry writes.
-An oversized or invalid registry remains intact, disables saving for that registry,
-and reports the problem while ordinary console creation remains available.
-Selected reattachment retrieves one replay key. Windows replay saves reuse one
-native helper for a batch of verified key reads (at most four concurrent workers)
-and lock/commit. Only snapshots being saved request keys. Unix retrieves keys
-directly and uses the existing lock helper. The lifecycle save budget is 3.5 seconds,
-including deactivation capture and queueing; at least 1.5 seconds is reserved for
-encryption and commit after the key deadline, leaving time for VS Code disposal.
-Slow brokers are skipped at the key deadline; healthy results still commit, and
-previous ciphertext for unavailable keys is preserved. A timed-out transaction
-does not submit a late commit after releasing the lock. Unrequested records retain their ciphertext, failed saves retain
-previous ciphertext where available, and disposal stops queued key requests.
-These limits apply before ciphertext authentication.
+Each newly registered runtime creates an empty private replay file in the existing
+VS Code workspace storage folder. Folderless windows retain their separate storage
+folders. Its name is `<PID>-<SHA256(workspaceScope + ":" + runtimeUUID)>.replay`;
+the UUID is not stored in the filename. The existing runtime broker supplies
+connection information and authenticates key retrieval independently of replay.
+
+Detach and graceful deactivation write encrypted output directly into that file.
+Ordinary R execution and idle prompts perform no replay file operations. Successful
+runtime reattachment clears the file without deleting it. Failed or cancelled saves
+clear incomplete contents where possible and discard their captured snapshot;
+there is no save retry queue. Missing, empty or invalid replay permits an empty
+console view without preventing reconnection. Confirmed runtime termination deletes
+the file; a new console launch also cleans files left by ended runtimes.
+
+Selected reattachment requests one replay key. On Windows, one helper requests all
+keys for a save batch concurrently and forwards each result immediately. Each file
+can save as soon as its key arrives. Unix uses the existing direct socket requests.
+One 4.5-second deadline covers graceful deactivation, including capture, saving and
+disposal. There are no phase reserves, temporary files, shared replay registry,
+locking helper or periodic saves. Failed sessions do not delay healthy saves.
+
+Reads accept regular files up to 64 MiB and stop at the limit even if a file grows.
+Save batches accept at most 256 distinct runtime identities and 64 MiB of encrypted
+output. Authenticated encryption binds replay to its runtime and workspace; output
+is decoded only after authentication succeeds. An unexpected VS Code crash can lose
+recent console output while leaving the runtime available for reconnection.
 
 Ctrl+L clears captured console output from the in-memory replay. The next
 successful detach/deactivation save records that cleared replay. Unsubmitted typed or pasted
@@ -1147,8 +1130,8 @@ picker, where Refresh can retry; available sessions remain actionable.
 
 Creating a console launches its own runtime directly and registers its identity
 through its startup transport. Historical replay and cleanup are independent of
-runtime startup. A replay save reads bounded envelope metadata to preserve existing
-ciphertext; it retrieves keys only for the current snapshots being saved.
+runtime startup. A replay save touches only the requested individual files and
+retrieves keys only for the snapshots being saved.
 
 Selecting a detached discovered session retrieves optional replay for that identity
 through `src/Runtime/sessions/persistentSessionRegistry.ts`. Only that session's key
@@ -1158,20 +1141,17 @@ invalid or unavailable replay permits an empty console view. A discovered record
 carries an explicit runtime-only marker and cannot overwrite historical output.
 After attachment, snapshots exported by the live terminal can update saved replay.
 
-Each registry belongs to a workspace or folderless window. Saves preserve live
-ciphertext outside the current snapshots. Confirmed terminated runtimes are pruned
-without decrypting other records; removing the last record deletes the file.
-Malformed and unreadable files remain intact with saving paused. Idle activation,
-manager discovery and deactivation without console snapshots leave replay untouched.
+Each replay file belongs to one runtime in a workspace or folderless window.
+Cleanup checks process liveness without retrieving encryption keys or launching a
+helper. Other live runtime files remain intact. File failures use sanitized messages
+and do not prevent runtime reconnection.
 
-Persistence uses structured, sanitized failures and deduplicates unresolved errors.
-A shared launch guard pauses a failed native executable until explicit recovery.
-Cleanup has independent retry state and precedes replay encoding. Confirmed exits
-trigger immediate cleanup, and a successful new runtime launch retries leftover
-cleanup without saving replay. There are no periodic replay or cleanup retries.
-**Retry Saving and Cleanup** explicitly resumes failed lifecycle snapshots and
-cleanup using envelope metadata; it does not capture new live replay. It performs no discovery or historical
-replay decryption. Locking and digest checks protect every replacement and deletion.
+Confirmed exits trigger cleanup, and a new runtime launch retries leftover cleanup.
+**Retry Cleanup** manually retries failed file clearing or deletion. It never retries
+an expired save, captures replay or retrieves keys. There are no periodic retries.
+Historical shared files remain intact while any recorded runtime is alive or cannot
+be identified; once all have ended, cleanup deletes the whole file after checking
+that its contents have not changed.
 
 Broker-backed sessions retain discovery metadata in runtime memory. Activation
 compares discovered protocols with the current protocol and offers shutdown of
@@ -1189,11 +1169,9 @@ a read failure preserves entries whose original historical file is unavailable.
 The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
 while any recorded historical session remains alive or unidentified. Its credentials
 are used only after explicit shutdown confirmation. Historical bootstrap identity
-evidence also remains until that session exits. New consoles save to their own
-protocol-versioned file without modifying the historical file. No migration occurs.
-An existing unversioned encrypted file can supply optional replay for a selected
-compatible runtime; fresh snapshots are saved to the current protocol's file.
-Historical encrypted files retain live ciphertext and are cleaned after runtime exit.
+evidence also remains until that session exits. New consoles use their individual
+replay files without modifying historical files. Historical replay is not restored
+or migrated; runtime discovery remains available independently of it.
 
 The startup notification retains its existing Close Old Session and Cancel actions.
 After dismissal, Manage Persistent Sessions includes incompatible runtimes under
