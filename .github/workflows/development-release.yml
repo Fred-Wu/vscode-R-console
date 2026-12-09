@@ -1,0 +1,32 @@
+name: Development VSIX
+run-name: Release ${{ github.ref_name }}
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/development-release.yml'
+      - '.github/workflows/publish-development.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    concurrency:
+      group: build-development-release${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    permissions:
+      # The called release workflow sets narrower permissions on its test and package jobs.
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+
+  publish:
+    needs: build
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-development.yml
