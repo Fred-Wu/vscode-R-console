@@ -121,8 +121,12 @@ version tags run the same tests before packaging. A newer push to `main`
 cancels older tests and packaging. To publish a development build manually,
 open **Actions → Development VSIX → Run workflow** and select `main`.
 Manual development runs and merges share the same build cancellation rule.
+Using **Re-run jobs** gives that run a separate build slot, so it cannot cancel
+another run's tests or packaging.
 Once a development release starts publishing, it finishes before another can
-replace it. Formal releases are triggered by version tags.
+replace it. Publication skips commits that precede the current development
+release. Documentation-only changes to `main` still allow the preceding build
+to publish. Formal releases are triggered by version tags.
 The runtime build workflow checks all six target platforms when relevant files change in pull requests or pushes to `main` and `dev`.
 Native graphics, interactive VS Code UI behavior, and external package integrations
 remain covered by the manual checklist.

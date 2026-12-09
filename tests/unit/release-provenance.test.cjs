@@ -15,6 +15,7 @@ const bash = process.platform === "win32"
   : "bash";
 const workflow = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8"));
 const development = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/development-release.yml"), "utf8"));
+const publication = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/publish-development.yml"), "utf8"));
 const job = workflow.jobs.package;
 const step = (name) => job.steps.find((entry) => entry.name === name);
 
@@ -26,6 +27,103 @@ function evaluate(expression, context) {
     startsWith: (value, prefix) => value.startsWith(prefix), ...context,
   });
 }
+
+test("development builds isolate reruns and publish only after successful builds", () => {
+  const ci = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"));
+  const group = (expression, event_name, run_id, run_attempt) => expression.replace(/\$\{\{(.*?)\}\}/g,
+    (_, value) => vm.runInNewContext(value, {
+      github: { workflow: "Development VSIX", ref: "refs/heads/main", event_name, run_id, run_attempt },
+      format: (template, argument) => template.replace("{0}", argument),
+    }));
+  assert.deepEqual(development.on.push.branches, ["main"]);
+  assert.ok(Object.hasOwn(development.on, "workflow_dispatch"));
+  assert.ok(!Object.hasOwn(workflow.on, "workflow_dispatch"));
+  assert.deepEqual(workflow.on.push.tags, ["v*"]);
+  assert.equal(development.jobs.build.uses, "./.github/workflows/release.yml");
+  assert.equal(workflow.jobs.package.needs, "test");
+  assert.equal(development.jobs.publish.needs, "build");
+  assert.equal(development.jobs.publish.if, undefined);
+  assert.equal(development.jobs.publish.uses, "./.github/workflows/publish-development.yml");
+  assert.equal(development.jobs.build.concurrency["cancel-in-progress"], true);
+  assert.equal(publication.jobs.publish.concurrency["cancel-in-progress"], false);
+  assert.equal(publication.jobs.publish.concurrency.queue, "max");
+  assert.notEqual(publication.jobs.publish.concurrency.group, development.jobs.build.concurrency.group);
+  const buildGroup = development.jobs.build.concurrency.group;
+  assert.equal(group(buildGroup, "push", 1, 1), group(buildGroup, "workflow_dispatch", 2, 1));
+  for (const expression of [buildGroup, ci.concurrency.group]) {
+    for (const event of ["push", "workflow_dispatch"]) {
+      assert.notEqual(group(expression, event, 1, 2), group(expression, event, 2, 1));
+      assert.notEqual(group(expression, event, 1, 2), group(expression, event, 2, 2));
+    }
+  }
+  for (const event_name of ["push", "workflow_dispatch"]) {
+    for (const ref of ["refs/heads/main", "refs/heads/dev", "refs/tags/v0.6.1"]) {
+      const context = { github: { event_name, ref } };
+      assert.equal(evaluate(development.jobs.build.if, context), ref === "refs/heads/main");
+      for (const name of ["publish-marketplace", "publish-open-vsx"]) {
+        assert.equal(evaluate(workflow.jobs[name].if, context), event_name === "push" && ref === "refs/tags/v0.6.1");
+      }
+    }
+  }
+});
+
+test("development publication checks the live tag and allows documentation-only main updates", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-publication-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const repository = path.join(directory, "checkout");
+  const remote = path.join(directory, "origin.git");
+  const git = (...args) => {
+    const result = spawnSync("git", args, { cwd: fs.existsSync(repository) ? repository : directory, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "--bare", remote);
+  git("clone", remote, repository);
+  git("config", "user.name", "Publication test");
+  git("config", "user.email", "publication@example.invalid");
+  git("checkout", "-b", "main");
+  git("commit", "--allow-empty", "-m", "First build");
+  const first = git("rev-parse", "HEAD");
+  git("commit", "--allow-empty", "-m", "Second build");
+  const second = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(repository, "README.md"), "Documentation update\n");
+  git("add", "README.md");
+  git("commit", "-m", "Documentation only");
+  git("push", "origin", "main");
+
+  const steps = publication.jobs.publish.steps;
+  const check = steps.find(entry => entry.id === "publication");
+  assert.equal(steps[0].with["fetch-depth"], 0);
+  for (const entry of steps.slice(steps.indexOf(check) + 1)) {
+    assert.equal(entry.if, "steps.publication.outputs.publish == 'true'");
+  }
+  const output = path.join(directory, "output");
+  const run = (sha, expected) => {
+    fs.writeFileSync(output, "");
+    const result = spawnSync(bash, ["-e", "-o", "pipefail", "-c", check.run], {
+      cwd: repository, encoding: "utf8",
+      env: { ...process.env, GITHUB_SHA: sha, GITHUB_OUTPUT: output },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(output, "utf8").trim(), `publish=${expected}`);
+  };
+  run(first, true);
+  git("tag", "development", first);
+  git("push", "origin", "development");
+  run(second, true);
+  git("tag", "--force", "development", second);
+  git("push", "--force", "origin", "development");
+  git("tag", "--force", "development", first);
+  run(first, false);
+  run(second, true);
+  git("remote", "set-url", "origin", path.join(directory, "missing.git"));
+  fs.writeFileSync(output, "");
+  const failure = spawnSync(bash, ["-e", "-o", "pipefail", "-c", check.run], {
+    cwd: repository, env: { ...process.env, GITHUB_SHA: second, GITHUB_OUTPUT: output },
+  });
+  assert.notEqual(failure.status, 0);
+  assert.equal(fs.readFileSync(output, "utf8"), "");
+});
 
 test("attestation follows every existing publication path and preserves runtime provenance on reuse", () => {
   for (const event_name of ["push", "workflow_dispatch"]) {

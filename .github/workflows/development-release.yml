@@ -16,7 +16,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     concurrency:
-      group: build-development-release
+      group: build-development-release${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}
       cancel-in-progress: true
     permissions:
       # The called release workflow sets narrower permissions on its test and package jobs.
