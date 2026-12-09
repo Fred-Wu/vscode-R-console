@@ -6,7 +6,7 @@ All notable changes to R Console will be documented in this file.
 
 ### Fixed
 
-- Fixed unnecessary periodic launches of the runtime helper on Windows after v0.6.0 moved session credentials and encryption keys into runtime memory. Periodic console-output saving repeatedly launched the helper to retrieve encryption keys. Output is now saved only when detaching or gracefully restarting, reloading, or closing VS Code, using one encrypted file per session. Missing or incomplete saved output does not prevent reconnection. **Retry Cleanup** replaces **Retry Saving and Cleanup**.
+- Fixed unnecessary periodic launches of the runtime helper on Windows after v0.6.0 moved session credentials and encryption keys into runtime memory. Periodic console-output saving repeatedly launched the helper to retrieve encryption keys. Output is now saved only when detaching or gracefully restarting, reloading, or closing VS Code, using one encrypted file per session. Missing or incomplete saved output does not prevent reconnection. After upgrading, previously saved console output is not restored, so the first reconnection may show an empty console. **Retry Cleanup** replaces **Retry Saving and Cleanup**.
 
 ## [0.6.1] - 2026-12-06
 
