@@ -519,8 +519,8 @@ begins after a request is sent to a ready R session.
 | vscode-R session reattachment | 3 attempts; 1.5 seconds per attempt after R returns to its main prompt | Waits for vscode-R acceptance. Exhaustion shows a notification and keeps the console usable. |
 
 Terminal rendering and completion use debounces to schedule UI work. Native
-event polling drives R callbacks. Persistence heartbeats, history refreshes,
-lock retries, and close waits coordinate storage and shutdown.
+event polling drives R callbacks. Lifecycle replay saves, history refreshes,
+file locking, and close waits coordinate storage and shutdown.
 
 ## 3. `vscode-R` Integration
 
@@ -1073,8 +1073,10 @@ No key or credential is retained in the extension's session records or replay ca
 Writable transport buffers are cleared; JavaScript garbage collection prevents a
 guarantee of immediate erasure of every internal copy. Registry writes use exclusive mode-0600 temporary files followed by
 atomic replacement, check for intervening changes on disk, and serialize saves.
-Queued saves coalesce to the latest UI snapshot; deactivation awaits the final
-save before detaching. Encryption failures are isolated per session: healthy records
+Only detach and graceful extension deactivation capture new replay; ordinary R
+execution and idle prompts never save. Lifecycle saves are bounded and optional;
+failure never prevents detaching. An unexpected VS Code crash may lose recent
+console output without ending the runtime. Encryption failures are isolated per session: healthy records
 are committed, and failed sessions retain their last saved ciphertext when available.
 A new session with an unavailable key remains pending for a later save. An incomplete
 save returns failure and reports the affected persistence limitation while preserving
@@ -1103,16 +1105,15 @@ Reads stop at the byte limit even if a file grows after its initial size check.
 The same limits protect reads before replacement and newly encoded registry writes.
 An oversized or invalid registry remains intact, disables saving for that registry,
 and reports the problem while ordinary console creation remains available.
-Selected reattachment retrieves one replay key. Saves process at most four records
-concurrently and admit new key requests for five seconds. Already-started requests
-retain their transport timeouts (three seconds on Unix and 3.5 seconds for the
-Windows helper). Unrequested records retain their ciphertext, failed saves retain
+Selected reattachment retrieves one replay key. Windows replay saves reuse a single
+native helper for verified key retrieval and lock/commit; keys are read before the
+lock is acquired. Unix retrieves keys directly and uses the existing lock helper.
+Saves admit new key requests for five seconds and retain bounded transport timeouts. Unrequested records retain their ciphertext, failed saves retain
 previous ciphertext where available, and disposal stops queued key requests.
 These limits apply before ciphertext authentication.
 
 Ctrl+L clears captured console output from the in-memory replay. The next
-successful registry save records that cleared replay, normally within the
-five-second heartbeat or during detach/deactivation. Unsubmitted typed or pasted
+successful detach/deactivation save records that cleared replay. Unsubmitted typed or pasted
 input stays in the active console only. Detach discards it before capturing replay,
 without submitting it or interrupting running commands. Reattachment starts with an
 empty input buffer and cursor; historical draft fields are ignored. Previously
@@ -1160,10 +1161,11 @@ manager discovery and deactivation without console snapshots leave replay untouc
 
 Persistence uses structured, sanitized failures and deduplicates unresolved errors.
 A shared launch guard pauses a failed native executable until explicit recovery.
-Cleanup has independent retry state and precedes replay encoding. Confirmed temporary
-contention permits five retries at five-second intervals; other failures pause the
-affected work. **Retry Saving and Cleanup** explicitly resumes affected persistence
-using current snapshots and envelope metadata. It performs no discovery or historical
+Cleanup has independent retry state and precedes replay encoding. Confirmed exits
+trigger immediate cleanup, and a successful new runtime launch retries leftover
+cleanup without saving replay. There are no periodic replay or cleanup retries.
+**Retry Saving and Cleanup** explicitly resumes failed lifecycle snapshots and
+cleanup using envelope metadata; it does not capture new live replay. It performs no discovery or historical
 replay decryption. Locking and digest checks protect every replacement and deletion.
 
 Broker-backed sessions retain discovery metadata in runtime memory. Activation

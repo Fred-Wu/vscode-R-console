@@ -11,7 +11,7 @@ export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity) => Pr
 export class SessionScopeUnavailableError extends Error {}
 export class SessionForeignUserError extends BackendAuthenticationError {}
 
-function classifyBrokerFailure(stderr: Buffer, operation: SessionOperation): Error | undefined {
+export function classifyBrokerFailure(stderr: Buffer, operation: SessionOperation): Error | undefined {
   const diagnostic = stderr.toString("utf8");
   if (/session record is unavailable in this scope/.test(diagnostic)) return new SessionScopeUnavailableError();
   // The Windows verifier reports a vanished pipe as ERROR_FILE_NOT_FOUND.

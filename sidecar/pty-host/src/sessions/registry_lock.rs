@@ -21,12 +21,15 @@ fn acquire(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn hold(path: &Path) -> io::Result<()> {
+    hold_with_io(path, &mut io::stdin().lock(), &mut io::stdout().lock())
+}
+
+fn hold_with_io(path: &Path, input: &mut impl Read, stdout: &mut impl Write) -> io::Result<()> {
     let _lock = acquire(path)?;
-    let mut stdout = io::stdout().lock();
     stdout.write_all(b"locked\n")?;
     stdout.flush()?;
     let mut command = Vec::new();
-    io::stdin().take(65537).read_to_end(&mut command)?;
+    input.take(65537).read_to_end(&mut command)?;
     if command.is_empty() { return Ok(()); }
     // The process owning the lock also owns the final filesystem operation.
     // Killing it cannot leave a parent-side rename/delete queued without a lock.
@@ -38,6 +41,51 @@ pub(crate) fn hold(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// Retrieve keys before taking the filesystem lock; use the existing verified
+// Windows client and the same lock owner for the final replacement/deletion.
+#[cfg(windows)]
+pub(crate) fn save(path: &Path) -> io::Result<()> {
+    save_with_io(path, &mut io::stdin().lock(), &mut io::stdout().lock(),
+        crate::sessions::registry_key_client::read)
+}
+
+#[cfg(any(windows, test))]
+fn save_with_io(path: &Path, input: &mut impl Read, output: &mut impl Write,
+    mut read_key: impl FnMut(&str, u32) -> io::Result<crate::sessions::registry_key::Key>) -> io::Result<()> {
+    let mut count = 0;
+    loop {
+        let mut op = [0u8; 1];
+        if input.read(&mut op)? == 0 { return Ok(()); }
+        match op[0] {
+            b'K' if count < 256 => {
+                count += 1;
+                let mut identity = [0u8; 40];
+                input.read_exact(&mut identity)?;
+                let id = std::str::from_utf8(&identity[..36]).map_err(|_| io::ErrorKind::InvalidData)?;
+                let pid = u32::from_le_bytes(identity[36..].try_into().unwrap());
+                match read_key(id, pid) {
+                    Ok(key) => write_key_reply(output, 0, &key.bytes)?,
+                    Err(error) => {
+                        let diagnostic = error.to_string();
+                        let bytes = diagnostic.as_bytes();
+                        write_key_reply(output, 1, &bytes[..bytes.len().min(4095)])?;
+                    }
+                }
+            }
+            b'L' => return hold_with_io(path, input, output),
+            _ => return Err(io::Error::from(io::ErrorKind::InvalidData)),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn write_key_reply(output: &mut impl Write, status: u8, body: &[u8]) -> io::Result<()> {
+    output.write_all(&((body.len() + 1) as u32).to_le_bytes())?;
+    output.write_all(&[status])?;
+    output.write_all(body)?;
+    output.flush()
 }
 
 fn error_code(error: &io::Error) -> &'static str {
@@ -78,6 +126,32 @@ fn commit(registry: &Path, command: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn combined_replay_helper_reads_key_and_commits_with_one_lock_owner() {
+        let name: String = crate::protocol::secure_server_nonce().unwrap()[..16]
+            .iter().map(|byte| format!("{byte:02x}")).collect();
+        let registry = std::env::temp_dir().join(format!("r-console-combined-{name}.json"));
+        let lock = registry.with_extension("json.lock");
+        std::fs::write(&registry, b"previous").unwrap();
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        let mut input = vec![b'K'];
+        input.extend_from_slice(id.as_bytes());
+        input.extend_from_slice(&42u32.to_le_bytes());
+        input.extend_from_slice(b"LD");
+        let mut response = Vec::new();
+        save_with_io(&lock, &mut input.as_slice(), &mut response, |found, pid| {
+            assert_eq!(found, id);
+            assert_eq!(pid, 42);
+            Ok(crate::sessions::registry_key::Key { bytes: [7; 32] })
+        }).unwrap();
+        assert_eq!(&response[..5], &[33, 0, 0, 0, 0]);
+        assert_eq!(&response[5..37], &[7; 32]);
+        assert_eq!(&response[37..], b"locked\ncommitted\n");
+        assert!(!registry.exists());
+        drop(acquire(&lock).unwrap());
+        std::fs::remove_file(lock).unwrap();
+    }
+
     #[test]
     fn exclusive_lock_is_released_with_its_handle() {
         let name: String = crate::protocol::secure_server_nonce().unwrap()[..16]

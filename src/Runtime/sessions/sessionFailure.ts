@@ -44,7 +44,7 @@ export class SessionFailure extends Error {
   report(onError: (message: string) => void, retrying = false, prefix = ""): void {
     if (this.reported) return;
     this.reported = true;
-    try { onError(prefix + this.message + (retrying ? " Cleanup will be retried automatically."
+    try { onError(prefix + this.message + (retrying ? " Retry at the next eligible lifecycle event or in Manage Persistent Sessions."
       : " Automatic retries are paused. Use Retry in Manage Persistent Sessions.")); }
     catch { /* Reporting must not interrupt session operations. */ }
   }

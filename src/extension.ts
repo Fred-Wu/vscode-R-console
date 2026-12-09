@@ -28,6 +28,7 @@ import {
 } from "./Runtime/sessions/persistentSessionRegistry";
 import { manageLegacySessions, closeLegacyConsoleView, closeSelectedLegacySession } from "./Terminal/rTerminal/legacySessionNotice";
 import { readSessionRegistryKey } from "./Runtime/sessions/sessionRegistryKey";
+import { ReplayLifecycle } from "./Runtime/sessions/replayLifecycle";
 import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
 import { retryNativeHost, sessionFailure } from "./Runtime/sessions/sessionFailure";
 
@@ -81,18 +82,16 @@ const closeConfirmationInProgress = new WeakSet<ConsoleRecord>();
 const ignoredTerminalCloseEvents = new WeakSet<vscode.Terminal>();
 const R_CONSOLE_PID_LABEL_PATTERN = /^R Console \((\d+)\)$/;
 const R_CONSOLE_ACTIVE_CONTEXT = "rConsole.consoleActive";
-const PERSIST_DEBOUNCE_MS = 250;
-const PERSIST_HEARTBEAT_MS = 5000;
 let extensionBaseUri: vscode.Uri | undefined;
 let persistentRegistry: PersistentSessionStorage | undefined;
-let persistDebounceTimer: NodeJS.Timeout | undefined;
-let persistHeartbeatTimer: NodeJS.Timeout | undefined;
 let extensionHostDeactivating = false;
-let persistentCleanupRequested = false;
-let automaticPersistenceInProgress = false;
-let persistenceGeneration = 0;
-let savedPersistenceGeneration = -1;
-let savedPersistenceRevisions = new WeakMap<RTerminal, number>();
+let replayLifecycle = createReplayLifecycle();
+
+function createReplayLifecycle(): ReplayLifecycle {
+  return new ReplayLifecycle(hasLivePersistedRuntime, () => {
+    void vscode.window.showErrorMessage("R Console could not finish saving optional console replay. The R session remains available.");
+  });
+}
 
 function trackTerminalCleanup(cleanup: Promise<void>): void {
   pendingTerminalCleanups.add(cleanup);
@@ -124,14 +123,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   persistentRegistry = new PersistentSessionStorage(await getPersistentSessionRegistryPath(context),
     identity => readSessionRegistryKey(identity, getBundledRustSidecarPath(context.extensionUri.fsPath)),
     message => { void vscode.window.showErrorMessage(message); },
-    getBundledRustSidecarPath(context.extensionUri.fsPath), undefined, context.workspaceState);
+    getBundledRustSidecarPath(context.extensionUri.fsPath), undefined, context.workspaceState, process.platform === "win32");
   persistentSessionRecords.clear();
-  persistentCleanupRequested = false;
-  automaticPersistenceInProgress = false;
-  persistenceGeneration = 0;
-  savedPersistenceGeneration = -1;
-  savedPersistenceRevisions = new WeakMap();
-  startPersistentSessionRegistry(context);
+  replayLifecycle = createReplayLifecycle();
   context.subscriptions.push(
     vscode.commands.registerCommand("r-console.createTerminal", () => {
       void createRTerminal(context);
@@ -305,7 +299,6 @@ async function createRTerminal(
   );
 
   attachTerminal(record);
-  schedulePersistPersistentSessions();
 }
 
 function getActiveRTerminal(): RTerminal | undefined {
@@ -331,7 +324,6 @@ function restoreDefaultConsoleName(target?: unknown): void {
   }
 
   record.terminalName = record.rTerminal.restoreDefaultTerminalName();
-  schedulePersistPersistentSessions();
 }
 
 function captureCustomConsoleName(record: ConsoleRecord): string | undefined {
@@ -347,7 +339,6 @@ function captureCustomConsoleName(record: ConsoleRecord): string | undefined {
     : undefined;
   if (customName !== record.terminalName) {
     record.terminalName = customName;
-    persistenceGeneration++;
   }
   return customName;
 }
@@ -393,7 +384,10 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
 
     if (action.action === "retryPersistence" && persistentRegistry) {
       persistentRegistry.retry();
-      await retryNativeHost(persistentRegistry.nativeHelper, () => flushPersistPersistentSessions(true));
+      await retryNativeHost(persistentRegistry.nativeHelper, async () => {
+        await cleanupPersistentSessions();
+        await flushPendingReplay();
+      });
       sessions = includeLegacySessions(refreshManagedPersistentSessions());
       continue;
     }
@@ -421,7 +415,7 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
     }
 
     if (action.action === "detachAll") {
-      detachPersistentSessions(compatible.filter((session) => session.attached));
+      await detachPersistentSessions(compatible.filter((session) => session.attached));
       return;
     }
 
@@ -431,7 +425,7 @@ async function managePersistentSessions(context: vscode.ExtensionContext, review
         "Select persistent R console sessions to detach"
       );
       if (selected.length > 0) {
-        detachPersistentSessions(selected);
+        await detachPersistentSessions(selected);
       }
       return;
     }
@@ -537,12 +531,15 @@ function collectManagedPersistentSessions(): ManagedPersistentSession[] {
 }
 
 function prunePersistentSessionRegistry(): void {
+  let removed = false;
   for (const [sessionId, entry] of persistentSessionRecords) {
     if (!hasLivePersistedRuntime(entry)) {
       persistentSessionRecords.delete(sessionId);
-      persistentCleanupRequested = true;
+      replayLifecycle.forget(sessionId);
+      removed = true;
     }
   }
+  if (removed && !extensionHostDeactivating) void cleanupPersistentSessions();
 }
 
 async function pickManageAction(
@@ -713,7 +710,6 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
         if (record.sessionId === session.sessionId) record.rTerminal.attachment.managed = false;
       }
     }
-    schedulePersistPersistentSessions();
     reportCompleted(session);
   }));
   await Promise.all(reports);
@@ -729,7 +725,8 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
   }
   if (!hasLivePersistedRuntime(session.entry)) {
     persistentSessionRecords.delete(session.sessionId);
-    persistentCleanupRequested = true;
+    replayLifecycle.forget(session.sessionId);
+    await cleanupPersistentSessions();
     return { status: "cancelled" };
   }
   const currentOptions = resolveRTerminalOptions();
@@ -795,13 +792,11 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
   return attachment.result;
 }
 
-function detachPersistentSessions(sessions: readonly ManagedPersistentSession[]): void {
+async function detachPersistentSessions(sessions: readonly ManagedPersistentSession[]): Promise<void> {
   for (const session of sessions) {
-    if (session.attachedRecord) {
-      detachConsoleRecord(session.attachedRecord);
-    }
+    if (session.attachedRecord) detachConsoleRecord(session.attachedRecord);
   }
-  void persistPersistentSessions();
+  await flushPendingReplay();
 }
 
 function detachConsoleRecord(record: ConsoleRecord): void {
@@ -814,11 +809,9 @@ function detachConsoleRecord(record: ConsoleRecord): void {
   }
   trackTerminalCleanup(record.rTerminal.dispose());
 
-  persistentSessionRecords.set(persistedTerminal.runtime.sessionId, {
-    terminal: persistedTerminal,
-    location,
-    terminalName,
-  });
+  const entry = { terminal: persistedTerminal, location, terminalName };
+  persistentSessionRecords.set(persistedTerminal.runtime.sessionId, entry);
+  replayLifecycle.capture(entry);
 
   if (terminalToDispose) {
     ignoredTerminalCloseEvents.add(terminalToDispose);
@@ -901,6 +894,7 @@ async function closeDetachedPersistentSessions(
       await backend.closeAndWait(handle);
       disposeVscodeRIntegrationForRuntimeSession(session.sessionId);
       persistentSessionRecords.delete(session.sessionId);
+      replayLifecycle.forget(session.sessionId);
       attachmentFailures.delete(session.sessionId);
       await cleanupPersistentSessions();
     } catch (error) {
@@ -970,22 +964,22 @@ function createConsoleRecord(
 
   record.pidSubscription = rTerminal.onDidChangePid((pid) => {
     updateConsoleRecordPid(record, pid);
-    schedulePersistPersistentSessions();
   });
 
   const cleanupEndedSessions = (): void => {
     if (!newSession || !rTerminal.attachment.runtimeReady) return;
     newSession = false;
-    void persistentRegistry?.cleanup();
+    void cleanupPersistentSessions(true);
   };
   rTerminal.attachment.onReady = () => {
     cleanupEndedSessions();
     const id = getPersistentSessionIdForRecord(record);
-    if (id) attachmentFailures.delete(id);
+    if (id) { record.sessionId = id; attachmentFailures.delete(id); }
   };
   rTerminal.attachment.onFailure = failure => {
     cleanupEndedSessions();
     const id = getPersistentSessionIdForRecord(record);
+    if (id) record.sessionId = id;
     if (!id) {
       void vscode.window.showErrorMessage(failure.message);
       return;
@@ -996,7 +990,6 @@ function createConsoleRecord(
   };
   rTerminalToRecord.set(rTerminal, record);
   updateConsoleRecordPid(record, rTerminal.getPid());
-  schedulePersistPersistentSessions();
   return record;
 }
 
@@ -1018,7 +1011,6 @@ function updateConsoleRecordPid(
     pidToRecord.set(pid, record);
     syncConsoleRecordLocationFromTabs(record);
   }
-  schedulePersistPersistentSessions();
 }
 
 function detachTerminalFromRecord(
@@ -1029,7 +1021,6 @@ function detachTerminalFromRecord(
   if (record.terminal === terminal) {
     record.terminal = undefined;
   }
-  schedulePersistPersistentSessions();
 }
 
 function disposeConsoleRecord(record: ConsoleRecord): void {
@@ -1054,7 +1045,6 @@ function disposeConsoleRecord(record: ConsoleRecord): void {
     }
   }
   record.terminal = undefined;
-  schedulePersistPersistentSessions();
 }
 
 async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boolean> {
@@ -1081,7 +1071,7 @@ function forgetPersistentSessionForRecord(record: ConsoleRecord): void {
   const sessionId = getPersistentSessionIdForRecord(record);
   if (sessionId) {
     persistentSessionRecords.delete(sessionId);
-    persistentCleanupRequested = true;
+    replayLifecycle.forget(sessionId);
     attachmentFailures.delete(sessionId);
   }
 }
@@ -1117,9 +1107,13 @@ async function handleRunningConsoleClose(record: ConsoleRecord): Promise<void> {
   if (!record.rTerminal.requiresCloseConfirmation()) {
     const id = getPersistentSessionIdForRecord(record);
     const saved = id && persistentSessionRecords.get(id);
-    if (!saved || !hasLivePersistedRuntime(saved)) forgetPersistentSessionForRecord(record);
+    // A broken connection is not a confirmed process exit.
+    const ended = saved ? !hasLivePersistedRuntime(saved) :
+      typeof record.pid === "number" ? !isProcessAlive(record.pid) : Boolean(id);
+    if (ended) forgetPersistentSessionForRecord(record);
     trackTerminalCleanup(record.rTerminal.dispose());
     disposeConsoleRecord(record);
+    if (ended) await cleanupPersistentSessions();
     return;
   }
 
@@ -1325,7 +1319,6 @@ function handleTerminalTabChange(event: vscode.TabChangeEvent): void {
         kind: "editor",
         viewColumn: tab.group.viewColumn,
       };
-      schedulePersistPersistentSessions();
     }
   }
 
@@ -1396,7 +1389,6 @@ function syncConsoleRecordLocationFromTabs(record: ConsoleRecord): void {
     kind: "editor",
     viewColumn: tab.group.viewColumn,
   };
-  schedulePersistPersistentSessions();
 }
 
 function findEditorTabByPid(pid: number): vscode.Tab | undefined {
@@ -1417,11 +1409,7 @@ function findEditorTabByPid(pid: number): vscode.Tab | undefined {
 
 export async function deactivate(): Promise<void> {
   extensionHostDeactivating = true;
-  if (persistHeartbeatTimer) {
-    clearInterval(persistHeartbeatTimer);
-    persistHeartbeatTimer = undefined;
-  }
-  await flushPersistPersistentSessions();
+  await persistPersistentSessions();
   for (const record of new Set(rTerminalToRecord.values())) {
     record.pidSubscription.dispose();
     record.rTerminal.attachment.onFailure = undefined;
@@ -1439,120 +1427,34 @@ export async function deactivate(): Promise<void> {
   disposeConsoleLspOutputChannel();
 }
 
-function startPersistentSessionRegistry(context: vscode.ExtensionContext): void {
-  persistHeartbeatTimer = setInterval(() => {
-    if (!extensionHostDeactivating && (persistentCleanupRequested || rTerminalToRecord.size > 0 || persistentSessionRecords.size > 0 || persistentRegistry?.hasLegacyPersistence || persistentRegistry?.cleanupRetryable)) {
-      void persistPersistentSessions(false, true);
-    }
-  }, PERSIST_HEARTBEAT_MS);
-  context.subscriptions.push(
-    new vscode.Disposable(() => {
-      if (persistHeartbeatTimer) {
-        clearInterval(persistHeartbeatTimer);
-        persistHeartbeatTimer = undefined;
-      }
-      if (persistDebounceTimer) {
-        clearTimeout(persistDebounceTimer);
-        persistDebounceTimer = undefined;
-      }
-    })
-  );
+async function cleanupPersistentSessions(retry = false): Promise<void> {
+  try { await persistentRegistry?.cleanup(undefined, retry); }
+  catch (error) {
+    void vscode.window.showErrorMessage(sessionFailure(error, "cleanup").message);
+  }
 }
 
-function schedulePersistPersistentSessions(): void {
-  persistenceGeneration++;
-  if (extensionHostDeactivating || !persistentRegistry) {
-    return;
-  }
-  if (persistDebounceTimer) clearTimeout(persistDebounceTimer);
-  persistDebounceTimer = setTimeout(() => {
-    persistDebounceTimer = undefined;
-    void persistPersistentSessions(false, true);
-  }, PERSIST_DEBOUNCE_MS);
+/** A retry may finish a failed lifecycle save, but never captures live replay. */
+function flushPendingReplay(): Promise<void> {
+  const registry = persistentRegistry;
+  if (!registry) return Promise.resolve();
+  return replayLifecycle.flush((entries, canContinue) => registry.save(entries, canContinue));
 }
 
-async function cleanupPersistentSessions(): Promise<void> {
-  if (persistDebounceTimer) {
-    clearTimeout(persistDebounceTimer);
-    persistDebounceTimer = undefined;
-  }
-  persistentCleanupRequested = false;
-  await persistentRegistry?.cleanup();
-}
-
-async function flushPersistPersistentSessions(cleanup = false): Promise<void> {
-  if (persistDebounceTimer) {
-    clearTimeout(persistDebounceTimer);
-    persistDebounceTimer = undefined;
-  }
-  await persistPersistentSessions(cleanup);
-}
-
-async function persistPersistentSessions(cleanup = false, automatic = false): Promise<void> {
-  if (!persistentRegistry || (automatic && automaticPersistenceInProgress)) {
-    return;
-  }
-  if (automatic) automaticPersistenceInProgress = true;
-  try {
-    const live = [...new Set(rTerminalToRecord.values())].filter(record => record.rTerminal.isRunning());
-    let deferred = false;
-    const canContinue = automatic ? () => {
-      const idle = !extensionHostDeactivating &&
-        [...rTerminalToRecord.values()].every(record => !record.rTerminal.isRunning() || record.rTerminal.canAutosave());
-      deferred ||= !idle;
-      return idle;
-    } : undefined;
-    if (canContinue && !canContinue()) return;
-    for (const record of live) {
-      captureCustomConsoleName(record);
-    }
-    const generation = persistenceGeneration;
-    const revisions = live.map(record => [record.rTerminal, record.rTerminal.getPersistenceRevision()] as const);
-    const changed = generation !== savedPersistenceGeneration ||
-      revisions.some(([terminal, revision]) => savedPersistenceRevisions.get(terminal) !== revision);
-    cleanup ||= [...persistentSessionRecords.values()].some(entry => !hasLivePersistedRuntime(entry));
-    if (automatic && (!changed || !persistentRegistry.canSaveReplay)) {
-      if (cleanup || persistentCleanupRequested || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-        persistentCleanupRequested = false;
-        for (const [id, entry] of persistentSessionRecords) {
-          if (!hasLivePersistedRuntime(entry)) persistentSessionRecords.delete(id);
-        }
-        if (!await persistentRegistry.cleanup(canContinue) && deferred) persistentCleanupRequested = true;
-      }
-      return;
-    }
-
-    const sessionMap = new Map(persistentSessionRecords);
-    for (const record of live) {
+/** Called only on extension deactivation (restart, reload or shutdown). */
+async function persistPersistentSessions(): Promise<void> {
+  for (const record of new Set(rTerminalToRecord.values())) {
+    if (!record.rTerminal.isRunning()) continue;
+    try {
+      const terminalName = captureCustomConsoleName(record);
       const terminal = record.rTerminal.exportPersistentState();
-      if (!terminal) {
-        continue;
-      }
-      sessionMap.set(terminal.runtime.sessionId, {
-        terminal,
-        location: record.location,
-        terminalName: record.terminalName,
-      });
+      if (!terminal) continue;
+      const entry = { terminal, location: record.location, terminalName };
+      persistentSessionRecords.set(terminal.runtime.sessionId, entry);
+      replayLifecycle.capture(entry);
+    } catch {
+      void vscode.window.showErrorMessage("R Console could not capture optional console replay. The R session remains available.");
     }
-
-    const persisted = [...sessionMap.values()].filter(hasLivePersistedRuntime);
-    cleanup ||= persistentCleanupRequested || persisted.length !== sessionMap.size;
-    persistentCleanupRequested = false;
-    persistentSessionRecords.clear();
-    for (const entry of persisted) {
-      persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
-    }
-
-    const snapshots = persisted.filter(entry => !entry.runtimeOnly);
-    if (snapshots.length || cleanup || persistentRegistry.hasLegacyPersistence || persistentRegistry.cleanupRetryable) {
-      if (!await persistentRegistry.save(snapshots, canContinue)) {
-        if (cleanup && deferred) persistentCleanupRequested = true;
-        return;
-      }
-    }
-    savedPersistenceGeneration = generation;
-    for (const [terminal, revision] of revisions) savedPersistenceRevisions.set(terminal, revision);
-  } finally {
-    if (automatic) automaticPersistenceInProgress = false;
   }
+  await flushPendingReplay();
 }

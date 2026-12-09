@@ -6,6 +6,7 @@ import type * as vscode from "vscode";
 import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../../Terminal/rTerminal";
 import type { RuntimeSessionReconnectInfo } from "../backend/runtimeBackend";
 import { BackendAuthenticationError } from "../backend/backendAuthentication";
+import { ReplaySaveHelper } from "./replaySaveHelper";
 import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionDiscovery } from "./sessionReconnectStore";
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
@@ -203,7 +204,8 @@ export class PersistentSessionRegistry {
     private readonly onError: (message: string) => void = () => {},
     private readonly nativeHelper = path.resolve(__dirname, "../../../bundled/bin",
       process.platform === "win32" ? "R_CONSOLE_HOST.exe" : "R_CONSOLE_HOST"),
-    private readonly codec?: SessionRecordCodec) {
+    private readonly codec?: SessionRecordCodec,
+    private readonly combineSaveHelper = false) {
     this.scope = digest(path.resolve(filePath));
   }
 
@@ -231,6 +233,11 @@ export class PersistentSessionRegistry {
     this.rereadRequested = true;
     this.failedKeys.clear();
     this.reportedErrors.clear();
+  }
+
+  retryCleanup(): void {
+    this.cleanupRetry.retry();
+    this.rereadRequested = true;
   }
 
   private writeFailed(error: unknown, operation: "save" | "cleanup"): void {
@@ -469,13 +476,13 @@ export class PersistentSessionRegistry {
     this.generation++;
   }
 
-  private async keyFor(identity: SessionRegistryIdentity): Promise<Buffer> {
+  private async keyFor(identity: SessionRegistryIdentity, readKey = this.readKey): Promise<Buffer> {
     const generation = this.generation;
     const id = identityKey(identity);
     const failure = this.failedKeys.get(id);
     if (failure && failure.retryAt > Date.now()) throw failure.failure;
     let key: Buffer;
-    try { key = await this.readKey(identity); }
+    try { key = await readKey(identity); }
     catch (error) {
       const retryable = error instanceof BackendAuthenticationError ? error.retryable
         : error instanceof SessionFailure ? error.runtimeRetryable : true;
@@ -493,7 +500,7 @@ export class PersistentSessionRegistry {
 
   private reportKeyFailure(failure: SessionFailure): void {
     if ([...this.failedKeys.values()].some(entry => entry.failure === failure && Number.isFinite(entry.retryAt))) {
-      this.reportError(failure.message + " Current console replay will be saved when the key becomes available; the R session remains available.");
+      this.reportError(failure.message + " Current console replay can be retried at the next save or in Manage Persistent Sessions; the R session remains available.");
     } else failure.report(this.notify);
   }
 
@@ -507,11 +514,12 @@ export class PersistentSessionRegistry {
     try { this.onError(message); } catch { /* Reporting must not interrupt persistence. */ }
   }
 
-  private withFileLock(action: () => Promise<string | null>, canContinue?: PersistenceCheck): Promise<void> {
-    return withNativeHostLaunch(this.nativeHelper, () => new Promise<void>((resolve, reject) => {
-      if (this.disposed) { reject(new Error("Registry disposed before locking")); return; }
-      const child = spawnNativeHost(this.nativeHelper, ["--lock-session-registry", this.filePath + ".lock"],
-        { stdio: ["pipe", "pipe", "ignore"], shell: false, windowsHide: true }, "lock");
+  private withFileLock(action: () => Promise<string | null>, canContinue?: PersistenceCheck,
+    helper?: ReplaySaveHelper): Promise<void> {
+    const run = (child: ReturnType<typeof spawnNativeHost>) => new Promise<void>((resolve, reject) => {
+      if (this.disposed || child.exitCode !== null || child.signalCode !== null || child.killed) {
+        reject(new SessionFailure("lock", "helper")); return;
+      }
       let ready = "", ran = false, failure: unknown;
       let work: Promise<void> = Promise.resolve();
       let completed = false;
@@ -522,10 +530,11 @@ export class PersistentSessionRegistry {
         }
         if (this.disposed) throw new Error("Registry disposed before saving");
       };
-      const timer = setTimeout(() => {
+      const timeout = () => {
         failure = new SessionFailure("lock", "timeout");
         child.kill();
-      }, 3000);
+      };
+      let timer = setTimeout(timeout, 3000);
       child.stdin!.on("error", () => { /* Exit reports failure; no credentials travel here. */ });
       child.stdout!.on("data", (chunk: Buffer) => {
         if (failure) return;
@@ -537,6 +546,8 @@ export class PersistentSessionRegistry {
         } else if (ready === "locked\n") {
           ran = true;
           clearTimeout(timer);
+          // The combined helper must not hold a lock indefinitely on shutdown.
+          if (helper) timer = setTimeout(timeout, 3000);
           work = Promise.resolve().then(async () => {
             assertLocked();
             const temporary = await action();
@@ -559,7 +570,19 @@ export class PersistentSessionRegistry {
         if (failure || ready !== "locked\ncommitted\n" || code !== 0) reject(failure ?? new SessionFailure("lock", "helper", code === 75 ? "EBUSY" : undefined, code ?? undefined));
         else resolve();
       });
-    }));
+      if (helper) {
+        child.stdout!.resume();
+        child.stdin!.write("L", error => {
+          if (error) { failure = sessionFailure(error, "lock", "helper"); child.kill(); }
+        });
+      }
+    });
+    if (helper) return helper.forLock().then(run);
+    return withNativeHostLaunch(this.nativeHelper, () => {
+      if (this.disposed) throw new Error("Registry disposed before locking");
+      return run(spawnNativeHost(this.nativeHelper, ["--lock-session-registry", this.filePath + ".lock"],
+        { stdio: ["pipe", "pipe", "ignore"], shell: false, windowsHide: true }, "lock"));
+    });
   }
 
   private async assertRegistryUnchanged(canContinue?: PersistenceCheck): Promise<void> {
@@ -587,7 +610,7 @@ export class PersistentSessionRegistry {
     if (current !== this.originalDigest) throw new SessionFailure("save", "changed");
   }
 
-  private async writeRegistryRows(rows: EncryptedSession[], canContinue?: PersistenceCheck): Promise<void> {
+  private async writeRegistryRows(rows: EncryptedSession[], canContinue?: PersistenceCheck, helper?: ReplaySaveHelper): Promise<void> {
     if (!rows.length && this.originalDigest === undefined) { await this.assertRegistryUnchanged(canContinue); return; }
     const temporary = `${this.filePath}.${randomUUID()}.tmp`;
     let nextDigest: string | undefined;
@@ -605,7 +628,7 @@ export class PersistentSessionRegistry {
           await fs.promises.writeFile(temporary, encoded, { encoding: "utf8", mode: 0o600, flag: "wx" });
           return temporary;
         }
-      }, canContinue);
+      }, canContinue, helper);
       this.originalDigest = nextDigest;
     } finally { try { await fs.promises.rm(temporary, { force: true }); } catch {} }
   }
@@ -650,6 +673,11 @@ export class PersistentSessionRegistry {
 
   private async saveInternal(records: unknown[], canContinue?: PersistenceCheck): Promise<boolean> {
     if (this.disposed || !this.writable) return false;
+    // On Windows the existing verified key client and lock/commit code run in
+    // one process. Unix already retrieves keys without spawning a helper.
+    const helper = this.combineSaveHelper
+      ? new ReplaySaveHelper(this.nativeHelper, this.filePath + ".lock", Date.now() + KEY_READ_BUDGET_MS + 3000)
+      : undefined;
     try {
       checkPersistence(canContinue);
       const owned = records.map(record => ({ record, identity: identityOf(record) }));
@@ -666,7 +694,7 @@ export class PersistentSessionRegistry {
         try {
           checkPersistence(canContinue);
           if (this.disposed || Date.now() >= deadline) throw new Error("Registry key retrieval budget exhausted");
-          key = await this.keyFor(identity!);
+          key = await this.keyFor(identity!, helper ? identity => helper.readKey(identity) : undefined);
           checkPersistence(canContinue);
           const iv = randomBytes(12);
           const cipher = createCipheriv("aes-256-gcm", key, iv);
@@ -693,7 +721,7 @@ export class PersistentSessionRegistry {
       const nextRows = [...rows, ...opaque];
       const previousRows = [...this.encryptedRecords.values()];
       if (nextRows.length !== previousRows.length || nextRows.some((row, index) => row !== previousRows[index])) {
-        await this.writeRegistryRows(nextRows, canContinue);
+        await this.writeRegistryRows(nextRows, canContinue, helper);
       } else await this.assertRegistryUnchanged(canContinue);
       this.writeRetry.retry();
       this.legacyRecords = this.legacyRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
@@ -716,7 +744,7 @@ export class PersistentSessionRegistry {
       this.writeFailed(error instanceof RegistryLimitError ? new SessionFailure("save", "invalid") : error,
         "save");
       return false;
-    }
+    } finally { helper?.dispose(); }
   }
 }
 
@@ -773,7 +801,8 @@ export class PersistentSessionStorage {
     private readonly onError: (message: string) => void = () => {},
     readonly nativeHelper = path.resolve(__dirname, "../../../bundled/bin", process.platform === "win32" ? "R_CONSOLE_HOST.exe" : "R_CONSOLE_HOST"),
     private readonly reconnectStore: SessionReconnectStore = new RuntimeSessionReconnectStore(nativeHelper),
-    private readonly discoveryState?: Pick<vscode.Memento, "get" | "update">) {
+    private readonly discoveryState?: Pick<vscode.Memento, "get" | "update">,
+    combineSaveHelper = false) {
     // Runtime discovery keeps the same workspace scope across protocol upgrades.
     this.scope = digest(path.resolve(filePath).replace(/-v\d+(?=\.json$)/, ""));
     try { this.mergeLegacyCatalog(discoveryState?.get<unknown>(LEGACY_DISCOVERY_KEY)); }
@@ -799,7 +828,7 @@ export class PersistentSessionStorage {
     };
     const create = (file: string) => new PersistentSessionRegistry(file, readKey, message => {
       if (!this.disposed && this.reporting) onError(message);
-    }, nativeHelper, codec);
+    }, nativeHelper, codec, combineSaveHelper);
     this.replay = create(filePath);
     const directory = path.dirname(filePath);
     this.historical = ["persistent-sessions.json", ...Array.from({ length: BACKEND_PROTOCOL_VERSION - 1 },
@@ -856,9 +885,14 @@ export class PersistentSessionStorage {
   }
 
   /** Confirmed-exit cleanup preserves survivors' ciphertext without saving snapshots. */
-  cleanup(canContinue?: PersistenceCheck): Promise<boolean> {
+  cleanup(canContinue?: PersistenceCheck, retry = false): Promise<boolean> {
     const pending = this.queue.then(async () => {
       if (this.disposed) return false;
+      if (retry) {
+        this.replay.retryCleanup();
+        for (const store of this.historical) store.retryCleanup();
+        this.catalogRetry.retry();
+      }
       await this.replay.prepare(canContinue);
       const complete = await this.replay.cleanup(canContinue);
       const historicalComplete = await this.cleanupHistorical(canContinue);

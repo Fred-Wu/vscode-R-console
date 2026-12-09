@@ -217,8 +217,6 @@ export class RTerminal implements vscode.Pseudoterminal {
   private promptRenderTimer: NodeJS.Timeout | null = null;
   private replyPromptRenderTimer: NodeJS.Timeout | null = null;
   private lastOutputAt = 0;
-  private persistenceRevision = 0;
-  private persistenceChangedAt = 0;
 
   private mode: TerminalMode = "starting";
   private submissionPending = false;
@@ -419,7 +417,6 @@ export class RTerminal implements vscode.Pseudoterminal {
       return;
     }
     this.terminalState._core._writeBuffer.writeSync(data);
-    this.markPersistenceChanged();
   }
 
   private withTerminalStateCaptureSuppressed<T>(action: () => T): T {
@@ -538,21 +535,18 @@ export class RTerminal implements vscode.Pseudoterminal {
         return self.mode;
       },
       set mode(value) {
-        if (self.mode !== value) self.markPersistenceChanged();
         self.mode = value;
       },
       get promptReady() {
         return self.promptReady;
       },
       set promptReady(value) {
-        if (self.promptReady !== value) self.markPersistenceChanged();
         self.promptReady = value;
       },
       get promptKind() {
         return self.promptKind;
       },
       set promptKind(value) {
-        if (self.promptKind !== value) self.markPersistenceChanged();
         self.promptKind = value;
       },
       get promptVisible() {
@@ -840,7 +834,6 @@ export class RTerminal implements vscode.Pseudoterminal {
     if (!changed) {
       return;
     }
-    this.markPersistenceChanged();
 
     if (hadVisiblePrompt) {
       this.promptVisible = false;
@@ -1454,7 +1447,6 @@ export class RTerminal implements vscode.Pseudoterminal {
         // output cannot reappear on resize or terminal reattach.
         this.terminalState = this.createReplayTerminal();
         this.replayStartAbsoluteRow = 0;
-        this.markPersistenceChanged();
         this.lastWriteEndedWithNewline = true;
         this.pendingInitialPromptGap = false;
         this.renderer.renderedLineCount = 1;
@@ -3244,22 +3236,6 @@ export class RTerminal implements vscode.Pseudoterminal {
         backendChildPid: this.backendChildPid,
       },
     };
-  }
-
-  private markPersistenceChanged(): void {
-    this.persistenceRevision++;
-    this.persistenceChangedAt = Date.now();
-  }
-
-  getPersistenceRevision(): number {
-    return this.persistenceRevision;
-  }
-
-  canAutosave(): boolean {
-    return this.mode === "ready" && this.promptReady && this.promptKind === "main" &&
-      this.activeSubmission === null && !this.submissionPending && !this.awaitingExecutionStart &&
-      this.submissionQueue.length === 0 && !this.inBracketPaste && !this.pendingProgrammaticInput &&
-      this.pendingConsoleInputLines.length === 0 && Date.now() - this.persistenceChangedAt >= 1000;
   }
 
   private getDisplayPid(): number | undefined {
