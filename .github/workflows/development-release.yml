@@ -1,5 +1,5 @@
 name: Development VSIX
-run-name: Release main
+run-name: Release ${{ github.ref_name }}
 
 on:
   push:
@@ -10,9 +10,11 @@ on:
       - '.github/workflows/release.yml'
       - '.github/workflows/development-release.yml'
       - '.github/workflows/publish-development.yml'
+  workflow_dispatch:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     concurrency:
       group: build-development-release
       cancel-in-progress: true

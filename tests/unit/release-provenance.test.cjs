@@ -33,10 +33,9 @@ test("attestation follows every existing publication path and preserves runtime 
       for (const restored of ["true", "false"]) {
         const context = {
           github: { event_name, ref }, restored,
-          inputs: { publish_marketplace: false, publish_open_vsx: false },
         };
-        const mainPush = event_name === "push" && development.on.push.branches.some(branch => ref === `refs/heads/${branch}`);
-        const publishes = mainPush || Object.entries(workflow.jobs)
+        const developmentRelease = evaluate(development.jobs.build.if, context);
+        const publishes = developmentRelease || Object.entries(workflow.jobs)
           .filter(([name]) => name === "publish" || name.startsWith("publish-"))
           .some(([, publish]) => evaluate(publish.if, context));
         context.env = { ATTEST_ARTIFACTS: String(evaluate(job.env.ATTEST_ARTIFACTS, context)) };
