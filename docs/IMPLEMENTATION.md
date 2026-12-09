@@ -1105,10 +1105,15 @@ Reads stop at the byte limit even if a file grows after its initial size check.
 The same limits protect reads before replacement and newly encoded registry writes.
 An oversized or invalid registry remains intact, disables saving for that registry,
 and reports the problem while ordinary console creation remains available.
-Selected reattachment retrieves one replay key. Windows replay saves reuse a single
-native helper for verified key retrieval and lock/commit; keys are read before the
-lock is acquired. Unix retrieves keys directly and uses the existing lock helper.
-Saves admit new key requests for five seconds and retain bounded transport timeouts. Unrequested records retain their ciphertext, failed saves retain
+Selected reattachment retrieves one replay key. Windows replay saves reuse one
+native helper for a batch of verified key reads (at most four concurrent workers)
+and lock/commit. Only snapshots being saved request keys. Unix retrieves keys
+directly and uses the existing lock helper. The lifecycle save budget is 3.5 seconds,
+including deactivation capture and queueing; at least 1.5 seconds is reserved for
+encryption and commit after the key deadline, leaving time for VS Code disposal.
+Slow brokers are skipped at the key deadline; healthy results still commit, and
+previous ciphertext for unavailable keys is preserved. A timed-out transaction
+does not submit a late commit after releasing the lock. Unrequested records retain their ciphertext, failed saves retain
 previous ciphertext where available, and disposal stops queued key requests.
 These limits apply before ciphertext authentication.
 
@@ -1216,10 +1221,9 @@ Successful bootstrap cleanup clears its failure state even while that registry i
 retained for other sessions.
 Authentication or shutdown failure is reported and never triggers process killing.
 
-Cancel leaves the old process and files untouched. The existing persistence
-heartbeat also runs while obsolete persistence remains, even with no current console.
-If an old R session subsequently exits, the heartbeat removes its bootstrap and
-removes the registry once the remaining sessions have exited.
+Cancel leaves the old process and files untouched. If an old R session later
+exits while detached, its saved files are cleaned on the next successful new
+console launch or an explicit cleanup. There is no periodic cleanup heartbeat.
 
 A successfully started new R Console schedules cleanup of already-ended sessions.
 Living incompatible sessions keep their historical files, bootstraps and indexed

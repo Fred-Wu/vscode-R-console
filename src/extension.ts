@@ -28,7 +28,7 @@ import {
 } from "./Runtime/sessions/persistentSessionRegistry";
 import { manageLegacySessions, closeLegacyConsoleView, closeSelectedLegacySession } from "./Terminal/rTerminal/legacySessionNotice";
 import { readSessionRegistryKey } from "./Runtime/sessions/sessionRegistryKey";
-import { ReplayLifecycle } from "./Runtime/sessions/replayLifecycle";
+import { ReplayLifecycle, REPLAY_SAVE_BUDGET_MS } from "./Runtime/sessions/replayLifecycle";
 import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
 import { retryNativeHost, sessionFailure } from "./Runtime/sessions/sessionFailure";
 
@@ -1435,15 +1435,20 @@ async function cleanupPersistentSessions(retry = false): Promise<void> {
 }
 
 /** A retry may finish a failed lifecycle save, but never captures live replay. */
-function flushPendingReplay(): Promise<void> {
+function flushPendingReplay(deadline?: number): Promise<void> {
   const registry = persistentRegistry;
   if (!registry) return Promise.resolve();
-  return replayLifecycle.flush((entries, canContinue) => registry.save(entries, canContinue));
+  return replayLifecycle.flush((entries, canContinue) => registry.save(entries, canContinue), deadline);
 }
 
 /** Called only on extension deactivation (restart, reload or shutdown). */
 async function persistPersistentSessions(): Promise<void> {
+  const deadline = Date.now() + REPLAY_SAVE_BUDGET_MS;
   for (const record of new Set(rTerminalToRecord.values())) {
+    if (Date.now() >= deadline) {
+      void vscode.window.showErrorMessage("R Console could not capture all optional console replay before shutdown. The R sessions remain available.");
+      break;
+    }
     if (!record.rTerminal.isRunning()) continue;
     try {
       const terminalName = captureCustomConsoleName(record);
@@ -1456,5 +1461,5 @@ async function persistPersistentSessions(): Promise<void> {
       void vscode.window.showErrorMessage("R Console could not capture optional console replay. The R session remains available.");
     }
   }
-  await flushPendingReplay();
+  await flushPendingReplay(deadline);
 }

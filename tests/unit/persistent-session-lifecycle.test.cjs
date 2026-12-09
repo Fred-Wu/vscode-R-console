@@ -225,9 +225,14 @@ test('deactivation captures a busy console immediately and does not resave an un
   const detached = session(), active = session();
   const record = lifecycleRecord(f, detached);
   const busy = lifecycleRecord(f, active);
-  busy.rTerminal.canAutosave = () => { throw new Error('must not wait for idle'); };
+  busy.rTerminal.mode = 'executing';
   const saved = [];
-  f.registry.save = async entries => { saved.push(entries.map(row => row.terminal.runtime.sessionId)); return true; };
+  f.registry.save = async (entries, canContinue) => {
+    assert.ok(canContinue());
+    assert.ok(canContinue.deadline - Date.now() <= 3500, 'save leaves disposal time within VS Code deactivation');
+    saved.push(entries.map(row => row.terminal.runtime.sessionId));
+    return true;
+  };
   await f.detachPersistentSessions([{ attachedRecord: record }]);
   await f.deactivate();
   assert.deepEqual(saved, [[detached.terminal.runtime.sessionId], [active.terminal.runtime.sessionId]]);
@@ -250,7 +255,7 @@ for (const openManager of [false, true]) test(`native panel rename is saved with
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   f.registry.hasLegacyPersistence = false;
   let snapshots = 0, saves = 0, savedName;
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0,
+  const terminal = { isRunning: () => true,
     preserveTerminalName() {}, exportPersistentState: () => { snapshots++; return entry.terminal; } };
   const panel = { name: 'R Console' };
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, terminal: panel, location: { kind: 'panel' } });
@@ -263,8 +268,8 @@ for (const openManager of [false, true]) test(`native panel rename is saved with
   assert.equal(saves, 2);
   const exported = snapshots;
   await f.persistPersistentSessions();
-  assert.equal(snapshots, exported);
-  assert.equal(saves, 2);
+  assert.equal(snapshots, exported + 1, 'lifecycle capture precedes duplicate detection');
+  assert.equal(saves, 2, 'unchanged replay must not launch another save');
   panel.name = 'R Console';
   if (openManager) f.collectManagedPersistentSessions();
   await f.persistPersistentSessions();
@@ -333,7 +338,7 @@ test('pending attachment keeps discovered replay out of the save pipeline', asyn
   entry.terminal.ui.replay.lines = [];
   const id = entry.terminal.runtime.sessionId;
   f.persistentSessionRecords.set(id, entry);
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0, exportPersistentState: () => undefined };
+  const terminal = { isRunning: () => true, exportPersistentState: () => undefined };
   f.rTerminalToRecord.set(terminal, { sessionId: id, rTerminal: terminal, location: entry.location });
   const [managed] = f.collectManagedPersistentSessions();
   assert.equal(managed.entry.runtimeOnly, true);
@@ -494,7 +499,7 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
   const f = await fixture(t), { session } = require('../helpers/persistent-session.cjs');
   const current = session(), old = session({ protocolVersion: 2 });
   f.registry.legacySessions = [old];
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0, exportPersistentState: () => current.terminal };
+  const terminal = { isRunning: () => true, exportPersistentState: () => current.terminal };
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: current.location });
   f.vscode.window.showQuickPick = async (items, options) => {
     if (!options.canPickMany) {

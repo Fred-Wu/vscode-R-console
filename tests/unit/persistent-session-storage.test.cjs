@@ -490,7 +490,7 @@ test('first persistence save removes leftover bootstrap and registry only for al
   assert.equal(fs.existsSync(file), false);
 });
 
-for (const recovery of ['heartbeat', 'forget']) {
+for (const recovery of ['new console', 'forget']) {
   test(`partial legacy cleanup clears a recovered failure through ${recovery}`, async t => {
     const f = fixture(t), first = await runtimeProcess(t), second = await runtimeProcess(t);
     const old = [session({ protocolVersion: 2, pid: first.pid }), session({ protocolVersion: 3, pid: second.pid })];
@@ -518,7 +518,7 @@ for (const recovery of ['heartbeat', 'forget']) {
     await registry.save([]);
     assert.equal(removals, 1, 'contention observes the retry delay');
     blocked = false; now += 5001;
-    if (recovery === 'heartbeat') await registry.save([]);
+    if (recovery === 'new console') assert.equal(await registry.cleanup(undefined, true), true);
     else assert.equal(await registry.forgetLegacySession(old[0]), true);
     assert.equal(fs.existsSync(bootstraps[0]), false);
     assert.equal(fs.existsSync(bootstraps[1]), true);
@@ -584,22 +584,22 @@ for (const cleanupError of [undefined, 'EBUSY', 'EACCES']) test(`last incompatib
   assert.equal(registry.hasLegacyPersistence, true);
   f.events.length = 0;
   await old.stop();
-  assert.deepEqual(registry.legacySessions, [], 'manager inspection may prune before the heartbeat');
-  assert.equal(registry.hasLegacyPersistence, true, 'the idle heartbeat must still schedule cleanup');
+  assert.deepEqual(registry.legacySessions, [], 'manager inspection may prune before the next cleanup');
+  assert.equal(registry.hasLegacyPersistence, true, 'ended legacy runtime still requires cleanup');
   assert.equal(registry.hasPendingCleanup, true);
-  assert.equal(registry.hasLegacyPersistence, true, 'the persistence callback must still see the work');
+  assert.equal(registry.hasLegacyPersistence, true, 'the next explicit cleanup must still see the work');
   const historical = registry.historical.find(store => store.filePath === f.file);
   const write = historical.writeRegistryRows.bind(historical);
   if (cleanupError) {
     historical.writeRegistryRows = async () => { throw Object.assign(new Error('cleanup denied'), { code: cleanupError }); };
-    assert.equal(await registry.save([]), false);
+    assert.equal(await registry.cleanup(), false);
     assert.equal(fs.existsSync(f.file), true);
     assert.equal(registry.hasLegacyPersistence, true);
     assert.equal(registry.hasPendingCleanup, true);
     historical.writeRegistryRows = write;
     registry.retry();
   }
-  assert.equal(await registry.save([]), true);
+  assert.equal(await registry.cleanup(), true);
   assert.equal(fs.existsSync(f.file), false);
   assert.equal(registry.hasLegacyPersistence, false);
   assert.equal(registry.hasPendingCleanup, false);

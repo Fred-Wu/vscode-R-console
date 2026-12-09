@@ -2,8 +2,12 @@ import { createHash } from "crypto";
 import type { PersistedConsoleRecord } from "./persistentSessionRegistry";
 
 type Snapshot = { entry: PersistedConsoleRecord; digest: string };
-type Save = (entries: PersistedConsoleRecord[], canContinue: () => boolean) => Promise<boolean>;
-const SAVE_BUDGET_MS = 8000;
+export type ReplaySaveCheck = (() => boolean) & { readonly deadline?: number };
+type Save = (entries: PersistedConsoleRecord[], canContinue: ReplaySaveCheck) => Promise<boolean>;
+// VS Code gives the extension host at most five seconds to deactivate.
+// Reserve 1.5s for extension resource disposal, and 1.5s of saving for commit.
+export const REPLAY_SAVE_BUDGET_MS = 3500;
+export const REPLAY_COMMIT_RESERVE_MS = 1500;
 
 /** Replay is optional: only explicit lifecycle events capture a new snapshot. */
 export class ReplayLifecycle {
@@ -11,7 +15,7 @@ export class ReplayLifecycle {
   private readonly saved = new Map<string, string>();
   private queue: Promise<void> = Promise.resolve();
   constructor(private readonly isLive: (entry: PersistedConsoleRecord) => boolean,
-    private readonly onError: () => void, private readonly budgetMs = SAVE_BUDGET_MS) {}
+    private readonly onError: () => void, private readonly budgetMs = REPLAY_SAVE_BUDGET_MS) {}
 
   private snapshot(entry: PersistedConsoleRecord): Snapshot {
     // Clone at the lifecycle event; later terminal mutations cannot change this save.
@@ -34,12 +38,20 @@ export class ReplayLifecycle {
     this.saved.delete(id);
   }
 
-  flush(save: Save): Promise<void> {
-    const deadline = Date.now() + this.budgetMs;
+  flush(save: Save, requestedDeadline = Date.now() + this.budgetMs): Promise<void> {
+    const deadline = Math.min(requestedDeadline, Date.now() + this.budgetMs);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      if (this.pending.size) this.onError();
+      return Promise.resolve();
+    }
     let expired = false;
-    const canContinue = () => !expired && Date.now() < deadline;
+    const canContinue: ReplaySaveCheck = Object.assign(() => !expired && Date.now() < deadline, { deadline });
     const work = this.queue.then(async () => {
-      if (!canContinue()) return;
+      if (!canContinue()) {
+        if (!expired && this.pending.size) this.onError();
+        return;
+      }
       const batch: Snapshot[] = [];
       for (const [id, snapshot] of this.pending) {
         if (!this.isLive(snapshot.entry)) this.forget(id);
@@ -59,7 +71,7 @@ export class ReplayLifecycle {
     this.queue = work.catch(() => {});
     let timer: NodeJS.Timeout | undefined;
     const bounded = new Promise<void>(resolve => {
-      timer = setTimeout(() => { expired = true; this.onError(); resolve(); }, this.budgetMs);
+      timer = setTimeout(() => { expired = true; this.onError(); resolve(); }, remaining);
     });
     return Promise.race([work.catch(() => { if (!expired) this.onError(); }), bounded])
       .finally(() => { expired = true; if (timer) clearTimeout(timer); });

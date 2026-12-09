@@ -100,7 +100,7 @@ test('registration failure must expire after its unregistered runtime exits',asy
   assert.equal(registry.failure,undefined);
 });
 
-test('a registration budget exhaustion should not notify once per queued session per heartbeat',async t=>{
+test('a registration budget exhaustion should not notify once per queued session on each save',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pr123-budget-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const {PersistentSessionStorage}=loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
   let now=Date.now();const originalNow=Date.now;Date.now=()=>now;t.after(()=>Date.now=originalNow);

@@ -7,6 +7,7 @@ import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../../T
 import type { RuntimeSessionReconnectInfo } from "../backend/runtimeBackend";
 import { BackendAuthenticationError } from "../backend/backendAuthentication";
 import { ReplaySaveHelper } from "./replaySaveHelper";
+import { REPLAY_COMMIT_RESERVE_MS, type ReplaySaveCheck } from "./replayLifecycle";
 import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionDiscovery } from "./sessionReconnectStore";
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
@@ -21,9 +22,31 @@ const KEY_READ_CONCURRENCY = 4;
 const KEY_READ_BUDGET_MS = 5000;
 class RegistryLimitError extends Error {}
 class PersistenceDeferred extends Error {}
-type PersistenceCheck = () => boolean;
+type PersistenceCheck = ReplaySaveCheck;
 function checkPersistence(canContinue?: PersistenceCheck): void {
   if (canContinue && !canContinue()) throw new PersistenceDeferred();
+}
+
+/** End the key phase before the overall lifecycle deadline, even if a Unix
+ * broker or an injected reader has not returned. Wipe any late key copy. */
+function readKeyBeforeDeadline(readKey: SessionRegistryKeyReader, identity: SessionRegistryIdentity, deadline: number): Promise<Buffer> {
+  if (Date.now() >= deadline) return Promise.reject(new SessionFailure("key", "timeout"));
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    const timeout = () => { expired = true; reject(new SessionFailure("key", "timeout")); };
+    const timer = setTimeout(timeout, Math.max(1, deadline - Date.now()));
+    Promise.resolve().then(() => {
+      if (expired || Date.now() >= deadline) throw new SessionFailure("key", "timeout");
+      return readKey(identity);
+    }).then(key => {
+      clearTimeout(timer);
+      if (expired || Date.now() >= deadline) { key.fill(0); if (!expired) timeout(); }
+      else resolve(key);
+    }, error => {
+      clearTimeout(timer);
+      if (!expired) reject(error);
+    });
+  });
 }
 
 async function readRegistryFile(file: string, canContinue?: PersistenceCheck): Promise<string | undefined> {
@@ -534,7 +557,8 @@ export class PersistentSessionRegistry {
         failure = new SessionFailure("lock", "timeout");
         child.kill();
       };
-      let timer = setTimeout(timeout, 3000);
+      const remainingLockTime = () => Math.max(1, Math.min(3000, (canContinue?.deadline ?? Infinity) - Date.now()));
+      let timer = setTimeout(timeout, remainingLockTime());
       child.stdin!.on("error", () => { /* Exit reports failure; no credentials travel here. */ });
       child.stdout!.on("data", (chunk: Buffer) => {
         if (failure) return;
@@ -546,8 +570,10 @@ export class PersistentSessionRegistry {
         } else if (ready === "locked\n") {
           ran = true;
           clearTimeout(timer);
-          // The combined helper must not hold a lock indefinitely on shutdown.
-          if (helper) timer = setTimeout(timeout, 3000);
+          // Lifecycle saves share one absolute deadline across key retrieval,
+          // lock acquisition and commitment. Ordinary lock-only operations
+          // retain the existing asynchronous-write behavior.
+          if (helper || canContinue?.deadline !== undefined) timer = setTimeout(timeout, remainingLockTime());
           work = Promise.resolve().then(async () => {
             assertLocked();
             const temporary = await action();
@@ -675,9 +701,11 @@ export class PersistentSessionRegistry {
     if (this.disposed || !this.writable) return false;
     // On Windows the existing verified key client and lock/commit code run in
     // one process. Unix already retrieves keys without spawning a helper.
+    const saveDeadline = canContinue?.deadline ?? Date.now() + KEY_READ_BUDGET_MS + 3000;
     const helper = this.combineSaveHelper
-      ? new ReplaySaveHelper(this.nativeHelper, this.filePath + ".lock", Date.now() + KEY_READ_BUDGET_MS + 3000)
+      ? new ReplaySaveHelper(this.nativeHelper, this.filePath + ".lock", saveDeadline)
       : undefined;
+    let batchKeys: PromiseSettledResult<Buffer>[] = [];
     try {
       checkPersistence(canContinue);
       const owned = records.map(record => ({ record, identity: identityOf(record) }));
@@ -688,13 +716,34 @@ export class PersistentSessionRegistry {
       const opaque = [...this.encryptedRecords.values()].filter(row => isProcessAlive(row.pid) && !identities.includes(identityKey(row)));
       const alive = owned.filter(item => isProcessAlive(item.identity!.pid));
       if (alive.length + opaque.length > MAX_REGISTRY_SESSIONS) throw new RegistryLimitError();
-      const deadline = Date.now() + KEY_READ_BUDGET_MS;
+      const deadline = Math.min(Date.now() + KEY_READ_BUDGET_MS, saveDeadline - REPLAY_COMMIT_RESERVE_MS);
+      const batch = new Map<string, PromiseSettledResult<Buffer>>();
+      if (helper) {
+        // Do not ask the helper for keys already known to be unavailable or
+        // for opaque, unchanged sessions outside the current save.
+        const candidates = alive.map(item => item.identity!).filter(identity =>
+          (this.failedKeys.get(identityKey(identity))?.retryAt ?? 0) <= Date.now());
+        if (candidates.length && Date.now() < deadline) {
+          try { batchKeys = await helper.readKeys(candidates, deadline); }
+          catch (reason) { batchKeys = candidates.map(() => ({ status: "rejected", reason })); }
+          candidates.forEach((identity, index) => batch.set(identityKey(identity), batchKeys[index]));
+        }
+      }
+      const readKey: SessionRegistryKeyReader = async identity => {
+        if (!helper) return readKeyBeforeDeadline(this.readKey, identity, deadline);
+        const result = batch.get(identityKey(identity));
+        if (!result) throw new SessionFailure("key", "timeout");
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      };
       const encrypted = await mapRegistryEntries(alive, async ({ record, identity }): Promise<PromiseSettledResult<EncryptedSession>> => {
         let key: Buffer | undefined;
         try {
           checkPersistence(canContinue);
-          if (this.disposed || Date.now() >= deadline) throw new Error("Registry key retrieval budget exhausted");
-          key = await this.keyFor(identity!, helper ? identity => helper.readKey(identity) : undefined);
+          if (this.disposed) throw new Error("Registry disposed before saving");
+          key = await this.keyFor(identity!, readKey);
+          // A successful key obtained before the cutoff remains usable in
+          // the commit phase, even when another broker exhausted the budget.
           checkPersistence(canContinue);
           const iv = randomBytes(12);
           const cipher = createCipheriv("aes-256-gcm", key, iv);
@@ -744,7 +793,10 @@ export class PersistentSessionRegistry {
       this.writeFailed(error instanceof RegistryLimitError ? new SessionFailure("save", "invalid") : error,
         "save");
       return false;
-    } finally { helper?.dispose(); }
+    } finally {
+      for (const result of batchKeys) if (result.status === "fulfilled") result.value.fill(0);
+      helper?.dispose();
+    }
   }
 }
 
@@ -1107,13 +1159,14 @@ export class PersistentSessionStorage {
       await this.saveLegacyCatalog();
       const failures: SessionFailure[] = [];
       let complete = true;
-      const deadline = Date.now() + KEY_READ_BUDGET_MS;
+      const deadline = Math.min(Date.now() + KEY_READ_BUDGET_MS, (batch.canContinue?.deadline ?? Infinity) - REPLAY_COMMIT_RESERVE_MS);
       await mapRegistryEntries(batch.runtimes, async entry => {
         const identity = identityOf(entry)!;
         const id = identityKey(identity);
         if (!isProcessAlive(identity.pid) || this.registered.has(id)) return;
         try {
           if (this.registrationFailures.has(id)) throw this.registrationFailures.get(id);
+          checkPersistence(batch.canContinue);
           if (this.disposed || Date.now() >= deadline) throw new Error("Runtime registration budget exhausted");
           await this.registerRuntime(entry.terminal.runtime, entry.terminal.options);
         } catch (error) {

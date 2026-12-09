@@ -79,12 +79,18 @@ fn transfer(pipe: HANDLE, bytes: &mut [u8], read: bool, deadline: Instant) -> io
 }
 
 fn exchange(id: &str, pid: u32, request: &mut [u8], is_key: bool) -> io::Result<Vec<u8>> {
+    exchange_until(id, pid, request, is_key, Instant::now() + Duration::from_secs(3))
+}
+
+fn exchange_until(id: &str, pid: u32, request: &mut [u8], is_key: bool, deadline: Instant) -> io::Result<Vec<u8>> {
     if !crate::sessions::registry_key::valid_session_id(id) || (pid == 0 && &request[..4] != b"RCI1") {
         return Err(io::Error::other("invalid session key identity"));
     }
     let name: Vec<u16> = format!(r"\\.\pipe\r-console-key-{id}").encode_utf16().chain(Some(0)).collect();
-    let deadline = Instant::now() + Duration::from_secs(3);
     let pipe = loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "session key transfer timed out"));
+        }
         // Identification lets the server inspect our identity without impersonating us.
         let raw = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING,
             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, null_mut()) };
@@ -132,9 +138,17 @@ pub(crate) fn read(id: &str, pid: u32) -> io::Result<crate::sessions::registry_k
 }
 
 pub(crate) fn read_secret(id: &str, pid: u32, magic: &[u8; 4]) -> io::Result<crate::sessions::registry_key::Key> {
+    read_secret_until(id, pid, magic, Instant::now() + Duration::from_secs(3))
+}
+
+pub(crate) fn read_until(id: &str, pid: u32, deadline: Instant) -> io::Result<crate::sessions::registry_key::Key> {
+    read_secret_until(id, pid, b"RCK1", deadline.min(Instant::now() + Duration::from_secs(3)))
+}
+
+fn read_secret_until(id: &str, pid: u32, magic: &[u8; 4], deadline: Instant) -> io::Result<crate::sessions::registry_key::Key> {
     let mut request = [0; 37];
     request[..4].copy_from_slice(magic);
-    let mut response = exchange(id, pid, &mut request, true)?;
+    let mut response = exchange_until(id, pid, &mut request, true, deadline)?;
     let key = crate::sessions::registry_key::Key { bytes: response.as_slice().try_into().unwrap() };
     response.fill(0);
     Ok(key)

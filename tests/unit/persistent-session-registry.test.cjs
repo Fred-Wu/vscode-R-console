@@ -388,7 +388,7 @@ test("queued snapshots coalesce while one runtime key request is in flight", asy
   assert.equal(keys.read(file).sessions[0].terminal.ui.replay.lines[0], "snapshot 49");
 });
 
-test("missing runtime keys back off so heartbeat saves do not repeatedly block shutdown", async t => {
+test("missing runtime keys back off across explicit save attempts", async t => {
   const { file } = fixture(t, { sessions: [] });
   let calls = 0;
   const registry = new PersistentSessionRegistry(file, async () => { calls++; throw new Error("Missing runtime"); });

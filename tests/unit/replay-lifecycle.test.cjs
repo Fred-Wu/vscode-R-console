@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { ReplayLifecycle } = require('../helpers/load-source.cjs')('src/Runtime/sessions/replayLifecycle.ts');
+const { ReplayLifecycle, REPLAY_SAVE_BUDGET_MS, REPLAY_COMMIT_RESERVE_MS } = require('../helpers/load-source.cjs')('src/Runtime/sessions/replayLifecycle.ts');
 const entry = (id = 'a', line = 'old') => ({ terminal: { runtime: { sessionId: id }, ui: { replay: { lines: [line] } } } });
 
 test('lifecycle captures only the requested snapshot and does not save unchanged replay twice', async () => {
@@ -53,4 +53,21 @@ test('overlapping lifecycle requests coalesce pending snapshots and preserve new
   const second = life.flush(async rows => { saves.push(rows); return true; });
   release(); await Promise.all([first, second]);
   assert.deepEqual(saves, [[entry()], [entry('a', 'new')]]);
+});
+
+test('the absolute save deadline includes capture and reserves time for commit and disposal', async () => {
+  assert.equal(REPLAY_SAVE_BUDGET_MS, 3500);
+  assert.equal(REPLAY_COMMIT_RESERVE_MS, 1500);
+  assert.ok(REPLAY_SAVE_BUDGET_MS < 5000);
+  const errors = [];
+  const life = new ReplayLifecycle(() => true, () => errors.push('expired'));
+  life.capture(entry());
+  const deadline = Date.now() + 1000;
+  await life.flush(async (_rows, canContinue) => {
+    assert.equal(canContinue.deadline, deadline);
+    assert.ok(canContinue());
+    return false;
+  }, deadline);
+  await life.flush(async () => { throw new Error('expired capture must not start saving'); }, Date.now() - 1);
+  assert.deepEqual(errors, ['expired']);
 });
