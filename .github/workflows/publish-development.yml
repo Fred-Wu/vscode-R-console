@@ -1,0 +1,127 @@
+name: Publish development release
+
+on:
+  workflow_call:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  publish:
+    concurrency:
+      group: publish-development
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check development release ancestry
+        id: publication
+        run: |
+          published=$(git ls-remote --tags origin refs/tags/development)
+          if [[ -n "$published" ]]; then
+            git fetch --force origin refs/tags/development:refs/tags/development
+            if git merge-base --is-ancestor 'refs/tags/development^{commit}' "$GITHUB_SHA"; then
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+            else
+              status=$?
+              if [[ "$status" -ne 1 ]]; then
+                exit "$status"
+              fi
+              echo "Skipping a commit that does not descend from the published development release."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Extract development release notes
+        if: steps.publication.outputs.publish == 'true'
+        run: |
+          # Prefer Unreleased; otherwise use the most recent versioned section.
+          # Exclude section headings so the pre-release notes have no version or date.
+          awk '
+            /^## / {
+              if (found) exit
+              if ($0 == "## Unreleased") {
+                found = 1
+                next
+              }
+              next
+            }
+            found { print }
+          ' CHANGELOG.md > development-release-notes.md
+          if ! grep -q '[^[:space:]]' development-release-notes.md; then
+            awk '
+              /^## / {
+                if (found) exit
+                found = 1
+                next
+              }
+              found { print }
+            ' CHANGELOG.md > development-release-notes.md
+          fi
+          if ! grep -q '[^[:space:]]' development-release-notes.md; then
+            printf 'Development build from main.\n' > development-release-notes.md
+          fi
+
+      - name: Download VSIX artifacts
+        if: steps.publication.outputs.publish == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vsix-*
+          merge-multiple: true
+          path: release-artifacts
+
+      - name: Validate VSIX packages
+        if: steps.publication.outputs.publish == 'true'
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const { name, version } = require('./package.json');
+          const targets = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'win32-x64', 'win32-arm64'];
+          const expected = targets.map(target => `${name}-${version}-${target}.vsix`).sort();
+          const actual = fs.readdirSync('release-artifacts').filter(file => file.endsWith('.vsix')).sort();
+          assert.deepEqual(actual, expected, 'Expected exactly one VSIX for each of the six release platforms');
+          for (const file of expected) {
+            const stat = fs.statSync(`release-artifacts/${file}`);
+            assert.ok(stat.isFile() && stat.size > 0, `Missing or empty VSIX: ${file}`);
+          }
+          NODE
+
+      - name: Generate checksums
+        if: steps.publication.outputs.publish == 'true'
+        run: |
+          cd release-artifacts
+          sha256sum *.vsix > SHA256SUMS.txt
+
+      - name: Replace development release
+        if: steps.publication.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view development >/dev/null 2>&1; then
+            gh release delete development --yes
+          fi
+          git tag --force development
+          git push origin development --force
+
+      - name: Publish development release
+        if: steps.publication.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: development
+          name: R Console Development Build
+          body_path: development-release-notes.md
+          prerelease: true
+          make_latest: false
+          files: |
+            release-artifacts/*.vsix
+            release-artifacts/SHA256SUMS.txt
+          fail_on_unmatched_files: true
