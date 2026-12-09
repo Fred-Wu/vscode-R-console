@@ -6,18 +6,22 @@ on:
       - '**/*.md'
       - 'docs/**'
       - '.github/workflows/release.yml'
+      - '.github/workflows/development-release.yml'
+      - '.github/workflows/publish-development.yml'
   push:
-    # main and version tags run this workflow through release.yml.
+    # The release workflows run these tests on main and version tags.
     branches: [dev]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
       - '.github/workflows/release.yml'
+      - '.github/workflows/development-release.yml'
+      - '.github/workflows/publish-development.yml'
   workflow_dispatch:
   workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:

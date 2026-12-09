@@ -55,7 +55,8 @@ trusted build artifact in a reviewed commit before reusing it in another release
 Changes to the Windows manifest, build script, or icon require a Windows runtime version bump.
 
 The [release workflow](.github/workflows/release.yml) publishes the platform VSIX
-packages to the VS Code Marketplace and Open VSX using trusted publishing.
+packages to the VS Code Marketplace and Open VSX using trusted publishing
+when a `v*` version tag is pushed.
 
 ## Implementation and Testing
 
@@ -115,9 +116,17 @@ The package test inspects the generated VSIX for the current platform.
 
 CI runs on Linux, Windows and macOS for pull requests and pushes to `dev` when
 the changed files pass its path filters. Changes confined to Markdown files,
-`docs/` or `.github/workflows/release.yml` do not trigger that workflow. The
-release workflow invokes the same tests for eligible pushes to `main` and version
-tags; packaging and publishing depend on those tests passing.
+`docs/` or the release workflow files skip CI. Eligible pushes to `main` and
+version tags run the same tests before packaging. A newer push to `main`
+cancels older tests and packaging. To publish a development build manually,
+open **Actions → Development VSIX → Run workflow** and select `main`.
+Manual development runs and merges share the same build cancellation rule.
+Using **Re-run jobs** gives that run a separate build slot, so it cannot cancel
+another run's tests or packaging.
+Once a development release starts publishing, it finishes before another can
+replace it. Publication skips commits that precede the current development
+release. Documentation-only changes to `main` still allow the preceding build
+to publish. Formal releases are triggered by version tags.
 The runtime build workflow checks all six target platforms when relevant files change in pull requests or pushes to `main` and `dev`.
 Native graphics, interactive VS Code UI behavior, and external package integrations
 remain covered by the manual checklist.

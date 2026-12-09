@@ -4,7 +4,7 @@
 
 <a href="https://marketplace.visualstudio.com/items?itemName=RConsole.vsc-r-console"><img src="https://img.shields.io/github/v/release/Fred-Wu/vscode-R-console?label=release&amp;color=44cc11" alt="Release"></a>
 <a href="https://github.com/Fred-Wu/vscode-R-console/releases/tag/development"><img src="https://img.shields.io/github/package-json/v/Fred-Wu/vscode-R-console/main?label=dev&amp;color=33cc11" alt="Development version"></a>
-<a href="https://github.com/Fred-Wu/vscode-R-console/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Fred-Wu/vscode-R-console/release.yml?branch=main&label=ci" alt="CI"></a>
+<a href="https://github.com/Fred-Wu/vscode-R-console/actions/workflows/development-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Fred-Wu/vscode-R-console/development-release.yml?branch=main&label=ci" alt="CI"></a>
 
 <!-- badges: end -->
 
