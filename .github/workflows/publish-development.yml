@@ -78,6 +78,23 @@ jobs:
           merge-multiple: true
           path: release-artifacts
 
+      - name: Validate VSIX packages
+        if: steps.publication.outputs.publish == 'true'
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const { name, version } = require('./package.json');
+          const targets = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'win32-x64', 'win32-arm64'];
+          const expected = targets.map(target => `${name}-${version}-${target}.vsix`).sort();
+          const actual = fs.readdirSync('release-artifacts').filter(file => file.endsWith('.vsix')).sort();
+          assert.deepEqual(actual, expected, 'Expected exactly one VSIX for each of the six release platforms');
+          for (const file of expected) {
+            const stat = fs.statSync(`release-artifacts/${file}`);
+            assert.ok(stat.isFile() && stat.size > 0, `Missing or empty VSIX: ${file}`);
+          }
+          NODE
+
       - name: Generate checksums
         if: steps.publication.outputs.publish == 'true'
         run: |

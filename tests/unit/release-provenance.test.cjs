@@ -30,6 +30,7 @@ function evaluate(expression, context) {
 
 test("development builds isolate reruns and publish only after successful builds", () => {
   const ci = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"));
+  const runtime = yaml.load(fs.readFileSync(path.join(root, ".github/workflows/build-sidecar.yml"), "utf8"));
   const group = (expression, event_name, run_id, run_attempt) => expression.replace(/\$\{\{(.*?)\}\}/g,
     (_, value) => vm.runInNewContext(value, {
       github: { workflow: "Development VSIX", ref: "refs/heads/main", event_name, run_id, run_attempt },
@@ -50,8 +51,9 @@ test("development builds isolate reruns and publish only after successful builds
   assert.notEqual(publication.jobs.publish.concurrency.group, development.jobs.build.concurrency.group);
   const buildGroup = development.jobs.build.concurrency.group;
   assert.equal(group(buildGroup, "push", 1, 1), group(buildGroup, "workflow_dispatch", 2, 1));
-  for (const expression of [buildGroup, ci.concurrency.group]) {
-    for (const event of ["push", "workflow_dispatch"]) {
+  for (const expression of [buildGroup, ci.concurrency.group, runtime.concurrency.group]) {
+    for (const event of ["push", "workflow_dispatch", "pull_request"]) {
+      assert.equal(group(expression, event, 1, 1), group(expression, event, 2, 1));
       assert.notEqual(group(expression, event, 1, 2), group(expression, event, 2, 1));
       assert.notEqual(group(expression, event, 1, 2), group(expression, event, 2, 2));
     }
@@ -65,6 +67,43 @@ test("development builds isolate reruns and publish only after successful builds
       }
     }
   }
+});
+
+test("development publication requires all six VSIX packages before replacing the release", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-artifacts-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const artifacts = path.join(directory, "release-artifacts");
+  fs.mkdirSync(artifacts);
+  const metadata = { name: "vsc-r-console", version: "0.6.1" };
+  fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify(metadata));
+  const packages = job.strategy.matrix.include.map(({ target }) => `${metadata.name}-${metadata.version}-${target}.vsix`);
+  for (const file of packages) fs.writeFileSync(path.join(artifacts, file), "VSIX fixture");
+  const steps = publication.jobs.publish.steps;
+  const validation = steps.find(entry => entry.name === "Validate VSIX packages");
+  const names = steps.map(entry => entry.name);
+  assert.ok(names.indexOf(validation.name) > names.indexOf("Download VSIX artifacts"));
+  assert.ok(names.indexOf(validation.name) < names.indexOf("Generate checksums"));
+  assert.ok(names.indexOf(validation.name) < names.indexOf("Replace development release"));
+  const run = () => spawnSync(bash, ["-e", "-o", "pipefail", "-c", validation.run], {
+    cwd: directory, encoding: "utf8",
+  });
+  assert.equal(run().status, 0);
+  for (const file of packages) {
+    const filePath = path.join(artifacts, file);
+    fs.unlinkSync(filePath);
+    assert.notEqual(run().status, 0, `Missing ${file} must stop publication`);
+    fs.writeFileSync(filePath, "");
+    assert.notEqual(run().status, 0, `Empty ${file} must stop publication`);
+    fs.writeFileSync(filePath, "VSIX fixture");
+  }
+  const extra = path.join(artifacts, "vsc-r-console-0.6.0-linux-x64.vsix");
+  fs.writeFileSync(extra, "Unexpected package");
+  assert.notEqual(run().status, 0);
+  fs.unlinkSync(extra);
+  const missing = path.join(artifacts, packages[0]);
+  fs.unlinkSync(missing);
+  fs.writeFileSync(extra, "Wrong version, still six files");
+  assert.notEqual(run().status, 0);
 });
 
 test("development publication checks the live tag and allows documentation-only main updates", (t) => {
