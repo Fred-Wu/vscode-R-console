@@ -5,14 +5,15 @@ const loadSource = require('../helpers/load-source.cjs');
 async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
-  const registry = {
-    hasLegacyPersistence: true, canSaveReplay: true, legacySessions: [], nativeHelper: "/helper",
+  const registry = startup.registry ?? {
+    hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
     discovery: startup.discovery ?? { complete: true },
     discover: async () => {
       events.push('discover');
       if (!discovered) { discovered = true; registry.legacySessions = await startup.discover?.() ?? []; }
       return initialSessions;
     },
+    clearReplay: async () => { events.push('clear-replay'); },
     restoreReplay: async entry => { events.push('replay'); return entry; },
     save: async () => { events.push('save'); return true; },
     cleanup: async () => { events.push('cleanup'); return true; },
@@ -20,25 +21,27 @@ async function fixture(t, initialSessions = [], startup = {}) {
   };
   const disposable = () => ({ dispose() {} });
   const vscode = {
+    Uri: { joinPath: (base, ...parts) => ({ fsPath: [base.fsPath, ...parts].join('/') }) },
     Disposable: class { constructor(fn) { this.dispose = fn; } },
     workspace: { isTrusted: true, workspaceFolders: [], getConfiguration: () => ({ get: () => true }), onDidChangeConfiguration: disposable },
     window: { terminals: [], tabGroups: { all: [], onDidChangeTabs: disposable },
       onDidOpenTerminal: disposable, onDidChangeActiveTerminal: disposable, onDidCloseTerminal: disposable,
       onDidChangeActiveColorTheme: disposable, showErrorMessage(message) { errors.push(message); },
+      createTerminal(options) { return { name: options.name, show() {}, dispose() {} }; },
       showWarningMessage(message) { warnings.push(message); }, showInformationMessage(message) { information.push(message); },
     },
     commands: { registerCommand: disposable, executeCommand() {} },
   };
   const api = loadSource('src/extension.ts', {
     vscode,
-    './Terminal/rTerminal': { RTerminal: class { constructor() { events.push('start'); throw new Error('runtime constructor reached'); } }, resolveRTerminalOptions: () => options },
+    './Terminal/rTerminal': { RTerminal: startup.Terminal ?? class { constructor() { events.push('start'); throw new Error('runtime constructor reached'); } }, resolveRTerminalOptions: () => options },
     './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: () => shutdown() }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
     './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid, isProcessAlive: pid => { try { process.kill(pid, 0); return true; } catch { return false; } } },
     './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
     './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); }, closeSelectedLegacySession: async (_registry, entry) => { events.push('legacy-close'); registry.legacySessions = registry.legacySessions.filter(item => item !== entry); } },
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord']);
+  }, {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -173,59 +176,6 @@ for (const blocked of ['untrusted', 'invalid R options']) {
   });
 }
 
-test('heartbeat handles old-session exit without any current console and stops when cleanup is complete', async t => {
-  const f = await fixture(t);
-  f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['save']);
-  f.registry.hasLegacyPersistence = false;
-  f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['save']);
-});
-
-test('heartbeat retries pending current-protocol cleanup without treating the stopped session as running', async t => {
-  const f = await fixture(t);
-  f.registry.hasLegacyPersistence = false;
-  f.registry.hasPendingCleanup = true;
-  f.registry.cleanupRetryable = true;
-  f.registry.canSaveReplay = false;
-  f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['cleanup']);
-  f.registry.cleanupRetryable = false;
-  f.heartbeat(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['cleanup'], 'pending but paused cleanup cannot schedule more attempts');
-});
-
-for (const idleOnReturn of [false, true]) test(`deferred cleanup resumes at the next idle heartbeat while replay saving is paused (idleOnReturn=${idleOnReturn})`, async t => {
-  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
-  f.registry.canSaveReplay = false;
-  f.registry.failure = { code: 'ENOSPC' };
-  f.persistentSessionRecords.set(entry.terminal.runtime.sessionId, { ...entry, live: false });
-  let idle = true, attempts = 0;
-  const terminal = { isRunning: () => true, canAutosave: () => idle, getPersistenceRevision: () => 0,
-    exportPersistentState() { throw new Error('paused replay must not be rebuilt'); } };
-  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
-  f.registry.cleanup = async canContinue => {
-    attempts++;
-    if (attempts === 1) {
-      await new Promise(resolve => setImmediate(resolve));
-      idle = false;
-      assert.equal(canContinue(), false);
-      idle = idleOnReturn;
-      return false;
-    }
-    assert.equal(canContinue(), true);
-    return true;
-  };
-  await f.persistPersistentSessions(false, true);
-  assert.equal(attempts, 1);
-  idle = true;
-  await f.persistPersistentSessions(false, true);
-  assert.equal(attempts, 2, 'deferral must retain the cleanup request despite the paused save');
-  await f.persistPersistentSessions(false, true);
-  assert.equal(attempts, 2, 'successful cleanup must retire the request');
-});
-
 test('empty discovery reports no sessions', async t => {
   const f = await fixture(t);
   await f.managePersistentSessions(f.context);
@@ -233,109 +183,68 @@ test('empty discovery reports no sessions', async t => {
   assert.deepEqual(f.events, ['discover']);
 });
 
-test('idle heartbeat and deactivation perform no discovery or replay IO', async t => {
-  const f = await fixture(t);
-  f.registry.hasLegacyPersistence = false;
-  f.heartbeat();
-  await new Promise(resolve => setImmediate(resolve));
-  await f.deactivate();
+test('activation and idle usage create no replay timer or replay IO', async t => {
+  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+  const terminal = { attachment: {}, getPid() {}, onDidChangePid: () => ({ dispose() {} }),
+    isRunning: () => true, exportPersistentState: () => entry.terminal, preserveTerminalName() {} };
+  f.createConsoleRecord(terminal, entry.location);
+  assert.equal(f.heartbeat, undefined);
+  f.collectManagedPersistentSessions();
+  await new Promise(resolve => setTimeout(resolve, 300));
   assert.deepEqual(f.events, []);
 });
 
-test('autosave waits for a quiet main prompt, postpones subsequent execution, and skips unchanged idle state', async t => {
-  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  const { terminal } = require('../helpers/submission-terminal.cjs').createTerminal();
-  f.registry.hasLegacyPersistence = false;
-  let snapshots = 0;
-  terminal.isRunning = () => true;
-  terminal.exportPersistentState = () => { snapshots++; return entry.terminal; };
-  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
-  const autosave = () => f.persistPersistentSessions(false, true);
-  await autosave();
-  assert.equal(snapshots, 1);
-  await autosave();
-  assert.equal(snapshots, 1, 'unchanged idle consoles must not rebuild their history');
-
-  for (const state of [{ mode: 'executing' }, { promptReady: false }, { promptKind: 'cont' },
-    { mode: 'reply' }, { submissionPending: true }, { awaitingExecutionStart: true },
-    { submissionQueue: [{}] }, { pendingConsoleInputLines: ['x'] }, { pendingProgrammaticInput: 'x' }]) {
-    const original = Object.fromEntries(Object.keys(state).map(key => [key, terminal[key]]));
-    Object.assign(terminal, state);
-    terminal.persistenceRevision++;
-    await autosave();
-    assert.equal(snapshots, 1, `must defer for ${JSON.stringify(state)}`);
-    Object.assign(terminal, original);
-  }
-  terminal.runtimeHostAdapter.promptReady = false;
-  terminal.runtimeHostAdapter.promptReady = true;
-  await autosave();
-  assert.equal(snapshots, 1, 'the prompt must settle before saving');
-  terminal.persistenceChangedAt = Date.now() - 1001;
-  await autosave();
-  assert.equal(snapshots, 2, 'save the updated snapshot after execution settles');
-  await autosave();
-  assert.equal(snapshots, 2);
-  terminal.mode = 'executing';
-  await f.persistPersistentSessions();
-  assert.equal(snapshots, 3, 'an explicit final save can capture a busy console');
-});
-
-for (const outcome of ['unchanged', 'changed', 'deferred', 'error']) {
-  test(`slow automatic persistence skips overlapping heartbeats and recovers after ${outcome}`, async t => {
-    const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-    f.registry.hasLegacyPersistence = false;
-    let snapshots = 0, revision = 0, release, saves = 0;
-    const gate = new Promise(resolve => { release = resolve; });
-    t.after(() => release());
-    const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => revision,
-      exportPersistentState: () => { snapshots++; return entry.terminal; } };
-    f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
-    f.registry.save = async () => {
-      if (++saves > 1) return true;
-      await gate;
-      if (outcome === 'error') throw new Error('save failed');
-      return outcome !== 'deferred';
-    };
-    const saving = f.persistPersistentSessions(false, true).catch(error => error);
-    for (let i = 0; i < 3; i++) f.heartbeat();
-    assert.equal(snapshots, 1, 'pending persistence must not rebuild the same replay');
-    assert.equal(saves, 1);
-    if (outcome === 'changed') revision++;
-    release();
-    const result = await saving;
-    if (outcome === 'error') assert.match(result.message, /save failed/);
-    else assert.equal(result, undefined);
-    await f.persistPersistentSessions(false, true);
-    const expected = outcome === 'unchanged' ? 1 : 2;
-    assert.equal(snapshots, expected, 'only changed or unsaved replay needs another snapshot');
-    assert.equal(saves, expected);
-  });
+function lifecycleRecord(f, entry) {
+  const terminal = {
+    attachment: {}, getPid() {}, onDidChangePid: () => ({ dispose() {} }),
+    isRunning: () => true, exportPersistentState: () => entry.terminal,
+    detachPersistentSession: () => entry.terminal, preserveTerminalName() {},
+    setVscodeRSessionTerminal() {}, dispose: async () => {},
+  };
+  return f.createConsoleRecord(terminal, entry.location);
 }
 
-test('explicit saves proceed during automatic persistence without allowing another automatic save', async t => {
-  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
-  let snapshots = 0, revision = 0, release, saves = 0;
+test('detach saves only the selected replay and awaits the bounded save', async t => {
+  const f = await fixture(t), { session } = require('../helpers/persistent-session.cjs');
+  const entry = session(), selected = lifecycleRecord(f, entry);
+  lifecycleRecord(f, session());
+  let release, started;
   const gate = new Promise(resolve => { release = resolve; });
-  t.after(() => release());
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => revision,
-    exportPersistentState: () => { snapshots++; return entry.terminal; } };
-  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
-  f.registry.save = async (_entries, canContinue) => {
-    if (++saves === 1) { await gate; return true; }
-    if (saves === 2) assert.equal(canContinue, undefined);
+  const began = new Promise(resolve => { started = resolve; });
+  f.registry.save = async entries => {
+    assert.deepEqual(entries.map(row => row.terminal.runtime.sessionId), [entry.terminal.runtime.sessionId]);
+    f.events.push('save'); started(); await gate; return true;
+  };
+  const pending = f.detachPersistentSessions([{ attachedRecord: selected }]);
+  let done = false; void pending.then(() => { done = true; });
+  await began; assert.equal(done, false);
+  release(); await pending;
+  assert.deepEqual(f.events, ['save']);
+  assert.equal(f.rTerminalToRecord.size, 1);
+});
+
+test('deactivation captures a busy console immediately and does not resave an unchanged detach', async t => {
+  const f = await fixture(t), { session } = require('../helpers/persistent-session.cjs');
+  const detached = session(), active = session();
+  const record = lifecycleRecord(f, detached);
+  const busy = lifecycleRecord(f, active);
+  busy.rTerminal.mode = 'executing';
+  const saved = [];
+  f.registry.save = async (entries, canContinue) => {
+    assert.ok(canContinue());
+    assert.ok(canContinue.deadline - Date.now() <= 4500, 'save and disposal share the deactivation deadline');
+    saved.push(entries.map(row => row.terminal.runtime.sessionId));
     return true;
   };
-  const saving = f.persistPersistentSessions(false, true);
-  revision++;
-  await f.persistPersistentSessions();
-  assert.equal(snapshots, 2, 'an explicit save must not wait for automatic persistence');
-  revision++;
-  await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, 2, 'finishing an explicit save must not release the automatic guard');
-  release(); await saving;
-  await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, 3, 'changes during persistence remain eligible for the next idle save');
+  await f.detachPersistentSessions([{ attachedRecord: record }]);
+  await f.deactivate();
+  assert.deepEqual(saved, [[detached.terminal.runtime.sessionId], [active.terminal.runtime.sessionId]]);
+});
+
+test('deactivation without console snapshots does not save or discover', async t => {
+  const f = await fixture(t);
+  await f.deactivate();
+  assert.deepEqual(f.events, []);
 });
 
 test('only contributed console commands activate the extension', () => {
@@ -345,57 +254,33 @@ test('only contributed console commands activate the extension', () => {
   assert.ok(manifest.contributes.commands.some(entry => entry.command === 'r-console.managePersistentSessions'));
 });
 
-test('paused replay saving and retained legacy runtimes do not rebuild unchanged snapshots', async t => {
-  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  let snapshots = 0;
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0,
-    exportPersistentState: () => { snapshots++; return entry.terminal; } };
-  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
-  await f.persistPersistentSessions(false, true);
-  for (let i = 0; i < 3; i++) await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, 1);
-  assert.deepEqual(f.events, ['save', 'cleanup', 'cleanup', 'cleanup']);
-
-  terminal.getPersistenceRevision = () => 1;
-  f.registry.save = async () => { f.registry.canSaveReplay = false; return false; };
-  await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, 2);
-  for (let i = 0; i < 3; i++) await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, 2, 'paused saves must stop before exporting replay');
-  assert.equal(f.events.filter(event => event === 'cleanup').length, 6, 'cleanup remains independent');
-  f.registry.canSaveReplay = true;
-  f.registry.save = async () => true;
-  await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, 3, 'Retry makes the unsaved revision eligible again');
-});
-
-for (const openManager of [false, true]) test(`native panel rename is saved without repeated unchanged saves (openManager=${openManager})`, async t => {
+for (const openManager of [false, true]) test(`native panel rename is saved at each eligible lifecycle event (openManager=${openManager})`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   f.registry.hasLegacyPersistence = false;
   let snapshots = 0, saves = 0, savedName;
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0,
+  const terminal = { isRunning: () => true,
     preserveTerminalName() {}, exportPersistentState: () => { snapshots++; return entry.terminal; } };
   const panel = { name: 'R Console' };
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, terminal: panel, location: { kind: 'panel' } });
   f.registry.save = async entries => { saves++; savedName = entries[0].terminalName; return true; };
-  await f.persistPersistentSessions(false, true);
+  await f.persistPersistentSessions();
   panel.name = 'Analysis';
   if (openManager) f.collectManagedPersistentSessions();
-  await f.persistPersistentSessions(false, true);
+  await f.persistPersistentSessions();
   assert.equal(savedName, 'Analysis');
   assert.equal(saves, 2);
   const exported = snapshots;
-  await f.persistPersistentSessions(false, true);
-  assert.equal(snapshots, exported);
-  assert.equal(saves, 2);
+  await f.persistPersistentSessions();
+  assert.equal(snapshots, exported + 1, 'each lifecycle event captures current replay');
+  assert.equal(saves, 3, 'each new lifecycle event saves its current snapshot');
   panel.name = 'R Console';
   if (openManager) f.collectManagedPersistentSessions();
-  await f.persistPersistentSessions(false, true);
+  await f.persistPersistentSessions();
   assert.equal(savedName, undefined, 'restoring the default name is saved too');
-  assert.equal(saves, 3);
+  assert.equal(saves, 4);
 });
 
-test('Ctrl+L saves cleared replay at the next idle autosave and preserves the draft', async t => {
+test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the draft', async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   const { terminal } = require('../helpers/submission-terminal.cjs').createTerminalWithScreen(t);
   terminal.options = { ...terminal.options, ...entry.terminal.options };
@@ -413,37 +298,16 @@ test('Ctrl+L saves cleared replay at the next idle autosave and preserves the dr
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
   let saved, saves = 0;
   f.registry.save = async entries => { saves++; saved = structuredClone(entries[0]); return true; };
-  terminal.persistenceChangedAt = Date.now() - 1001;
-  await f.persistPersistentSessions(false, true);
+  await f.persistPersistentSessions();
   assert.match(saved.terminal.ui.replay.lines.join('\n'), /old output/);
   terminal.handleInput('\x0c');
-  await f.persistPersistentSessions(false, true);
-  assert.equal(saves, 1, 'clearing still waits for the quiet period');
-  terminal.persistenceChangedAt = Date.now() - 1001;
-  await f.persistPersistentSessions(false, true);
+  assert.equal(saves, 1, 'clearing does not save during normal use');
+  await f.persistPersistentSessions();
   assert.equal(saves, 2);
   assert.doesNotMatch(saved.terminal.ui.replay.lines.join('\n'), /old output|draft <- 42/);
   assert.equal(terminal.inputState.text, 'draft <- 42');
-  await f.persistPersistentSessions(false, true);
-  assert.equal(saves, 2, 'unchanged cleared replay is not saved again');
-});
-
-test('an automatic save guard observes execution starting after the snapshot', async t => {
-  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  const { terminal } = require('../helpers/submission-terminal.cjs').createTerminal();
-  terminal.isRunning = () => true;
-  terminal.exportPersistentState = () => entry.terminal;
-  f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
-  f.registry.save = async (_entries, canContinue) => {
-    assert.equal(canContinue(), true);
-    await new Promise(resolve => setImmediate(resolve));
-    terminal.mode = 'executing';
-    assert.equal(canContinue(), false);
-    return false;
-  };
-  await f.persistPersistentSessions(false, true);
-  f.registry.save = async (_entries, canContinue) => { assert.equal(canContinue, undefined); return true; };
   await f.persistPersistentSessions();
+  assert.equal(saves, 3, 'the next lifecycle event saves cleared replay too');
 });
 
 test('selected attachment requests only its optional replay', async t => {
@@ -459,14 +323,14 @@ test('selected attachment requests only its optional replay', async t => {
   assert.deepEqual(f.events, ['replay', 'start']);
 });
 
-test('pending persistence failure stays inside management and retries only on explicit action', async t => {
+test('pending cleanup stays inside management and retries only on explicit action', async t => {
   const f = await fixture(t);
-  f.registry.failure = { message: 'saved replay unavailable' };
-  f.registry.retry = () => { f.events.push('retry'); f.registry.failure = undefined; };
+  f.registry.failure = { message: 'file cleanup unavailable' };
+  f.registry.hasPendingCleanup = true;
   let picks = 0;
-  f.vscode.window.showQuickPick = async items => ++picks === 1 ? items.find(item => item.action === 'retryPersistence') : undefined;
+  f.vscode.window.showQuickPick = async items => ++picks === 1 ? items.find(item => item.action === 'retryCleanup') : undefined;
   await f.managePersistentSessions(f.context);
-  assert.deepEqual(f.events, ['discover', 'retry', 'save']);
+  assert.deepEqual(f.events, ['discover', 'cleanup']);
   assert.deepEqual(f.warnings, []);
 });
 
@@ -477,7 +341,7 @@ test('pending attachment keeps discovered replay out of the save pipeline', asyn
   entry.terminal.ui.replay.lines = [];
   const id = entry.terminal.runtime.sessionId;
   f.persistentSessionRecords.set(id, entry);
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0, exportPersistentState: () => undefined };
+  const terminal = { isRunning: () => true, exportPersistentState: () => undefined };
   f.rTerminalToRecord.set(terminal, { sessionId: id, rTerminal: terminal, location: entry.location });
   const [managed] = f.collectManagedPersistentSessions();
   assert.equal(managed.entry.runtimeOnly, true);
@@ -490,23 +354,24 @@ test('pending attachment keeps discovered replay out of the save pipeline', asyn
   assert.deepEqual(f.events, ['save']);
 });
 
-for (const path of ['heartbeat', 'manager prune', 'terminal close']) test(`natural exit requests cleanup through ${path}`, async t => {
+for (const path of ['manager prune', 'terminal close']) test(`natural exit immediately cleans replay through ${path}`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   f.registry.hasLegacyPersistence = false;
   entry.live = false;
   const id = entry.terminal.runtime.sessionId;
   f.persistentSessionRecords.set(id, entry);
   if (path === 'manager prune') f.prunePersistentSessionRegistry();
-  if (path === 'terminal close') f.forgetPersistentSessionForRecord({ sessionId: id });
-  f.heartbeat();
+  else {
+    const record = lifecycleRecord(f, entry);
+    record.sessionId = id;
+    record.rTerminal.requiresCloseConfirmation = () => false;
+    await f.handleRunningConsoleClose(record);
+  }
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['save']);
+  assert.deepEqual(f.events, ['cleanup']);
   assert.equal(f.persistentSessionRecords.size, 0);
-  f.heartbeat();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.events, ['save'], 'idle heartbeat must stop after cleanup');
+  assert.equal(f.heartbeat, undefined);
 });
-
 
 for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) test(`ended-session cleanup follows a fresh runtime's ${outcome}`, async t => {
   const f = await fixture(t);
@@ -563,8 +428,7 @@ for (const failure of [undefined, { message: 'Broker unavailable.' }]) test(`inc
   assert.match(f.errors[0], /Manage Persistent Sessions.*refresh/i);
   assert.doesNotMatch(f.errors[0], /undefined/);
   if (failure) assert.ok(f.errors[0].includes(failure.message));
-  f.heartbeat();
-  f.heartbeat();
+  assert.equal(f.heartbeat, undefined);
   await assert.rejects(f.createRTerminal(f.context), /runtime constructor reached/);
   assert.deepEqual(f.activationEvents, ['discover']);
   assert.deepEqual(f.events, ['start']);
@@ -638,7 +502,7 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
   const f = await fixture(t), { session } = require('../helpers/persistent-session.cjs');
   const current = session(), old = session({ protocolVersion: 2 });
   f.registry.legacySessions = [old];
-  const terminal = { isRunning: () => true, canAutosave: () => true, getPersistenceRevision: () => 0, exportPersistentState: () => current.terminal };
+  const terminal = { isRunning: () => true, exportPersistentState: () => current.terminal };
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: current.location });
   f.vscode.window.showQuickPick = async (items, options) => {
     if (!options.canPickMany) {
@@ -654,3 +518,55 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
   };
   await f.managePersistentSessions(f.context);
 });
+
+for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) {
+  test('reattachment controls the real replay file after ' + outcome, { timeout: 5000 }, async t => {
+    const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+    const { session } = require('../helpers/persistent-session.cjs');
+    const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-attachment-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const entry = session(); entry.terminal.options.rPath = '/R';
+    let registered;
+    const registry = new PersistentSessionStorage(path.join(directory, 'persistent-sessions-v4.json'),
+      async () => Buffer.alloc(32, 7), message => assert.fail(message), undefined, {
+        save: async (_identity, _scope, record) => { registered = record; },
+        load: async () => ({ complete: true, records: [registered] }),
+      });
+    t.after(() => registry.dispose());
+    await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+    assert.equal(await registry.save([entry]), true);
+    const file = registry.replay.filePath(entry.terminal.runtime);
+    const original = fs.readFileSync(file), inode = fs.statSync(file).ino;
+    let created;
+    const constructed = new Promise(resolve => { created = resolve; });
+    class Terminal {
+      constructor(options, _path, state, _name, _history, attachment) {
+        this.options = options; this.state = state; this.attachment = attachment;
+        created(this);
+      }
+      isRunning() { return true; }
+      exportPersistentState() { return this.state; }
+      onDidChangePid() { return { dispose() {} }; }
+      getPid() { return this.state.runtime.pid; }
+      getTerminalName() { return 'Saved console'; }
+      setVscodeRSessionTerminal() {}
+    }
+    const f = await fixture(t, [], { registry, Terminal });
+    const attaching = f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context);
+    const terminal = await constructed;
+    assert.deepEqual(terminal.state.ui.replay, entry.terminal.ui.replay);
+    assert.deepEqual(fs.readFileSync(file), original, 'pending attachment retains replay');
+    if (outcome === 'runtime failure') terminal.attachment.fail('runtime', 'connection failed');
+    else {
+      terminal.attachment.runtimeReady = true;
+      if (outcome === 'vscode-R failure') terminal.attachment.fail('vscode-r', 'integration failed');
+      else terminal.attachment.ready();
+    }
+    assert.equal((await attaching).status, outcome === 'ready' ? 'ready' : 'failed');
+    await Promise.all([...f.pendingTerminalCleanups]);
+    assert.equal(fs.statSync(file).ino, inode, 'attachment never deletes or replaces the file');
+    if (outcome === 'runtime failure') assert.deepEqual(fs.readFileSync(file), original);
+    else assert.equal(fs.statSync(file).size, 0, 'runtime success clears replay independently of vscode-R');
+  });
+}

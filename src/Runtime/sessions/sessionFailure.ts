@@ -2,7 +2,7 @@ import { spawn, execFile, type ChildProcess, type SpawnOptions } from "child_pro
 import * as path from "path";
 import { AsyncLocalStorage } from "async_hooks";
 
-export type SessionOperation = "runtime" | "lock" | "discovery" | "key" | "registration" | "attachment" | "read" | "save" | "cleanup";
+export type SessionOperation = "runtime" | "discovery" | "key" | "registration" | "attachment" | "read" | "save" | "cleanup";
 export type SessionFailureStage = "launch" | "helper" | "timeout" | "transport" | "file" | "invalid" | "changed";
 
 // Error messages, paths and helper output may contain credentials or replay data.
@@ -15,7 +15,7 @@ export function sessionErrorCode(error: unknown): string | undefined {
 }
 
 const purposes: Record<SessionOperation, string> = {
-  runtime: "start R", lock: "lock the session registry", discovery: "check for persistent sessions",
+  runtime: "start R", discovery: "check for persistent sessions",
   key: "retrieve a session key", registration: "register a persistent session", read: "read saved session data",
   save: "save session data", cleanup: "remove saved session data", attachment: "secure the session attachment pipe",
 };
@@ -44,7 +44,7 @@ export class SessionFailure extends Error {
   report(onError: (message: string) => void, retrying = false, prefix = ""): void {
     if (this.reported) return;
     this.reported = true;
-    try { onError(prefix + this.message + (retrying ? " Cleanup will be retried automatically."
+    try { onError(prefix + this.message + (retrying ? " Retry at the next eligible lifecycle event or in Manage Persistent Sessions."
       : " Automatic retries are paused. Use Retry in Manage Persistent Sessions.")); }
     catch { /* Reporting must not interrupt session operations. */ }
   }

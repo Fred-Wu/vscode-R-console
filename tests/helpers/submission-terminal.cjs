@@ -31,7 +31,6 @@ function createTerminal() {
     programmaticSubmissionQueue: Promise.resolve(), pendingProgrammaticInput: "",
     pendingConsoleInputLines: [], pasteBuffer: "", inBracketPaste: false,
     submissionPending: false, awaitingExecutionStart: false,
-    persistenceRevision: 0, persistenceChangedAt: 0,
     rProcess: {}, sessionHostConnected: true,
     nameEmitter: { fire() {} }, closeEmitter: { fire() {} }, notifyDisplayPidChanged() {},
     inputState: new InputState(() => terminal.onInputChanged()), keyProcessor: new KeyProcessor(),

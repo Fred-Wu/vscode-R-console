@@ -138,6 +138,7 @@ test('runtime initialization registers discovery before authentication and any r
   // Losing the client without ever saving replay must leave a discoverable runtime.
   backend.detach(handle);
   assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.statSync(storage.replay.filePath(connection)).size, 0, 'registration creates an empty individual replay file');
   const recovered = await reader.discover();
   assert.equal(recovered.length, 1, "first discovery after detach must find the runtime without Refresh");
   assert.deepEqual(recovered[0].terminal.runtime, connection);
@@ -263,10 +264,11 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   const file = path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
   const current = new PersistentSessionStorage(file, keyReader, undefined, binary);
   t.after(() => current.dispose());
-  await current.discover();
+  await current.registerRuntime(entry.terminal.runtime, entry.terminal.options);
   assert.equal(await current.save([entry]), true);
+  const replayFile = current.replay.filePath(entry.terminal.runtime);
   current.dispose();
-  fs.unlinkSync(file);
+  fs.unlinkSync(replayFile);
   backend.detach(handle);
   const upgraded = new registry.PersistentSessionStorage(path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION + 1}.json`), keyReader, undefined, binary);
   t.after(() => upgraded.dispose());
@@ -532,9 +534,11 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const saved = savedSession({ ...reconnect, cwd: dir });
   saved.terminal.ui.replay.lines = [output];
   saved.terminal.ui.inputText = "SENSITIVE_UNSUBMITTED_INPUT";
+  await registry.registerRuntime(saved.terminal.runtime, saved.terminal.options);
   assert.equal(await registry.save([saved]), true);
+  const replayFile = registry.replay.filePath(saved.terminal.runtime);
   registry.dispose();
-  const encrypted = fs.readFileSync(registryFile, "utf8");
+  const encrypted = fs.readFileSync(replayFile, "utf8");
   for (const secret of ["SENSITIVE_UNSUBMITTED_INPUT", "REPLY: 中文 café 🙂", dir]) {
     assert.equal(encrypted.includes(secret), false, "session secrets must be encrypted on disk");
   }
@@ -566,8 +570,8 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   assert.deepEqual(await wrongScope.discover(), [], "a different window cannot discover this runtime");
   wrongScope.dispose();
   for (const replay of ['damaged', 'missing']) {
-    if (replay === 'damaged') fs.writeFileSync(registryFile, '{damaged');
-    else fs.unlinkSync(registryFile);
+    if (replay === 'damaged') fs.writeFileSync(replayFile, '{damaged');
+    else fs.unlinkSync(replayFile);
     const credentialsOnlyRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
     t.after(() => credentialsOnlyRegistry.dispose());
     const credentialsOnly = await discoverSession(credentialsOnlyRegistry, session.sessionId);
@@ -598,7 +602,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
     assert.doesNotMatch(output, /Error.*UNSUBMITTED_DRAFT_EXECUTED/);
     assert.equal(backend.getPid(session), pid);
     if (replay === 'damaged') {
-      assert.equal(fs.readFileSync(registryFile, 'utf8'), '{damaged');
+      assert.equal(fs.readFileSync(replayFile, 'utf8'), '{damaged');
       backend.detach(session);
     }
     credentialsOnlyRegistry.dispose();
@@ -609,8 +613,8 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const endedRegistry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   t.after(() => endedRegistry.dispose());
   assert.deepEqual(await endedRegistry.discover(), [], "ended R sessions have no replay to reattach");
-  assert.equal(await endedRegistry.save([]), true);
-  assert.equal(fs.existsSync(registryFile), false, "the last ended session must remove the registry file");
+  assert.equal(await endedRegistry.cleanup(), true);
+  assert.equal(fs.existsSync(replayFile), false, "the ended session must remove its replay file");
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "the last ended session must remove the credential file");
 });
 
@@ -793,7 +797,8 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
   const runtime = backend.getReconnectInfo(handle); pid = runtime.pid;
   const entry = savedSession(runtime); entry.terminal.options = options;
   entry.terminal.ui.inputText = 'unsent_result <- 42';
-  await storage.save([entry]);
+  assert.equal(await storage.save([entry]), true);
+  const replayFile = storage.replay.filePath(runtime), savedReplay = fs.readFileSync(replayFile);
   const { terminal } = createTerminal();
   terminal.runtimeBackend = backend; terminal.rProcess = handle;
   terminal.attachment = new (loadSource('src/Runtime/sessions/sessionAttachment.ts').SessionAttachment)();
@@ -808,7 +813,7 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
   assert.equal(terminal.rProcess, handle);
   assert.equal(isProcessAlive(pid), true);
   assert.equal(backend.isAlive(handle), true);
-  await storage.save([entry]);
+  assert.deepEqual(fs.readFileSync(replayFile), savedReplay, 'failed shutdown retains the saved replay');
   process.kill(pid, 'SIGCONT');
   const [recovered] = await discoverSession(storage, handle.sessionId);
   assert.equal(recovered.terminal.runtime.sessionId, runtime.sessionId);
@@ -817,8 +822,8 @@ test('ordinary persistent close preserves replay when shutdown is unavailable an
   assert.equal(isProcessAlive(pid), false);
   assert.equal(released, true);
   assert.equal(terminal.rProcess, null);
-  await storage.save([]);
-  assert.equal(fs.existsSync(file), false);
+  assert.equal(await storage.cleanup(), true);
+  assert.equal(fs.existsSync(replayFile), false);
 });
 
 for (const shutdown of ['quit', 'manager', 'forced']) test(`${shutdown} shutdown removes its Unix broker endpoint${shutdown === 'forced' ? ' on discovery' : ''}`, {

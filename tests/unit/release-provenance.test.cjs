@@ -19,6 +19,33 @@ const publication = yaml.load(fs.readFileSync(path.join(root, ".github/workflows
 const job = workflow.jobs.package;
 const step = (name) => job.steps.find((entry) => entry.name === name);
 
+test("development release notes use the first nonempty section regardless of its heading", () => {
+  const extraction = publication.jobs.publish.steps.find(entry => entry.name === "Extract development release notes");
+  const source = /node <<'NODE'\r?\n([\s\S]*?)\r?\nNODE/.exec(extraction.run)?.[1];
+  assert.ok(source, "execute the extraction code used by CI");
+  for (const [changelog, expected] of [
+    ["# Changelog\n\n## [Unreleased]\n\nNew replay saving.\n\n## [0.6.1] - 2026-12-06\n\nPrevious release.\n", "New replay saving.\n"],
+    ["## [Unreleased]\n\n## [0.6.1] - 2026-12-06\n\nPrevious release.\n", "Previous release.\n"],
+    ["## Unreleased\n\nNew replay saving.\n", "New replay saving.\n"],
+    ["## unreleased\n\nNew replay saving.\n", "New replay saving.\n"],
+    ["## v0.6.1.9000\n\nDevelopment changes.\n\n## [Unreleased]\n\nOther notes.\n", "Development changes.\n"],
+    ["## [0.6.1.9000]\n\nDevelopment changes.\n", "Development changes.\n"],
+    ["## Next build\n\n\n## Preview\n\nPreview changes.\n", "Preview changes.\n"],
+    ["## [0.6.1] - 2026-12-06\r\n\r\nPrevious release.\r\n", "Previous release.\n"],
+    ["# Changelog\n\n## [Unreleased]\n", "Development build from main.\n"],
+  ]) {
+    let written;
+    vm.runInNewContext(source, { require: name => {
+      assert.equal(name, "node:fs");
+      return {
+        readFileSync(file) { assert.equal(file, "CHANGELOG.md"); return changelog; },
+        writeFileSync(file, contents) { assert.equal(file, "development-release-notes.md"); written = contents; },
+      };
+    } });
+    assert.equal(written, expected);
+  }
+});
+
 // These workflow conditions use operators shared with JavaScript. actionlint
 // separately validates the GitHub Actions expression syntax.
 function evaluate(expression, context) {
