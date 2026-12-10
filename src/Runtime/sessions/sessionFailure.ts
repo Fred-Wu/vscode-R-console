@@ -2,6 +2,9 @@ import { spawn, execFile, type ChildProcess, type SpawnOptions } from "child_pro
 import * as path from "path";
 import { AsyncLocalStorage } from "async_hooks";
 
+export const MAX_CONNECTION_ATTEMPTS = 3;
+export const RECONNECT_RETRY_MS = 100;
+
 export type SessionOperation = "runtime" | "discovery" | "key" | "registration" | "attachment" | "read" | "save" | "cleanup";
 export type SessionFailureStage = "launch" | "helper" | "timeout" | "transport" | "file" | "invalid" | "changed";
 
@@ -129,7 +132,7 @@ export function spawnNativeHost(file: string, args: string[], options: SpawnOpti
 
 /** Windows broker operations retain bounded output, anonymous pipes and no shell. */
 export function execNativeHost(file: string, args: string[], operation: SessionOperation,
-  maxBuffer: number, input?: Buffer, classify?: (stderr: Buffer, operation: SessionOperation) => Error | undefined): Promise<Buffer> {
+  maxBuffer: number, classify?: (stderr: Buffer, operation: SessionOperation) => Error | undefined): Promise<Buffer> {
   return withNativeHostLaunch(file, () => new Promise<Buffer>((resolve, reject) => {
     const probe = beginLaunch(file);
     const finished = trackLaunch(file);
@@ -152,7 +155,6 @@ export function execNativeHost(file: string, args: string[], operation: SessionO
     child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); finished(); });
     child.once("error", error => { if (!spawned) { launchError ??= launchFailed(file, operation, error); finished(); } });
     child.stdin?.on("error", () => {});
-    if (input) child.stdin?.end(input);
   }));
 }
 

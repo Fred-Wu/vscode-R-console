@@ -11,7 +11,7 @@ import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionD
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 import { nativeHostLaunchFailure, SessionFailure, sessionFailure, SessionRetryState } from "./sessionFailure";
-import { readSessionAttachment, type SessionAttachmentInfo } from "./sessionBroker";
+import { prepareSessionAttachment, type PreparedSessionAttachment } from "./sessionBroker";
 
 // Only pre-broker sessions need a durable discovery fallback.
 const LEGACY_DISCOVERY_KEY = "rConsole.incompatibleSessions";
@@ -595,21 +595,21 @@ export class PersistentSessionStorage {
     return pending;
   }
 
-  async prepareReattachment(entry: PersistedConsoleRecord): Promise<{ entry: PersistedConsoleRecord; connection: SessionAttachmentInfo }> {
+  async prepareReattachment(entry: PersistedConsoleRecord): Promise<{ entry: PersistedConsoleRecord; connection: PreparedSessionAttachment }> {
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
-    let pending: Promise<SessionAttachmentInfo> | undefined;
-    let connection: SessionAttachmentInfo | undefined;
+    let pending: Promise<PreparedSessionAttachment> | undefined;
+    let connection: PreparedSessionAttachment | undefined;
     try {
       entry = await this.restoreReplay(entry, async () => {
-        pending = readSessionAttachment(this.nativeHelper, identity, true);
+        pending = prepareSessionAttachment(this.nativeHelper, identity, true);
         connection = await pending;
         if (!connection.replayKey) throw connection.replayFailure ?? new Error("Replay key unavailable");
         const key = connection.replayKey;
         connection.replayKey = undefined;
         return key;
       });
-      connection = await (pending ?? readSessionAttachment(this.nativeHelper, identity));
+      connection = await (pending ?? prepareSessionAttachment(this.nativeHelper, identity));
       return { entry, connection };
     } catch (error) {
       connection?.credential.fill(0);

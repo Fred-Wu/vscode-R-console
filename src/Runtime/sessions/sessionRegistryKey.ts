@@ -84,7 +84,7 @@ async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session key verification is unavailable");
     const secret = await execNativeHost(nativeHelper,
-      [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)], "key", 4096, undefined, classifyBrokerFailure);
+      [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)], "key", 4096, classifyBrokerFailure);
     if (secret.length !== 32) {
       secret.fill(0);
       throw new BackendAuthenticationError("Invalid session key response");
@@ -258,7 +258,7 @@ export async function readSessionConnection(sessionId: string, nativeHelper?: st
   let response: Buffer;
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session verification is unavailable");
-    response = await execNativeHost(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)], "discovery", 4096, undefined, classifyBrokerFailure);
+    response = await execNativeHost(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)], "discovery", 4096, classifyBrokerFailure);
   } else {
     const request = Buffer.alloc(37); request.write("RCI1");
     response = await exchangeUnixBroker({ sessionId, pid }, request, false);

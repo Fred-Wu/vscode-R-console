@@ -48,7 +48,8 @@ for (const fault of ['reply', 'exit']) test(`optional replay failure preserves r
     if (fault === 'reply') send(frame(0, 3, 'session key transfer timed out', info.pid, true));
     close(child, fault === 'exit' ? 1 : 0);
   });
-  const result = await f.broker.readSessionAttachment('/helper', info, true);
+  const result = await f.broker.prepareSessionAttachment('/helper', info, true);
+  assert.equal(f.launches.length, 1);
   assert.deepEqual(result.info, info); assert.equal(result.credential.length, 64);
   assert.ok(result.replayFailure); assert.equal(result.replayKey, undefined);
   result.credential.fill(0);
@@ -64,7 +65,21 @@ for (const fault of ['pid', 'uuid', 'credential length', 'duplicate', 'oversized
     if (fault === 'oversized') send(frame(0, 3, Buffer.alloc(65537))); else send(frame(0, 3, Buffer.alloc(32)));
     close(child);
   });
-  await assert.rejects(f.broker.readSessionAttachment('/helper', info, true));
+  await assert.rejects(f.broker.prepareSessionAttachment('/helper', info, true));
+  assert.equal(f.launches.length, 1);
+});
+
+for (const expired of [false, true]) test(`managed broker retries stop at the attempt or time limit (expired=${expired})`, async t => {
+  const info = identity();
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const f = fixture(({ input, send, child }) => {
+    if (expired) now = Number(input.readBigUInt64LE());
+    send(frame(0, 1, 'broken pipe (os error 109)', info.pid, true));
+    close(child);
+  });
+  await assert.rejects(f.broker.prepareSessionAttachment('/helper', info), { code: 'EPIPE' });
+  assert.equal(f.launches.length, expired ? 1 : 3);
 });
 
 test('discovery batches ten runtimes in one helper without requesting secrets', async () => {

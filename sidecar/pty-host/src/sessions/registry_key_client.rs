@@ -86,7 +86,7 @@ fn exchange_until(id: &str, pid: u32, request: &mut [u8], is_key: bool, deadline
     if !crate::sessions::registry_key::valid_session_id(id) || (pid == 0 && &request[..4] != b"RCI1") {
         return Err(io::Error::other("invalid session key identity"));
     }
-    let mut connection = BrokerConnection::open(id, pid, deadline, &request[..4] == b"RCG3")?;
+    let mut connection = BrokerConnection::open(id, pid, deadline, false)?;
     connection.exchange(request, is_key)
 }
 

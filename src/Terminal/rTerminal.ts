@@ -1,4 +1,4 @@
-import type { SessionAttachmentInfo } from "../Runtime/sessions/sessionBroker";
+import type { PreparedSessionAttachment } from "../Runtime/sessions/sessionBroker";
 import { SessionAttachment, type AttachmentResult } from "../Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
 import { Terminal as HeadlessTerminal, type IBufferCell, type IBufferLine } from "@xterm/headless";
@@ -251,7 +251,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     private readonly historyStorage?: { folder: string; state: vscode.Memento },
     readonly attachment = new SessionAttachment(),
     private readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<RuntimeSessionReconnectInfo | void>,
-    preparedConnection?: SessionAttachmentInfo
+    preparedConnection?: PreparedSessionAttachment
   ) {
     this.restoringPersistentSession = Boolean(restoreState?.runtime);
     if (terminalName && !isDefaultRuntimeTerminalName(terminalName)) {

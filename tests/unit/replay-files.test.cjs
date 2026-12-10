@@ -34,7 +34,7 @@ for (const replay of ['valid', 'missing', 'empty', 'invalid', 'unavailable key',
   test(`Windows reattachment prepares one connection after inspecting replay: ${replay}`, async t => {
     const calls = [], secrets = [];
     let f;
-    f = fixture(t, { './sessionBroker': { readSessionAttachment: async (_helper, identity, withReplay = false) => {
+    f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async (_helper, identity, withReplay = false) => {
       calls.push(withReplay);
       if (replay === 'required failure') throw new Error('connection unavailable');
       const credential = Buffer.alloc(64, 65);

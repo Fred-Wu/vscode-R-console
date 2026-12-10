@@ -1,9 +1,11 @@
 import { BackendAuthenticationError } from "../backend/backendAuthentication";
 import { classifyBrokerFailure, isSessionConnectionInfo, isSessionRegistryIdentity, MAX_SESSION_RECORD_BYTES,
   SessionForeignUserError, SessionScopeUnavailableError, type SessionConnectionInfo, type SessionRegistryIdentity } from "./sessionRegistryKey";
-import { nativeHostLaunchFailure, sessionFailure, SessionFailure, spawnNativeHost, withNativeHostLaunch, type SessionOperation } from "./sessionFailure";
+import { MAX_CONNECTION_ATTEMPTS, RECONNECT_RETRY_MS,
+  nativeHostLaunchFailure, sessionFailure, SessionFailure, spawnNativeHost, withNativeHostLaunch, type SessionOperation } from "./sessionFailure";
 
 export type SessionAttachmentInfo = { info: SessionConnectionInfo; credential: Buffer; replayKey?: Buffer; replayFailure?: Error };
+export type PreparedSessionAttachment = SessionAttachmentInfo & { attempt: number; deadline: number };
 type Reply = { index: number; stage: number; pid: number; bytes: Buffer; error?: Error };
 const HELPER_BUDGET_MS = 15_000;
 const DISCOVERY_GROUP_MS = 10_000;
@@ -97,9 +99,24 @@ export async function registerSession(executable: string, identity: SessionRegis
   return info;
 }
 
-export async function readSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false): Promise<SessionAttachmentInfo> {
-  if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session identity");
+/** Preparation runs before terminal creation so replay can use the same helper as authentication. */
+export async function prepareSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false): Promise<PreparedSessionAttachment> {
   const deadline = Date.now() + HELPER_BUDGET_MS;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const connection = await readSessionAttachment(executable, identity, replay, deadline);
+      return { ...connection, attempt, deadline };
+    } catch (error) {
+      if (!(error instanceof SessionFailure && error.runtimeRetryable) || attempt >= MAX_CONNECTION_ATTEMPTS ||
+          Date.now() + RECONNECT_RETRY_MS >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, RECONNECT_RETRY_MS));
+    }
+  }
+}
+
+export async function readSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false,
+  deadline = Date.now() + HELPER_BUDGET_MS): Promise<SessionAttachmentInfo> {
+  if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session identity");
   let info: SessionConnectionInfo | undefined, credential: Buffer | undefined, replayKey: Buffer | undefined, failure: Error | undefined, replayFailure: Error | undefined;
   const error = await run(executable, ["--attach-session", identity.sessionId, String(identity.pid), replay ? "1" : "0"],
     cutoff(deadline), deadline, "key", 1, replay ? [1, 2, 3] : [1, 2], reply => {

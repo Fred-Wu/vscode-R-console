@@ -41,6 +41,32 @@ for (const retry of [false, true]) test(`Windows reconnect uses one helper per a
   assert.ok(f.credentials.every(value => value.every(byte => byte === 0)));
 });
 
+test('managed preparation and socket retries share three attempts and one helper deadline', async () => {
+  const info = identity(), deadlines = [];
+  const f = backendFixture(info, ({ input, send, child }) => {
+    deadlines.push(input.readBigUInt64LE());
+    if (deadlines.length === 1) send(frame(0, 1, 'broken pipe (os error 109)', info.pid, true));
+    else {
+      send(frame(0, 1, info));
+      send(frame(0, 2, Buffer.alloc(32, 1)));
+    }
+    close(child);
+  });
+  const prepared = await f.broker.prepareSessionAttachment('/helper', info);
+  const handle = f.backend.reconnect(info, prepared);
+  prepared.credential.fill(0);
+  const state = f.backend.sessionStates.get(handle);
+  let connections = 0;
+  f.backend.connectSocket = async () => {
+    connections++;
+    throw new BackendAuthenticationError('closed', true);
+  };
+  await assert.rejects(f.backend.connectSocketWithRetry(state, state.attachGeneration), /closed/);
+  assert.equal(connections, 2, 'the failed preparation consumed the first attempt');
+  assert.equal(deadlines.length, 3);
+  assert.equal(new Set(deadlines).size, 1);
+});
+
 test('cancelling during a Windows helper request clears its late credential without connecting', async () => {
   const info = identity(); let release;
   const f = backendFixture(info, async ({ send, child }) => {

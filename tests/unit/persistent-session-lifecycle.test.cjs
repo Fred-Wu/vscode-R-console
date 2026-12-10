@@ -19,7 +19,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
     cleanup: async () => { events.push('cleanup'); return true; },
     dispose() {},
   };
-  registry.prepareReattachment = async entry => ({ entry: await registry.restoreReplay(entry), connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } });
+  registry.prepareReattachment ??= async entry => ({ entry: await registry.restoreReplay(entry), connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } });
   const disposable = () => ({ dispose() {} });
   const vscode = {
     Uri: { joinPath: (base, ...parts) => ({ fsPath: [base.fsPath, ...parts].join('/') }) },
@@ -42,7 +42,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
     './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); }, closeSelectedLegacySession: async (_registry, entry) => { events.push('legacy-close'); registry.legacySessions = registry.legacySessions.filter(item => item !== entry); } },
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
+  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -520,14 +520,31 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
   await f.managePersistentSessions(f.context);
 });
 
-for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) {
+for (const outcome of ['ready', 'runtime failure', 'vscode-R failure', 'transient Windows broker failure']) {
   test('reattachment controls the real replay file after ' + outcome, { timeout: 5000 }, async t => {
     const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
     const { session } = require('../helpers/persistent-session.cjs');
-    const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+    const { fixture: brokerFixture, frame, close } = require('../helpers/broker-helper.cjs');
+    const entry = session(); entry.terminal.options.rPath = '/R';
+    const recovering = outcome === 'transient Windows broker failure';
+    const deadlines = [];
+    const helper = brokerFixture(({ args, input, send, child }) => {
+      assert.deepEqual(args, ['--attach-session', entry.terminal.runtime.sessionId, String(process.pid), '1']);
+      deadlines.push(input.readBigUInt64LE());
+      if (recovering && deadlines.length === 1) {
+        send(frame(0, 1, 'broken pipe (os error 109)', process.pid, true));
+      } else {
+        send(frame(0, 1, entry.terminal.runtime));
+        send(frame(0, 2, Buffer.alloc(32, 1)));
+        send(frame(0, 3, Buffer.alloc(32, 7)));
+      }
+      close(child);
+    });
+    const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+      './sessionBroker': helper.broker,
+    });
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-attachment-'));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const entry = session(); entry.terminal.options.rPath = '/R';
     let registered;
     const registry = new PersistentSessionStorage(path.join(directory, 'persistent-sessions-v4.json'),
       async () => Buffer.alloc(32, 7), message => assert.fail(message), undefined, {
@@ -542,7 +559,8 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) {
     let created;
     const constructed = new Promise(resolve => { created = resolve; });
     class Terminal {
-      constructor(options, _path, state, _name, _history, attachment) {
+      constructor(options, _path, state, _name, _history, attachment, _register, prepared) {
+        if (recovering) assert.equal(prepared.credential.toString(), '01'.repeat(32));
         this.options = options; this.state = state; this.attachment = attachment;
         created(this);
       }
@@ -553,9 +571,13 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) {
       getTerminalName() { return 'Saved console'; }
       setVscodeRSessionTerminal() {}
     }
-    const f = await fixture(t, [], { registry, Terminal });
+    const f = await fixture(t, [], { registry, Terminal, platform: recovering ? 'win32' : undefined });
     const attaching = f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context);
-    const terminal = await constructed;
+    const terminal = await Promise.race([constructed, attaching.then(() => assert.fail('terminal was never created'))]);
+    if (recovering) {
+      assert.equal(deadlines.length, 2);
+      assert.equal(deadlines[1], deadlines[0], 'both helper launches use the same deadline');
+    }
     assert.deepEqual(terminal.state.ui.replay, entry.terminal.ui.replay);
     assert.deepEqual(fs.readFileSync(file), original, 'pending attachment retains replay');
     if (outcome === 'runtime failure') terminal.attachment.fail('runtime', 'connection failed');
@@ -564,7 +586,7 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) {
       if (outcome === 'vscode-R failure') terminal.attachment.fail('vscode-r', 'integration failed');
       else terminal.attachment.ready();
     }
-    assert.equal((await attaching).status, outcome === 'ready' ? 'ready' : 'failed');
+    assert.equal((await attaching).status, outcome === 'ready' || recovering ? 'ready' : 'failed');
     await Promise.all([...f.pendingTerminalCleanups]);
     assert.equal(fs.statSync(file).ino, inode, 'attachment never deletes or replaces the file');
     if (outcome === 'runtime failure') assert.deepEqual(fs.readFileSync(file), original);
