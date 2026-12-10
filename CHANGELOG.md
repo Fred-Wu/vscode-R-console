@@ -6,9 +6,18 @@ All notable changes to R Console will be documented in this file.
 
 ### Fixed
 
-- Fixed unnecessary periodic launches of the runtime helper on Windows after v0.6.0 moved session credentials and encryption keys into runtime memory. Periodic console-output saving repeatedly launched the helper to retrieve encryption keys. Output is now saved only when detaching or gracefully restarting, reloading, or closing VS Code, using one encrypted file per session. Missing or incomplete saved output does not prevent reconnection. After upgrading, previously saved console output is not restored, so the first reconnection may show an empty console. **Retry Cleanup** replaces **Retry Saving and Cleanup**.
-- **Windows:** Starting, finding, reconnecting to, or closing persistent sessions previously launched several helpers and repeatedly opened connections to the same R runtime. Each operation now uses one short-lived helper and reuses its verified connection to each runtime. Discovery checks up to four runtimes together, and reconnection still works when saved console output cannot be restored.
-- **Windows:** Fixed a previous helper-launch failure being reported during discovery even when no R Console runtimes were present. Native R terminals and unrelated vscode-R sess connections are ignored without launching a discovery helper or showing related errors.
+#### Fewer launches of the `R_CONSOLE_HOST.exe` helper on Windows
+
+In v0.6.0, session credentials and encryption keys moved into the running R session's memory. On Windows, retrieving this information required a helper process. Separate requests and periodic output saving caused repeated helper launches and repeated connections to the same runtime.
+
+- Console output is now saved only once per detachment, extension restart, VS Code reload or closure, with one encrypted file per session.
+- Starting or reconnecting a console and closing a detached console now retrieve the information they need through a single helper.
+- The **Refresh** command in **Manage Persistent Sessions** checks existing R Console runtimes, up to four at a time. It reuses the active helper if a check is already running; otherwise, it starts one helper for the whole check. No helper is launched when there are no R Console runtimes to check.
+- Prioritised persistent console reconnection over the restoration of console replay. The saving of this output is cancelled when reattachment begins. Failure to restore the replay file or retrieve its encryption key does not prevent reconnection to the live R console.
+- Fixed helper errors being shown when there were no R Console runtimes to check. R sessions started outside R Console are ignored.
+- **Retry Cleanup** replaces **Retry Saving and Cleanup**.
+
+Previously saved replay files are not restored after upgrading. On the first reconnection, the console may show the R prompt without any previous output.
 
 ## [0.6.1] - 2026-12-06
 
