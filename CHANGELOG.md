@@ -11,7 +11,7 @@ All notable changes to R Console will be documented in this file.
 In v0.6.0, session credentials and encryption keys moved into the running R session's memory. On Windows, retrieving this information required a helper process. Separate requests and periodic output saving caused repeated helper launches and repeated connections to the same runtime.
 
 - Console output is now saved only once per detachment, extension restart, VS Code reload or closure, with one encrypted file per session.
-- Starting or reconnecting a console and closing a detached console now retrieve the information they need through a single helper.
+- Starting or reconnecting a console and closing a detached console now retrieve the information they need through a single helper. When you reconnect several consoles, each one opens as soon as its own session is ready.
 - The **Refresh** command in **Manage Persistent Sessions** checks existing R Console runtimes, up to four at a time. It reuses the active helper if a check is already running; otherwise, it starts one helper for the whole check. No helper is launched when there are no R Console runtimes to check.
 - Prioritised persistent console reconnection over the restoration of console replay. The saving of this output is cancelled when reattachment begins. Failure to restore the replay file or retrieve its encryption key does not prevent reconnection to the live R console.
 - Fixed helper errors being shown when there were no R Console runtimes to check. R sessions started outside R Console are ignored.

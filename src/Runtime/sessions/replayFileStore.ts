@@ -11,7 +11,10 @@ import { sessionFailure, SessionFailure } from "./sessionFailure";
 const FORMAT = "r-console-replay";
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_SESSIONS = 256;
-type Codec = { encode(record: unknown): unknown; decode(record: unknown): PersistedConsoleRecord };
+export type ReplayCodec = {
+  encode(record: unknown): unknown;
+  decode(record: unknown, entry: PersistedConsoleRecord): PersistedConsoleRecord;
+};
 
 function base64(value: unknown, size?: number): Buffer {
   if (typeof value !== "string") throw new Error("Invalid replay");
@@ -30,7 +33,7 @@ export class ReplayFileStore {
 
   constructor(private readonly directory: string, private readonly scope: string,
     private readonly readKey: SessionRegistryKeyReader, private readonly report: (message: string) => void,
-    private readonly codec: Codec, private readonly helper?: string) {}
+    private readonly codec: ReplayCodec, private readonly helper?: string) {}
 
   filePath(identity: SessionRegistryIdentity): string {
     if (!isSessionRegistryIdentity(identity)) throw new Error("Invalid replay identity");
@@ -95,7 +98,7 @@ export class ReplayFileStore {
     } catch (error) { await handle.close(); throw error; }
   }
 
-  async load(identity: SessionRegistryIdentity, readKey = this.readKey): Promise<PersistedConsoleRecord | undefined> {
+  async load(identity: SessionRegistryIdentity, entry: PersistedConsoleRecord, readKey = this.readKey): Promise<PersistedConsoleRecord | undefined> {
     const file = this.filePath(identity);
     this.saves.get(file)?.abort();
     return this.queue(file, async () => {
@@ -127,11 +130,13 @@ export class ReplayFileStore {
         decipher.setAuthTag(tag);
         partial = decipher.update(ciphertext);
         plaintext = Buffer.concat([partial, decipher.final()]);
-        const record = this.codec.decode(JSON.parse(plaintext.toString("utf8")));
-        if (record.terminal.runtime.sessionId !== identity.sessionId || record.terminal.runtime.pid !== identity.pid) throw new Error("Replay identity mismatch");
+        const record = this.codec.decode(JSON.parse(plaintext.toString("utf8")), entry);
         this.failure = undefined;
         return record;
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.failed(error, "read"); }
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.failed(error, "read");
+      }
       finally { key?.fill(0); partial?.fill(0); plaintext?.fill(0); }
     });
   }

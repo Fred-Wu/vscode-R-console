@@ -712,6 +712,10 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
 }
 
 async function attachPersistentSession(session: ManagedPersistentSession, context: vscode.ExtensionContext): Promise<AttachmentResult> {
+  const registry = persistentRegistry;
+  if (!registry) return { status: "cancelled" };
+  const isCurrent = () => !extensionHostDeactivating && persistentRegistry === registry && !registry.isDisposed;
+  if (!isCurrent()) return { status: "cancelled" };
   if (session.attachedRecord) {
     revealConsoleRecord(session.attachedRecord);
     const terminal = session.attachedRecord.rTerminal;
@@ -760,15 +764,21 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
   };
 
   let preparedConnection;
-  if (persistentRegistry) {
+  let entry = session.entry;
+  try {
     if (process.platform === "win32") {
-      const prepared = await persistentRegistry.prepareReattachment(session.entry);
-      session.entry = prepared.entry;
+      const prepared = await registry.prepareReattachment(entry, isCurrent);
+      entry = prepared.entry;
       preparedConnection = prepared.connection;
-    } else session.entry = await persistentRegistry.restoreReplay(session.entry);
+    } else entry = await registry.restoreReplay(entry);
+  } catch (error) {
+    if (!isCurrent()) return { status: "cancelled" };
+    throw error;
   }
 
   try {
+    if (!isCurrent()) return { status: "cancelled" };
+    session.entry = entry;
     const terminalName =
       session.entry.terminalName &&
       !isDefaultRuntimeTerminalName(session.entry.terminalName)

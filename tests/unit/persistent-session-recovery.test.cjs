@@ -3,11 +3,11 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
 
-function fixture() {
+async function fixture() {
   const errors = [], picks = [], confirmations = [], commands = [], starts = [], retries = [], closed = [];
   const outcomes = new Map(), closeErrors = new Set();
   let chooseError, choosePick, chooseConfirmation;
-  const context = { extensionPath: '/extension', globalStorageUri: { fsPath: '/storage' }, globalState: {} };
+  const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, globalState: {}, subscriptions: [] };
   class Terminal {
     constructor(options, _path, state, _name, _history, attachment) {
       this.options = options; this.state = state; this.attachment = attachment; this.running = true;
@@ -43,10 +43,13 @@ function fixture() {
     closed.push(runtime.sessionId);
     if (closeErrors.has(runtime.sessionId)) throw Error('broker unavailable');
   }
+  const subscribe = () => ({ dispose() {} });
   const vscode = {
+    Uri: { joinPath: (base, ...parts) => ({ fsPath: [base.fsPath, ...parts].join('/') }) },
     Disposable: class { dispose() {} }, ThemeIcon: class {},
-    workspace: { getConfiguration: () => ({ get: () => false }) },
-    window: { terminals: [], tabGroups: { all: [] },
+    workspace: { getConfiguration: () => ({ get: () => false }), onDidChangeConfiguration: subscribe },
+    window: { terminals: [], tabGroups: { all: [], onDidChangeTabs: subscribe },
+      onDidOpenTerminal: subscribe, onDidChangeActiveTerminal: subscribe, onDidCloseTerminal: subscribe, onDidChangeActiveColorTheme: subscribe,
       createTerminal(options) { const terminal = { name: options.name, creationOptions: options, show() {}, dispose() {} }; this.terminals.push(terminal); return terminal; },
       async showErrorMessage(message, ...buttons) { const options = typeof buttons[0] === 'object' ? buttons.shift() : {};
         errors.push({ message, options, buttons }); return chooseError?.(message); },
@@ -54,17 +57,33 @@ function fixture() {
       async showQuickPick(items, options) { picks.push({ items, options }); return choosePick ? choosePick(items, options) : options.canPickMany ? items : undefined; },
       showInformationMessage() {},
     },
-    commands: { async executeCommand(command, args) { commands.push({ command, args }); if (command === 'r-console.managePersistentSessions') return api.managePersistentSessions(context, args); } },
+    commands: { registerCommand: subscribe, async executeCommand(command, args) { commands.push({ command, args }); if (command === 'r-console.managePersistentSessions') return api.managePersistentSessions(context, args); } },
   };
   const api = loadSource('src/extension.ts', {
     vscode,
     './Terminal/rTerminal': { RTerminal: Terminal, resolveRTerminalOptions: () => ({ rPath: '/R', rArgs: [] }) },
     './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: shutdown }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
-    './Runtime/sessions/persistentSessionRegistry': { hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid },
+    './Runtime/sessions/persistentSessionRegistry': {
+      getPersistentSessionRegistryPath: async () => '/registry',
+      PersistentSessionStorage: class {
+        nativeHelper = '/helper';
+        legacySessions = [];
+        discovery = { complete: true };
+        async discover() { return []; }
+        retry() {}
+        async restoreReplay(entry) { return entry; }
+        async prepareReattachment(entry) { return { entry, connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } }; }
+        async clearReplay() {}
+        async cleanup() {}
+      },
+      hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid,
+    },
     './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': {},
-    './Terminal/rTerminal/legacySessionNotice': {}, './Runtime/sessions/sessionRegistryKey': {}, './Runtime/backend/runtimeBackend': {},
+    './Terminal/rTerminal/legacySessionNotice': {}, './Runtime/sessions/sessionRegistryKey': {}, './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
     './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
   }, {}, ['handleRunningConsoleClose', 'closeConsoleRecordPermanently', 'managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
+  await api.activate(context);
+  await new Promise(resolve => setImmediate(resolve));
   function add(id, outcome) {
     outcomes.set(id, outcome);
     const entry = { terminalName: id, location: { kind: 'panel' }, terminal: { options: { rPath: '/R', rArgs: [] }, runtime: { sessionId: id, pid: 100 + api.persistentSessionRecords.size } } };
@@ -76,7 +95,7 @@ function fixture() {
 }
 
 for (const scenario of ['one', 'mixed', 'all']) test(`recovery review preselects only the requested failures (${scenario})`, async () => {
-  const f = fixture();
+  const f = await fixture();
   const a = f.add('runtime-failure', 'runtime'), b = f.add('sess-failure', 'vscode-r'), c = f.add('success');
   f.add('unrelated', 'runtime');
   const requested = scenario === 'one' ? [a] : scenario === 'all' ? [a, b] : [a, b, c];
@@ -99,7 +118,7 @@ for (const scenario of ['one', 'mixed', 'all']) test(`recovery review preselects
 });
 
 test('manager retries IPC for disconnected consoles and only sess for usable consoles', async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('ipc', 'runtime'), f.add('sess', 'vscode-r')], f.context);
   f.outcomes.set('ipc', undefined); f.outcomes.set('sess', undefined);
   await f.managePersistentSessions(f.context, { action: 'retry', sessionIds: ['ipc', 'sess'] });
@@ -110,7 +129,7 @@ test('manager retries IPC for disconnected consoles and only sess for usable con
 });
 
 test('Close uses existing confirmation and retains entries when verified shutdown fails', async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('ipc', 'runtime'), f.add('sess', 'vscode-r')], f.context);
   f.closeErrors.add('ipc');
   await f.managePersistentSessions(f.context, { action: 'close', sessionIds: ['ipc', 'sess'] });
@@ -123,7 +142,7 @@ test('Close uses existing confirmation and retains entries when verified shutdow
 });
 
 for (const phase of ['review', 'confirmation']) test(`recovery while ${phase} is open prevents stale Close`, async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('sess', 'vscode-r')], f.context);
   const recover = () => f.collectManagedPersistentSessions()[0].attachedRecord.rTerminal.attachment.ready();
   if (phase === 'review') f.choosePick(items => { recover(); return items; });
@@ -134,7 +153,7 @@ for (const phase of ['review', 'confirmation']) test(`recovery while ${phase} is
 });
 
 test('overlapping manager requests share the pending attempt and report once', async () => {
-  const f = fixture(), session = f.add('pending', 'pending');
+  const f = await fixture(), session = f.add('pending', 'pending');
   const first = f.attachPersistentSessions([session], f.context);
   const second = f.attachPersistentSessions([session], f.context);
   await new Promise(resolve => setImmediate(resolve));
@@ -156,7 +175,7 @@ test('attachment state requires live IPC before accepting vscode-R and retires c
 });
 
 test('a selection made before IPC loss retries runtime rather than treating its old console as attached', async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('session', 'vscode-r')], f.context);
   const selected = f.collectManagedPersistentSessions();
   const terminal = selected[0].attachedRecord.rTerminal;
@@ -171,7 +190,7 @@ test('a selection made before IPC loss retries runtime rather than treating its 
 });
 
 test('successful automatic recovery clears stale failure even after the console is detached', async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('session', 'vscode-r')], f.context);
   const terminal = f.collectManagedPersistentSessions()[0].attachedRecord.rTerminal;
   terminal.attachment.ready();
@@ -183,7 +202,7 @@ test('successful automatic recovery clears stale failure even after the console 
 
 
 test('multiple requested failures share one standard notification and one recovery action set', async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('first', 'runtime'), f.add('second', 'runtime'), f.add('third', 'runtime')], f.context);
   assert.equal(f.errors.length, 1);
   assert.deepEqual(f.errors[0].options, {});
@@ -194,7 +213,7 @@ test('multiple requested failures share one standard notification and one recove
 });
 
 test('a pending session cannot delay another failure notification or its retry', async () => {
-  const f = fixture();
+  const f = await fixture();
   const pending = f.add('busy', 'pending'), failed = f.add('failed', 'vscode-r');
   const batch = f.attachPersistentSessions([pending, failed, f.add('ready')], f.context);
   await new Promise(resolve => setImmediate(resolve));
@@ -212,7 +231,7 @@ test('a pending session cannot delay another failure notification or its retry',
 });
 
 for (const kind of ['panel', 'editor']) test(`ordinary ${kind} close preserves the record and view after shutdown fails, and permits retry`, async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('ordinary')], f.context);
   const record = f.collectManagedPersistentSessions()[0].attachedRecord;
   record.location = { kind };
@@ -230,7 +249,7 @@ for (const kind of ['panel', 'editor']) test(`ordinary ${kind} close preserves t
 });
 
 test('ordinary close retains identity and replay while shutdown is pending', async () => {
-  const f = fixture();
+  const f = await fixture();
   await f.attachPersistentSessions([f.add('pending-close')], f.context);
   const record = f.collectManagedPersistentSessions()[0].attachedRecord;
   let finish;

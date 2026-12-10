@@ -82,6 +82,19 @@ for (const expired of [false, true]) test(`managed broker retries stop at the at
   assert.equal(f.launches.length, expired ? 1 : 3);
 });
 
+test('cancelled preparation cannot launch another helper after a retryable failure', async () => {
+  const info = identity();
+  let active = true;
+  const f = fixture(({ send, child }) => {
+    send(frame(0, 1, 'broken pipe (os error 109)', info.pid, true));
+    close(child);
+    active = false;
+  });
+  const checkActive = () => { if (!active) throw new Error('cancelled'); };
+  await assert.rejects(f.broker.prepareSessionAttachment('/helper', info, false, checkActive), /cancelled/);
+  assert.equal(f.launches.length, 1);
+});
+
 test('discovery batches ten runtimes in one helper without requesting secrets', async () => {
   const infos = Array.from({ length: 10 }, identity);
   const f = fixture(({ args, input, send, child }) => {

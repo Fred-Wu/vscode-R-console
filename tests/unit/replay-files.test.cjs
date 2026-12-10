@@ -63,6 +63,28 @@ for (const replay of ['valid', 'missing', 'empty', 'invalid', 'unavailable key',
   });
 }
 
+for (const timing of ['before helper launch', 'while helper is running']) {
+  test(`disposing Windows reattachment storage ${timing} prevents use of the connection`, async t => {
+    const started = Promise.withResolvers(), reply = Promise.withResolvers();
+    const credential = Buffer.alloc(64, 65), replayKey = Buffer.alloc(32, 7);
+    let calls = 0;
+    const f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async () => {
+      calls++; started.resolve();
+      return reply.promise;
+    } } });
+    const store = f.create(), entry = session();
+    await f.register(store, [entry]);
+    if (timing === 'while helper is running') assert.equal(await store.save([entry]), true);
+    const pending = store.prepareReattachment(entry);
+    if (timing === 'while helper is running') await started.promise;
+    store.dispose();
+    reply.resolve({ info: entry.terminal.runtime, credential, replayKey });
+    await assert.rejects(pending, /disposed|cancelled/i);
+    assert.equal(calls, timing === 'while helper is running' ? 1 : 0);
+    if (calls) assert.ok(credential.every(byte => byte === 0) && replayKey.every(byte => byte === 0));
+  });
+}
+
 test('successful registration creates replay storage even when connection lookup fails', async t => {
   const f = fixture(t), store = f.create(), entry = session();
   let saves = 0;

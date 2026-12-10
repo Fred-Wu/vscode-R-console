@@ -386,9 +386,12 @@ attempt reads live connection metadata, validates its protocol and PID, retrieve
 the authentication credential, authenticates TCP, and waits for the ordered
 `backend-ready`, `host-connected`, and live `session-state` confirmation. Temporary
 failures wait 100 ms before the next attempt. Protocol incompatibility and invalid
-authentication fail immediately. Broker requests have a three-second timeout
-(3.5 seconds for the Windows helper); TCP authentication and live-state
-confirmation each have a three-second timeout. A failed socket is closed before
+authentication fail immediately. On Windows, registration and detached shutdown
+each give the combined helper 15 seconds. Managed reattachment shares one
+15-second broker deadline across its attempts, including any retry after terminal
+creation. Standalone Windows helper calls have a 3.5-second timeout. Unix broker
+requests, TCP authentication and live-state confirmation each have a three-second
+timeout. A failed socket is closed before
 the next attempt. Detach invalidates the operation generation so a late broker
 response or authenticated socket cannot reconnect a discarded console view.
 
@@ -992,9 +995,13 @@ the runtime associated with each record.
 `PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
 socket directories or the Windows named-pipe namespace. Each candidate supplies
 its connection record through the same protected broker used for credentials.
-Discovery checks the enumerated candidates with four concurrent requests and a
-five-second scheduling budget. Stale endpoints do not impose a count-based cutoff.
-When the scheduling budget expires, explicit Refresh continues from the next candidate. The broker retains the original terminal options and session identity,
+On Windows, one helper checks matching R Console pipes in groups of up to four.
+The checks in each group run concurrently and share a ten-second deadline.
+Completed results remain available if another check times out. An empty list
+needs no helper, and Refresh shares a discovery pass already in progress.
+On Unix, up to four requests run concurrently. After five seconds the extension
+stops scheduling candidates, and Refresh continues from the next one.
+The broker retains the original terminal options and session identity,
 bound to the SHA-256 digest of the absolute unversioned workspace registry path.
 The scope remains stable across protocol-specific replay filenames. A live runtime can restore
 an empty console view when replay is missing, malformed or cannot be decrypted.
@@ -1054,15 +1061,20 @@ from disk.
 The broker returns its PID with each response. Encryption-key (`RCK1`) and
 connection-credential (`RCA1`) requests return independent session secrets. Record
 registration (`RCP3`) and retrieval (`RCG3`) bind immutable terminal options to one
-window scope and allow at most 64 KiB. Requests and responses have bounded deadlines. The
-Windows client acknowledges receipt before the server disconnects the pipe.
+window scope and allow at most 64 KiB. Requests and responses have bounded deadlines.
+On Windows, the client acknowledges each response and can send the next request
+on the same verified pipe. If an older runtime closes the pipe after one response,
+the helper reconnects and verifies the runtime again within the same deadline.
 Runtime registration uses the existing broker independently of the replay save
 queue. Registration is required before persistent attachment and replay saving.
-Windows key reads run through the bundled native helper, which holds the connected
-pipe while verifying `GetNamedPipeServerProcessId` against the expected runtime PID
-and comparing the server's process-token user SID with its own. It requests only
-identification-level pipe impersonation. The verified key reaches the extension
-through an anonymous stdout pipe with bounded output and a process timeout.
+On Windows, registration uses one helper to store the launch options and read the
+connection information. Each reattachment attempt uses one helper to retrieve
+the connection information and credential. It also requests the replay key when
+the selected file contains a valid encrypted envelope. Detached shutdown needs
+only the connection information and credential. The helper holds the pipe while
+checking the server PID and comparing its Windows user SID with the helper's own.
+It requests only identification-level pipe impersonation and returns results
+through an anonymous stdout pipe with bounded output.
 
 The extension retrieves a fresh key copy for each session encryption or decryption
 operation and clears it in a `finally` block, including authentication failures and
@@ -1086,7 +1098,10 @@ there is no save retry queue. Missing, empty or invalid replay permits an empty
 console view without preventing reconnection. Confirmed runtime termination deletes
 the file; a new console launch also cleans files left by ended runtimes.
 
-Selected reattachment requests one replay key. On Windows, one helper requests all
+Each selected session reads and decodes its own replay. Reads, writes and clears
+for the same file run in order, so a slow broker does not delay another session's
+reattachment. If the extension deactivates during preparation, it discards the
+returned credentials and leaves the session detached. On Windows, one helper requests all
 keys for a save batch concurrently and forwards each result immediately. Each file
 can save as soon as its key arrives. Unix uses the existing direct socket requests.
 One 4.5-second deadline covers graceful deactivation, including capture, saving and
@@ -1133,8 +1148,8 @@ runtime startup. A replay save touches only the requested individual files and
 retrieves keys only for the snapshots being saved.
 
 Selecting a detached discovered session retrieves optional replay for that identity
-through `src/Runtime/sessions/persistentSessionRegistry.ts`. Only that session's key
-is requested. Live session discovery validates identity, PID, protocol and scoped
+through `src/Runtime/sessions/persistentSessionRegistry.ts`. Only a readable encrypted
+replay for that session triggers a replay-key request. Live session discovery validates identity, PID, protocol and scoped
 launch options; replay is independently validated against that identity. Missing,
 invalid or unavailable replay permits an empty console view. A discovered record
 carries an explicit runtime-only marker and cannot overwrite historical output.

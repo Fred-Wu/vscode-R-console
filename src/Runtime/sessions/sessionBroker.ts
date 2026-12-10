@@ -11,7 +11,7 @@ const HELPER_BUDGET_MS = 15_000;
 const DISCOVERY_GROUP_MS = 10_000;
 
 function run(executable: string, args: string[], input: Buffer, deadline: number, operation: SessionOperation,
-  count: number, stages: readonly number[], receive: (reply: Reply) => void): Promise<Error | undefined> {
+  count: number, stages: readonly number[], receive: (reply: Reply) => void, checkActive?: () => void): Promise<Error | undefined> {
   return withNativeHostLaunch(executable, () => new Promise<Error | undefined>(resolve => {
     let data: Buffer = Buffer.alloc(0), done = false;
     const progress = new Uint8Array(count);
@@ -26,6 +26,7 @@ function run(executable: string, args: string[], input: Buffer, deadline: number
     };
     const timer = setTimeout(() => finish(new SessionFailure(operation, "timeout")), Math.max(1, deadline - Date.now()));
     try {
+      checkActive?.();
       if (Date.now() >= deadline) { finish(new SessionFailure(operation, "timeout")); return; }
       child = spawnNativeHost(executable, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, shell: false }, operation);
       const failed = (error: Error) => finish(nativeHostLaunchFailure(executable) ?? sessionFailure(error, operation, "helper"));
@@ -100,11 +101,11 @@ export async function registerSession(executable: string, identity: SessionRegis
 }
 
 /** Preparation runs before terminal creation so replay can use the same helper as authentication. */
-export async function prepareSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false): Promise<PreparedSessionAttachment> {
+export async function prepareSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false, checkActive?: () => void): Promise<PreparedSessionAttachment> {
   const deadline = Date.now() + HELPER_BUDGET_MS;
   for (let attempt = 1; ; attempt++) {
     try {
-      const connection = await readSessionAttachment(executable, identity, replay, deadline);
+      const connection = await readSessionAttachment(executable, identity, replay, deadline, checkActive);
       return { ...connection, attempt, deadline };
     } catch (error) {
       if (!(error instanceof SessionFailure && error.runtimeRetryable) || attempt >= MAX_CONNECTION_ATTEMPTS ||
@@ -115,7 +116,7 @@ export async function prepareSessionAttachment(executable: string, identity: Ses
 }
 
 export async function readSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false,
-  deadline = Date.now() + HELPER_BUDGET_MS): Promise<SessionAttachmentInfo> {
+  deadline = Date.now() + HELPER_BUDGET_MS, checkActive?: () => void): Promise<SessionAttachmentInfo> {
   if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session identity");
   let info: SessionConnectionInfo | undefined, credential: Buffer | undefined, replayKey: Buffer | undefined, failure: Error | undefined, replayFailure: Error | undefined;
   const error = await run(executable, ["--attach-session", identity.sessionId, String(identity.pid), replay ? "1" : "0"],
@@ -129,7 +130,7 @@ export async function readSessionAttachment(executable: string, identity: Sessio
         const hex = "0123456789abcdef";
         for (let i = 0; i < 32; i++) { credential[i * 2] = hex.charCodeAt(reply.bytes[i] >>> 4); credential[i * 2 + 1] = hex.charCodeAt(reply.bytes[i] & 15); }
       }
-    });
+    }, checkActive);
   if (!info || !credential || failure || (error && (!replay || error instanceof BackendAuthenticationError || (error instanceof SessionFailure && error.stage === "invalid")))) {
     credential?.fill(0); replayKey?.fill(0);
     throw error ?? failure ?? new SessionFailure("key", "helper");
