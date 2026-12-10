@@ -91,7 +91,45 @@ test('Windows broker helpers consolidate real startup, discovery, reattachment a
     assert.deepEqual(launches[before].args, ['--discover-sessions']);
     return records;
   }
-  await start(4); await discover(4);
+  await start(4);
+  await t.test('discovery retains healthy runtimes and continues to the next group after a silent broker times out', async t => {
+    const healthy = runtimes.map(runtime => runtime.handle.sessionId).sort();
+    // Discovery sorts pipe names. Put the silent broker with the first three live runtimes.
+    const silentId = '00000000-0000-0000-0000-' + randomUUID().slice(-12);
+    assert.ok(silentId < healthy[0]);
+    const request = [];
+    let receivedAt;
+    const sockets = new Set();
+    const silent = net.createServer(socket => {
+      sockets.add(socket);
+      socket.on('data', chunk => {
+        receivedAt ??= performance.now();
+        request.push(chunk);
+      });
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise((resolve, reject) => {
+      silent.once('error', reject);
+      silent.listen(`\\\\.\\pipe\\r-console-key-${silentId}`, resolve);
+    });
+    t.after(() => {
+      for (const socket of sockets) socket.destroy();
+      return new Promise(resolve => silent.close(resolve));
+    });
+    const started = performance.now();
+    const records = await discover(4);
+    const finished = performance.now();
+    assert.equal(Buffer.concat(request).subarray(0, 4).toString('ascii'), 'RCI1');
+    assert.equal(reader.discovery.complete, false);
+    assert.equal(reader.discovery.failure?.stage, 'timeout');
+    const found = records.map(entry => entry.terminal.runtime.sessionId);
+    assert.deepEqual(found.slice(0, 3).sort(), healthy.slice(0, 3), 'keep every responsive member of the first group');
+    assert.equal(found[3], healthy[3], 'discover the runtime in the second group');
+    assert.ok(finished - started >= 10000, 'the first group must receive its ten-second budget');
+    assert.ok(finished - receivedAt < 15000, 'the healthy second group must finish without another full timeout');
+  });
+  await discover(4);
+  assert.equal(reader.discovery.complete, true);
   await start(6); const discovered = await discover(10);
 
   for (const replay of [true, false]) {
