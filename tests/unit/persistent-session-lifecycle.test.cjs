@@ -19,6 +19,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
     cleanup: async () => { events.push('cleanup'); return true; },
     dispose() {},
   };
+  registry.prepareReattachment = async entry => ({ entry: await registry.restoreReplay(entry), connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } });
   const disposable = () => ({ dispose() {} });
   const vscode = {
     Uri: { joinPath: (base, ...parts) => ({ fsPath: [base.fsPath, ...parts].join('/') }) },

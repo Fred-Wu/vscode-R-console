@@ -97,6 +97,10 @@ pub(crate) struct Broker {
     thread: Option<JoinHandle<()>>,
     #[cfg(unix)]
     endpoint: std::path::PathBuf,
+    #[cfg(all(test, windows))]
+    pub(crate) accepted: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, windows))]
+    pub(crate) single_request: Arc<AtomicBool>,
 }
 
 impl Drop for Broker {
@@ -386,7 +390,7 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
     use windows_sys::Win32::{
         Foundation::{INVALID_HANDLE_VALUE, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_NO_DATA},
         Security::SECURITY_ATTRIBUTES,
-        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile},
+        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
         System::Pipes::{CreateNamedPipeW, ConnectNamedPipe, DisconnectNamedPipe,
             PIPE_TYPE_BYTE, PIPE_READMODE_BYTE, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS},
     };
@@ -436,6 +440,14 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let id = id.to_owned();
+    #[cfg(test)]
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let accepts = Arc::clone(&accepted);
+    #[cfg(test)]
+    let single_request = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let single = Arc::clone(&single_request);
     let thread = thread::spawn(move || {
         let raw = pipe.as_raw_handle();
         let mut record = ReconnectRecord::default();
@@ -451,45 +463,38 @@ fn platform_start(id: &str, key: Key, credential: Option<Key>) -> io::Result<Bro
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            let deadline = Instant::now() + Duration::from_millis(500);
-            let mut request = [0; 37];
-            let mut count = 0;
-            while count < request.len() && Instant::now() < deadline && !stopped.load(Ordering::SeqCst) {
-                let mut read = 0;
-                unsafe { ReadFile(raw, request[count..].as_mut_ptr(), (request.len() - count) as u32, &mut read, null_mut()); }
-                count += read as usize;
-                if count < request.len() { thread::sleep(Duration::from_millis(10)); }
-            }
-            if count != request.len() || !valid_request(&request) {
-                unsafe { DisconnectNamedPipe(raw); } continue;
-            }
-            let mut incoming = Vec::new();
-            if &request[..4] == b"RCP3" {
-                let mut length = [0; 4];
-                if !read_exact_pipe(raw, &mut length, &stopped, Duration::from_secs(1)) {
-                    unsafe { DisconnectNamedPipe(raw); } continue;
+            #[cfg(test)]
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline && !stopped.load(Ordering::SeqCst) {
+                let remaining = || deadline.saturating_duration_since(Instant::now());
+                let mut request = [0; 37];
+                if !read_exact_pipe(raw, &mut request, &stopped, remaining()) || !valid_request(&request) { break; }
+                let mut incoming = Vec::new();
+                if &request[..4] == b"RCP3" {
+                    let mut length = [0; 4];
+                    if !read_exact_pipe(raw, &mut length, &stopped, remaining()) { break; }
+                    let length = u32::from_le_bytes(length) as usize;
+                    if length == 0 || length > MAX_RECORD_BYTES { break; }
+                    incoming.resize(length, 0);
+                    if !read_exact_pipe(raw, &mut incoming, &stopped, remaining()) { incoming.fill(0); break; }
                 }
-                let length = u32::from_le_bytes(length) as usize;
-                if length == 0 || length > MAX_RECORD_BYTES { unsafe { DisconnectNamedPipe(raw); } continue; }
-                incoming.resize(length, 0);
-                if !read_exact_pipe(raw, &mut incoming, &stopped, Duration::from_secs(1)) {
-                    incoming.fill(0); unsafe { DisconnectNamedPipe(raw); } continue;
-                }
-            }
-            let mut bytes = if &request[..4] == b"RCK1" || &request[..4] == b"RCA1" { secret_reply(&request, &key, credential.as_ref()) }
-                else if &request[..4] == b"RCI1" { connection_reply(&id) }
-                else { record.response(&request, incoming) };
-            let delivered = write_all_pipe(raw, &bytes, &stopped, Duration::from_secs(10));
-            bytes.fill(0);
-            if delivered {
-                let mut ack = [0u8; 4];
-                let _ = read_exact_pipe(raw, &mut ack, &stopped, Duration::from_secs(1));
+                let mut bytes = if &request[..4] == b"RCK1" || &request[..4] == b"RCA1" { secret_reply(&request, &key, credential.as_ref()) }
+                    else if &request[..4] == b"RCI1" { connection_reply(&id) }
+                    else { record.response(&request, incoming) };
+                let delivered = write_all_pipe(raw, &bytes, &stopped, remaining());
+                bytes.fill(0);
+                if !delivered { break; }
+                let mut ack = [0; 4];
+                if !read_exact_pipe(raw, &mut ack, &stopped, remaining()) || &ack != b"RCK1" { break; }
+                #[cfg(test)]
+                if single.load(Ordering::SeqCst) { break; }
             }
             unsafe { DisconnectNamedPipe(raw); }
         }
         drop(pipe);
     });
-    Ok(Broker { stop, thread: Some(thread) })
+    Ok(Broker { stop, thread: Some(thread), #[cfg(test)] accepted, #[cfg(test)] single_request })
 }
 
 #[cfg(test)]

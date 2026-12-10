@@ -116,7 +116,7 @@ export async function requestRuntimeParseStatus(host: RuntimeHost, code: string)
 
 export type RuntimeHost = {
   readonly attachment?: SessionAttachment;
-  readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>;
+  readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<RuntimeSessionReconnectInfo | void>;
   options: RTerminalOptions;
   extensionPath: string;
   runtimeBackend: RuntimeBackend | undefined;

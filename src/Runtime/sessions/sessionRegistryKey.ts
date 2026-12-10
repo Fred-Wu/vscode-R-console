@@ -228,7 +228,7 @@ export const MAX_SESSION_RECORD_BYTES = 64 * 1024;
 
 /** Only private local IPC carries reconnect credentials; helper arguments contain identity only. */
 export async function exchangeSessionRecord(identity: SessionRegistryIdentity, scope: string,
-  record: unknown | undefined, nativeHelper?: string): Promise<unknown> {
+  record: unknown | undefined): Promise<unknown> {
   if (!isSessionRegistryIdentity(identity) || !/^[0-9a-f]{64}$/.test(scope)) throw new Error("Invalid session scope");
   const payload = record === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(record));
   if (payload.length > MAX_SESSION_RECORD_BYTES) { payload.fill(0); throw new Error("Session reconnect record too large"); }
@@ -239,11 +239,7 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
   payload.fill(0);
   let response: Buffer | undefined;
   try {
-    if (process.platform === "win32") {
-      if (!nativeHelper) throw new Error("Native session verification is unavailable");
-      response = await execNativeHost(nativeHelper, ["--session-record", identity.sessionId, String(identity.pid)],
-        record === undefined ? "discovery" : "registration", MAX_SESSION_RECORD_BYTES, request, classifyBrokerFailure);
-    } else response = await exchangeUnixBroker(identity, request, record !== undefined);
+    response = await exchangeUnixBroker(identity, request, record !== undefined);
     return record === undefined ? JSON.parse(response.toString("utf8")) : undefined;
   } finally { request.fill(0); response?.fill(0); }
 }

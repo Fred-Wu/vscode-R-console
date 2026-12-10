@@ -1,13 +1,15 @@
 import * as fs from "fs";
 import * as path from "path";
 import { exchangeSessionRecord, readSessionConnection, sessionRegistryKeyEndpoints, SessionScopeUnavailableError, SessionForeignUserError, type SessionRegistryIdentity } from "./sessionRegistryKey";
-import { nativeHostLaunchFailure, nativeHostLaunchPaused, sessionFailure, SessionFailure } from "./sessionFailure";
+import { sessionFailure, SessionFailure } from "./sessionFailure";
+import { discoverSessions, registerSession } from "./sessionBroker";
+import type { SessionConnectionInfo } from "./sessionRegistryKey";
 
 export type SessionDiscovery = { records: unknown[]; complete: boolean; failure?: SessionFailure };
 
 export interface SessionReconnectStore {
   load(scope: string): Promise<SessionDiscovery>;
-  save(identity: SessionRegistryIdentity, scope: string, record: unknown): Promise<void>;
+  save(identity: SessionRegistryIdentity, scope: string, record: unknown, registered?: () => void): Promise<SessionConnectionInfo | void>;
 }
 
 /** OS endpoint names locate brokers; every connection record comes from runtime memory. */
@@ -15,8 +17,12 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
   private nextCandidate = 0;
   constructor(private readonly nativeHelper?: string) {}
 
-  async save(identity: SessionRegistryIdentity, scope: string, record: unknown): Promise<void> {
-    await exchangeSessionRecord(identity, scope, record, this.nativeHelper);
+  async save(identity: SessionRegistryIdentity, scope: string, record: unknown, registered?: () => void): Promise<SessionConnectionInfo | void> {
+    if (process.platform === "win32") {
+      if (!this.nativeHelper) throw new Error("Native session verification is unavailable");
+      return registerSession(this.nativeHelper, identity, scope, record, registered);
+    }
+    await exchangeSessionRecord(identity, scope, record);
   }
 
   async load(scope: string): Promise<SessionDiscovery> {
@@ -25,9 +31,6 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
   }
 
   private async loadInternal(scope: string): Promise<SessionDiscovery> {
-    const paused = process.platform === "win32" && this.nativeHelper && nativeHostLaunchPaused(this.nativeHelper)
-      && nativeHostLaunchFailure(this.nativeHelper);
-    if (paused) return { records: [], complete: false, failure: paused };
     let failure: SessionFailure | undefined;
     const failed = (error: unknown) => { failure ??= sessionFailure(error, "discovery"); };
     const ids = new Set<string>();
@@ -54,6 +57,11 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
       }
     }
     const candidates = [...ids].sort();
+    if (process.platform === "win32") {
+      if (!candidates.length) return { records: [], complete: true };
+      if (!this.nativeHelper) throw new Error("Native session verification is unavailable");
+      return discoverSessions(this.nativeHelper, candidates, scope);
+    }
     const start = this.nextCandidate % Math.max(1, candidates.length);
     // Stale endpoints must not consume a page that hides a live runtime on first open.
     const count = candidates.length, deadline = Date.now() + 5000;
@@ -61,13 +69,10 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(4, count) }, async () => {
       while (next < count && Date.now() < deadline) {
-        if (process.platform === "win32" && this.nativeHelper && nativeHostLaunchPaused(this.nativeHelper)) {
-          failure = nativeHostLaunchFailure(this.nativeHelper); break;
-        }
         const sessionId = candidates[(start + next++) % candidates.length];
         try {
           const identity = await readSessionConnection(sessionId, this.nativeHelper);
-          const record = await exchangeSessionRecord(identity, scope, undefined, this.nativeHelper);
+          const record = await exchangeSessionRecord(identity, scope, undefined);
           const terminal = (record as { terminal?: { runtime?: SessionRegistryIdentity } })?.terminal;
           const runtime = terminal?.runtime;
           if (runtime?.pid === identity.pid && runtime.sessionId === identity.sessionId) {

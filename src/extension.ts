@@ -759,38 +759,46 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     rArgs: [...persistedOptions.rArgs],
   };
 
+  let preparedConnection;
   if (persistentRegistry) {
-    session.entry = await persistentRegistry.restoreReplay(session.entry);
+    if (process.platform === "win32") {
+      const prepared = await persistentRegistry.prepareReattachment(session.entry);
+      session.entry = prepared.entry;
+      preparedConnection = prepared.connection;
+    } else session.entry = await persistentRegistry.restoreReplay(session.entry);
   }
 
-  const terminalName =
-    session.entry.terminalName &&
-    !isDefaultRuntimeTerminalName(session.entry.terminalName)
-      ? session.entry.terminalName
-      : undefined;
-  const attachment = new SessionAttachment(true);
-  attachment.onRuntimeReady = () => {
-    attachment.onRuntimeReady = undefined;
-    replayLifecycle.forget(session.sessionId);
-    if (persistentRegistry) trackTerminalCleanup(persistentRegistry.clearReplay(session.entry));
-  };
-  const rTerminal = new RTerminal(
-    options,
-    context.extensionPath,
-    session.entry.terminal,
-    terminalName,
-    { folder: context.globalStorageUri.fsPath, state: context.globalState },
-    attachment,
-    runtime => {
-      if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-      return persistentRegistry.registerRuntime(runtime, options);
-    }
-  );
-  const record = createConsoleRecord(rTerminal, session.entry.location);
-  record.terminalName = terminalName;
-  record.sessionId = session.sessionId;
-  attachTerminal(record, true);
-  return attachment.result;
+  try {
+    const terminalName =
+      session.entry.terminalName &&
+      !isDefaultRuntimeTerminalName(session.entry.terminalName)
+        ? session.entry.terminalName
+        : undefined;
+    const attachment = new SessionAttachment(true);
+    attachment.onRuntimeReady = () => {
+      attachment.onRuntimeReady = undefined;
+      replayLifecycle.forget(session.sessionId);
+      if (persistentRegistry) trackTerminalCleanup(persistentRegistry.clearReplay(session.entry));
+    };
+    const rTerminal = new RTerminal(
+      options,
+      context.extensionPath,
+      session.entry.terminal,
+      terminalName,
+      { folder: context.globalStorageUri.fsPath, state: context.globalState },
+      attachment,
+      runtime => {
+        if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
+        return persistentRegistry.registerRuntime(runtime, options);
+      },
+      preparedConnection
+    );
+    const record = createConsoleRecord(rTerminal, session.entry.location);
+    record.terminalName = terminalName;
+    record.sessionId = session.sessionId;
+    attachTerminal(record, true);
+    return attachment.result;
+  } finally { preparedConnection?.credential.fill(0); preparedConnection?.replayKey?.fill(0); }
 }
 
 async function detachPersistentSessions(sessions: readonly ManagedPersistentSession[]): Promise<void> {

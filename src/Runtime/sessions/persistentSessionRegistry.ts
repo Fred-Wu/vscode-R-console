@@ -11,6 +11,7 @@ import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionD
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 import { nativeHostLaunchFailure, SessionFailure, sessionFailure, SessionRetryState } from "./sessionFailure";
+import { readSessionAttachment, type SessionAttachmentInfo } from "./sessionBroker";
 
 // Only pre-broker sessions need a durable discovery fallback.
 const LEGACY_DISCOVERY_KEY = "rConsole.incompatibleSessions";
@@ -579,7 +580,7 @@ export class PersistentSessionStorage {
   }
 
   /** Optional output is retrieved only for the selected discovered runtime. */
-  restoreReplay(entry: PersistedConsoleRecord): Promise<PersistedConsoleRecord> {
+  restoreReplay(entry: PersistedConsoleRecord, readKey?: SessionRegistryKeyReader): Promise<PersistedConsoleRecord> {
     const pending = this.queue.then(async () => {
       if (this.disposed) return entry;
       entry = runtimeOnlyRecord(entry) ?? entry;
@@ -587,11 +588,34 @@ export class PersistentSessionStorage {
       if (!identity || !this.registered.has(identityKey(identity))) return entry;
       this.runtimeRecords.set(identityKey(identity), entry);
       try {
-        return await this.replay.load(identity) ?? entry;
+        return await this.replay.load(identity, readKey) ?? entry;
       } finally { this.runtimeRecords.clear(); }
     });
     this.queue = pending.catch(() => {});
     return pending;
+  }
+
+  async prepareReattachment(entry: PersistedConsoleRecord): Promise<{ entry: PersistedConsoleRecord; connection: SessionAttachmentInfo }> {
+    const identity = identityOf(entry);
+    if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
+    let pending: Promise<SessionAttachmentInfo> | undefined;
+    let connection: SessionAttachmentInfo | undefined;
+    try {
+      entry = await this.restoreReplay(entry, async () => {
+        pending = readSessionAttachment(this.nativeHelper, identity, true);
+        connection = await pending;
+        if (!connection.replayKey) throw connection.replayFailure ?? new Error("Replay key unavailable");
+        const key = connection.replayKey;
+        connection.replayKey = undefined;
+        return key;
+      });
+      connection = await (pending ?? readSessionAttachment(this.nativeHelper, identity));
+      return { entry, connection };
+    } catch (error) {
+      connection?.credential.fill(0);
+      connection?.replayKey?.fill(0);
+      throw error;
+    }
   }
 
   async clearReplay(entry: PersistedConsoleRecord): Promise<void> {
@@ -628,7 +652,7 @@ export class PersistentSessionStorage {
   }
 
   /** Register a new runtime independently of discovery and the replay save queue. */
-  async registerRuntime(runtime: RuntimeSessionReconnectInfo, options: PersistedRTerminalOptions): Promise<void> {
+  async registerRuntime(runtime: RuntimeSessionReconnectInfo, options: PersistedRTerminalOptions): Promise<RuntimeSessionReconnectInfo | void> {
     if (this.disposed) throw new Error("Session registration storage has been disposed");
     const entry = runtimeOnlyRecord({ terminal: { runtime, options } });
     if (!entry) throw new Error("Invalid runtime registration");
@@ -637,19 +661,25 @@ export class PersistentSessionStorage {
     if (this.registered.has(id)) return;
     const previous = this.registrationFailures.get(id);
     if (previous && !previous.runtimeRetryable) throw previous;
+    let replayCreation: Promise<void> | undefined;
+    const registered = () => {
+      if (this.disposed || this.registered.has(id)) return;
+      this.registrationFailures.delete(id);
+      this.registered.add(id);
+      replayCreation = this.replay.create(identity);
+    };
     try {
-      await this.reconnectStore.save(identity, this.scope, { terminal: {
+      const connection = await this.reconnectStore.save(identity, this.scope, { terminal: {
         runtime: entry.terminal.runtime, options: entry.terminal.options,
-      } });
+      } }, registered);
+      if (this.disposed) throw new Error("Session registration storage has been disposed");
+      registered();
+      return connection;
     } catch (error) {
       const failure = sessionFailure(error, "registration");
-      this.registrationFailures.set(id, failure);
+      if (!this.registered.has(id)) this.registrationFailures.set(id, failure);
       throw failure;
-    }
-    if (this.disposed) throw new Error("Session registration storage has been disposed");
-    this.registrationFailures.delete(id);
-    this.registered.add(id);
-    await this.replay.create(identity);
+    } finally { await replayCreation; }
   }
 
   private report(message: string): void {

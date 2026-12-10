@@ -5,41 +5,6 @@ const {randomUUID} = require('node:crypto');
 const {EventEmitter} = require('node:events');
 const loadSource = require('../helpers/load-source.cjs');
 const {session} = require('../helpers/persistent-session.cjs');
-function launcher() {
-  let blocked = true, calls = 0;
-  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', {child_process:{
-    execFile(file,args,options,callback) {
-      calls++; const child = new EventEmitter();
-      queueMicrotask(() => {
-        if(!blocked) child.emit('spawn');
-        const error = blocked ? Object.assign(new Error('denied'),{code:'EACCES'}) : null;
-        callback(error,Buffer.alloc(0),Buffer.alloc(0));
-        if(error) child.emit('error',error);
-      }); return child;
-    }
-  }});
-  return {native, recover(){blocked=false;}, calls:()=>calls};
-}
-
-test('successful explicit discovery retry should clear the launch failure with multiple candidates', async () => {
-  const l=launcher(), helper='/host', ids=[randomUUID(),randomUUID()];
-  await assert.rejects(l.native.execNativeHost(helper,[],'discovery',4096));
-  const {RuntimeSessionReconnectStore} = loadSource('src/Runtime/sessions/sessionReconnectStore.ts',{
-    './sessionFailure':l.native,
-    fs:{promises:{readdir:async()=>ids.map(id=>'r-console-key-'+id)}},
-    './sessionRegistryKey':{
-      SessionScopeUnavailableError:class extends Error{}, SessionForeignUserError:class extends Error{},
-      readSessionConnection:async id=>{await l.native.execNativeHost(helper,[],'discovery',4096); return {sessionId:id,pid:process.pid,port:12345,protocolVersion:4};},
-      exchangeSessionRecord:async identity=>({terminal:{runtime:identity}})
-    }
-  },{'process.platform':'"win32"'});
-  const store=new RuntimeSessionReconnectStore(helper); l.recover();
-  const result=await l.native.retryNativeHost(helper,()=>store.load('a'.repeat(64)));
-  assert.equal(result.complete,true);
-  assert.equal(result.records.length, 2);
-  assert.equal(result.failure, undefined);
-});
-
 for (const fault of ['disconnect', 'timeout', 'invalid identity']) test(`Unix registration handles an actual broker ${fault}`, {skip: process.platform === 'win32'}, async t=>{
   const native=loadSource('src/Runtime/sessions/sessionFailure.ts');
   // macOS runner TMPDIR paths can exceed the Unix socket path limit on Node 24.
@@ -75,17 +40,6 @@ for (const fault of ['disconnect', 'timeout', 'invalid identity']) test(`Unix re
   else { assert.equal(failure, undefined); assert.equal(connections, 2); }
 });
 
-test('first discovery should coordinate launch availability instead of starting four denied processes',async()=>{
-  const l=launcher(), ids=Array.from({length:4},()=>randomUUID()), helper='/host';
-  const {RuntimeSessionReconnectStore}=loadSource('src/Runtime/sessions/sessionReconnectStore.ts',{
-    './sessionFailure':l.native,fs:{promises:{readdir:async()=>ids.map(id=>'r-console-key-'+id)}},
-    './sessionRegistryKey':{SessionScopeUnavailableError:class extends Error{}, SessionForeignUserError:class extends Error{},
-      readSessionConnection:async()=>{await l.native.execNativeHost(helper,[],'discovery',4096);},exchangeSessionRecord:async()=>{}}
-  },{'process.platform':'"win32"'});
-  await new RuntimeSessionReconnectStore(helper).load('a'.repeat(64));
-  assert.equal(l.calls(),1);
-});
-
 test('registration failure must expire after its unregistered runtime exits',async t=>{
   const {spawn}=require('node:child_process'),{once}=require('node:events');
   const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});await once(child,'spawn');t.after(()=>child.kill());
@@ -100,29 +54,18 @@ test('registration failure must expire after its unregistered runtime exits',asy
   assert.equal(registry.failure,undefined);
 });
 
-test('an unrelated inaccessible Windows candidate must not freeze discovery of later healthy sessions',async()=>{
-  const native=loadSource('src/Runtime/sessions/sessionFailure.ts');
-  const ids=[randomUUID(),randomUUID()];let scans=0;
-  const {RuntimeSessionReconnectStore}=loadSource('src/Runtime/sessions/sessionReconnectStore.ts',{
-    './sessionFailure':native,fs:{promises:{readdir:async()=>{scans++;return ids.map(id=>'r-console-key-'+id);}}},
-    './sessionRegistryKey':{SessionScopeUnavailableError:class extends Error{}, SessionForeignUserError:class extends Error{},
-      readSessionConnection:async id=>{if(id===ids[0])throw new native.SessionFailure('discovery','helper',undefined,1);return {sessionId:id,pid:process.pid,port:12345,protocolVersion:4};},
-      exchangeSessionRecord:async identity=>({terminal:{runtime:identity}})}
-  },{'process.platform':'"win32"'});
-  const store=new RuntimeSessionReconnectStore('/host');const first=await store.load('a'.repeat(64));
-  ids.push(randomUUID());const second=await store.load('a'.repeat(64));
-  assert.equal(second.records.length,2);
-  assert.equal(second.complete, false, "an unverified access denial must remain visible");
-  assert.equal(scans, 2);
-});
-
 test('concurrent runtime starts share one denied OS launch', async t => {
   const cp = require('node:child_process');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-launch-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   let launches = 0;
   const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
-    ...cp, spawn(...args) { launches++; return cp.spawn(...args); },
+    ...cp, spawn() {
+      launches++;
+      const child = Object.assign(new EventEmitter(), { unref() {} });
+      queueMicrotask(() => child.emit('error', Object.assign(new Error('missing host'), { code: 'ENOENT' })));
+      return child;
+    },
   } });
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', { '../sessions/sessionFailure': native });
   const backend = new RustSidecarRuntimeBackend(path.join(dir, 'missing-host'));
@@ -150,22 +93,4 @@ test('closing a runtime queued behind another launch cancels its process creatio
   await assert.rejects(backend.sessionStates.get(handle).startup, /cancelled/);
   assert.equal(spawns, 0);
   assert.equal(backend.isAlive(handle), false);
-});
-
-test('a positively identified foreign-user broker is excluded without weakening authentication failures', async () => {
-  const keys = loadSource('src/Runtime/sessions/sessionRegistryKey.ts');
-  const ids = [randomUUID(), randomUUID()];
-  const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessions/sessionReconnectStore.ts', {
-    fs: { promises: { readdir: async () => ids.map(id => 'r-console-key-' + id) } },
-    './sessionRegistryKey': { ...keys,
-      readSessionConnection: async id => {
-        if (id === ids[0]) throw new keys.SessionForeignUserError('foreign user');
-        return { sessionId: id, pid: process.pid, port: 12345, protocolVersion: 4 };
-      },
-      exchangeSessionRecord: async identity => ({ terminal: { runtime: identity } }),
-    },
-  }, { 'process.platform': '"win32"' });
-  const result = await new RuntimeSessionReconnectStore('/host').load('a'.repeat(64));
-  assert.equal(result.complete, true);
-  assert.equal(result.records.length, 1);
 });

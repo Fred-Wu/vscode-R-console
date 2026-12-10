@@ -4,12 +4,29 @@ const { randomUUID } = require('node:crypto');
 globalThis.memoryDiscoveryUid = () => 123;
 const loadSource = require('../helpers/load-source.cjs');
 const failures = loadSource('src/Runtime/sessions/sessionFailure.ts');
+const { fixture: helperFixture, frame, close } = require('../helpers/broker-helper.cjs');
 
 function fixture(ids, exchange, { windows = false, privateDirectory = true, readConnection } = {}) {
   const connection = id => ({ sessionId: id, pid: process.pid, port: 12345, protocolVersion: 4 });
   const calls = [];
+  const helper = windows && helperFixture(async ({ send, child }) => {
+    for (const [index, id] of [...ids].sort().entries()) {
+      let stage = 1;
+      try {
+        const info = await (readConnection || connection)(id);
+        send(frame(index, 1, info, info.pid));
+        stage = 4;
+        const record = exchange ? await exchange(info) : { terminal: { runtime: info, options: {} } };
+        send(frame(index, 4, record, info.pid));
+      } catch (error) {
+        send(frame(index, stage, ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? 'missing (os error 2)' : error.message, 0, true));
+      }
+    }
+    close(child);
+  });
   const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessions/sessionReconnectStore.ts', {
     './sessionFailure': failures,
+    './sessionBroker': helper ? helper.broker : {},
     fs: { promises: {
       lstat: async () => ({ isDirectory: () => true, uid: 123, mode: privateDirectory ? 0o700 : 0o755 }),
       readdir: async (directory) => {
@@ -101,14 +118,6 @@ test('known stale endpoints are a complete empty result', async () => {
   } });
   const result = await f.store.load('a'.repeat(64));
   assert.equal(result.complete, true); assert.deepEqual(result.records, []);
-});
-
-test('ENOENT while launching the final discovery helper is an incomplete check', async () => {
-  const failure = new failures.SessionFailure('discovery', 'launch', 'ENOENT');
-  const f = fixture([randomUUID()], undefined, { windows: true, readConnection: async () => { throw failure; } });
-  const result = await f.store.load('a'.repeat(64));
-  assert.equal(result.complete, false);
-  assert.equal(result.failure.stage, 'launch');
 });
 
 test('discovery stops scheduling at its deadline and explicit refresh continues from the next candidate', async t => {

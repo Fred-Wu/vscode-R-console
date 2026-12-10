@@ -95,7 +95,7 @@ export class ReplayFileStore {
     } catch (error) { await handle.close(); throw error; }
   }
 
-  async load(identity: SessionRegistryIdentity): Promise<PersistedConsoleRecord | undefined> {
+  async load(identity: SessionRegistryIdentity, readKey = this.readKey): Promise<PersistedConsoleRecord | undefined> {
     const file = this.filePath(identity);
     this.saves.get(file)?.abort();
     return this.queue(file, async () => {
@@ -120,7 +120,7 @@ export class ReplayFileStore {
         const value = JSON.parse(contents.toString("utf8"));
         if (value?.format !== FORMAT || value.version !== 1 || value.pid !== identity.pid) throw new Error("Invalid replay identity");
         const iv = base64(value.iv, 12), tag = base64(value.tag, 16), ciphertext = base64(value.ciphertext);
-        key = await this.readKey(identity);
+        key = await readKey(identity);
         if (this.disposed || key.length !== 32) throw new Error("Replay key unavailable");
         const decipher = createDecipheriv("aes-256-gcm", key, iv);
         decipher.setAAD(this.associatedData(identity));

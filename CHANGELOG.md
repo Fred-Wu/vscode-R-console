@@ -2,10 +2,12 @@
 
 All notable changes to R Console will be documented in this file.
 
-## [Unreleased]
+## [0.6.1.9000]
 
 ### Fixed
 
+- Starting, finding, reconnecting to, or closing persistent sessions previously launched several Windows helpers and repeatedly opened connections to the same R runtime. Each operation now uses one short-lived helper and reuses its verified connection to each runtime. Discovery checks up to four runtimes together, and reconnection still works when saved console output cannot be restored.
+- Fixed a previous helper-launch failure being reported during discovery even when no R Console runtimes were present. Native R terminals and unrelated vscode-R sess connections are ignored without launching a discovery helper or showing related errors.
 - Fixed unnecessary periodic launches of the runtime helper on Windows after v0.6.0 moved session credentials and encryption keys into runtime memory. Periodic console-output saving repeatedly launched the helper to retrieve encryption keys. Output is now saved only when detaching or gracefully restarting, reloading, or closing VS Code, using one encrypted file per session. Missing or incomplete saved output does not prevent reconnection. After upgrading, previously saved console output is not restored, so the first reconnection may show an empty console. **Retry Cleanup** replaces **Retry Saving and Cleanup**.
 
 ## [0.6.1] - 2026-12-06

@@ -5,7 +5,9 @@ const path = require("node:path");
 const net = require("node:net");
 const { once } = require("node:events");
 const { test } = require("node:test");
-const loadSource = require("../helpers/load-source.cjs");
+const source = require("../helpers/load-source.cjs");
+// The separate-request path remains the Unix implementation; Windows helpers have their own suite.
+const loadSource = (file, mocks = {}, define = {}) => source(file, mocks, { 'process.platform': '"linux"', ...define });
 const { authenticateBackendSocket, BackendAuthenticationError, BACKEND_AUTH_TIMEOUT_MS } =
   loadSource("src/Runtime/backend/backendAuthentication.ts");
 
