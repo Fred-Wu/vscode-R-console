@@ -386,13 +386,14 @@ attempt reads live connection metadata, validates its protocol and PID, retrieve
 the authentication credential, authenticates TCP, and waits for the ordered
 `backend-ready`, `host-connected`, and live `session-state` confirmation. Temporary
 failures wait 100 ms before the next attempt. Protocol incompatibility and invalid
-authentication fail immediately. On Windows, registration and detached shutdown
-each give the combined helper 15 seconds. Managed reattachment shares one
-15-second broker deadline across its attempts, including any retry after terminal
-creation. Standalone Windows helper calls have a 3.5-second timeout. Unix broker
-requests, TCP authentication and live-state confirmation each have a three-second
-timeout. A failed socket is closed before
-the next attempt. Detach invalidates the operation generation so a late broker
+authentication fail immediately. On Windows, each registration, reconnection or
+detached shutdown has one 15-second broker deadline. Registration starts its
+clock when the runtime supplies its startup information. Retries and fallback
+lookups use the time left, including retries after terminal creation. Standalone
+Windows helper calls have a 3.5-second timeout, shortened when the operation has
+less time left. Unix broker requests, TCP authentication and live-state confirmation
+each have a three-second timeout. A failed socket is closed before the next
+attempt. Detach invalidates the operation generation so a late broker
 response or authenticated socket cannot reconnect a discarded console view.
 
 After a confirmed connection, runtime identity remains available when its socket
@@ -999,6 +1000,8 @@ On Windows, one helper checks matching R Console pipes in groups of up to four.
 The checks in each group run concurrently and share a ten-second deadline.
 Completed results remain available if another check times out. An empty list
 needs no helper, and Refresh shares a discovery pass already in progress.
+When discovery finishes with no sessions and there is no cleanup to perform,
+the manager reports that result even if an earlier helper launch failed.
 On Unix, up to four requests run concurrently. After five seconds the extension
 stops scheduling candidates, and Refresh continues from the next one.
 The broker retains the original terminal options and session identity,

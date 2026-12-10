@@ -650,7 +650,7 @@ export class PersistentSessionStorage {
   }
 
   /** Register a new runtime independently of discovery and the replay save queue. */
-  async registerRuntime(runtime: RuntimeSessionReconnectInfo, options: PersistedRTerminalOptions): Promise<RuntimeSessionReconnectInfo | void> {
+  async registerRuntime(runtime: RuntimeSessionReconnectInfo, options: PersistedRTerminalOptions, deadline?: number): Promise<RuntimeSessionReconnectInfo | void> {
     if (this.disposed) throw new Error("Session registration storage has been disposed");
     const entry = runtimeOnlyRecord({ terminal: { runtime, options } });
     if (!entry) throw new Error("Invalid runtime registration");
@@ -669,7 +669,7 @@ export class PersistentSessionStorage {
     try {
       const connection = await this.reconnectStore.save(identity, this.scope, { terminal: {
         runtime: entry.terminal.runtime, options: entry.terminal.options,
-      } }, registered);
+      } }, registered, deadline);
       if (this.disposed) throw new Error("Session registration storage has been disposed");
       registered();
       return connection;

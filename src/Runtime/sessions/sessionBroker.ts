@@ -1,13 +1,12 @@
 import { BackendAuthenticationError } from "../backend/backendAuthentication";
 import { classifyBrokerFailure, isSessionConnectionInfo, isSessionRegistryIdentity, MAX_SESSION_RECORD_BYTES,
   SessionForeignUserError, SessionScopeUnavailableError, type SessionConnectionInfo, type SessionRegistryIdentity } from "./sessionRegistryKey";
-import { MAX_CONNECTION_ATTEMPTS, RECONNECT_RETRY_MS,
+import { MAX_CONNECTION_ATTEMPTS, RECONNECT_RETRY_MS, WINDOWS_BROKER_BUDGET_MS,
   nativeHostLaunchFailure, sessionFailure, SessionFailure, spawnNativeHost, withNativeHostLaunch, type SessionOperation } from "./sessionFailure";
 
 export type SessionAttachmentInfo = { info: SessionConnectionInfo; credential: Buffer; replayKey?: Buffer; replayFailure?: Error };
 export type PreparedSessionAttachment = SessionAttachmentInfo & { attempt: number; deadline: number };
 type Reply = { index: number; stage: number; pid: number; bytes: Buffer; error?: Error };
-const HELPER_BUDGET_MS = 15_000;
 const DISCOVERY_GROUP_MS = 10_000;
 
 function run(executable: string, args: string[], input: Buffer, deadline: number, operation: SessionOperation,
@@ -81,11 +80,11 @@ function cutoff(deadline: number): Buffer {
 }
 
 export async function registerSession(executable: string, identity: SessionRegistryIdentity, scope: string,
-  record: unknown, registered?: () => void): Promise<SessionConnectionInfo> {
+  record: unknown, registered?: () => void, deadline = Date.now() + WINDOWS_BROKER_BUDGET_MS): Promise<SessionConnectionInfo> {
   if (!isSessionRegistryIdentity(identity) || !/^[0-9a-f]{64}$/.test(scope)) throw new BackendAuthenticationError("Invalid session identity");
   const payload = Buffer.from(JSON.stringify(record));
   if (!payload.length || payload.length > MAX_SESSION_RECORD_BYTES) { payload.fill(0); throw new SessionFailure("registration", "invalid"); }
-  const deadline = Date.now() + HELPER_BUDGET_MS, input = Buffer.alloc(8 + 41 + payload.length);
+  const input = Buffer.alloc(8 + 41 + payload.length);
   cutoff(deadline).copy(input); input.write("RCP3", 8); Buffer.from(scope, "hex").copy(input, 12);
   input.writeUInt32LE(payload.length, 45); payload.copy(input, 49); payload.fill(0);
   let info: SessionConnectionInfo | undefined, failure: Error | undefined;
@@ -102,7 +101,7 @@ export async function registerSession(executable: string, identity: SessionRegis
 
 /** Preparation runs before terminal creation so replay can use the same helper as authentication. */
 export async function prepareSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false, checkActive?: () => void): Promise<PreparedSessionAttachment> {
-  const deadline = Date.now() + HELPER_BUDGET_MS;
+  const deadline = Date.now() + WINDOWS_BROKER_BUDGET_MS;
   for (let attempt = 1; ; attempt++) {
     try {
       const connection = await readSessionAttachment(executable, identity, replay, deadline, checkActive);
@@ -116,7 +115,7 @@ export async function prepareSessionAttachment(executable: string, identity: Ses
 }
 
 export async function readSessionAttachment(executable: string, identity: SessionRegistryIdentity, replay = false,
-  deadline = Date.now() + HELPER_BUDGET_MS, checkActive?: () => void): Promise<SessionAttachmentInfo> {
+  deadline = Date.now() + WINDOWS_BROKER_BUDGET_MS, checkActive?: () => void): Promise<SessionAttachmentInfo> {
   if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session identity");
   let info: SessionConnectionInfo | undefined, credential: Buffer | undefined, replayKey: Buffer | undefined, failure: Error | undefined, replayFailure: Error | undefined;
   const error = await run(executable, ["--attach-session", identity.sessionId, String(identity.pid), replay ? "1" : "0"],

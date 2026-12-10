@@ -74,7 +74,7 @@ test('Windows broker helpers consolidate real startup, discovery, reattachment a
     const before = launches.length;
     for (let index = 0; index < count; index++) {
       const runtime = { handle: backend.start([options.rPath, ...options.rArgs], {
-        cwd: directory, env: { ...process.env, R_HOME: rHome }, registerRuntime: info => storage.registerRuntime(info, options),
+        cwd: directory, env: { ...process.env, R_HOME: rHome }, registerRuntime: (info, deadline) => storage.registerRuntime(info, options, deadline),
       }) };
       runtimes.push(runtime); attach(runtime);
     }

@@ -52,7 +52,7 @@ test('Windows saves four real runtimes through one batch helper and restores eve
   for (let index = 0; index < 4; index++) {
     const handle = backend.start([options.rPath, ...options.rArgs], {
       cwd: directory, env: { ...process.env, R_HOME: rHome },
-      registerRuntime: runtime => storage.registerRuntime(runtime, options),
+      registerRuntime: (runtime, deadline) => storage.registerRuntime(runtime, options, deadline),
     });
     const runtime = { handle, ready: false, failure: undefined };
     runtimes.push(runtime);

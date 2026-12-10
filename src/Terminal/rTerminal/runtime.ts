@@ -16,7 +16,7 @@ import {
   RuntimeBackend,
   type RuntimeSessionHandle,
   RustSidecarRuntimeBackend,
-  type RuntimeSessionReconnectInfo,
+  type RegisterRuntime,
 } from "../../Runtime/backend/runtimeBackend";
 import {
   getVscodeRIntegration,
@@ -116,7 +116,7 @@ export async function requestRuntimeParseStatus(host: RuntimeHost, code: string)
 
 export type RuntimeHost = {
   readonly attachment?: SessionAttachment;
-  readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<RuntimeSessionReconnectInfo | void>;
+  readonly registerRuntime?: RegisterRuntime;
   options: RTerminalOptions;
   extensionPath: string;
   runtimeBackend: RuntimeBackend | undefined;

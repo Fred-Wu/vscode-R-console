@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const loadSource = require('../helpers/load-source.cjs');
 const { fixture, frame, close } = require('../helpers/broker-helper.cjs');
 const keys = loadSource('src/Runtime/sessions/sessionRegistryKey.ts');
@@ -12,6 +13,7 @@ function backendFixture(info, respond) {
   const f = fixture(respond ?? (({ send, child }) => { send(frame(0, 1, info)); send(frame(0, 2, Buffer.alloc(32, 1))); close(child); }));
   const credentials = [];
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionFailure': f.native,
     '../sessions/sessionBroker': { ...f.broker, readSessionAttachment: async (...args) => {
       const result = await f.broker.readSessionAttachment(...args); credentials.push(result.credential); return result;
     } },
@@ -39,6 +41,63 @@ for (const retry of [false, true]) test(`Windows reconnect uses one helper per a
   await f.backend.connectSocketWithRetry(f.state, 1);
   assert.equal(f.launches.length, retry ? 2 : 1);
   assert.ok(f.credentials.every(value => value.every(byte => byte === 0)));
+});
+
+for (const operation of ['registration', 'registered runtime lookup', 'unprepared reconnect']) {
+  test(`Windows ${operation} stops broker work at the first deadline`, async t => {
+    const info = identity(), start = Date.now(), deadlines = [];
+    let now = start;
+    t.mock.method(Date, 'now', () => now);
+    const f = backendFixture(info, ({ input, send, child }) => {
+      deadlines.push(Number(input.readBigUInt64LE()));
+      const stage = operation === 'registration' ? 0 : 1;
+      if (operation === 'registered runtime lookup') send(frame(0, 0, Buffer.alloc(0)));
+      now = deadlines.length === 1 && operation !== 'registered runtime lookup' ? start + 500 : start + 15000;
+      send(frame(0, stage, 'session key transfer timed out', info.pid, true));
+      close(child);
+    });
+    let replayFile;
+    if (operation !== 'unprepared reconnect') {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-registration-'));
+      t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+      const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+        './sessionBroker': f.broker, './sessionFailure': f.native,
+      }, { 'process.platform': '"win32"' });
+      const storage = new PersistentSessionStorage(path.join(directory, 'registry.json'), undefined, undefined, '/helper');
+      t.after(() => storage.dispose());
+      replayFile = storage.replay.filePath(info);
+      f.state.startup = Promise.resolve({ persistent: true, runtime: info });
+      f.state.registerRuntime = (runtime, deadline) => storage.registerRuntime(runtime, {
+        rPath: '/R', rArgs: [], bracketedPaste: true,
+      }, deadline);
+    }
+    await assert.rejects(f.backend.connectSocketWithRetry(f.state, 1), { stage: 'timeout' });
+    assert.deepEqual(deadlines, Array(operation === 'registered runtime lookup' ? 1 : 2).fill(start + 15000));
+    if (replayFile) assert.equal(fs.existsSync(replayFile), operation === 'registered runtime lookup');
+  });
+}
+
+test('standalone Windows lookup and credential helpers use only the remaining broker time', async t => {
+  const info = identity(), deadline = Date.now() + 15000, calls = [];
+  let now = deadline - 260;
+  t.mock.method(Date, 'now', () => now);
+  const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
+    child_process: { execFile(_exe, args, options, done) {
+      calls.push([args[0], options.timeout]);
+      const child = new EventEmitter();
+      queueMicrotask(() => {
+        child.emit('spawn');
+        done(null, args[0] === '--session-connection' ? Buffer.from(JSON.stringify(info)) : Buffer.alloc(32, 7), Buffer.alloc(0));
+      });
+      return child;
+    } },
+  }, { 'process.platform': '"win32"' });
+  assert.deepEqual(await api.readSessionConnection(info.sessionId, '/helper', info.pid, deadline), info);
+  now += 200;
+  (await api.readSessionCredential(info, '/helper', deadline)).fill(0);
+  now = deadline;
+  await assert.rejects(api.readSessionConnection(info.sessionId, '/helper', info.pid, deadline), { stage: 'timeout' });
+  assert.deepEqual(calls, [['--session-connection', 260], ['--read-session-credential', 60]]);
 });
 
 test('managed preparation and socket retries share three attempts and one helper deadline', async () => {

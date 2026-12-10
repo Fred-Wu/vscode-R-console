@@ -9,7 +9,7 @@ export type SessionDiscovery = { records: unknown[]; complete: boolean; failure?
 
 export interface SessionReconnectStore {
   load(scope: string): Promise<SessionDiscovery>;
-  save(identity: SessionRegistryIdentity, scope: string, record: unknown, registered?: () => void): Promise<SessionConnectionInfo | void>;
+  save(identity: SessionRegistryIdentity, scope: string, record: unknown, registered?: () => void, deadline?: number): Promise<SessionConnectionInfo | void>;
 }
 
 /** OS endpoint names locate brokers; every connection record comes from runtime memory. */
@@ -17,10 +17,10 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
   private nextCandidate = 0;
   constructor(private readonly nativeHelper?: string) {}
 
-  async save(identity: SessionRegistryIdentity, scope: string, record: unknown, registered?: () => void): Promise<SessionConnectionInfo | void> {
+  async save(identity: SessionRegistryIdentity, scope: string, record: unknown, registered?: () => void, deadline?: number): Promise<SessionConnectionInfo | void> {
     if (process.platform === "win32") {
       if (!this.nativeHelper) throw new Error("Native session verification is unavailable");
-      return registerSession(this.nativeHelper, identity, scope, record, registered);
+      return registerSession(this.nativeHelper, identity, scope, record, registered, deadline);
     }
     await exchangeSessionRecord(identity, scope, record);
   }

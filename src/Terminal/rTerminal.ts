@@ -29,6 +29,7 @@ import {
   RuntimeBackend,
   type RuntimeSessionHandle,
   type RuntimeSessionReconnectInfo,
+  type RegisterRuntime,
 } from "../Runtime/backend/runtimeBackend";
 import type { MemberInspectionResult, MemberInspectionTarget } from "../Runtime/backend/backendProtocol";
 import type { WorkspaceData } from "../Runtime/VSCR";
@@ -250,7 +251,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     terminalName?: string,
     private readonly historyStorage?: { folder: string; state: vscode.Memento },
     readonly attachment = new SessionAttachment(),
-    private readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<RuntimeSessionReconnectInfo | void>,
+    private readonly registerRuntime?: RegisterRuntime,
     preparedConnection?: PreparedSessionAttachment
   ) {
     this.restoringPersistentSession = Boolean(restoreState?.runtime);

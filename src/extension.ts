@@ -286,9 +286,9 @@ async function createRTerminal(
   const rTerminal = new RTerminal(options, context.extensionPath, undefined, undefined, {
     folder: context.globalStorageUri.fsPath,
     state: context.globalState,
-  }, undefined, runtime => {
+  }, undefined, (runtime, deadline) => {
     if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-    return persistentRegistry.registerRuntime(runtime, options);
+    return persistentRegistry.registerRuntime(runtime, options, deadline);
   });
   const record = createConsoleRecord(
     rTerminal,
@@ -472,7 +472,7 @@ function includeLegacySessions(current: ManagedPersistentSession[]): ManagedSess
 
 function showPersistentSessionStatus(sessions: readonly ManagedSession[]): boolean {
   if (sessions.length > 0 || persistentRegistry?.legacySessions.length) return false;
-  if (persistentRegistry?.discovery.complete === false || persistentRegistry?.failure || persistentRegistry?.hasPendingCleanup) return false;
+  if (persistentRegistry?.discovery.complete === false || persistentRegistry?.cleanupRetryable || persistentRegistry?.hasPendingCleanup) return false;
   void vscode.window.showInformationMessage("No persistent R Console sessions were found for this workspace.");
   return true;
 }
@@ -797,9 +797,9 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
       terminalName,
       { folder: context.globalStorageUri.fsPath, state: context.globalState },
       attachment,
-      runtime => {
+      (runtime, deadline) => {
         if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-        return persistentRegistry.registerRuntime(runtime, options);
+        return persistentRegistry.registerRuntime(runtime, options, deadline);
       },
       preparedConnection
     );

@@ -185,6 +185,27 @@ test('empty discovery reports no sessions', async t => {
   assert.deepEqual(f.events, ['discover']);
 });
 
+test('empty Windows discovery reports no sessions after an unrelated helper launch failure', async t => {
+  const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
+  const helper = brokerFixture(() => assert.fail('unexpected helper request'),
+    () => Object.assign(new Error('launch denied'), { code: 'EPERM' }));
+  await assert.rejects(helper.broker.prepareSessionAttachment('/helper', require('../helpers/persistent-session.cjs').session().terminal.runtime));
+  const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessions/sessionReconnectStore.ts', {
+    fs: { promises: { readdir: async () => ['Rterm', 'vscode-r-sess-123'] } },
+    './sessionBroker': helper.broker,
+  }, { 'process.platform': '"win32"' });
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': helper.native });
+  const file = require('node:path').join(require('node:os').tmpdir(), require('node:crypto').randomUUID(), 'registry.json');
+  const registry = new PersistentSessionStorage(file, undefined, undefined, '/helper', new RuntimeSessionReconnectStore('/helper'));
+  t.after(() => registry.dispose());
+  const f = await fixture(t, [], { registry, platform: 'win32' });
+  f.vscode.window.showQuickPick = () => assert.fail('empty discovery should show the information message');
+  await f.managePersistentSessions(f.context);
+  assert.match(f.information[0], /No persistent R Console sessions/);
+  assert.equal(helper.launches.length, 1);
+  assert.equal(helper.native.nativeHostLaunchPaused('/helper'), true);
+});
+
 test('activation and idle usage create no replay timer or replay IO', async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   const terminal = { attachment: {}, getPid() {}, onDidChangePid: () => ({ dispose() {} }),
