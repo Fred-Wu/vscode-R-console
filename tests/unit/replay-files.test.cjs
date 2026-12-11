@@ -30,7 +30,7 @@ function fixture(t, mocks = {}) {
   return { directory, file, create, register, restore, keys, copies, memory, errors };
 }
 
-for (const replay of ['valid', 'missing', 'empty', 'invalid', 'unavailable key', 'required failure']) {
+for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid', 'unavailable key', 'required failure']) {
   test(`Windows reattachment prepares one connection after inspecting replay: ${replay}`, async t => {
     const calls = [], secrets = [];
     let f;
@@ -43,10 +43,15 @@ for (const replay of ['valid', 'missing', 'empty', 'invalid', 'unavailable key',
       return { info: entry.terminal.runtime, credential, replayKey, replayFailure: new Error('key unavailable') };
     } } });
     const entry = session(), writer = f.create();
-    await f.register(writer, [entry]); await writer.save([entry]);
+    await f.register(writer, [entry]);
+    assert.equal(await writer.save([entry]), true);
     const file = writer.replay.filePath(entry.terminal.runtime);
     if (replay === 'missing') fs.unlinkSync(file);
     if (replay === 'empty') fs.truncateSync(file, 0);
+    if (replay === 'empty ciphertext') {
+      const envelope = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify({ ...envelope, ciphertext: '' }));
+    }
     if (replay === 'invalid') fs.writeFileSync(file, 'invalid JSON');
     const reader = f.create(), [discovered] = await reader.discover();
     if (replay === 'required failure') {
@@ -58,7 +63,10 @@ for (const replay of ['valid', 'missing', 'empty', 'invalid', 'unavailable key',
       assert.equal(prepared.connection.replayKey, undefined);
       prepared.connection.credential.fill(0);
     }
-    assert.deepEqual(calls, [!['missing', 'empty', 'invalid'].includes(replay)]);
+    const expectsKey = ['valid', 'unavailable key', 'required failure'].includes(replay);
+    const expectsReplayError = ['empty ciphertext', 'invalid', 'unavailable key'].includes(replay);
+    assert.deepEqual(calls, [expectsKey]);
+    assert.deepEqual(f.errors, expectsReplayError ? ['R Console could not read saved session data.'] : []);
     assert.ok(secrets.every(secret => secret.every(byte => byte === 0)));
   });
 }

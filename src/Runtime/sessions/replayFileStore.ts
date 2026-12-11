@@ -11,13 +11,14 @@ import { sessionFailure, SessionFailure } from "./sessionFailure";
 const FORMAT = "r-console-replay";
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_SESSIONS = 256;
+export type ReplayLoadKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer | undefined>;
 export type ReplayCodec = {
   encode(record: unknown): unknown;
   decode(record: unknown, entry: PersistedConsoleRecord): PersistedConsoleRecord;
 };
 
 function base64(value: unknown, size?: number): Buffer {
-  if (typeof value !== "string") throw new Error("Invalid replay");
+  if (typeof value !== "string" || value.length === 0) throw new Error("Invalid replay");
   const result = Buffer.from(value, "base64");
   if (result.toString("base64") !== value || (size !== undefined && result.length !== size)) throw new Error("Invalid replay");
   return result;
@@ -98,7 +99,7 @@ export class ReplayFileStore {
     } catch (error) { await handle.close(); throw error; }
   }
 
-  async load(identity: SessionRegistryIdentity, entry: PersistedConsoleRecord, readKey = this.readKey): Promise<PersistedConsoleRecord | undefined> {
+  async load(identity: SessionRegistryIdentity, entry: PersistedConsoleRecord, readKey: ReplayLoadKeyReader = this.readKey): Promise<PersistedConsoleRecord | undefined> {
     const file = this.filePath(identity);
     this.saves.get(file)?.abort();
     return this.queue(file, async () => {
@@ -124,6 +125,7 @@ export class ReplayFileStore {
         if (value?.format !== FORMAT || value.version !== 1 || value.pid !== identity.pid) throw new Error("Invalid replay identity");
         const iv = base64(value.iv, 12), tag = base64(value.tag, 16), ciphertext = base64(value.ciphertext);
         key = await readKey(identity);
+        if (!key) return;
         if (this.disposed || key.length !== 32) throw new Error("Replay key unavailable");
         const decipher = createDecipheriv("aes-256-gcm", key, iv);
         decipher.setAAD(this.associatedData(identity));

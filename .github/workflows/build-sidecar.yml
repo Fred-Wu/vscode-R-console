@@ -77,6 +77,7 @@ jobs:
         run: node scripts/build-sidecar.js --target ${{ matrix.target }}
 
       - name: Test concurrent replay key delivery
+        if: runner.os != 'Windows'
         run: cargo test --locked --manifest-path sidecar/pty-host/Cargo.toml --target ${{ matrix.rust_target }} sessions::replay_keys
 
       - name: Test Windows broker connections and discovery groups

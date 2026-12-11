@@ -36,7 +36,6 @@ function fixture(ids, exchange, { windows = false, privateDirectory = true, read
     } },
     './sessionRegistryKey': {
       SessionScopeUnavailableError: class extends Error {},
-      SessionForeignUserError: class extends Error {},
       sessionRegistryKeyEndpoints: () => ['/private/brokers/endpoint'],
       readSessionConnection: readConnection || (async id => connection(id)),
       exchangeSessionRecord: exchange || (async identity => ({ terminal: { runtime: identity, options: {} } })),

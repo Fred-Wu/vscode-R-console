@@ -5,7 +5,7 @@ import * as os from "os";
 import type * as vscode from "vscode";
 import type { PersistedRTerminalState, PersistedRTerminalOptions } from "../../Terminal/rTerminal";
 import type { RuntimeSessionReconnectInfo } from "../backend/runtimeBackend";
-import { ReplayFileStore, type ReplayCodec } from "./replayFileStore";
+import { ReplayFileStore, type ReplayCodec, type ReplayLoadKeyReader } from "./replayFileStore";
 import { type ReplaySaveCheck } from "./replayLifecycle";
 import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionDiscovery } from "./sessionReconnectStore";
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
@@ -576,7 +576,7 @@ export class PersistentSessionStorage {
   }
 
   /** Optional output is retrieved only for the selected discovered runtime. */
-  async restoreReplay(entry: PersistedConsoleRecord, readKey?: SessionRegistryKeyReader): Promise<PersistedConsoleRecord> {
+  async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader): Promise<PersistedConsoleRecord> {
     if (this.disposed) return entry;
     entry = runtimeOnlyRecord(entry) ?? entry;
     const identity = identityOf(entry);
@@ -598,7 +598,9 @@ export class PersistentSessionStorage {
       entry = await this.restoreReplay(entry, async () => {
         checkActive();
         pending = prepareSessionAttachment(this.nativeHelper, identity, true, checkActive);
-        connection = await pending;
+        // The caller awaits pending below to report a required connection failure.
+        connection = await pending.catch(() => undefined);
+        if (!connection) return;
         checkActive();
         if (!connection.replayKey) throw connection.replayFailure ?? new Error("Replay key unavailable");
         const key = connection.replayKey;

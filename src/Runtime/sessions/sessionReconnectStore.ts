@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { exchangeSessionRecord, readSessionConnection, sessionRegistryKeyEndpoints, SessionScopeUnavailableError, SessionForeignUserError, type SessionRegistryIdentity } from "./sessionRegistryKey";
+import { exchangeSessionRecord, readSessionConnection, sessionRegistryKeyEndpoints, SessionScopeUnavailableError, type SessionRegistryIdentity } from "./sessionRegistryKey";
 import { sessionFailure, SessionFailure } from "./sessionFailure";
 import { discoverSessions, registerSession } from "./sessionBroker";
 import type { SessionConnectionInfo } from "./sessionRegistryKey";
@@ -79,7 +79,7 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
             records.push({ ...record as object, terminal: { ...terminal, runtime: identity } });
           } else failed(new Error("Invalid session record identity"));
         } catch (error) {
-          if (error instanceof SessionScopeUnavailableError || error instanceof SessionForeignUserError) continue;
+          if (error instanceof SessionScopeUnavailableError) continue;
           if ((!(error instanceof SessionFailure) || error.stage === "transport") && ["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
           const rejected = sessionFailure(error, "discovery");
           failed(rejected);
