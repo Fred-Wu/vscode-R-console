@@ -46,9 +46,19 @@ fn windows_launch_or_run_real_host() -> Result<(), Box<dyn std::error::Error>> {
         registry_key_client::connection(&args[1], args[2].parse()?)?;
         return Ok(());
     }
-    if args.first().map(String::as_str) == Some("--session-record") {
-        if args.len() != 3 { return Err("--session-record requires a session UUID and PID".into()); }
-        registry_key_client::record(&args[1], args[2].parse()?)?;
+    if args.first().map(String::as_str) == Some("--register-session") {
+        if args.len() != 3 { return Err("--register-session requires UUID and PID".into()); }
+        sessions::broker_operations::register(&args[1], args[2].parse()?)?;
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--attach-session") {
+        if args.len() != 4 || !["0", "1"].contains(&args[3].as_str()) { return Err("--attach-session requires UUID, PID and replay flag".into()); }
+        sessions::broker_operations::attach(&args[1], args[2].parse()?, args[3] == "1")?;
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--discover-sessions") {
+        if args.len() != 1 { return Err("--discover-sessions takes no arguments".into()); }
+        sessions::broker_operations::discover()?;
         return Ok(());
     }
     if matches!(args.first().map(String::as_str), Some("--read-session-key" | "--read-session-credential")) {

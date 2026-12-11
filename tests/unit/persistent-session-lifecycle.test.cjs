@@ -17,8 +17,10 @@ async function fixture(t, initialSessions = [], startup = {}) {
     restoreReplay: async entry => { events.push('replay'); return entry; },
     save: async () => { events.push('save'); return true; },
     cleanup: async () => { events.push('cleanup'); return true; },
-    dispose() {},
+    isDisposed: false,
+    dispose() { this.isDisposed = true; },
   };
+  registry.prepareReattachment ??= async entry => ({ entry: await registry.restoreReplay(entry), connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } });
   const disposable = () => ({ dispose() {} });
   const vscode = {
     Uri: { joinPath: (base, ...parts) => ({ fsPath: [base.fsPath, ...parts].join('/') }) },
@@ -41,7 +43,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
     './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); }, closeSelectedLegacySession: async (_registry, entry) => { events.push('legacy-close'); registry.legacySessions = registry.legacySessions.filter(item => item !== entry); } },
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
+  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -183,6 +185,27 @@ test('empty discovery reports no sessions', async t => {
   assert.deepEqual(f.events, ['discover']);
 });
 
+test('empty Windows discovery reports no sessions after an unrelated helper launch failure', async t => {
+  const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
+  const helper = brokerFixture(() => assert.fail('unexpected helper request'),
+    () => Object.assign(new Error('launch denied'), { code: 'EPERM' }));
+  await assert.rejects(helper.broker.prepareSessionAttachment('/helper', require('../helpers/persistent-session.cjs').session().terminal.runtime));
+  const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessions/sessionReconnectStore.ts', {
+    fs: { promises: { readdir: async () => ['Rterm', 'vscode-r-sess-123'] } },
+    './sessionBroker': helper.broker,
+  }, { 'process.platform': '"win32"' });
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', { './sessionFailure': helper.native });
+  const file = require('node:path').join(require('node:os').tmpdir(), require('node:crypto').randomUUID(), 'registry.json');
+  const registry = new PersistentSessionStorage(file, undefined, undefined, '/helper', new RuntimeSessionReconnectStore('/helper'));
+  t.after(() => registry.dispose());
+  const f = await fixture(t, [], { registry, platform: 'win32' });
+  f.vscode.window.showQuickPick = () => assert.fail('empty discovery should show the information message');
+  await f.managePersistentSessions(f.context);
+  assert.match(f.information[0], /No persistent R Console sessions/);
+  assert.equal(helper.launches.length, 1);
+  assert.equal(helper.native.nativeHostLaunchPaused('/helper'), true);
+});
+
 test('activation and idle usage create no replay timer or replay IO', async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   const terminal = { attachment: {}, getPid() {}, onDidChangePid: () => ({ dispose() {} }),
@@ -310,8 +333,8 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
   assert.equal(saves, 3, 'the next lifecycle event saves cleared replay too');
 });
 
-test('selected attachment requests only its optional replay', async t => {
-  const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
+test('selected Unix attachment requests only its optional replay', async t => {
+  const f = await fixture(t, [], { platform: 'linux' }), entry = require('../helpers/persistent-session.cjs').session();
   entry.terminal.options.rPath = '/R';
   entry.runtimeOnly = true;
   f.registry.restoreReplay = async selected => {
@@ -322,6 +345,32 @@ test('selected attachment requests only its optional replay', async t => {
   await assert.rejects(f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context), /runtime constructor reached/);
   assert.deepEqual(f.events, ['replay', 'start']);
 });
+
+for (const reason of ['deactivation', 'registry disposal']) {
+  test(`${reason} during Windows preparation cancels terminal creation and clears late secrets`, async t => {
+    const f = await fixture(t, [], { platform: 'win32' });
+    const entry = require('../helpers/persistent-session.cjs').session();
+    entry.terminal.options.rPath = '/R';
+    const helper = Promise.withResolvers();
+    const credential = Buffer.alloc(64, 65), replayKey = Buffer.alloc(32, 7);
+    f.registry.prepareReattachment = () => { f.events.push('prepare'); return helper.promise; };
+    const attaching = f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context);
+    assert.deepEqual(f.events, ['prepare']);
+    const cleanup = Promise.withResolvers();
+    f.pendingTerminalCleanups.add(cleanup.promise);
+    const deactivating = reason === 'deactivation' ? f.deactivate() : f.registry.dispose();
+    try {
+      helper.resolve({ entry, connection: { info: entry.terminal.runtime, credential, replayKey } });
+      assert.deepEqual(await attaching, { status: 'cancelled' });
+    } finally {
+      cleanup.resolve();
+      await deactivating;
+    }
+    assert.deepEqual(f.events, ['prepare']);
+    assert.equal(f.rTerminalToRecord.size, 0);
+    assert.ok(credential.every(byte => byte === 0) && replayKey.every(byte => byte === 0));
+  });
+}
 
 test('pending cleanup stays inside management and retries only on explicit action', async t => {
   const f = await fixture(t);
@@ -519,42 +568,78 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
   await f.managePersistentSessions(f.context);
 });
 
-for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) {
-  test('reattachment controls the real replay file after ' + outcome, { timeout: 5000 }, async t => {
-    const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-    const { session } = require('../helpers/persistent-session.cjs');
-    const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-attachment-'));
-    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const entry = session(); entry.terminal.options.rPath = '/R';
-    let registered;
-    const registry = new PersistentSessionStorage(path.join(directory, 'persistent-sessions-v4.json'),
-      async () => Buffer.alloc(32, 7), message => assert.fail(message), undefined, {
-        save: async (_identity, _scope, record) => { registered = record; },
-        load: async () => ({ complete: true, records: [registered] }),
-      });
-    t.after(() => registry.dispose());
-    await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
-    assert.equal(await registry.save([entry]), true);
-    const file = registry.replay.filePath(entry.terminal.runtime);
-    const original = fs.readFileSync(file), inode = fs.statSync(file).ino;
-    let created;
-    const constructed = new Promise(resolve => { created = resolve; });
-    class Terminal {
-      constructor(options, _path, state, _name, _history, attachment) {
-        this.options = options; this.state = state; this.attachment = attachment;
-        created(this);
-      }
-      isRunning() { return true; }
-      exportPersistentState() { return this.state; }
-      onDidChangePid() { return { dispose() {} }; }
-      getPid() { return this.state.runtime.pid; }
-      getTerminalName() { return 'Saved console'; }
-      setVscodeRSessionTerminal() {}
+async function replayAttachmentFixture(t, entries, platform, respond) {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const { fixture: brokerFixture, frame, close } = require('../helpers/broker-helper.cjs');
+  const deadlines = [];
+  const helper = brokerFixture(async ({ args, input, send, child }) => {
+    const entry = entries.find(item => item.terminal.runtime.sessionId === args[1]);
+    assert.deepEqual(args, ['--attach-session', entry.terminal.runtime.sessionId, String(process.pid), '1']);
+    deadlines.push(input.readBigUInt64LE());
+    const error = await respond?.(entry, deadlines.length);
+    if (error) send(frame(0, 1, error, process.pid, true));
+    else {
+      send(frame(0, 1, entry.terminal.runtime));
+      send(frame(0, 2, Buffer.alloc(32, 1)));
+      send(frame(0, 3, Buffer.alloc(32, 7)));
     }
-    const f = await fixture(t, [], { registry, Terminal });
-    const attaching = f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context);
-    const terminal = await constructed;
+    close(child);
+  });
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    './sessionBroker': helper.broker,
+  });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-attachment-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const registered = [];
+  const registry = new PersistentSessionStorage(path.join(directory, 'persistent-sessions-v4.json'),
+    async () => Buffer.alloc(32, 7), message => assert.fail(message), undefined, {
+      save: async (_identity, _scope, record) => { registered.push(record); },
+      load: async () => ({ complete: true, records: registered }),
+    });
+  t.after(() => registry.dispose());
+  const created = new Map();
+  for (const entry of entries) {
+    entry.terminal.options.rPath = '/R';
+    await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+    created.set(entry.terminal.runtime.sessionId, Promise.withResolvers());
+  }
+  assert.equal(await registry.save(entries), true);
+  class Terminal {
+    constructor(options, _path, state, _name, _history, attachment, _register, prepared) {
+      if (platform === 'win32') assert.equal(prepared.credential.toString(), '01'.repeat(32));
+      this.options = options; this.state = state; this.attachment = attachment;
+      created.get(state.runtime.sessionId).resolve(this);
+    }
+    isRunning() { return true; }
+    exportPersistentState() { return this.state; }
+    onDidChangePid() { return { dispose() {} }; }
+    getPid() { return this.state.runtime.pid; }
+    getTerminalName() { return 'Saved console'; }
+    setVscodeRSessionTerminal() {}
+  }
+  const f = await fixture(t, [], { registry, Terminal, platform });
+  function attach(entry) {
+    const sessionId = entry.terminal.runtime.sessionId;
+    const result = f.attachPersistentSession({ sessionId, entry }, f.context);
+    const terminal = Promise.race([created.get(sessionId).promise, result.then(() => assert.fail('terminal was never created'))]);
+    return { terminal, result };
+  }
+  return { ...f, deadlines, attach };
+}
+
+for (const outcome of ['ready', 'runtime failure', 'vscode-R failure', 'transient Windows broker failure']) {
+  test('reattachment controls the real replay file after ' + outcome, { timeout: 5000 }, async t => {
+    const fs = require('node:fs'), entry = require('../helpers/persistent-session.cjs').session();
+    const recovering = outcome === 'transient Windows broker failure';
+    const f = await replayAttachmentFixture(t, [entry], recovering ? 'win32' : process.platform,
+      (_entry, attempt) => recovering && attempt === 1 ? 'broken pipe (os error 109)' : undefined);
+    const file = f.registry.replay.filePath(entry.terminal.runtime);
+    const original = fs.readFileSync(file), inode = fs.statSync(file).ino;
+    const attaching = f.attach(entry), terminal = await attaching.terminal;
+    if (recovering) {
+      assert.equal(f.deadlines.length, 2);
+      assert.equal(f.deadlines[1], f.deadlines[0], 'both helper launches use the same deadline');
+    }
     assert.deepEqual(terminal.state.ui.replay, entry.terminal.ui.replay);
     assert.deepEqual(fs.readFileSync(file), original, 'pending attachment retains replay');
     if (outcome === 'runtime failure') terminal.attachment.fail('runtime', 'connection failed');
@@ -563,10 +648,35 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) {
       if (outcome === 'vscode-R failure') terminal.attachment.fail('vscode-r', 'integration failed');
       else terminal.attachment.ready();
     }
-    assert.equal((await attaching).status, outcome === 'ready' ? 'ready' : 'failed');
+    assert.equal((await attaching.result).status, outcome === 'ready' || recovering ? 'ready' : 'failed');
     await Promise.all([...f.pendingTerminalCleanups]);
     assert.equal(fs.statSync(file).ino, inode, 'attachment never deletes or replaces the file');
     if (outcome === 'runtime failure') assert.deepEqual(fs.readFileSync(file), original);
     else assert.equal(fs.statSync(file).size, 0, 'runtime success clears replay independently of vscode-R');
   });
 }
+
+test('a second Windows session reattaches while the first broker is stalled', { timeout: 5000 }, async t => {
+  const { session } = require('../helpers/persistent-session.cjs');
+  const slow = session({ cwd: '/slow' }), fast = session({ cwd: '/fast' });
+  slow.terminal.ui.replay.lines = ['slow session output'];
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const f = await replayAttachmentFixture(t, [slow, fast], 'win32', async entry => {
+    if (entry === slow) { started.resolve(); await release.promise; }
+  });
+  const first = f.attach(slow);
+  const finish = async (attachment, expected) => {
+    const terminal = await attachment.terminal;
+    assert.deepEqual(terminal.state.ui.replay, expected.terminal.ui.replay);
+    assert.equal(terminal.options.cwd, expected.terminal.options.cwd);
+    terminal.attachment.runtimeReady = true;
+    terminal.attachment.ready();
+    assert.equal((await attachment.result).status, 'ready');
+  };
+  try {
+    await started.promise;
+    await finish(f.attach(fast), fast);
+  } finally { release.resolve(); }
+  await finish(first, slow);
+  await Promise.all([...f.pendingTerminalCleanups]);
+});

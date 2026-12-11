@@ -1,8 +1,10 @@
 import { readSessionCredential, readSessionConnection, isSessionConnectionInfo, isSessionRegistryIdentity } from "../sessions/sessionRegistryKey";
+import { readSessionAttachment, type PreparedSessionAttachment, type SessionAttachmentInfo } from "../sessions/sessionBroker";
 import { randomBytes, randomUUID } from "crypto";
 import { authenticateBackendSocket, BackendAuthenticationError } from "./backendAuthentication";
 import { ChildProcess, SpawnOptions } from "child_process";
-import { nativeHostLaunchFailure, nativeHostLaunchPaused, SessionFailure, spawnNativeHost, withNativeHostLaunch } from "../sessions/sessionFailure";
+import { MAX_CONNECTION_ATTEMPTS, RECONNECT_RETRY_MS, WINDOWS_BROKER_BUDGET_MS,
+  nativeHostLaunchFailure, nativeHostLaunchPaused, SessionFailure, spawnNativeHost, withNativeHostLaunch } from "../sessions/sessionFailure";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
@@ -29,8 +31,10 @@ import {
   parseBackendFrames,
 } from "./backendProtocol";
 
+export type RegisterRuntime = (runtime: RuntimeSessionReconnectInfo, deadline?: number) => Promise<RuntimeSessionReconnectInfo | void>;
+type RuntimeStartup = { persistent: boolean; runtime: RuntimeSessionReconnectInfo };
 type RuntimeBackendStartOptions = Pick<SpawnOptions, "cwd" | "env"> & {
-  registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>;
+  registerRuntime?: RegisterRuntime;
 };
 
 type RuntimeBackendHandlers = {
@@ -89,9 +93,10 @@ type BackendSessionState = {
   >;
   child?: ChildProcess;
   childListenersAttached: boolean;
-  startup?: Promise<{ persistent: boolean; runtime: RuntimeSessionReconnectInfo }>;
+  startup?: Promise<RuntimeStartup>;
   registerRuntime?: RuntimeBackendStartOptions["registerRuntime"];
   initialCredential?: Buffer;
+  preparedConnection?: PreparedSessionAttachment;
   reconnectInfo: Partial<RuntimeSessionReconnectInfo> & Pick<RuntimeSessionReconnectInfo, "sessionId">;
   socket?: net.Socket;
   socketCarry: Buffer;
@@ -105,12 +110,10 @@ const MEMBER_NAMES_TIMEOUT_MS = 500;
 const STARTUP_TIMEOUT_MS = 5000;
 const INITIAL_CONNECT_GRACE_MS = 60000;
 const PERSISTENT_RECONNECT_GRACE_MS = 0;
-const RECONNECT_SOCKET_RETRY_MS = 100;
-const MAX_CONNECTION_ATTEMPTS = 3;
 
 export interface RuntimeBackend {
   start(args: string[], options: RuntimeBackendStartOptions): RuntimeSessionHandle;
-  reconnect(info: RuntimeSessionReconnectInfo): RuntimeSessionHandle;
+  reconnect(info: RuntimeSessionReconnectInfo, prepared?: PreparedSessionAttachment): RuntimeSessionHandle;
   attach(session: RuntimeSessionHandle, handlers: RuntimeBackendHandlers): void;
   detach(session: RuntimeSessionHandle): void;
   hasCapability(session: RuntimeSessionHandle | null, capability: BackendCapability): boolean;
@@ -179,7 +182,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     return handle;
   }
 
-  reconnect(info: RuntimeSessionReconnectInfo): RuntimeSessionHandle {
+  reconnect(info: RuntimeSessionReconnectInfo, prepared?: PreparedSessionAttachment): RuntimeSessionHandle {
     assertBackendProtocolVersion(info.protocolVersion);
     if (!isSessionRegistryIdentity(info)) throw new Error("Session authentication identity unavailable.");
     const handle: RuntimeSessionHandle = {
@@ -194,6 +197,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       pendingMemberRequests: new Map(),
       childListenersAttached: false,
       reconnectInfo: { sessionId: info.sessionId, pid: info.pid, port: info.port, protocolVersion: info.protocolVersion },
+      preparedConnection: prepared ? { ...prepared, credential: Buffer.from(prepared.credential) } : undefined,
       socketCarry: Buffer.alloc(0),
       explicitClose: false,
       attachGeneration: 0,
@@ -271,6 +275,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       return;
     }
 
+    state.preparedConnection?.credential.fill(0);
+    state.preparedConnection?.replayKey?.fill(0);
+    state.preparedConnection = undefined;
     state.initialCredential?.fill(0);
     state.initialCredential = undefined;
     state.attachGeneration += 1;
@@ -449,6 +456,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (!state) {
       return;
     }
+    state.preparedConnection?.credential.fill(0);
+    state.preparedConnection?.replayKey?.fill(0);
+    state.preparedConnection = undefined;
     state.initialCredential?.fill(0);
     state.initialCredential = undefined;
     state.explicitClose = true;
@@ -630,7 +640,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
             } else state.handlers?.onExit?.(0);
           };
           // Normal process exit can close TCP just before its exit event arrives.
-          if (isRuntimeSessionPidAlive(state.reconnectInfo.pid)) setTimeout(report, RECONNECT_SOCKET_RETRY_MS);
+          if (isRuntimeSessionPidAlive(state.reconnectInfo.pid)) setTimeout(report, RECONNECT_RETRY_MS);
           else report();
         }
       });
@@ -641,14 +651,16 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       }
       state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
     } finally {
+      state.preparedConnection?.credential.fill(0);
+      state.preparedConnection?.replayKey?.fill(0);
+      state.preparedConnection = undefined;
       state.initialCredential?.fill(0);
       state.initialCredential = undefined;
     }
   }
 
-  private async resolveReconnectInfo(state: BackendSessionState): Promise<RuntimeSessionReconnectInfo> {
-    if (state.startup) {
-      const startup = await state.startup;
+  private async resolveReconnectInfo(state: BackendSessionState, startup?: RuntimeStartup, deadline?: number): Promise<RuntimeSessionReconnectInfo> {
+    if (startup) {
       state.reconnectInfo = startup.runtime;
       if (!startup.persistent) {
         assertBackendProtocolVersion(startup.runtime.protocolVersion);
@@ -658,21 +670,22 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       // Register discovery first, while the host still has its startup deadline.
       if (state.registerRuntime) {
         assertBackendProtocolVersion(startup.runtime.protocolVersion);
-        await state.registerRuntime(startup.runtime);
+        const connection = await state.registerRuntime(startup.runtime, deadline);
         state.registerRuntime = undefined;
+        if (connection) { assertBackendProtocolVersion(connection.protocolVersion); return connection; }
       }
     }
-    const info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid);
+    const info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid, deadline);
     assertBackendProtocolVersion(info.protocolVersion);
     return info;
   }
 
-  private async connectSocket(info: RuntimeSessionReconnectInfo, initial?: Buffer, cancelled: () => boolean = () => false): Promise<net.Socket> {
+  private async connectSocket(info: RuntimeSessionReconnectInfo, initial?: Buffer, cancelled: () => boolean = () => false, deadline?: number): Promise<net.Socket> {
     let token = initial;
     try {
       if (!token) {
         if (!isSessionRegistryIdentity(info)) throw new BackendAuthenticationError("Session authentication identity unavailable.");
-        try { token = await readSessionCredential(info, this.sidecarPath); }
+        try { token = await readSessionCredential(info, this.sidecarPath, deadline); }
         catch (error) {
           if (error instanceof SessionFailure) throw error;
           if (error instanceof BackendAuthenticationError && !error.retryable) throw error;
@@ -687,10 +700,22 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
 
   private async connectSocketWithRetry(state: BackendSessionState, generation: number): Promise<net.Socket> {
     const cancelled = () => state.attachGeneration !== generation || state.explicitClose;
-    for (let attempt = 1; ; attempt++) {
-      if (cancelled()) throw new Error("Backend reconnect was cancelled.");
+    if (cancelled()) throw new Error("Backend reconnect was cancelled.");
+    const startup = state.startup && await state.startup;
+    // The prepared credential belongs to the current attempt. Only a fresh broker read starts the next one.
+    const deadline = state.preparedConnection?.deadline ??
+      (process.platform === "win32" && startup?.persistent !== false ? Date.now() + WINDOWS_BROKER_BUDGET_MS : undefined);
+    for (let attempt = state.preparedConnection?.attempt ?? 1; ; attempt++) {
+      let prepared: SessionAttachmentInfo | undefined = state.preparedConnection;
+      state.preparedConnection = undefined;
       try {
-        const info = await this.resolveReconnectInfo(state);
+        if (cancelled()) throw new Error("Backend reconnect was cancelled.");
+        if (!startup && process.platform === "win32" && !prepared) {
+          if (!isSessionRegistryIdentity(state.reconnectInfo)) throw new BackendAuthenticationError("Invalid session identity");
+          prepared = await readSessionAttachment(this.sidecarPath, state.reconnectInfo, false, deadline);
+        }
+        const info = prepared?.info ?? await this.resolveReconnectInfo(state, startup, deadline);
+        assertBackendProtocolVersion(info.protocolVersion);
         if (cancelled()) throw new Error("Backend reconnect was cancelled.");
         state.reconnectInfo = info;
         // On Windows, the spawned child may be only a launcher. It exits after
@@ -713,19 +738,21 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         if (!state.child && isRuntimeSessionPid(info.pid) && !isRuntimeSessionPidAlive(info.pid)) {
           throw new Error(`R backend process ${info.pid} is no longer running`);
         }
-        const initial = state.initialCredential && Buffer.from(state.initialCredential);
-        const socket = await this.waitForRuntimeState(await this.connectSocket(info, initial, cancelled), info.pid);
+        const initial = prepared?.credential ?? (state.initialCredential && Buffer.from(state.initialCredential));
+        const socket = await this.waitForRuntimeState(await this.connectSocket(info, initial, cancelled, deadline), info.pid);
         if (cancelled()) {
           socket.destroy();
           throw new Error("Backend reconnect was cancelled.");
         }
+        state.startup = undefined;
         return socket;
       } catch (error) {
         if (cancelled()) throw new Error("Backend reconnect was cancelled.");
         if ((error instanceof SessionFailure && !error.runtimeRetryable) || error instanceof BackendProtocolVersionError ||
-            (error instanceof BackendAuthenticationError && !error.retryable) || attempt >= MAX_CONNECTION_ATTEMPTS) throw error;
-      }
-      await new Promise(resolve => setTimeout(resolve, RECONNECT_SOCKET_RETRY_MS));
+            (error instanceof BackendAuthenticationError && !error.retryable) || attempt >= MAX_CONNECTION_ATTEMPTS ||
+            (deadline !== undefined && Date.now() + RECONNECT_RETRY_MS >= deadline)) throw error;
+      } finally { prepared?.credential.fill(0); prepared?.replayKey?.fill(0); }
+      await new Promise(resolve => setTimeout(resolve, RECONNECT_RETRY_MS));
     }
   }
 
@@ -889,9 +916,17 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
   }
 
   private async shutdownDetachedSession(state: BackendSessionState): Promise<void> {
-    const info = await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid);
-    assertBackendProtocolVersion(info.protocolVersion);
-    const socket = await this.connectSocket(info);
+    let prepared: SessionAttachmentInfo | undefined;
+    let socket: net.Socket;
+    try {
+      if (process.platform === "win32") {
+        if (!isSessionRegistryIdentity(state.reconnectInfo)) throw new BackendAuthenticationError("Invalid session identity");
+        prepared = await readSessionAttachment(this.sidecarPath, state.reconnectInfo);
+      }
+      const info = prepared?.info ?? await readSessionConnection(state.reconnectInfo.sessionId, this.sidecarPath, state.reconnectInfo.pid);
+      assertBackendProtocolVersion(info.protocolVersion);
+      socket = await this.connectSocket(info, prepared?.credential);
+    } finally { prepared?.credential.fill(0); }
     try {
       await new Promise<void>(resolve => {
         socket.once("error", () => resolve());
@@ -938,10 +973,10 @@ function isSocketDisconnectError(error: unknown): boolean {
   return code === "ECONNRESET" || code === "EPIPE";
 }
 
-function readStartupConnection(child: ChildProcess, sessionId: string, executable: string): Promise<{ persistent: boolean; runtime: RuntimeSessionReconnectInfo }> {
-  const pending = new Promise<{ persistent: boolean; runtime: RuntimeSessionReconnectInfo }>((resolve, reject) => {
+function readStartupConnection(child: ChildProcess, sessionId: string, executable: string): Promise<RuntimeStartup> {
+  const pending = new Promise<RuntimeStartup>((resolve, reject) => {
     let bytes = "", settled = false;
-    const finish = (error?: Error, value?: { persistent: boolean; runtime: RuntimeSessionReconnectInfo }) => {
+    const finish = (error?: Error, value?: RuntimeStartup) => {
       if (settled) return;
       settled = true; clearTimeout(timer);
       child.stdout?.off("data", receive);

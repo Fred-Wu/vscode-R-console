@@ -14,7 +14,7 @@ function fixture(t, mocks = {}) {
   const file = path.join(directory, 'persistent-sessions-v4.json');
   const memory = new Map(), errors = [], keys = registryKeys(), copies = [];
   const broker = {
-    save: async (identity, scope, record) => memory.set(identity.sessionId, { scope, record }),
+    save: async (identity, scope, record) => { memory.set(identity.sessionId, { scope, record }); },
     load: async scope => ({ complete: true, records: [...memory.values()].filter(row => row.scope === scope).map(row => row.record) }),
   };
   const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', mocks);
@@ -29,6 +29,81 @@ function fixture(t, mocks = {}) {
   const restore = async (store, id) => store.restoreReplay((await store.discover()).find(row => row.terminal.runtime.sessionId === id));
   return { directory, file, create, register, restore, keys, copies, memory, errors };
 }
+
+for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid', 'unavailable key', 'required failure']) {
+  test(`Windows reattachment prepares one connection after inspecting replay: ${replay}`, async t => {
+    const calls = [], secrets = [];
+    let f;
+    f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async (_helper, identity, withReplay = false) => {
+      calls.push(withReplay);
+      if (replay === 'required failure') throw new Error('connection unavailable');
+      const credential = Buffer.alloc(64, 65);
+      const replayKey = withReplay && replay !== 'unavailable key' ? await f.keys.readKey(identity) : undefined;
+      secrets.push(credential); if (replayKey) secrets.push(replayKey);
+      return { info: entry.terminal.runtime, credential, replayKey, replayFailure: new Error('key unavailable') };
+    } } });
+    const entry = session(), writer = f.create();
+    await f.register(writer, [entry]);
+    assert.equal(await writer.save([entry]), true);
+    const file = writer.replay.filePath(entry.terminal.runtime);
+    if (replay === 'missing') fs.unlinkSync(file);
+    if (replay === 'empty') fs.truncateSync(file, 0);
+    if (replay === 'empty ciphertext') {
+      const envelope = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify({ ...envelope, ciphertext: '' }));
+    }
+    if (replay === 'invalid') fs.writeFileSync(file, 'invalid JSON');
+    const reader = f.create(), [discovered] = await reader.discover();
+    if (replay === 'required failure') {
+      await assert.rejects(reader.prepareReattachment(discovered), /connection unavailable/);
+    } else {
+      const prepared = await reader.prepareReattachment(discovered);
+      assert.deepEqual(prepared.connection.info, entry.terminal.runtime);
+      assert.deepEqual(prepared.entry.terminal.ui.replay.lines, replay === 'valid' ? entry.terminal.ui.replay.lines : []);
+      assert.equal(prepared.connection.replayKey, undefined);
+      prepared.connection.credential.fill(0);
+    }
+    const expectsKey = ['valid', 'unavailable key', 'required failure'].includes(replay);
+    const expectsReplayError = ['empty ciphertext', 'invalid', 'unavailable key'].includes(replay);
+    assert.deepEqual(calls, [expectsKey]);
+    assert.deepEqual(f.errors, expectsReplayError ? ['R Console could not read saved session data.'] : []);
+    assert.ok(secrets.every(secret => secret.every(byte => byte === 0)));
+  });
+}
+
+for (const timing of ['before helper launch', 'while helper is running']) {
+  test(`disposing Windows reattachment storage ${timing} prevents use of the connection`, async t => {
+    const started = Promise.withResolvers(), reply = Promise.withResolvers();
+    const credential = Buffer.alloc(64, 65), replayKey = Buffer.alloc(32, 7);
+    let calls = 0;
+    const f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async () => {
+      calls++; started.resolve();
+      return reply.promise;
+    } } });
+    const store = f.create(), entry = session();
+    await f.register(store, [entry]);
+    if (timing === 'while helper is running') assert.equal(await store.save([entry]), true);
+    const pending = store.prepareReattachment(entry);
+    if (timing === 'while helper is running') await started.promise;
+    store.dispose();
+    reply.resolve({ info: entry.terminal.runtime, credential, replayKey });
+    await assert.rejects(pending, /disposed|cancelled/i);
+    assert.equal(calls, timing === 'while helper is running' ? 1 : 0);
+    if (calls) assert.ok(credential.every(byte => byte === 0) && replayKey.every(byte => byte === 0));
+  });
+}
+
+test('successful registration creates replay storage even when connection lookup fails', async t => {
+  const f = fixture(t), store = f.create(), entry = session();
+  let saves = 0;
+  store.reconnectStore.save = async (_identity, _scope, _record, registered) => {
+    saves++; registered(); throw new Error('connection lookup failed');
+  };
+  await assert.rejects(store.registerRuntime(entry.terminal.runtime, entry.terminal.options));
+  assert.equal(fs.statSync(store.replay.filePath(entry.terminal.runtime)).size, 0);
+  await store.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+  assert.equal(saves, 1, 'a later attempt must not register again');
+});
 
 test('one private hashed file is created empty and reused for saving, clearing and saving again', async t => {
   const f = fixture(t), entry = session(), store = f.create();

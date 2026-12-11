@@ -5,6 +5,7 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { readSessionCredential, readSessionConnection } from "./sessionRegistryKey";
+import { readSessionAttachment } from "./sessionBroker";
 import { encodeShutdownFrame, parseBackendFrames } from "../backend/backendProtocol";
 import { authenticateBackendSocket } from "../backend/backendAuthentication";
 import { getPersistedRuntimePid, isLegacyConsoleRecord, isProcessAlive, type LegacyConsoleRecord } from "./persistentSessionRegistry";
@@ -99,17 +100,23 @@ export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelpe
   const pid = getPersistedRuntimePid(entry.terminal)!;
   if (!isProcessAlive(pid)) return;
   const { sessionId, port, authToken, protocolVersion = 1 } = entry.terminal.runtime;
+  let preparedCredential: Buffer | undefined;
   if (protocolVersion === 1) {
     const status = await inspectUnauthenticatedSession(entry);
     if (status.state === "stopped") return;
     if (status.state !== "verified") throw new Error(status.reason);
   } else if (!authToken) {
-    const info = await readSessionConnection(sessionId, nativeHelper, pid);
-    if (info.port !== port || info.protocolVersion !== protocolVersion) throw new Error("The runtime connection identity has changed.");
+    const prepared = process.platform === "win32" && nativeHelper ? await readSessionAttachment(nativeHelper, { sessionId, pid }) : undefined;
+    preparedCredential = prepared?.credential;
+    const info = prepared?.info ?? await readSessionConnection(sessionId, nativeHelper, pid);
+    if (info.port !== port || info.protocolVersion !== protocolVersion) {
+      preparedCredential?.fill(0);
+      throw new Error("The runtime connection identity has changed.");
+    }
   }
   const credential = protocolVersion >= 2
-    ? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId: entry.terminal.runtime.sessionId, pid },
-      nativeHelper))
+    ? (preparedCredential ?? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId: entry.terminal.runtime.sessionId, pid },
+      nativeHelper)))
     : undefined;
   let socket: net.Socket;
   try {

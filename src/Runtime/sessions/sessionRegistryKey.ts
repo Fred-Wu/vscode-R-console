@@ -69,8 +69,8 @@ export async function readSessionRegistryKey(identity: SessionRegistryIdentity, 
 }
 
 /** Returned ASCII token belongs to one authentication operation; callers must zero it. */
-export async function readSessionCredential(identity: SessionRegistryIdentity, nativeHelper?: string): Promise<Buffer> {
-  const secret = await readSessionSecret(identity, nativeHelper, true);
+export async function readSessionCredential(identity: SessionRegistryIdentity, nativeHelper?: string, deadline?: number): Promise<Buffer> {
+  const secret = await readSessionSecret(identity, nativeHelper, true, deadline);
   const token = Buffer.alloc(64);
   const hex = Buffer.from("0123456789abcdef", "ascii");
   try {
@@ -79,12 +79,12 @@ export async function readSessionCredential(identity: SessionRegistryIdentity, n
   } finally { secret.fill(0); }
 }
 
-async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper: string | undefined, credential: boolean): Promise<Buffer> {
+async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper: string | undefined, credential: boolean, deadline?: number): Promise<Buffer> {
   if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session key identity");
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session key verification is unavailable");
     const secret = await execNativeHost(nativeHelper,
-      [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)], "key", 4096, undefined, classifyBrokerFailure);
+      [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)], "key", 4096, classifyBrokerFailure, deadline);
     if (secret.length !== 32) {
       secret.fill(0);
       throw new BackendAuthenticationError("Invalid session key response");
@@ -228,7 +228,7 @@ export const MAX_SESSION_RECORD_BYTES = 64 * 1024;
 
 /** Only private local IPC carries reconnect credentials; helper arguments contain identity only. */
 export async function exchangeSessionRecord(identity: SessionRegistryIdentity, scope: string,
-  record: unknown | undefined, nativeHelper?: string): Promise<unknown> {
+  record: unknown | undefined): Promise<unknown> {
   if (!isSessionRegistryIdentity(identity) || !/^[0-9a-f]{64}$/.test(scope)) throw new Error("Invalid session scope");
   const payload = record === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(record));
   if (payload.length > MAX_SESSION_RECORD_BYTES) { payload.fill(0); throw new Error("Session reconnect record too large"); }
@@ -239,11 +239,7 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
   payload.fill(0);
   let response: Buffer | undefined;
   try {
-    if (process.platform === "win32") {
-      if (!nativeHelper) throw new Error("Native session verification is unavailable");
-      response = await execNativeHost(nativeHelper, ["--session-record", identity.sessionId, String(identity.pid)],
-        record === undefined ? "discovery" : "registration", MAX_SESSION_RECORD_BYTES, request, classifyBrokerFailure);
-    } else response = await exchangeUnixBroker(identity, request, record !== undefined);
+    response = await exchangeUnixBroker(identity, request, record !== undefined);
     return record === undefined ? JSON.parse(response.toString("utf8")) : undefined;
   } finally { request.fill(0); response?.fill(0); }
 }
@@ -257,12 +253,12 @@ export function isSessionConnectionInfo(value: unknown): value is SessionConnect
 }
 
 /** Discover identity through the same protected broker used for credentials. */
-export async function readSessionConnection(sessionId: string, nativeHelper?: string, pid?: number): Promise<SessionConnectionInfo> {
+export async function readSessionConnection(sessionId: string, nativeHelper?: string, pid?: number, deadline?: number): Promise<SessionConnectionInfo> {
   if (!isSessionRegistryIdentity({ sessionId, pid: pid ?? 1 })) throw new BackendAuthenticationError("Invalid session connection identity");
   let response: Buffer;
   if (process.platform === "win32") {
     if (!nativeHelper) throw new Error("Native session verification is unavailable");
-    response = await execNativeHost(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)], "discovery", 4096, undefined, classifyBrokerFailure);
+    response = await execNativeHost(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)], "discovery", 4096, classifyBrokerFailure, deadline);
   } else {
     const request = Buffer.alloc(37); request.write("RCI1");
     response = await exchangeUnixBroker({ sessionId, pid }, request, false);

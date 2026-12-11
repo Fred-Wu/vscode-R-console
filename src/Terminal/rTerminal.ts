@@ -1,3 +1,4 @@
+import type { PreparedSessionAttachment } from "../Runtime/sessions/sessionBroker";
 import { SessionAttachment, type AttachmentResult } from "../Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
 import { Terminal as HeadlessTerminal, type IBufferCell, type IBufferLine } from "@xterm/headless";
@@ -28,6 +29,7 @@ import {
   RuntimeBackend,
   type RuntimeSessionHandle,
   type RuntimeSessionReconnectInfo,
+  type RegisterRuntime,
 } from "../Runtime/backend/runtimeBackend";
 import type { MemberInspectionResult, MemberInspectionTarget } from "../Runtime/backend/backendProtocol";
 import type { WorkspaceData } from "../Runtime/VSCR";
@@ -249,7 +251,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     terminalName?: string,
     private readonly historyStorage?: { folder: string; state: vscode.Memento },
     readonly attachment = new SessionAttachment(),
-    private readonly registerRuntime?: (runtime: RuntimeSessionReconnectInfo) => Promise<void>
+    private readonly registerRuntime?: RegisterRuntime,
+    preparedConnection?: PreparedSessionAttachment
   ) {
     this.restoringPersistentSession = Boolean(restoreState?.runtime);
     if (terminalName && !isDefaultRuntimeTerminalName(terminalName)) {
@@ -325,7 +328,7 @@ export class RTerminal implements vscode.Pseudoterminal {
 
     if (restoreState?.runtime && this.runtimeBackend) {
       this.applyPersistedUiSnapshot(restoreState.ui);
-      this.rProcess = this.runtimeBackend.reconnect(restoreState.runtime);
+      this.rProcess = this.runtimeBackend.reconnect(restoreState.runtime, preparedConnection);
       primeRuntimeAttach(this.runtimeHost());
       attachRuntimeSession(this.runtimeHost(), true);
       updateRuntimeTerminalName(this.runtimeHost());

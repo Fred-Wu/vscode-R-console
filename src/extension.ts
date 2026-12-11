@@ -286,9 +286,9 @@ async function createRTerminal(
   const rTerminal = new RTerminal(options, context.extensionPath, undefined, undefined, {
     folder: context.globalStorageUri.fsPath,
     state: context.globalState,
-  }, undefined, runtime => {
+  }, undefined, (runtime, deadline) => {
     if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-    return persistentRegistry.registerRuntime(runtime, options);
+    return persistentRegistry.registerRuntime(runtime, options, deadline);
   });
   const record = createConsoleRecord(
     rTerminal,
@@ -472,7 +472,7 @@ function includeLegacySessions(current: ManagedPersistentSession[]): ManagedSess
 
 function showPersistentSessionStatus(sessions: readonly ManagedSession[]): boolean {
   if (sessions.length > 0 || persistentRegistry?.legacySessions.length) return false;
-  if (persistentRegistry?.discovery.complete === false || persistentRegistry?.failure || persistentRegistry?.hasPendingCleanup) return false;
+  if (persistentRegistry?.discovery.complete === false || persistentRegistry?.cleanupRetryable || persistentRegistry?.hasPendingCleanup) return false;
   void vscode.window.showInformationMessage("No persistent R Console sessions were found for this workspace.");
   return true;
 }
@@ -712,6 +712,10 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
 }
 
 async function attachPersistentSession(session: ManagedPersistentSession, context: vscode.ExtensionContext): Promise<AttachmentResult> {
+  const registry = persistentRegistry;
+  if (!registry) return { status: "cancelled" };
+  const isCurrent = () => !extensionHostDeactivating && persistentRegistry === registry && !registry.isDisposed;
+  if (!isCurrent()) return { status: "cancelled" };
   if (session.attachedRecord) {
     revealConsoleRecord(session.attachedRecord);
     const terminal = session.attachedRecord.rTerminal;
@@ -759,38 +763,52 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     rArgs: [...persistedOptions.rArgs],
   };
 
-  if (persistentRegistry) {
-    session.entry = await persistentRegistry.restoreReplay(session.entry);
+  let preparedConnection;
+  let entry = session.entry;
+  try {
+    if (process.platform === "win32") {
+      const prepared = await registry.prepareReattachment(entry, isCurrent);
+      entry = prepared.entry;
+      preparedConnection = prepared.connection;
+    } else entry = await registry.restoreReplay(entry);
+  } catch (error) {
+    if (!isCurrent()) return { status: "cancelled" };
+    throw error;
   }
 
-  const terminalName =
-    session.entry.terminalName &&
-    !isDefaultRuntimeTerminalName(session.entry.terminalName)
-      ? session.entry.terminalName
-      : undefined;
-  const attachment = new SessionAttachment(true);
-  attachment.onRuntimeReady = () => {
-    attachment.onRuntimeReady = undefined;
-    replayLifecycle.forget(session.sessionId);
-    if (persistentRegistry) trackTerminalCleanup(persistentRegistry.clearReplay(session.entry));
-  };
-  const rTerminal = new RTerminal(
-    options,
-    context.extensionPath,
-    session.entry.terminal,
-    terminalName,
-    { folder: context.globalStorageUri.fsPath, state: context.globalState },
-    attachment,
-    runtime => {
-      if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-      return persistentRegistry.registerRuntime(runtime, options);
-    }
-  );
-  const record = createConsoleRecord(rTerminal, session.entry.location);
-  record.terminalName = terminalName;
-  record.sessionId = session.sessionId;
-  attachTerminal(record, true);
-  return attachment.result;
+  try {
+    if (!isCurrent()) return { status: "cancelled" };
+    session.entry = entry;
+    const terminalName =
+      session.entry.terminalName &&
+      !isDefaultRuntimeTerminalName(session.entry.terminalName)
+        ? session.entry.terminalName
+        : undefined;
+    const attachment = new SessionAttachment(true);
+    attachment.onRuntimeReady = () => {
+      attachment.onRuntimeReady = undefined;
+      replayLifecycle.forget(session.sessionId);
+      if (persistentRegistry) trackTerminalCleanup(persistentRegistry.clearReplay(session.entry));
+    };
+    const rTerminal = new RTerminal(
+      options,
+      context.extensionPath,
+      session.entry.terminal,
+      terminalName,
+      { folder: context.globalStorageUri.fsPath, state: context.globalState },
+      attachment,
+      (runtime, deadline) => {
+        if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
+        return persistentRegistry.registerRuntime(runtime, options, deadline);
+      },
+      preparedConnection
+    );
+    const record = createConsoleRecord(rTerminal, session.entry.location);
+    record.terminalName = terminalName;
+    record.sessionId = session.sessionId;
+    attachTerminal(record, true);
+    return attachment.result;
+  } finally { preparedConnection?.credential.fill(0); preparedConnection?.replayKey?.fill(0); }
 }
 
 async function detachPersistentSessions(sessions: readonly ManagedPersistentSession[]): Promise<void> {

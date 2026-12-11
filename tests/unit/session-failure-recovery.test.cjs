@@ -118,7 +118,10 @@ test('Explicit persistence retry retains an unresolved read failure while allowi
 
 test('a temporary broker timeout keeps the existing bounded runtime connection retry', async () => {
   const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
-  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', { '../sessions/sessionFailure': native });
+  const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+    '../sessions/sessionFailure': native,
+    '../sessions/sessionBroker': { readSessionAttachment: async () => ({ info: await backend.resolveReconnectInfo(), credential: Buffer.alloc(64) }) },
+  });
   const backend = new RustSidecarRuntimeBackend('/host');
   const handle = backend.reconnect({ sessionId: require('node:crypto').randomUUID(), pid: process.pid, port: 12345, protocolVersion: 4 });
   const state = backend.sessionStates.get(handle); state.attachGeneration = 1;
@@ -174,7 +177,10 @@ for (const [stage, code, expected] of [['helper', 'EBUSY', 3], ['timeout', undef
   ['launch', 'EACCES', 1], ['helper', 'EACCES', 1], ['invalid', undefined, 1]]) {
   test(`runtime broker ${stage}/${code} stops after ${expected} attempts`, async () => {
     const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
-    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', { '../sessions/sessionFailure': native });
+    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+      '../sessions/sessionFailure': native,
+      '../sessions/sessionBroker': { readSessionAttachment: async () => ({ info: await backend.resolveReconnectInfo(), credential: Buffer.alloc(64) }) },
+    });
     const backend = new RustSidecarRuntimeBackend('/host');
     const handle = backend.reconnect({ sessionId: require('node:crypto').randomUUID(), pid: process.pid, port: 12345, protocolVersion: 4 });
     const state = backend.sessionStates.get(handle); state.attachGeneration = 1;

@@ -2,6 +2,10 @@ import { spawn, execFile, type ChildProcess, type SpawnOptions } from "child_pro
 import * as path from "path";
 import { AsyncLocalStorage } from "async_hooks";
 
+export const MAX_CONNECTION_ATTEMPTS = 3;
+export const RECONNECT_RETRY_MS = 100;
+export const WINDOWS_BROKER_BUDGET_MS = 15_000;
+
 export type SessionOperation = "runtime" | "discovery" | "key" | "registration" | "attachment" | "read" | "save" | "cleanup";
 export type SessionFailureStage = "launch" | "helper" | "timeout" | "transport" | "file" | "invalid" | "changed";
 
@@ -129,15 +133,17 @@ export function spawnNativeHost(file: string, args: string[], options: SpawnOpti
 
 /** Windows broker operations retain bounded output, anonymous pipes and no shell. */
 export function execNativeHost(file: string, args: string[], operation: SessionOperation,
-  maxBuffer: number, input?: Buffer, classify?: (stderr: Buffer, operation: SessionOperation) => Error | undefined): Promise<Buffer> {
+  maxBuffer: number, classify?: (stderr: Buffer, operation: SessionOperation) => Error | undefined, deadline?: number): Promise<Buffer> {
   return withNativeHostLaunch(file, () => new Promise<Buffer>((resolve, reject) => {
+    const timeout = deadline === undefined ? 3500 : Math.min(3500, deadline - Date.now());
+    if (timeout <= 0) throw new SessionFailure(operation, "timeout");
     const probe = beginLaunch(file);
     const finished = trackLaunch(file);
     let spawned = false;
     let launchError: SessionFailure | undefined;
     let child: ChildProcess;
     try {
-      child = execFile(file, args, { encoding: "buffer", timeout: 3500, maxBuffer, windowsHide: true }, (error, stdout, stderr) => {
+      child = execFile(file, args, { encoding: "buffer", timeout, maxBuffer, windowsHide: true }, (error, stdout, stderr) => {
         const classified = error && spawned ? classify?.(stderr, operation) : undefined;
         stderr.fill(0);
         if (!error) { resolve(stdout); return; }
@@ -152,7 +158,6 @@ export function execNativeHost(file: string, args: string[], operation: SessionO
     child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); finished(); });
     child.once("error", error => { if (!spawned) { launchError ??= launchFailed(file, operation, error); finished(); } });
     child.stdin?.on("error", () => {});
-    if (input) child.stdin?.end(input);
   }));
 }
 
