@@ -206,12 +206,11 @@ test("attestation follows every existing publication path and preserves runtime 
         const label = `${event_name} ${ref} restored=${restored}`;
         assert.equal(evaluate(step("Attest VSIX build provenance").if, context), publishes, label);
         assert.equal(evaluate(step("Attest sidecar build provenance").if, context), publishes && restored === "false", label);
-        assert.equal(evaluate(step("Verify restored sidecar provenance").if, context), publishes && restored === "true", label);
       }
     }
   }
   const names = job.steps.map((entry) => entry.name);
-  assert.ok(names.indexOf("Verify restored sidecar provenance") < names.indexOf("Package extension"));
+  assert.ok(names.indexOf("Restore sidecar from previous release") < names.indexOf("Package extension"));
   assert.ok(names.indexOf("Verify bundled sidecar") < names.indexOf("Attest sidecar build provenance"));
   assert.ok(names.indexOf("Package extension") < names.indexOf("Attest VSIX build provenance"));
   assert.ok(names.indexOf("Attest VSIX build provenance") < names.indexOf("Upload VSIX"));
@@ -239,6 +238,7 @@ test("all six targets build fresh when the runtime version changes", (t) => {
     git() {
       case "$1" in
         fetch) return 0 ;;
+        rev-parse) echo 0123456789abcdef0123456789abcdef01234567 ;;
         show) printf '%s' "$PREVIOUS_VERSIONS" ;;
         *) echo "Unexpected reuse command: git $*" >&2; return 90 ;;
       esac
@@ -265,27 +265,119 @@ test("all six targets build fresh when the runtime version changes", (t) => {
   }
 });
 
-test("restored binary verification uses the original release identity and propagates verifier failures", () => {
-  const verify = step("Verify restored sidecar provenance");
-  for (const target of job.strategy.matrix.include) {
-    const binary = evaluate(verify.env.SIDECAR_PATH.match(/\$\{\{.*\}\}/)[0], { matrix: target });
-    const subject = `bundled/bin/${binary}`;
-    for (const status of [0, 1]) {
-      const result = spawnSync(bash, ["-eu", "-c", `
-        gh() { printf '%s\\n' "$@"; return "$VERIFY_STATUS"; }
-        ${verify.run}
-      `], {
-        encoding: "utf8",
-        env: { ...process.env, GITHUB_REPOSITORY: "Fred-Wu/vscode-R-console",
-          SIDECAR_PATH: subject, VERIFY_STATUS: String(status) },
+test("reuse verifies the selected release and target, then the original sidecar before staging", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-reuse-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, "sidecar/pty-host"), { recursive: true });
+  const versions = Object.fromEntries(job.strategy.matrix.include.map(({ target }) => [target, "0.2.13"]));
+  fs.writeFileSync(path.join(directory, "sidecar/pty-host/runtime-versions.json"), JSON.stringify(versions));
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const script = `
+    git() {
+      case "$1" in
+        fetch) return 0 ;;
+        rev-parse) [[ "$*" == "rev-parse --verify refs/tags/v0.6.2^{commit}" ]] || return 90
+          [[ "$MODE" != ref-failure ]] || return 1
+          echo "$PREVIOUS_COMMIT" ;;
+        show) case "$2" in
+          "$PREVIOUS_COMMIT:sidecar/pty-host/runtime-versions.json") printf '%s' "$PREVIOUS_VERSIONS" ;;
+          "$PREVIOUS_COMMIT:.github/workflows/release.yml")
+            [[ "$MODE" != workflow-failure ]] || return 1
+            if [[ "$MODE" != legacy ]]; then echo 'uses: actions/attest@v4'; fi ;;
+          *) return 90 ;;
+        esac ;;
+        diff) [[ "$3" == "$PREVIOUS_COMMIT" && "$4" == HEAD ]] || return 90
+          if [[ "$MODE" == rust-change && "$6" == sidecar/pty-host/src ]]; then return 1; fi
+          if [[ "$MODE" == build-change && "$6" == scripts/build-sidecar.js ]]; then return 1; fi ;;
+        *) return 90 ;;
+      esac
+    }
+    gh() {
+      case "$1 $2" in
+        'release list')
+          if [[ "$MODE" == tag-reuse ]]; then printf 'v0.6.3\\n'; fi
+          if [[ "$MODE" != no-release ]]; then printf 'v0.6.2\\n'; fi ;;
+        'release download')
+          [[ "$3" == v0.6.2 && "$4" == --pattern && "$5" == "vsc-r-console-0.6.2-$TARGET.vsix" ]] || return 91
+          echo download >> "$TRACE"
+          [[ "$MODE" != download-failure ]] || return 1
+          printf 'package' > ".restore-sidecar/$5" ;;
+        'attestation verify')
+          case "$3" in
+            *.vsix)
+              [[ "$*" == "attestation verify .restore-sidecar/vsc-r-console-0.6.2-$TARGET.vsix --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/v0.6.2 --source-digest $PREVIOUS_COMMIT --deny-self-hosted-runners" ]] || return 92
+              echo verify-vsix >> "$TRACE"
+              [[ "$MODE" != vsix-failure ]] || return 1 ;;
+            *)
+              [[ "$*" == "attestation verify .restore-sidecar/$EXECUTABLE --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --deny-self-hosted-runners" ]] || return 92
+              [[ "$(cat "$3")" == runtime ]] || return 92
+              echo verify-sidecar >> "$TRACE"
+              [[ "$MODE" != sidecar-failure ]] || return 1 ;;
+          esac ;;
+        *) return 91 ;;
+      esac
+    }
+    unzip() {
+      [[ "$1" == -p && "$2" == ".restore-sidecar/vsc-r-console-0.6.2-$TARGET.vsix" ]] || return 93
+      case "$3" in
+        extension.vsixmanifest)
+          echo manifest >> "$TRACE"
+          [[ "$MODE" != manifest-failure ]] || return 1
+          if [[ "$MODE" == wrong-target ]]; then
+            printf '<Identity TargetPlatform="other" />'
+          else
+            printf '<Identity TargetPlatform="%s" />' "$TARGET"
+          fi ;;
+        "extension/bundled/bin/$EXECUTABLE")
+          echo extract >> "$TRACE"
+          [[ "$MODE" != extraction-failure ]] || return 1
+          printf runtime ;;
+        *) return 93 ;;
+      esac
+    }
+    ${step("Restore sidecar from previous release").run}
+  `;
+  const verified = ["download", "verify-vsix", "manifest", "extract", "verify-sidecar"];
+  const modes = [
+    ["reuse", 0, true, verified],
+    ["tag-reuse", 0, true, verified],
+    ["no-release", 0, false, []],
+    ["legacy", 0, false, []],
+    ["rust-change", 0, false, []],
+    ["build-change", 1, false, []],
+    ["ref-failure", 1, false, []],
+    ["workflow-failure", 1, false, []],
+    ["download-failure", 1, false, ["download"]],
+    ["vsix-failure", 1, false, ["download", "verify-vsix"]],
+    ["manifest-failure", 1, false, ["download", "verify-vsix", "manifest"]],
+    ["wrong-target", 1, false, ["download", "verify-vsix", "manifest"]],
+    ["extraction-failure", 1, false, ["download", "verify-vsix", "manifest", "extract"]],
+    ["sidecar-failure", 1, false, verified],
+  ];
+  for (const target of Object.keys(versions)) {
+    const binary = target.startsWith("win32-") ? "R_CONSOLE_HOST.exe" : "R_CONSOLE_HOST";
+    for (const [mode, status, restored, expectedTrace] of modes) {
+      const output = path.join(directory, "output");
+      const trace = path.join(directory, "trace");
+      const staged = path.join(directory, "bundled/bin", binary);
+      fs.rmSync(path.join(directory, "bundled"), { recursive: true, force: true });
+      fs.rmSync(path.join(directory, ".restore-sidecar"), { recursive: true, force: true });
+      fs.writeFileSync(output, "");
+      fs.writeFileSync(trace, "");
+      const result = spawnSync(bash, ["-e", "-o", "pipefail", "-c", script], {
+        cwd: directory, encoding: "utf8",
+        env: { ...process.env, MODE: mode, TARGET: target, EXECUTABLE: binary,
+          PREVIOUS_COMMIT: commit, PREVIOUS_VERSIONS: JSON.stringify(versions),
+          GITHUB_REF_NAME: mode === "tag-reuse" ? "v0.6.3" : "main",
+          GITHUB_REF_TYPE: mode === "tag-reuse" ? "tag" : "branch", GITHUB_REPOSITORY: "Fred-Wu/vscode-R-console",
+          GITHUB_OUTPUT: output.replaceAll("\\", "/"), TRACE: trace.replaceAll("\\", "/") },
       });
-      assert.equal(result.status, status, result.error?.message ?? result.stderr);
-      assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
-        "attestation", "verify", subject,
-        "--repo", "Fred-Wu/vscode-R-console",
-        "--signer-workflow", "Fred-Wu/vscode-R-console/.github/workflows/release.yml",
-        "--deny-self-hosted-runners",
-      ]);
+      const label = `${target} ${mode}`;
+      assert.equal(result.status, status, `${label}: ${result.error?.message ?? result.stderr}`);
+      assert.equal(fs.readFileSync(output, "utf8").trim(), `restored=${restored}`, label);
+      assert.deepEqual(fs.readFileSync(trace, "utf8").trim().split(/\r?\n/).filter(Boolean), expectedTrace, label);
+      assert.equal(fs.existsSync(staged), restored, label);
+      if (restored) assert.equal(fs.readFileSync(staged, "utf8"), "runtime", label);
     }
   }
 });
