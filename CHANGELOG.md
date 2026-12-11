@@ -2,7 +2,7 @@
 
 All notable changes to R Console will be documented in this file.
 
-## [0.6.1.9000]
+## [0.6.2] - 2026-12-11
 
 ### Fixed
 
