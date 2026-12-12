@@ -81,21 +81,33 @@ function shutdownRecord(entry) {
   return { terminalName: entry.terminalName, terminal: { options: { cwd: entry.terminal.options.cwd }, runtime: { sessionId, pid, port, protocolVersion } } };
 }
 
-for (const protocolVersion of [2, 3]) {
-  test(`protocol ${protocolVersion} plaintext stays available for shutdown without migration`, async t => {
-    const old = session({ protocolVersion });
-    const { registry, file, keys } = fixture(t, { sessions: [old] }, { plaintext: true });
+test('protocol 2 plaintext stays available for shutdown without migration', async t => {
+  const old = session({ protocolVersion: 2 });
+  const { registry, file, keys } = fixture(t, { sessions: [old] }, { plaintext: true });
+  const original = fs.readFileSync(file);
+  await registry.prepare();
+  assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
+  assert.equal(keys.runtimes.size, 0, "cleanup never requests the old runtime key");
+  assert.equal(await registry.cleanup(), true);
+  assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), false, "live sessions cannot be forgotten");
+  assert.deepEqual(fs.readFileSync(file), original);
+  const reload = new PersistentSessionRegistry(file);
+  t.after(() => reload.dispose());
+  await reload.prepare();
+  assert.deepEqual(reload.legacySessions, [shutdownRecord(old)]);
+  assert.deepEqual(fs.readFileSync(file), original);
+});
+
+for (const protocolVersion of [undefined, 1, 3]) {
+  test(`unsupported protocol ${protocolVersion} is never manageable while its live historical file is preserved`, async t => {
+    const unsupported = session({ protocolVersion: protocolVersion ?? 1 });
+    if (protocolVersion === undefined) delete unsupported.terminal.runtime.protocolVersion;
+    const { registry, file } = fixture(t, { sessions: [unsupported] }, { plaintext: true });
     const original = fs.readFileSync(file);
     await registry.prepare();
-    assert.deepEqual(registry.legacySessions, [shutdownRecord(old)]);
-    assert.equal(keys.runtimes.size, 0, "cleanup never requests the old runtime key");
+    assert.deepEqual(registry.legacySessions, []);
+    assert.equal(await registry.forgetLegacySession(unsupported), false);
     assert.equal(await registry.cleanup(), true);
-    assert.equal(await registry.forgetLegacySession(registry.legacySessions[0]), false, "live sessions cannot be forgotten");
-    assert.deepEqual(fs.readFileSync(file), original);
-    const reload = new PersistentSessionRegistry(file);
-    t.after(() => reload.dispose());
-    await reload.prepare();
-    assert.deepEqual(reload.legacySessions, [shutdownRecord(old)]);
     assert.deepEqual(fs.readFileSync(file), original);
   });
 }

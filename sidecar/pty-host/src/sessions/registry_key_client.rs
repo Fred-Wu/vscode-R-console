@@ -78,15 +78,9 @@ fn transfer(pipe: HANDLE, bytes: &mut [u8], read: bool, deadline: Instant) -> io
     Ok(())
 }
 
+#[cfg(test)]
 fn exchange(id: &str, pid: u32, request: &mut [u8], is_key: bool) -> io::Result<Vec<u8>> {
-    exchange_until(id, pid, request, is_key, Instant::now() + Duration::from_secs(3))
-}
-
-fn exchange_until(id: &str, pid: u32, request: &mut [u8], is_key: bool, deadline: Instant) -> io::Result<Vec<u8>> {
-    if !crate::sessions::registry_key::valid_session_id(id) || (pid == 0 && &request[..4] != b"RCI1") {
-        return Err(io::Error::other("invalid session key identity"));
-    }
-    let mut connection = BrokerConnection::open(id, pid, deadline, false)?;
+    let mut connection = BrokerConnection::open(id, pid, Instant::now() + Duration::from_secs(3), false)?;
     connection.exchange(request, is_key)
 }
 
@@ -101,7 +95,7 @@ pub(crate) struct BrokerConnection {
 
 impl BrokerConnection {
     pub(crate) fn open(id: &str, pid: u32, deadline: Instant, discovery: bool) -> io::Result<Self> {
-        if !crate::sessions::registry_key::valid_session_id(id) {
+        if !crate::sessions::registry_key::valid_session_id(id) || (pid == 0 && !discovery) {
             return Err(io::Error::other("invalid session key identity"));
         }
         let name: Vec<u16> = format!(r"\\.\pipe\r-console-key-{id}").encode_utf16().chain(Some(0)).collect();
@@ -141,6 +135,10 @@ impl BrokerConnection {
         result
     }
 
+    pub(crate) fn matches(&self, id: &str, pid: u32) -> bool {
+        self.id == id && self.pid == pid && Instant::now() < self.deadline
+    }
+
     fn exchange_once(&self, request: &mut [u8], is_key: bool) -> io::Result<Vec<u8>> {
         let raw = self.pipe.as_raw_handle();
         let (pid, deadline) = (self.pid, self.deadline);
@@ -163,30 +161,11 @@ impl BrokerConnection {
     }
 }
 
-pub(crate) fn connection(id: &str, pid: u32) -> io::Result<()> {
-    use std::io::Write;
-    let mut request = [0; 37];
-    request[..4].copy_from_slice(b"RCI1");
-    let response = exchange(id, pid, &mut request, false)?;
-    std::io::stdout().lock().write_all(&response)
-}
-
-pub(crate) fn read(id: &str, pid: u32) -> io::Result<crate::sessions::registry_key::Key> {
-    read_secret(id, pid, b"RCK1")
-}
-
-pub(crate) fn read_secret(id: &str, pid: u32, magic: &[u8; 4]) -> io::Result<crate::sessions::registry_key::Key> {
-    read_secret_until(id, pid, magic, Instant::now() + Duration::from_secs(3))
-}
-
 pub(crate) fn read_until(id: &str, pid: u32, deadline: Instant) -> io::Result<crate::sessions::registry_key::Key> {
-    read_secret_until(id, pid, b"RCK1", deadline.min(Instant::now() + Duration::from_secs(3)))
-}
-
-fn read_secret_until(id: &str, pid: u32, magic: &[u8; 4], deadline: Instant) -> io::Result<crate::sessions::registry_key::Key> {
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     let mut request = [0; 37];
-    request[..4].copy_from_slice(magic);
-    let mut response = exchange_until(id, pid, &mut request, true, deadline)?;
+    request[..4].copy_from_slice(b"RCK1");
+    let mut response = BrokerConnection::open(id, pid, deadline, false)?.exchange(&mut request, true)?;
     let key = crate::sessions::registry_key::Key { bytes: response.as_slice().try_into().unwrap() };
     response.fill(0);
     Ok(key)
@@ -277,6 +256,7 @@ mod tests {
         let hex: String = bytes[..16].iter().map(|b| format!("{b:02x}")).collect();
         let id = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
         let _broker = crate::sessions::registry_key::start(&id).unwrap();
+        let read = |id: &str, pid| read_until(id, pid, Instant::now() + Duration::from_secs(3));
         assert!(read(&id, std::process::id().wrapping_add(1)).is_err());
         let key = read(&id, std::process::id()).unwrap();
         assert_eq!(key.bytes, read(&id, std::process::id()).unwrap().bytes);

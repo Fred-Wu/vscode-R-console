@@ -18,8 +18,8 @@ function fixture(t, mocks = {}) {
     load: async scope => ({ complete: true, records: [...memory.values()].filter(row => row.scope === scope).map(row => row.record) }),
   };
   const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', mocks);
-  const create = (readKey = async identity => { const key = await keys.readKey(identity); copies.push(key); return key; }, target = file) => {
-    const store = new PersistentSessionStorage(target, readKey, message => errors.push(message), undefined, broker);
+  const create = (readKey = async identity => { const key = await keys.readKey(identity); copies.push(key); return key; }, target = file, useKeyHelper = false) => {
+    const store = new PersistentSessionStorage(target, readKey, message => errors.push(message), undefined, broker, undefined, useKeyHelper);
     t.after(() => store.dispose());
     return store;
   };
@@ -30,17 +30,62 @@ function fixture(t, mocks = {}) {
   return { directory, file, create, register, restore, keys, copies, memory, errors };
 }
 
+test('Windows looks up the live address on each attach, retry and detached shutdown after discovery', async t => {
+  const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
+  const entry = session(), info = entry.terminal.runtime;
+  const response = { ...info, credential: 'unexpected', replayKey: 'unexpected', other: { value: 1 } };
+  const stages = [];
+  let port = info.port;
+  const helper = brokerFixture(({ stage, reply }) => {
+    stages.push(stage);
+    reply(stage === 1 ? { ...response, port: ++port } : Buffer.alloc(32, 1));
+  });
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts',
+    { './windowsRuntimeSelection': helper.runtime }, { 'process.platform': '"win32"' });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-metadata-'));
+  const registry = new PersistentSessionStorage(path.join(directory, 'sessions.json'), undefined, assert.fail, '/helper', {
+    save: async () => response,
+    load: async () => ({ complete: true, records: [{ terminal: { runtime: response, options: entry.terminal.options } }] }),
+  });
+  t.after(() => {
+    registry.dispose();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  await registry.registerRuntime(info, entry.terminal.options);
+  const [discovered] = await registry.discover();
+  assert.deepEqual(discovered.terminal.runtime, info);
+  const { connection } = await registry.prepareReattachment(discovered);
+  try {
+    assert.deepEqual(connection.info, { ...info, port: info.port + 1 });
+    const retry = await connection.retry();
+    try { assert.deepEqual(retry.info, { ...info, port: info.port + 2 }); }
+    finally { retry.credential.fill(0); }
+  } finally { connection.credential.fill(0); connection.release(); }
+  const closing = await registry.runtimeSelection('shutdown').prepare(discovered.terminal.runtime);
+  try { assert.deepEqual(closing.info, { ...info, port: info.port + 3 }); }
+  finally { closing.credential.fill(0); closing.release(); }
+  assert.deepEqual(stages, [1, 2, 1, 2, 1, 2]);
+  assert.deepEqual(helper.launches.map(item => item.args.at(-1)), ['attach', 'shutdown']);
+});
+
 for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid', 'unavailable key', 'required failure']) {
   test(`Windows reattachment prepares one connection after inspecting replay: ${replay}`, async t => {
     const calls = [], secrets = [];
-    let f;
-    f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async (_helper, identity, withReplay = false) => {
-      calls.push(withReplay);
-      if (replay === 'required failure') throw new Error('connection unavailable');
-      const credential = Buffer.alloc(64, 65);
-      const replayKey = withReplay && replay !== 'unavailable key' ? await f.keys.readKey(identity) : undefined;
-      secrets.push(credential); if (replayKey) secrets.push(replayKey);
-      return { info: entry.terminal.runtime, credential, replayKey, replayFailure: new Error('key unavailable') };
+    const f = fixture(t, { './windowsRuntimeSelection': { WindowsRuntimeSelection: class {
+      async prepare(identity, _signal, replayReader) {
+        calls.push(false);
+        if (replay === 'required failure') throw new Error('connection unavailable');
+        const credential = Buffer.alloc(64, 65);
+        secrets.push(credential);
+        await replayReader(async () => {
+          calls[0] = true;
+          if (replay === 'unavailable key') throw new Error('key unavailable');
+          const key = await f.keys.readKey(identity);
+          secrets.push(key);
+          return key;
+        });
+        return { info: entry.terminal.runtime, credential, release() {} };
+      }
     } } });
     const entry = session(), writer = f.create();
     await f.register(writer, [entry]);
@@ -63,7 +108,7 @@ for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid'
       assert.equal(prepared.connection.replayKey, undefined);
       prepared.connection.credential.fill(0);
     }
-    const expectsKey = ['valid', 'unavailable key', 'required failure'].includes(replay);
+    const expectsKey = ['valid', 'unavailable key'].includes(replay);
     const expectsReplayError = ['empty ciphertext', 'invalid', 'unavailable key'].includes(replay);
     assert.deepEqual(calls, [expectsKey]);
     assert.deepEqual(f.errors, expectsReplayError ? ['R Console could not read saved session data.'] : []);
@@ -74,22 +119,25 @@ for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid'
 for (const timing of ['before helper launch', 'while helper is running']) {
   test(`disposing Windows reattachment storage ${timing} prevents use of the connection`, async t => {
     const started = Promise.withResolvers(), reply = Promise.withResolvers();
-    const credential = Buffer.alloc(64, 65), replayKey = Buffer.alloc(32, 7);
+    const credential = Buffer.alloc(64, 65);
     let calls = 0;
-    const f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async () => {
-      calls++; started.resolve();
-      return reply.promise;
+    const f = fixture(t, { './windowsRuntimeSelection': { WindowsRuntimeSelection: class {
+      async prepare() {
+        calls++; started.resolve();
+        return reply.promise;
+      }
     } } });
     const store = f.create(), entry = session();
     await f.register(store, [entry]);
     if (timing === 'while helper is running') assert.equal(await store.save([entry]), true);
+    if (timing === 'before helper launch') store.dispose();
     const pending = store.prepareReattachment(entry);
     if (timing === 'while helper is running') await started.promise;
     store.dispose();
-    reply.resolve({ info: entry.terminal.runtime, credential, replayKey });
+    reply.resolve({ info: entry.terminal.runtime, credential, release() {} });
     await assert.rejects(pending, /disposed|cancelled/i);
     assert.equal(calls, timing === 'while helper is running' ? 1 : 0);
-    if (calls) assert.ok(credential.every(byte => byte === 0) && replayKey.every(byte => byte === 0));
+    if (calls) assert.ok(credential.every(byte => byte === 0));
   });
 }
 
@@ -329,4 +377,165 @@ test('failed runtime registration creates no replay file', async t => {
   await assert.rejects(store.registerRuntime(entry.terminal.runtime, entry.terminal.options));
   assert.deepEqual(fs.readdirSync(f.directory), []);
   assert.equal(f.copies.length, 0);
+});
+
+test('confirmed Close cancels only the selected pending key and preserves the previous replay', async t => {
+  const f = fixture(t), first = session(), peer = session(), writer = f.create();
+  await f.register(writer, [first, peer]);
+  assert.equal(await writer.save([first, peer]), true);
+  const file = writer.replay.filePath(first.terminal.runtime);
+  const before = fs.readFileSync(file);
+  const key = Promise.withResolvers(), started = Promise.withResolvers();
+  const store = f.create(identity => {
+    if (identity.sessionId !== first.terminal.runtime.sessionId) return f.keys.readKey(identity);
+    started.resolve();
+    return key.promise;
+  });
+  await store.discover();
+  peer.terminal.ui.replay.lines = ['peer saved'];
+  const pending = store.save([first, peer]);
+  await started.promise;
+  const endClose = store.beginClose(first);
+  const late = Buffer.alloc(32, 9);
+  key.resolve(late);
+  assert.equal(await pending, true);
+  await store.clearReplay(first);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.ok(late.every(byte => byte === 0));
+  endClose();
+  assert.deepEqual((await f.restore(f.create(), peer.terminal.runtime.sessionId)).terminal.ui.replay.lines, ['peer saved']);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('confirmed Close removes already flushed items before replay helper dispatch', async () => {
+  const { ReplayLifecycle } = loadSource('src/Runtime/sessions/replayLifecycle.ts');
+  const lifecycle = new ReplayLifecycle(() => true, () => assert.fail('unexpected replay failure'));
+  const first = session(), second = session();
+  lifecycle.capture(first); lifecycle.capture(second);
+  let saved;
+  const flush = lifecycle.flush(async entries => { saved = entries; return true; });
+  lifecycle.cancelSave(first.terminal.runtime.sessionId);
+  await flush;
+  assert.deepEqual(saved.map(item => item.terminal.runtime.sessionId), [second.terminal.runtime.sessionId]);
+});
+
+for (const cancellation of ['Close', 'completed Close', 'attachment abort', 'storage disposal']) {
+  test(`replay restoration stops before decryption after ${cancellation} during its yield`, async t => {
+    const f = fixture(t), first = session(), peer = session(), writer = f.create();
+    await f.register(writer, [first, peer]);
+    assert.equal(await writer.save([first, peer]), true);
+    const file = writer.replay.filePath(first.terminal.runtime), before = fs.readFileSync(file);
+    const controller = new AbortController();
+    let suppliedKey, release, cancel = true;
+    const reader = f.create(async identity => {
+      const key = await f.keys.readKey(identity);
+      if (cancel && identity.sessionId === first.terminal.runtime.sessionId) {
+        suppliedKey = key;
+        setImmediate(() => {
+          if (cancellation === 'attachment abort') controller.abort();
+          else if (cancellation === 'storage disposal') reader.dispose();
+          else {
+            release = reader.beginClose(first);
+            if (cancellation === 'completed Close') release();
+          }
+        });
+      }
+      return key;
+    }, f.file, true);
+    await reader.discover();
+    const decipher = t.mock.method(require('node:crypto'), 'createDecipheriv');
+    const decode = t.mock.method(reader.replay.codec, 'decode');
+    await assert.rejects(reader.restoreReplay(first, undefined, controller.signal), { name: 'AbortError' });
+    assert.equal(decipher.mock.callCount(), 0);
+    assert.equal(decode.mock.callCount(), 0);
+    assert.ok(suppliedKey.every(byte => byte === 0));
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(fs.readFileSync(file), before);
+    cancel = false;
+    if (cancellation !== 'storage disposal') {
+      assert.deepEqual((await reader.restoreReplay(peer)).terminal.ui.replay.lines, peer.terminal.ui.replay.lines);
+      release?.();
+      assert.deepEqual((await reader.restoreReplay(first)).terminal.ui.replay.lines, first.terminal.ui.replay.lines);
+    }
+  });
+}
+
+for (const lateKey of ['resolve', 'reject']) {
+  test(`confirmed Close retires active and queued replay loads before a late key ${lateKey}`, async t => {
+    const f = fixture(t), entry = session(), writer = f.create();
+    await f.register(writer, [entry]);
+    assert.equal(await writer.save([entry]), true);
+    const key = Promise.withResolvers(), started = Promise.withResolvers();
+    let requests = 0;
+    const reader = f.create(() => { requests++; started.resolve(); return key.promise; });
+    await reader.discover();
+    const decode = t.mock.method(reader.replay.codec, 'decode');
+    const active = assert.rejects(reader.restoreReplay(entry), { name: 'AbortError' });
+    await started.promise;
+    const queued = assert.rejects(reader.restoreReplay(entry), { name: 'AbortError' });
+    const release = reader.beginClose(entry);
+    release();
+    const secret = await f.keys.readKey(entry.terminal.runtime);
+    if (lateKey === 'resolve') key.resolve(secret);
+    else { secret.fill(0); key.reject(new Error('Late key failure')); }
+    await Promise.all([active, queued]);
+    assert.equal(requests, 1, 'queued cancelled load never requests another key');
+    assert.equal(decode.mock.callCount(), 0);
+    assert.ok(secret.every(byte => byte === 0));
+    assert.deepEqual(f.errors, [], 'late failures from cancelled work remain silent');
+  });
+}
+
+test('confirmed Close aborts an active replay file stream before key retrieval', async t => {
+  const f = fixture(t), entry = session(), writer = f.create();
+  await f.register(writer, [entry]);
+  assert.equal(await writer.save([entry]), true);
+  let keys = 0, release;
+  const reader = f.create(async identity => { keys++; return f.keys.readKey(identity); });
+  await reader.discover();
+  const open = fs.promises.open.bind(fs.promises);
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const handle = await open(...args);
+    const createReadStream = handle.createReadStream.bind(handle);
+    t.mock.method(handle, 'createReadStream', options => {
+      const stream = createReadStream(options);
+      stream.once('data', () => { release = reader.beginClose(entry); });
+      return stream;
+    });
+    return handle;
+  });
+  await assert.rejects(reader.restoreReplay(entry), { name: 'AbortError' });
+  assert.equal(keys, 0);
+  assert.deepEqual(f.errors, []);
+  release();
+});
+
+test('Windows reattachment cancellation reaches replay decoding after the key reply', async t => {
+  const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
+  const entry = session(), controller = new AbortController();
+  let reader, release, suppliedKey;
+  const helper = brokerFixture(async ({ stage, reply }) => {
+    if (stage === 1) reply(entry.terminal.runtime);
+    else if (stage === 2) reply(Buffer.alloc(32, 1));
+    else {
+      const key = await f.keys.readKey(entry.terminal.runtime);
+      reply(key); key.fill(0);
+      setImmediate(() => { controller.abort(); release = reader.beginClose(entry); });
+    }
+  });
+  const f = fixture(t, { './windowsRuntimeSelection': helper.runtime }), writer = f.create();
+  await f.register(writer, [entry]);
+  assert.equal(await writer.save([entry]), true);
+  reader = f.create(undefined, f.file, true);
+  const [discovered] = await reader.discover();
+  const load = reader.replay.load.bind(reader.replay);
+  t.mock.method(reader.replay, 'load', (identity, record, readKey, signal) => load(identity, record,
+    async selected => { suppliedKey = await readKey(selected); return suppliedKey; }, signal));
+  const decode = t.mock.method(reader.replay.codec, 'decode');
+  await assert.rejects(reader.prepareReattachment(discovered, undefined, helper.selection(), controller.signal), { name: 'AbortError' });
+  await reader.replay.operations.get(reader.replay.filePath(entry.terminal.runtime));
+  assert.equal(decode.mock.callCount(), 0);
+  assert.ok(suppliedKey.every(byte => byte === 0));
+  assert.deepEqual(f.errors, []);
+  release();
 });

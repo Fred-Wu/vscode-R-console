@@ -11,7 +11,7 @@ import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionD
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 import { nativeHostLaunchFailure, SessionFailure, sessionFailure, SessionRetryState } from "./sessionFailure";
-import { prepareSessionAttachment, type PreparedSessionAttachment } from "./sessionBroker";
+import { WindowsRuntimeSelection, type PreparedSessionAttachment } from "./windowsRuntimeSelection";
 
 // Only pre-broker sessions need a durable discovery fallback.
 const LEGACY_DISCOVERY_KEY = "rConsole.incompatibleSessions";
@@ -96,7 +96,7 @@ export type LegacyConsoleRecord = {
   terminalName?: string;
   terminal: {
     options?: { cwd?: string };
-    runtime: { sessionId: string; pid?: number; port: number; protocolVersion?: number; authToken?: string };
+    runtime: { sessionId: string; pid?: number; port: number; protocolVersion: number; authToken?: string };
     ui?: { backendChildPid?: number };
   };
 };
@@ -112,13 +112,11 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
   if (!isObjectRecord(value) || !isObjectRecord(value.terminal)) return;
   const { runtime, ui } = value.terminal;
   if (!isObjectRecord(runtime)) return;
-  // Only the historical unauthenticated format omitted both fields.
-  const version = !Object.hasOwn(runtime, "protocolVersion") && !Object.hasOwn(runtime, "authToken")
-    ? 1 : runtime.protocolVersion;
-  if (!isPositiveInteger(version) || version >= BACKEND_PROTOCOL_VERSION) return;
-  const credentialsValid = version === 1
-    ? !Object.hasOwn(runtime, "authToken")
-    : runtime.authToken === undefined || (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
+  const version = runtime.protocolVersion;
+  // Protocol 3 was an unreleased intermediate backend connection version.
+  if (!isPositiveInteger(version) || version < 2 || version === 3 || version >= BACKEND_PROTOCOL_VERSION) return;
+  const credentialsValid = runtime.authToken === undefined ||
+    (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
   const identity = { sessionId: runtime.sessionId, pid: runtime.pid ?? ui?.backendChildPid };
   if ((credentials && !credentialsValid) || !isSessionRegistryIdentity(identity) ||
       !isPositiveInteger(runtime.port) || runtime.port > 65535) return;
@@ -127,7 +125,7 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
   return { ...(typeof value.terminalName === "string" ? { terminalName: value.terminalName } : {}),
     terminal: { ...(cwd !== undefined ? { options: { cwd } } : {}),
       runtime: { ...identity, port: runtime.port, protocolVersion: version,
-        ...(credentials && version >= 2 && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
+        ...(credentials && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
 }
 
 /** Read historical shutdown metadata without decoding encrypted replay or opening bootstraps. */
@@ -235,7 +233,7 @@ export class PersistentSessionRegistry {
       try {
         checkPersistence(canContinue);
         for (const entry of this.legacyRecords) {
-          if (entry.terminal.runtime.protocolVersion >= 4 || isProcessAlive(entry.terminal.runtime.pid)) continue;
+          if (entry.terminal.runtime.protocolVersion !== 2 || isProcessAlive(entry.terminal.runtime.pid)) continue;
           const bootstrap = path.join(os.tmpdir(), "r-console-session-" + entry.terminal.runtime.sessionId + ".json");
           try { await fs.promises.unlink(bootstrap); }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -469,7 +467,7 @@ export class PersistentSessionStorage {
     this.legacyFileRecords = records;
     for (const entry of records) {
       const id = identityKey(entry.terminal.runtime);
-      if (entry.terminal.runtime.protocolVersion < 4 && isProcessAlive(entry.terminal.runtime.pid) && (this.legacyCatalog.has(id) || this.legacyCatalog.size < MAX_REGISTRY_SESSIONS)) {
+      if (entry.terminal.runtime.protocolVersion === 2 && isProcessAlive(entry.terminal.runtime.pid) && (this.legacyCatalog.has(id) || this.legacyCatalog.size < MAX_REGISTRY_SESSIONS)) {
         this.legacyCatalog.set(id, entry);
       }
     }
@@ -505,7 +503,7 @@ export class PersistentSessionStorage {
     if (!Array.isArray(value) || value.length > MAX_REGISTRY_SESSIONS) return;
     for (const item of value) {
       const entry = shutdownRecord(item, false);
-      if (!entry || entry.terminal.runtime.protocolVersion >= 4 || !isProcessAlive(entry.terminal.runtime.pid)) continue;
+      if (!entry || entry.terminal.runtime.protocolVersion !== 2 || !isProcessAlive(entry.terminal.runtime.pid)) continue;
       const id = identityKey(entry.terminal.runtime);
       if (!this.legacyCatalog.has(id) && this.legacyCatalog.size < MAX_REGISTRY_SESSIONS) this.legacyCatalog.set(id, entry);
     }
@@ -576,46 +574,40 @@ export class PersistentSessionStorage {
   }
 
   /** Optional output is retrieved only for the selected discovered runtime. */
-  async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader): Promise<PersistedConsoleRecord> {
+  async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader, signal?: AbortSignal): Promise<PersistedConsoleRecord> {
     if (this.disposed) return entry;
     entry = runtimeOnlyRecord(entry) ?? entry;
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) return entry;
-    return await this.replay.load(identity, entry, readKey) ?? entry;
+    return await this.replay.load(identity, entry, readKey, signal) ?? entry;
   }
 
-  async prepareReattachment(entry: PersistedConsoleRecord, isCurrent?: () => boolean):
+  runtimeSelection(mode: "attach" | "shutdown"): WindowsRuntimeSelection {
+    return new WindowsRuntimeSelection(this.nativeHelper, mode);
+  }
+
+  async prepareReattachment(entry: PersistedConsoleRecord, isCurrent?: () => boolean,
+    selection = this.runtimeSelection("attach"), signal?: AbortSignal):
     Promise<{ entry: PersistedConsoleRecord; connection: PreparedSessionAttachment }> {
-    const checkActive = () => {
-      if (this.disposed || isCurrent?.() === false) throw new DOMException("Session reattachment cancelled", "AbortError");
-    };
-    checkActive();
+    const current = () => !this.disposed && !signal?.aborted && isCurrent?.() !== false;
+    if (!current()) throw new DOMException("Session reattachment cancelled", "AbortError");
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
-    let pending: Promise<PreparedSessionAttachment> | undefined;
-    let connection: PreparedSessionAttachment | undefined;
-    try {
-      entry = await this.restoreReplay(entry, async () => {
-        checkActive();
-        pending = prepareSessionAttachment(this.nativeHelper, identity, true, checkActive);
-        // The caller awaits pending below to report a required connection failure.
-        connection = await pending.catch(() => undefined);
-        if (!connection) return;
-        checkActive();
-        if (!connection.replayKey) throw connection.replayFailure ?? new Error("Replay key unavailable");
-        const key = connection.replayKey;
-        connection.replayKey = undefined;
-        return key;
-      });
-      checkActive();
-      connection = await (pending ?? prepareSessionAttachment(this.nativeHelper, identity, false, checkActive));
-      checkActive();
-      return { entry, connection };
-    } catch (error) {
-      connection?.credential.fill(0);
-      connection?.replayKey?.fill(0);
-      throw error;
+    const connection = await selection.prepare(identity, signal, async (read, replaySignal) => {
+      const restored = await this.restoreReplay(entry, () => current() ? read() : Promise.resolve(undefined), replaySignal);
+      if (current() && !replaySignal?.aborted) entry = restored;
+    });
+    if (!current()) {
+      connection.credential.fill(0);
+      connection.release();
+      throw new DOMException("Session reattachment cancelled", "AbortError");
     }
+    return { entry, connection };
+  }
+
+  beginClose(entry: PersistedConsoleRecord): () => void {
+    const identity = identityOf(entry);
+    return identity ? this.replay.beginClose(identity) : () => {};
   }
 
   async clearReplay(entry: PersistedConsoleRecord): Promise<void> {

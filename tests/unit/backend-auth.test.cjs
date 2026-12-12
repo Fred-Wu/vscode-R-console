@@ -18,7 +18,7 @@ function connectFixture(backend, state, info) {
   return backend.connectSocketWithRetry(state, 1);
 }
 
-const token = "0123456789abcdef".repeat(4);
+const token = Buffer.from("0123456789abcdef".repeat(4), "ascii");
 
 test("Rust and TypeScript use the same backend authentication deadline", () => {
   const source = fs.readFileSync(path.join(__dirname, "../../sidecar/pty-host/src/protocol.rs"), "utf8");
@@ -33,7 +33,7 @@ function frame(kind, payload) {
   return Buffer.concat([header, payload]);
 }
 function mac(context, serverNonce, clientNonce) {
-  return createHmac("sha256", Buffer.from(token, "ascii"))
+  return createHmac("sha256", token)
     .update(context).update(serverNonce).update(clientNonce).digest();
 }
 async function startServer(t, respond) {
@@ -48,7 +48,9 @@ async function startServer(t, respond) {
 }
 async function connect(port) {
   const socket = net.createConnection({ host: "127.0.0.1", port });
-  return authenticateBackendSocket(socket, token, 400);
+  const credential = Buffer.from(token);
+  try { return await authenticateBackendSocket(socket, credential, 400); }
+  finally { credential.fill(0); }
 }
 
 test("backend waits for valid server identity and preserves backlog after authentication", async (t) => {
@@ -70,7 +72,7 @@ test("backend waits for valid server identity and preserves backlog after authen
     });
   });
   const socket = await connect(port);
-  assert.equal(observedProof.includes(Buffer.from(token)), false, "the reusable secret must stay private");
+  assert.equal(observedProof.includes(token), false, "the reusable secret must stay private");
   const output = once(socket, "data");
   socket.resume();
   assert.deepEqual((await output)[0], backlog);
@@ -99,7 +101,9 @@ test("malformed and replayed backend frames fail closed", async (t) => {
 test("incomplete server handshake is bounded by a timeout", async (t) => {
   const port = await startServer(t, () => {});
   const socket = net.createConnection({ host: "127.0.0.1", port });
-  await assert.rejects(authenticateBackendSocket(socket, token, 50), /timed out/);
+  const credential = Buffer.from(token);
+  try { await assert.rejects(authenticateBackendSocket(socket, credential, 50), /timed out/); }
+  finally { credential.fill(0); }
 });
 
 test("transport closure is retryable but forged server identity is fatal", () => {
@@ -111,7 +115,7 @@ test("runtime backend retries a transient closed handshake without trusting an i
   const credentials = [];
   const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts", {
     "../sessions/sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
-      const copy = Buffer.from(token, "ascii"); credentials.push(copy); return copy;
+      const copy = Buffer.from(token); credentials.push(copy); return copy;
     } },
   });
   const backend = new RustSidecarRuntimeBackend("unused");
@@ -129,8 +133,8 @@ test("runtime backend retries a transient closed handshake without trusting an i
       socket.write(frame(24, mac("rconsole-backend-server-v2", serverNonce, clientNonce)));
     });
   });
-  const info = { sessionId: "transient", port, authToken: token, protocolVersion: 4 };
-  const state = { child: undefined, attachGeneration: 1, explicitClose: false, authToken: token };
+  const info = { sessionId: "transient", port, protocolVersion: 4 };
+  const state = { child: undefined, attachGeneration: 1, explicitClose: false };
   const socket = await connectFixture(backend, state, info);
   assert.ok(credentials.every(copy => copy.every(byte => byte === 0)));
   assert.ok(connections >= 2, "a prematurely closed socket must not permanently prevent reconnection");
@@ -142,7 +146,7 @@ for (const outcome of ["success", "forged proof", "closed connection"]) {
     const copies = [];
     const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts", {
       "../sessions/sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: async () => {
-        const copy = Buffer.from(token, "ascii"); copies.push(copy); return copy;
+        const copy = Buffer.from(token); copies.push(copy); return copy;
       } },
     });
     const backend = new RustSidecarRuntimeBackend("unused");
@@ -154,7 +158,8 @@ for (const outcome of ["success", "forged proof", "closed connection"]) {
         ? mac("rconsole-backend-server-v2", nonce, proof.subarray(12, 44)) : Buffer.alloc(32, 99))));
     });
     const info = { sessionId: "11111111-1111-1111-1111-111111111111", pid: process.pid, port, protocolVersion: 4 };
-    const handle = backend.reconnect({ ...info, authToken: token });
+    // Obsolete saved credentials must be ignored; connections use fresh buffers.
+    const handle = backend.reconnect({ ...info, authToken: token.toString("ascii") });
     assert.equal(backend.sessionStates.get(handle).authToken, undefined);
     assert.equal(backend.sessionStates.get(handle).reconnectInfo.authToken, undefined);
     for (let i = 0; i < 2; i++) {
@@ -169,7 +174,7 @@ for (const outcome of ["success", "forged proof", "closed connection"]) {
 test("cancelling during credential retrieval clears the late copy without opening a connection", async () => {
   let release, started;
   const pending = new Promise(resolve => { started = resolve; });
-  const copy = Buffer.from(token, "ascii");
+  const copy = Buffer.from(token);
   const { RustSidecarRuntimeBackend } = loadSource("src/Runtime/backend/runtimeBackend.ts", {
     "../sessions/sessionRegistryKey": { isSessionRegistryIdentity: () => true, readSessionCredential: () => {
       started(); return new Promise(resolve => { release = resolve; });

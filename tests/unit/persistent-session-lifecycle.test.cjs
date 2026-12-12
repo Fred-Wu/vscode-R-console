@@ -6,7 +6,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
   const registry = startup.registry ?? {
-    hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
+    runtimeSelection: () => ({}), beginClose: () => () => {}, hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
     discovery: startup.discovery ?? { complete: true },
     discover: async () => {
       events.push('discover');
@@ -41,9 +41,9 @@ async function fixture(t, initialSessions = [], startup = {}) {
     './Runtime/sessions/persistentSessionRegistry': { PersistentSessionStorage: class { constructor() { return registry; } }, getPersistentSessionRegistryPath: async () => '/registry', hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid, isProcessAlive: pid => { try { process.kill(pid, 0); return true; } catch { return false; } } },
     './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
     './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); }, closeSelectedLegacySession: async (_registry, entry) => { events.push('legacy-close'); registry.legacySessions = registry.legacySessions.filter(item => item !== entry); } },
-    './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': {},
+    './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': { windowsAttachmentOptions: async () => options },
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
+  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSessions', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -189,7 +189,7 @@ test('empty Windows discovery reports no sessions after an unrelated helper laun
   const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
   const helper = brokerFixture(() => assert.fail('unexpected helper request'),
     () => Object.assign(new Error('launch denied'), { code: 'EPERM' }));
-  await assert.rejects(helper.broker.prepareSessionAttachment('/helper', require('../helpers/persistent-session.cjs').session().terminal.runtime));
+  await assert.rejects(helper.selection().prepare(require('../helpers/persistent-session.cjs').session().terminal.runtime));
   const { RuntimeSessionReconnectStore } = loadSource('src/Runtime/sessions/sessionReconnectStore.ts', {
     fs: { promises: { readdir: async () => ['Rterm', 'vscode-r-sess-123'] } },
     './sessionBroker': helper.broker,
@@ -352,7 +352,8 @@ for (const reason of ['deactivation', 'registry disposal']) {
     const entry = require('../helpers/persistent-session.cjs').session();
     entry.terminal.options.rPath = '/R';
     const helper = Promise.withResolvers();
-    const credential = Buffer.alloc(64, 65), replayKey = Buffer.alloc(32, 7);
+    const credential = Buffer.alloc(64, 65);
+    let released = false;
     f.registry.prepareReattachment = () => { f.events.push('prepare'); return helper.promise; };
     const attaching = f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context);
     assert.deepEqual(f.events, ['prepare']);
@@ -360,7 +361,7 @@ for (const reason of ['deactivation', 'registry disposal']) {
     f.pendingTerminalCleanups.add(cleanup.promise);
     const deactivating = reason === 'deactivation' ? f.deactivate() : f.registry.dispose();
     try {
-      helper.resolve({ entry, connection: { info: entry.terminal.runtime, credential, replayKey } });
+      helper.resolve({ entry, connection: { info: entry.terminal.runtime, credential, release() { released = true; } } });
       assert.deepEqual(await attaching, { status: 'cancelled' });
     } finally {
       cleanup.resolve();
@@ -368,7 +369,7 @@ for (const reason of ['deactivation', 'registry disposal']) {
     }
     assert.deepEqual(f.events, ['prepare']);
     assert.equal(f.rTerminalToRecord.size, 0);
-    assert.ok(credential.every(byte => byte === 0) && replayKey.every(byte => byte === 0));
+    assert.ok(credential.every(byte => byte === 0) && released);
   });
 }
 
@@ -443,12 +444,71 @@ test('reattaching an existing console does not schedule startup cleanup', async 
 });
 
 
-for (const protocolVersion of [2, 4]) test(`first activation offers discovered protocol ${protocolVersion} session shutdown without opening the manager`, async t => {
-  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion });
+test('first activation offers supported historical protocol 2 shutdown without opening the manager', async t => {
+  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
   let offered;
   const f = await fixture(t, [], { discover: () => [old], offer: entries => { offered = entries; } });
   assert.deepEqual([...f.activationEvents, ...f.events], ['discover', 'legacy-offer']);
   assert.deepEqual(offered, [old]);
+});
+
+for (const protocolVersion of [undefined, 1, 3]) test(`unsupported protocol ${protocolVersion} cannot reach startup offers or managed shutdown from any discovery source`, async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const { session } = require('../helpers/persistent-session.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-unsupported-management-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const rows = [undefined, 'a'.repeat(64)].map(authToken => {
+    const entry = session({ protocolVersion: protocolVersion ?? 1, authToken });
+    if (protocolVersion === undefined) delete entry.terminal.runtime.protocolVersion;
+    return entry;
+  });
+  const file = path.join(directory, 'persistent-sessions.json'), original = JSON.stringify({ sessions: rows });
+  fs.writeFileSync(file, original);
+  const forbiddenCalls = [];
+  const forbid = operation => () => { forbiddenCalls.push(operation); assert.fail(operation); };
+  const processCalls = Object.fromEntries(['exec', 'execFile', 'execSync', 'execFileSync', 'spawn', 'spawnSync', 'fork']
+    .map(operation => [operation, forbid(`process launch: ${operation}`)]));
+  const networkCalls = { createConnection: forbid('TCP createConnection'), connect: forbid('TCP connect'),
+    Socket: class { constructor() { forbid('TCP Socket')(); } } };
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    child_process: processCalls, net: networkCalls,
+  });
+  const catalogue = new Map([['rConsole.incompatibleSessions', rows]]);
+  const registry = new PersistentSessionStorage(path.join(directory, 'persistent-sessions-v4.json'),
+    forbid('replay key retrieval'), forbid('storage error'), '/helper',
+    { load: async () => ({ complete: true, records: rows }) },
+    { get: key => structuredClone(catalogue.get(key)), update: async (key, value) => catalogue.set(key, value) });
+  t.after(() => registry.dispose());
+  const f = await fixture(t, [], { registry });
+  await registry.discover();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...f.activationEvents, ...f.events], [], 'activation cannot offer unsupported shutdown');
+  assert.deepEqual(registry.legacySessions, []);
+  assert.deepEqual(f.collectManagedPersistentSessions(), []);
+  assert.equal(f.persistentSessionRecords.size, 0);
+  assert.equal(catalogue.get('rConsole.incompatibleSessions'), undefined);
+  f.vscode.window.showWarningMessage = forbid('shutdown confirmation');
+  f.vscode.window.showQuickPick = forbid('session picker');
+  f.setShutdown(forbid('runtime shutdown'));
+  registry.forgetLegacySession = forbid('forget unsupported runtime');
+  await f.managePersistentSessions(f.context);
+  await f.managePersistentSessions(f.context, { action: 'close', sessionIds: rows.map(row => row.terminal.runtime.sessionId) });
+  const notice = loadSource('src/Terminal/rTerminal/legacySessionNotice.ts', {
+    vscode: f.vscode, child_process: processCalls, net: networkCalls,
+  });
+  await notice.manageLegacySessions(registry);
+  await notice.closeLegacyConsoleView(registry, process.pid);
+  assert.deepEqual(f.errors, []);
+  for (const entry of rows) {
+    await assert.rejects(registry.resolveLegacySession(entry), /Invalid old session identity/);
+    // Even an obsolete caller that still holds the record cannot bypass validation.
+    await notice.closeSelectedLegacySession(registry, entry);
+  }
+  assert.equal(f.errors.length, rows.length);
+  assert.ok(f.errors.every(message => /Invalid old session identity/.test(message)));
+  assert.deepEqual(forbiddenCalls, []);
+  assert.deepEqual([...f.activationEvents, ...f.events], []);
+  assert.equal(fs.readFileSync(file, 'utf8'), original, 'unsupported live records remain on disk');
 });
 
 for (const stage of ['discovery', 'offer']) test(`a pending startup ${stage} cannot delay activation or a new console`, async t => {
@@ -570,23 +630,18 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
 
 async function replayAttachmentFixture(t, entries, platform, respond) {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-  const { fixture: brokerFixture, frame, close } = require('../helpers/broker-helper.cjs');
+  const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
   const deadlines = [];
-  const helper = brokerFixture(async ({ args, input, send, child }) => {
-    const entry = entries.find(item => item.terminal.runtime.sessionId === args[1]);
-    assert.deepEqual(args, ['--attach-session', entry.terminal.runtime.sessionId, String(process.pid), '1']);
+  const helper = brokerFixture(async ({ input, stage, reply }) => {
+    const entry = entries.find(item => item.terminal.runtime.sessionId === input.toString('ascii', 20));
+    if (stage === 1) return reply(entry.terminal.runtime);
+    if (stage === 3) return reply(Buffer.alloc(32, 7));
     deadlines.push(input.readBigUInt64LE());
     const error = await respond?.(entry, deadlines.length);
-    if (error) send(frame(0, 1, error, process.pid, true));
-    else {
-      send(frame(0, 1, entry.terminal.runtime));
-      send(frame(0, 2, Buffer.alloc(32, 1)));
-      send(frame(0, 3, Buffer.alloc(32, 7)));
-    }
-    close(child);
+    reply(error ?? Buffer.alloc(32, 1), !!error);
   });
   const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
-    './sessionBroker': helper.broker,
+    './windowsRuntimeSelection': helper.runtime,
   });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-attachment-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -606,7 +661,7 @@ async function replayAttachmentFixture(t, entries, platform, respond) {
   assert.equal(await registry.save(entries), true);
   class Terminal {
     constructor(options, _path, state, _name, _history, attachment, _register, prepared) {
-      if (platform === 'win32') assert.equal(prepared.credential.toString(), '01'.repeat(32));
+      if (platform === 'win32') { assert.equal(prepared.credential.toString(), '01'.repeat(32)); prepared.release(); }
       this.options = options; this.state = state; this.attachment = attachment;
       created.get(state.runtime.sessionId).resolve(this);
     }
@@ -624,8 +679,26 @@ async function replayAttachmentFixture(t, entries, platform, respond) {
     const terminal = Promise.race([created.get(sessionId).promise, result.then(() => assert.fail('terminal was never created'))]);
     return { terminal, result };
   }
-  return { ...f, deadlines, attach };
+  return { ...f, deadlines, attach, created, launches: helper.launches };
 }
+
+test('one Windows manager selection shares a runtime helper across groups with and without replay', { timeout: 10000 }, async t => {
+  const { session } = require('../helpers/persistent-session.cjs');
+  const entries = Array.from({ length: 10 }, () => session());
+  const f = await replayAttachmentFixture(t, entries, 'win32');
+  for (const entry of entries.slice(0, 5)) await f.registry.clearReplay(entry);
+  const views = entries.map(entry => ({ sessionId: entry.terminal.runtime.sessionId, entry }));
+  const done = f.attachPersistentSessions(views, f.context);
+  for (const { sessionId } of views) {
+    const terminal = await Promise.race([f.created.get(sessionId).promise, done.then(() => assert.fail('missing terminal'))]);
+    terminal.attachment.runtimeReady = true;
+    terminal.attachment.ready();
+  }
+  await done;
+  await Promise.all([...f.pendingTerminalCleanups]);
+  assert.equal(f.deadlines.length, entries.length);
+  assert.deepEqual(f.launches.map(launch => launch.args), [['--session-requests', 'attach']]);
+});
 
 for (const outcome of ['ready', 'runtime failure', 'vscode-R failure', 'transient Windows broker failure']) {
   test('reattachment controls the real replay file after ' + outcome, { timeout: 5000 }, async t => {
@@ -638,7 +711,7 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure', 'transien
     const attaching = f.attach(entry), terminal = await attaching.terminal;
     if (recovering) {
       assert.equal(f.deadlines.length, 2);
-      assert.equal(f.deadlines[1], f.deadlines[0], 'both helper launches use the same deadline');
+      assert.equal(f.deadlines[1], f.deadlines[0], 'both requests use the same deadline');
     }
     assert.deepEqual(terminal.state.ui.replay, entry.terminal.ui.replay);
     assert.deepEqual(fs.readFileSync(file), original, 'pending attachment retains replay');

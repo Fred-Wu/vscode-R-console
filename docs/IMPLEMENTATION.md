@@ -376,22 +376,46 @@ Reconnect uses `RuntimeSessionReconnectInfo`:
 
 `RustSidecarRuntimeBackend.reconnect(...)` creates a new
 `RuntimeSessionHandle` around that information and authenticates a connection
-to the existing backend's loopback TCP server. Each connection obtains its
-credential from the protected runtime broker and clears that operation's buffer
-when authentication completes or fails. Backend session state retains only
-non-secret connection identity. The initial connection uses the generated startup
-credential for its bounded authentication operation and releases it on completion
-or cancellation. Runtime reattachment permits three sequential attempts. Each
-attempt reads live connection metadata, validates its protocol and PID, retrieves
-the authentication credential, authenticates TCP, and waits for the ordered
-`backend-ready`, `host-connected`, and live `session-state` confirmation. Temporary
-failures wait 100 ms before the next attempt. Protocol incompatibility and invalid
-authentication fail immediately. On Windows, each registration, reconnection or
-detached shutdown has one 15-second broker deadline. Registration starts its
-clock when the runtime supplies its startup information. Retries and fallback
-lookups use the time left, including retries after terminal creation. Standalone
-Windows helper calls have a 3.5-second timeout, shortened when the operation has
-less time left. Unix broker requests, TCP authentication and live-state confirmation
+to the existing backend's loopback TCP server. Every reattachment attempt reads
+current connection information from the protected runtime broker, validates the
+runtime identity and protocol, and retrieves a fresh credential copy. The extension
+authenticates TCP and waits for the ordered `backend-ready`, `host-connected` and
+live `session-state` confirmation. The credential buffer is cleared when
+authentication completes or fails. Backend session state retains only non-secret
+connection identity. The initial connection uses the generated startup credential
+for its bounded authentication operation and releases it on completion or cancellation.
+
+Runtime reattachment allows up to three sequential attempts, including broker
+retrieval failures, with a 100 ms delay between temporary failures. Protocol
+incompatibility and invalid authentication fail immediately.
+
+On Windows, registration has a 15-second broker deadline starting when the
+runtime supplies its startup information. One runtime helper serves each confirmed
+reattachment or detached shutdown selection. Retrieval runs in groups of up to
+four sessions, with a shared 15-second deadline per group. Each completed session
+preparation proceeds independently. The next group starts when retrieval for the
+current group finishes or expires, independently of TCP confirmation, vscode-R
+attachment and process exit. Reattachment retries use the same helper within
+their original group's deadline, including after terminal creation. Detached
+shutdown performs one retrieval and connection attempt per session.
+
+Cancelling a caller settles its preparation immediately, but a native worker remains
+reserved until its outstanding reply is drained or the helper exits. Healthy members
+of later groups use available workers without waiting for the cancelled request.
+If every worker remains occupied, the next group's deadline starts only when a
+worker becomes available. Retired runtime requests may drain until 250 ms after their
+original deadline, including requests cancelled early. If any reply is still
+missing then, the helper is terminated and all unfinished requests and queued
+sessions fail. Completed results remain usable. A drained reply or helper disposal
+clears its drain timer.
+
+The runtime helper stays available for pending groups and eligible reattachment
+retries. Each session releases its use of the helper on completion, final failure,
+cancellation or expiry of its original group deadline. The helper exits after all
+selected sessions have released it. Runtime socket confirmation and shutdown exit
+checks have their own timeouts.
+
+Unix broker requests, TCP authentication and live-state confirmation
 each have a three-second timeout. A failed socket is closed before the next
 attempt. Detach invalidates the operation generation so a late broker
 response or authenticated socket cannot reconnect a discarded console view.
@@ -520,7 +544,8 @@ begins after a request is sent to a ready R session.
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
 | Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
 | Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
-| vscode-R session reattachment | 3 attempts; 1.5 seconds per attempt after R returns to its main prompt | Waits for vscode-R acceptance. Exhaustion shows a notification and keeps the console usable. |
+| Windows integration pipe security | 3.5 seconds per request | Each listener waits for its own security acknowledgement. |
+| vscode-R session reattachment | Up to 3 attempts, with 1.5 seconds for acceptance after R returns to its main prompt | A Windows attempt that needs a replacement pipe waits for explicit Retry. R remains usable after failure. |
 
 Terminal rendering and completion use debounces to schedule UI work. Native
 event polling drives R callbacks. Lifecycle replay saves, history refreshes,
@@ -606,11 +631,23 @@ requests begin after that message arrives. The proxy admits at most eight
 pending connections, each with a three-second deadline and a 16 MiB line limit.
 vscode-R validates the forwarded attachment handshake.
 
-On Windows, the bundled host's `--secure-session-pipe` command applies a protected
-DACL that grants access only to the current user and denies network logons. All
-instances of the named pipe share that descriptor. The proxy publishes its
-endpoint only after permission setup succeeds; setup failure closes the server.
-Connections accepted during setup are closed before the endpoint is returned.
+On Windows, each confirmed attachment selection owns a `PipeSecuritySelection`.
+Each session reuses a live secured proxy or creates its pipe on demand. The first
+pipe requiring security starts a separate `--secure-session-pipes` helper shared
+by all selected consoles, including later runtime groups. It applies a protected
+DACL granting access only to the current user and denying network logons. All
+instances of a named pipe share that descriptor. Security requests run on independent
+threads, each with a 3.5-second deadline including time queued for the helper.
+Expired or cancelled request IDs remain tracked until their late replies arrive or
+the selection ends, preserving other requests' deadlines. The proxy closes
+connections accepted during setup and publishes its endpoint after successful
+acknowledgement. Failure or cancellation closes the listener.
+
+Each session can proceed as soon as its own runtime and secured pipe are ready.
+The helper exits once all selected sessions have resolved their initial pipe
+requirements and all submitted security requests have completed, failed or been
+cancelled. Its lifetime is independent of the R prompt and integration acceptance.
+Each subsequent explicit attachment selection owns a separate security operation.
 On Unix the socket resides in a private directory with owner-only permissions.
 
 Forwarding follows Node's [stream backpressure contract](https://nodejs.org/api/stream.html#event-drain):
@@ -635,24 +672,29 @@ respectively; vscode-R's managed bootstrap configures the corresponding sess opt
 Reconnection refreshes both variables from the current configuration before
 sourcing the newly prepared managed bootstrap.
 Inherited `SESS_DISCOVERY_FILE` values are cleared during environment preparation.
-After a window reload, the console obtains a new endpoint and reconnects when
-the restored console reaches an empty main prompt.
-Detached consoles in the same window reuse their existing proxy connection.
+Windows resolves each selected session's pipe requirements when authenticated
+live runtime state arrives, regardless of console focus or R execution state.
+The managed R command waits for an empty main prompt. The console rechecks queued
+input and submission state immediately before sending it. The 1.5-second
+confirmation period starts when the command returns to the main prompt.
 
-Automatic and manual vscode-R reattachment each allow three sequential attempts.
-Each attempt discovers or resolves the session endpoint, obtains a managed
-attachment command from vscode-R, and submits it only at an empty main prompt.
-Preparation failures consume an attempt. After the command returns to R's main
-prompt, the console waits up to 1.5 seconds for vscode-R to confirm the attachment.
-A failed attempt retires its proxy before the next attempt, preventing delayed
-messages from confirming a newer attachment. An executing command finishes before
-another attachment command can be submitted. User input and busy R execution defer
-further attachment work. Managed reattachment continues for selected background
-consoles without requiring focus. Exhaustion leaves R input and output usable and
-records a vscode-R attachment failure for the persistent-session manager. A later
-focus transition, manual Attach R Session action, or persistent-manager Attach
-action can start another recovery cycle. Cancellation, UI disposal and runtime
-exit stop further attempts.
+A Windows integration attachment allows up to three attempts. An automatic retry
+requires a usable secured proxy and a preparation failure before command submission.
+A lost proxy, uncertain delivery or a confirmation timeout retires the endpoint.
+Creating a replacement after a failure requires explicit **Retry**, a new manager attachment or a
+manual **Attach R Session** request through vscode-R, regardless of the remaining
+automatic attempt count. Sessions selected together share one security operation,
+which launches a helper only when a fresh pipe needs security. Focus selects connected
+sessions and can advance pending work. Switching terminals cancels the current manual
+attach request and keeps its console eligible for attachment when focus returns.
+The next attempt waits for R's main prompt and reuses the secured endpoint only when
+the previous attempt did not submit a command. Cancelled operations cannot delay or
+modify later attempts. Failed attachments require explicit recovery.
+Console input and output remain available during integration preparation and recovery.
+
+On Unix, a failed attempt retires its proxy before the next attempt. Refocusing
+the console can start another recovery cycle. On all platforms, UI disposal,
+permanent closure and runtime exit stop further attempts.
 
 The backend launch environment includes:
 
@@ -1009,7 +1051,7 @@ bound to the SHA-256 digest of the absolute unversioned workspace registry path.
 The scope remains stable across protocol-specific replay filenames. A live runtime can restore
 an empty console view when replay is missing, malformed or cannot be decrypted.
 Valid replay restores its saved UI state after matching a runtime in the same scope.
-Historical incompatible runtimes remain available for manual shutdown.
+Supported authenticated historical runtimes remain available for manual shutdown.
 
 On Unix, the broker registers a process-exit handler so normal R shutdown removes
 its socket even when R exits without unwinding Rust stack frames. Rust destruction
@@ -1070,12 +1112,27 @@ on the same verified pipe. If an older runtime closes the pipe after one respons
 the helper reconnects and verifies the runtime again within the same deadline.
 Runtime registration uses the existing broker independently of the replay save
 queue. Registration is required before persistent attachment and replay saving.
-On Windows, registration uses one helper to store the launch options and read the
-connection information. Each reattachment attempt uses one helper to retrieve
-the connection information and credential. It also requests the replay key when
-the selected file contains a valid encrypted envelope. Detached shutdown needs
-only the connection information and credential. The helper holds the pipe while
-checking the server PID and comparing its Windows user SID with the helper's own.
+On Windows, one registration helper stores the launch options and reads the
+connection information. Once registration is acknowledged, a retry requests
+only the missing information.
+
+`WindowsRuntimeSelection` owns one `--session-requests` helper in `attach` or
+`shutdown` mode for the entire confirmed selection. The session manager's records
+supply session identity, launch options and display state. Every reattachment
+attempt and detached shutdown obtains its connection address on demand through
+`RCI1`. The extension validates the returned session ID, PID, port and protocol
+version, then requests a credential copy through `RCA1` and opens TCP directly.
+Discovery results and earlier connection attempts are not used as an address cache.
+
+In attachment mode, `RCK1` retrieves a replay key once per restore after validation
+of the encrypted replay envelope. Runtime authentication retries repeat `RCI1` and
+`RCA1` within the original group deadline. Replay restoration is separate from
+those retries. Shutdown mode permits connection and credential requests only.
+Helper failure preserves completed results and leaves unfinished sessions available
+for explicit **Retry**. Each explicit retry selection owns a new shared helper.
+
+The helper holds the pipe while checking the server PID and comparing the
+server's Windows user SID with its own.
 It requests only identification-level pipe impersonation and returns results
 through an anonymous stdout pipe with bounded output.
 
@@ -1131,7 +1188,7 @@ Extension activation creates the storage infrastructure and registers commands.
 Contributed R Console commands activate the extension on demand. VS Code startup,
 editor language and file type have no console activation event. Activation starts
 one background broker discovery pass for surviving sessions and
-automatically offers verified shutdown of incompatible runtimes. The requested command runs independently
+automatically offers authenticated shutdown of supported incompatible runtimes. The requested command runs independently
 of discovery and the notification response. Discovery reads workspace-scoped
 runtime metadata without retrieving credentials, decrypting replay or reading
 bootstraps. Windows uses the native broker helper. The manager shares a pending
@@ -1172,26 +1229,34 @@ that its contents have not changed.
 
 Broker-backed sessions retain discovery metadata in runtime memory. Activation
 compares discovered protocols with the current protocol and offers shutdown of
-incompatible runtimes, including sessions surviving a protocol upgrade. Both
+supported incompatible runtimes, including sessions surviving a protocol upgrade. Both
 compatible and incompatible broker metadata stay in extension-host memory while
 the extension is active.
 
-Pre-broker historical sessions use a bounded workspace-state fallback containing
+Historical shutdown supports released backend connection protocol 2 and always
+requires mutual authentication. Protocol-1 records and records without a protocol
+version are excluded from the shutdown catalogue and workspace-state index. There
+is no process-inspection or unauthenticated fallback. Removing support does not
+delete existing unsupported connection files.
+
+Authenticated pre-broker historical sessions use a bounded workspace-state fallback containing
 UUID, PID, protocol, port, working directory and available display names, without
 credentials or replay. This preserves their visibility when historical credentials
 are unavailable; attempted shutdown then reports an actionable error. Fallback
 writes merge successfully read saved metadata before persisting, so recovery from
 a read failure preserves entries whose original historical file is unavailable.
 
-The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
+The historical `persistent-sessions.json` stays in place, byte-for-byte,
 while any recorded historical session remains alive or unidentified. Its credentials
-are used only after explicit shutdown confirmation. Historical bootstrap identity
-evidence also remains until that session exits. New consoles use their individual
+are used only after explicit shutdown confirmation. Historical backend connection
+files (`r-console-session-<id>.json`) for supported older sessions also remain until
+that session exits. These metadata files are separate from vscode-R attachment
+scripts. New consoles use their individual
 replay files without modifying historical files. Historical replay is not restored
 or migrated; runtime discovery remains available independently of it.
 
 The startup notification retains its existing Close Old Session and Cancel actions.
-After dismissal, Manage Persistent Sessions includes incompatible runtimes under
+After dismissal, Manage Persistent Sessions includes supported incompatible runtimes under
 Close Session and Close All Sessions, with incompatible counts in the action menu.
 Their first-line description is “Incompatible — cannot attach; shutdown recommended.”
 The detail line retains the working directory and session ID. Attach and Detach
@@ -1205,34 +1270,33 @@ Confirmed shutdown uses the saved port and session-specific credential for mutua
 authentication. The backend must report the recorded PID, protocol version,
 embedded-R identity and shutdown capability before receiving the sole command,
 `shutdown`. After process exit is confirmed, cleanup unlinks that session's
-bootstrap. The old registry is removed when all its recorded sessions have exited.
+backend connection file. The old registry is removed when all its recorded sessions have exited.
 Partial shutdown preserves the remaining old registry and live sessions' files.
 Permanent shutdown uses cleanup-only persistence operations, preserving surviving
 encrypted rows without exporting snapshots or retrieving their replay keys.
 Historical shutdown cleanup operates on historical files independently of current
 replay availability. Each historical file is attempted even when another file has
 failed; affected files retain their failure and retry state.
-Successful bootstrap cleanup clears its failure state even while that registry is
+Successful connection-file cleanup clears its failure state even while that registry is
 retained for other sessions.
 Authentication or shutdown failure is reported and never triggers process killing.
 
-Cancel leaves the old process and files untouched. If an old R session later
+Cancel leaves the old process and files untouched. If a supported old R session later
 exits while detached, its saved files are cleaned on the next successful new
 console launch or an explicit cleanup. There is no periodic cleanup heartbeat.
 
 A successfully started new R Console schedules cleanup of already-ended sessions.
-Living incompatible sessions keep their historical files, bootstraps and indexed
+Living supported incompatible sessions keep their historical files, backend connection files and indexed
 metadata. File deletion failures preserve the affected data and remain available for
 explicit retry. Current runtime startup and individual replay saving remain independent.
 
 Old replay and credentials are never migrated or written to SecretStorage. Historical shared files
 are deleted only after confirming all recorded runtimes have ended and checking
-that the file contents have not changed. Bootstrap cleanup uses
+that the file contents have not changed. Supported historical connection-file cleanup uses
 unlink with a validated session UUID, tolerates an absent file and leaves symlink
-targets untouched. Authenticated shutdown reads neither bootstrap metadata nor
+targets untouched. Authenticated shutdown reads neither those connection files nor
 process environments. Broker-enabled sessions use the protected runtime-memory
-transport. Protocol 1 predates authentication and retains its historical checks;
-authentication failures never fall back to that protocol.
+transport.
 
 ### 4.4 Creating A Console
 
@@ -1295,23 +1359,23 @@ continuation boundaries, including literal newlines and cursor positions.
 Attaching a detached console follows this implementation path:
 
 1. The persistent-session manager uses the selected in-memory session record and
-   combines current settings with its retained launch options. Authentication runs
-   for that runtime when the user selects Attach.
+   combines current settings with its retained launch options. Windows resolves
+   the R executable and home directory once per selection using asynchronous
+   process queries. Each terminal keeps its own launch options and environment.
 2. `RTerminal` rebuilds the frontend and terminal replay, then starts runtime IPC
-   reattachment with three sequential attempts. The terminal retains its restoration
+   reattachment with up to three attempts. The terminal retains its restoration
    mode throughout its lifetime, so opening its view can only use the original runtime.
    An unavailable runtime at view opening settles the runtime attachment as failed.
 3. Successful authentication, protocol negotiation, and live session state enable
    console input and output. Historical replay prompts cannot enable sess setup.
-4. The sess integration attaches R to vscode-R with three sequential attempts,
+4. The sess integration attaches R to vscode-R with up to three attempts,
    submitting its command only at an empty main prompt.
 
 Input changes schedule one deferred readiness check after the complete edit.
 Clearing input typed during attachment resumes it when live prompt state and
 the existing submission guards permit it. Buffered paste, queued input, running
 commands, and nested prompts defer attachment. The check preserves the current
-attempt count and leaves an exhausted attempt sequence blocked until recovery
-is explicitly requested or the console is refocused.
+attempt count. On Windows, only explicit recovery restarts a failed attachment.
 
 A runtime IPC failure leaves the surviving R process available for later recovery
 and stops the dependent vscode-R stage. A vscode-R attachment failure leaves the
@@ -1344,10 +1408,32 @@ while the window was open.
 Permanent closure of an attached persistent console uses the same verified shutdown
 procedure for manager actions, terminal and editor-tab closure, and keyboard closure.
 Concurrent close requests share one operation. Runtime shutdown completes before
-frontend resources and saved replay are removed; a failed operation remains retryable.
-Attached close sends the shutdown frame through authenticated runtime IPC.
-Detached close retrieves live metadata and credentials from the protected broker,
-authenticates the runtime socket, and sends the same shutdown frame. Both paths
+frontend resources and saved replay are removed. Failed operations remain retryable.
+The extension resolves the runtime identity before selecting the shutdown path,
+including for newly started consoles whose initial vscode-R attachment is pending.
+Ctrl+D enters the same coordinator. Closure retires pending attachment preparation
+and confirmation, and late main prompts cannot restart them. If shutdown fails,
+explicit Retry can restart the cancelled attachment; an already accepted vscode-R
+connection remains available until runtime shutdown succeeds.
+
+On Windows, each confirmed Close may start a new helper after a previous helper
+launch failed. This applies to manager actions, console closure and old-session
+shutdown offers. The selected sessions share one helper. Cancelling confirmation
+does not start a helper, and another launch failure keeps background attempts blocked
+until a later explicit action succeeds.
+
+An attached console sends the shutdown frame through its authenticated runtime
+connection. On Windows, confirmed closure cancels pending attachment, queued and
+active replay reads, and queued replay saves for those sessions. Replay readers
+check cancellation after asynchronous operations and before decryption and decoding;
+cancelled reads clear their secret buffers and finish without error notifications.
+A write that has already truncated its file settles before cleanup of that file.
+Permanent closure never initiates a save.
+
+Detached Windows closure uses the shared runtime selection described in section 2.2.
+Each session retrieves live connection information and a credential copy, then sends
+the shutdown frame as soon as it authenticates. The detached socket has a two-second
+inactivity timeout. Each process has an independent five-second exit check. Both paths
 wait for the known R process to exit before deleting its persistent record and
 cleaning up the console's sess proxy. Shutdown failure keeps the record and
 reports the failure. Process-exit verification runs programmatically within the

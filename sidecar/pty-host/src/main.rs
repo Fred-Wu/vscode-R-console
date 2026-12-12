@@ -3,8 +3,6 @@ mod runtime;
 mod sessions;
 
 use runtime::host;
-#[cfg(windows)]
-use sessions::{registry_key_client, windows_pipe_security};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,39 +39,28 @@ fn windows_launch_or_run_real_host() -> Result<(), Box<dyn std::error::Error>> {
     const REAL_HOST_ENV: &str = "VSC_R_CONSOLE_REAL_HOST";
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--session-connection") {
-        if args.len() != 3 { return Err("--session-connection requires UUID and expected PID".into()); }
-        registry_key_client::connection(&args[1], args[2].parse()?)?;
-        return Ok(());
-    }
     if args.first().map(String::as_str) == Some("--register-session") {
         if args.len() != 3 { return Err("--register-session requires UUID and PID".into()); }
         sessions::broker_operations::register(&args[1], args[2].parse()?)?;
         return Ok(());
     }
-    if args.first().map(String::as_str) == Some("--attach-session") {
-        if args.len() != 4 || !["0", "1"].contains(&args[3].as_str()) { return Err("--attach-session requires UUID, PID and replay flag".into()); }
-        sessions::broker_operations::attach(&args[1], args[2].parse()?, args[3] == "1")?;
+    if args.first().map(String::as_str) == Some("--session-requests") {
+        let mode = match args.get(1).map(String::as_str) {
+            Some("attach") if args.len() == 2 => sessions::broker_operations::Mode::Attach,
+            Some("shutdown") if args.len() == 2 => sessions::broker_operations::Mode::Shutdown,
+            _ => return Err("invalid session operation".into()),
+        };
+        sessions::broker_operations::serve(mode)?;
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--secure-session-pipes") {
+        if args.len() != 1 { return Err("unexpected pipe security arguments".into()); }
+        sessions::broker_operations::serve(sessions::broker_operations::Mode::Security)?;
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("--discover-sessions") {
         if args.len() != 1 { return Err("--discover-sessions takes no arguments".into()); }
         sessions::broker_operations::discover()?;
-        return Ok(());
-    }
-    if matches!(args.first().map(String::as_str), Some("--read-session-key" | "--read-session-credential")) {
-        use std::io::Write;
-        if args.len() != 3 { return Err("--read-session-key requires a session UUID and PID".into()); }
-        let key = if args[0] == "--read-session-key" { registry_key_client::read(&args[1], args[2].parse()?)? }
-            else { registry_key_client::read_secret(&args[1], args[2].parse()?, b"RCA1")? };
-        std::io::stdout().lock().write_all(&key.bytes)?;
-        return Ok(());
-    }
-    if args.first().map(String::as_str) == Some("--secure-session-pipe") {
-        if args.len() != 2 {
-            return Err("--secure-session-pipe requires one pipe name".into());
-        }
-        windows_pipe_security::secure_session_pipe(&args[1])?;
         return Ok(());
     }
     if std::env::var_os(REAL_HOST_ENV).is_some() {

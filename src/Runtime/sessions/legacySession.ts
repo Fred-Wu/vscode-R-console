@@ -1,130 +1,34 @@
-import { execFile } from "child_process";
-import { promisify } from "util";
-import * as fs from "fs";
 import * as net from "net";
-import * as os from "os";
-import * as path from "path";
 import { readSessionCredential, readSessionConnection } from "./sessionRegistryKey";
-import { readSessionAttachment } from "./sessionBroker";
+import { WindowsRuntimeSelection } from "./windowsRuntimeSelection";
 import { encodeShutdownFrame, parseBackendFrames } from "../backend/backendProtocol";
 import { authenticateBackendSocket } from "../backend/backendAuthentication";
 import { getPersistedRuntimePid, isLegacyConsoleRecord, isProcessAlive, type LegacyConsoleRecord } from "./persistentSessionRegistry";
 
-const execute = promisify(execFile);
-const WINDOWS_PROCESS_LOOKUP_MS = 15_000;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export type LegacyProcessStatus = {
-  state: "verified" | "stopped" | "unverified";
-  pid?: number;
-  reason?: string;
-};
-
-export async function inspectUnauthenticatedSession(entry: LegacyConsoleRecord): Promise<LegacyProcessStatus> {
-  const pid = getPersistedRuntimePid(entry.terminal);
-  const unverified = (reason: string): LegacyProcessStatus => ({ state: "unverified", pid, reason });
-  if (!isLegacyConsoleRecord(entry)) return unverified("This is not a valid session using an older protocol version.");
-  if (!pid) return unverified("The saved session does not identify its process.");
-  if (!isProcessAlive(pid)) return { state: "stopped", pid };
-  const { sessionId, port } = entry.terminal.runtime;
-  if (!UUID.test(sessionId)) return unverified("The saved session ID is invalid.");
-  const bootstrap = path.join(os.tmpdir(), `r-console-session-${sessionId}.json`);
-  let operation = "Reading the backend process identity";
-  try {
-    let startedMs: number | undefined;
-    if (process.platform === "win32") {
-      operation = "Looking up the backend process with PowerShell";
-      // Numeric PID only; no user-controlled path or shell text is interpolated.
-      const script = `$p = Get-Process -Id ${pid} -ErrorAction Stop; ` +
-        `[pscustomobject]@{name=$p.ProcessName; startedMs=([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress`;
-      const { stdout } = await execute("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
-        windowsHide: true, signal: AbortSignal.timeout(WINDOWS_PROCESS_LOOKUP_MS), maxBuffer: 65536,
-      });
-      operation = "Reading the PowerShell process identity";
-      const identity = JSON.parse(stdout.trim());
-      if (typeof identity.name !== "string" || !identity.name.trim()) {
-        return unverified("The backend process identity is incomplete.");
-      }
-      if (identity.name !== "R_CONSOLE_HOST") return unverified("The recorded PID belongs to a different process.");
-      if (!Number.isFinite(identity.startedMs) || identity.startedMs <= 0) return unverified("The backend process identity is incomplete.");
-      startedMs = identity.startedMs;
-    } else if (process.platform === "linux") {
-      operation = "Reading the backend process identity from /proc";
-      const executable = await fs.promises.readlink(`/proc/${pid}/exe`);
-      if (!executable) return unverified("The backend executable could not be identified.");
-      if (path.basename(executable.replace(/ \(deleted\)$/, "")) !== "R_CONSOLE_HOST") return unverified("The recorded PID belongs to a different process.");
-      const environment = await fs.promises.readFile(`/proc/${pid}/environ`, "utf8");
-      if (!environment.split("\0").includes(`VSC_R_BACKEND_SESSION_FILE=${bootstrap}`)) {
-        return unverified("The recorded PID belongs to a different process or session.");
-      }
-    } else if (process.platform === "darwin") {
-      operation = "Reading the backend process identity with ps";
-      const command = await execute("/bin/ps", ["-p", String(pid), "-o", "comm="], { timeout: 5000 });
-      if (!command.stdout.trim()) return unverified("The backend executable could not be identified.");
-      if (path.basename(command.stdout.trim()) !== "R_CONSOLE_HOST") return unverified("The recorded PID belongs to a different process.");
-      const environment = await execute("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], { timeout: 5000, maxBuffer: 1024 * 1024 });
-      const marker = `VSC_R_BACKEND_SESSION_FILE=${bootstrap}`;
-      if (!(`${environment.stdout.trim()} `).includes(`${marker} `)) {
-        return unverified("The recorded PID belongs to a different process or session.");
-      }
-    } else {
-      return unverified("Process verification is unavailable on this platform.");
-    }
-    operation = "Reading the saved connection file";
-    const info = JSON.parse(await fs.promises.readFile(bootstrap, "utf8"));
-    const stat = await fs.promises.stat(bootstrap);
-    if (info.pid !== pid || info.port !== port ||
-        (info.protocolVersion ?? 1) !== (entry.terminal.runtime.protocolVersion ?? 1)) {
-      return unverified("The session's connection file no longer matches its saved PID, port, and protocol version.");
-    }
-    if (startedMs !== undefined) {
-      if (!Number.isFinite(stat.birthtimeMs) || stat.birthtimeMs <= 0) return unverified("The connection file's creation time is unavailable.");
-      // Positive evidence of a new process using the recorded PID.
-      if (startedMs > stat.birthtimeMs) return unverified("The recorded PID belongs to a different process.");
-    }
-    return { state: "verified", pid };
-  } catch (error) {
-    if (!isProcessAlive(pid)) return { state: "stopped", pid };
-    const failure = error as NodeJS.ErrnoException;
-    // Report the failed operation without including connection-file contents or child output.
-    const detail = failure.code === "ABORT_ERR"
-      ? `timed out after ${WINDOWS_PROCESS_LOOKUP_MS / 1000} seconds`
-      : `failed (${failure.code ?? failure.name})`;
-    return unverified(`${operation} ${detail}. The saved session record has been kept.`);
-  }
-}
-
 /** Explicit, confirmed cleanup only. Never used as an authentication fallback. */
-export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string): Promise<void> {
+export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelper?: string, selection?: WindowsRuntimeSelection): Promise<void> {
   if (!isLegacyConsoleRecord(entry)) throw new Error("This is not a valid session using an older protocol version.");
   const pid = getPersistedRuntimePid(entry.terminal)!;
   if (!isProcessAlive(pid)) return;
-  const { sessionId, port, authToken, protocolVersion = 1 } = entry.terminal.runtime;
+  const { sessionId, port, authToken, protocolVersion } = entry.terminal.runtime;
   let preparedCredential: Buffer | undefined;
-  if (protocolVersion === 1) {
-    const status = await inspectUnauthenticatedSession(entry);
-    if (status.state === "stopped") return;
-    if (status.state !== "verified") throw new Error(status.reason);
-  } else if (!authToken) {
-    const prepared = process.platform === "win32" && nativeHelper ? await readSessionAttachment(nativeHelper, { sessionId, pid }) : undefined;
+  if (!authToken) {
+    const prepared = process.platform === "win32" && nativeHelper ? await (selection ?? new WindowsRuntimeSelection(nativeHelper, "shutdown"))
+      .prepare({ sessionId, pid }, undefined, undefined, { port, protocolVersion }) : undefined;
     preparedCredential = prepared?.credential;
-    const info = prepared?.info ?? await readSessionConnection(sessionId, nativeHelper, pid);
+    const info = prepared?.info ?? await readSessionConnection(sessionId, pid);
     if (info.port !== port || info.protocolVersion !== protocolVersion) {
       preparedCredential?.fill(0);
       throw new Error("The runtime connection identity has changed.");
     }
   }
-  const credential = protocolVersion >= 2
-    ? (preparedCredential ?? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId: entry.terminal.runtime.sessionId, pid },
-      nativeHelper)))
-    : undefined;
+  const credential = preparedCredential ?? (authToken ? Buffer.from(authToken, "ascii") : await readSessionCredential({ sessionId, pid }));
   let socket: net.Socket;
   try {
     socket = net.createConnection({ host: "127.0.0.1", port });
-    if (credential) await authenticateBackendSocket(socket, credential);
-  } finally { credential?.fill(0); }
+    await authenticateBackendSocket(socket, credential);
+  } finally { credential.fill(0); }
   // Authentication and shutdown remain compatible across later protocol upgrades.
-  // Protocol 1 alone predates authentication; never retry without credentials.
   await new Promise<void>((resolve, reject) => {
     let carry: Buffer = Buffer.alloc(0);
     let bytes = 0;
@@ -150,7 +54,6 @@ export async function closeLegacySession(entry: LegacyConsoleRecord, nativeHelpe
       if (bytes > 2 * 1024 * 1024) { finish(new Error("Unexpected old-session response.")); return; }
       const parsed = parseBackendFrames(chunk, carry);
       carry = parsed.carry;
-      // Protocol 1 cannot accept an authentication challenge as session traffic.
       if (parsed.error) { finish(new Error("The endpoint is not a compatible old R Console session.")); return; }
       for (const event of parsed.events) {
         if (event.type === "backend-ready") {

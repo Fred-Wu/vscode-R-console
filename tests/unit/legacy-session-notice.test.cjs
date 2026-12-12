@@ -3,10 +3,11 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { session } = require("../helpers/persistent-session.cjs");
 
-function fixture({ answer, selection, failClose = false } = {}) {
+function fixture({ answer, selection, failClose = false, broker } = {}) {
   const calls = [];
-  const old = [session({ legacy: true, cwd: "/project-a" }), session({ legacy: true, cwd: "/project-b" })];
+  const old = [session({ protocolVersion: 2, cwd: "/project-a" }), session({ protocolVersion: 2, cwd: "/project-b" })];
   const registry = {
+    ...(broker ? { nativeHelper: '/helper' } : {}),
     legacySessions: old,
     resolveLegacySession: async entry => entry,
     forgetLegacySession(entry) { calls.push(["forget", entry]); return true; },
@@ -29,10 +30,20 @@ function fixture({ answer, selection, failClose = false } = {}) {
   };
   const api = loadSource("src/Terminal/rTerminal/legacySessionNotice.ts", {
     vscode,
+    ...(broker ? {
+      '../../Runtime/sessions/sessionFailure': broker.native,
+      '../../Runtime/sessions/windowsRuntimeSelection': broker.runtime,
+    } : {}),
     "../../Runtime/sessions/legacySession": {
-      closeLegacySession: async (entry) => {
+      closeLegacySession: async (entry, _helper, selected) => {
         calls.push(["close", entry]);
         if (typeof failClose === "function" ? failClose(entry, old) : failClose) throw new Error("not stopped");
+        if (broker) {
+          const info = entry.terminal.runtime;
+          const prepared = await (selected ?? broker.selection('shutdown')).prepare(info, undefined, undefined,
+            { port: info.port, protocolVersion: info.protocolVersion });
+          prepared.credential.fill(0); prepared.release();
+        }
       },
     },
   });
@@ -178,3 +189,33 @@ test('historical credentials are resolved only after explicit shutdown confirmat
   await f.manageLegacySessions(f.registry);
   assert.equal(resolutions, 1);
 });
+
+for (const route of ['notice', 'view']) test(`confirmed old-session ${route} Close retries a failed helper launch using one helper`,
+  { skip: process.platform !== 'win32' }, async () => {
+    let blocked = true, old, confirmed = true;
+    const broker = require('../helpers/broker-helper.cjs').fixture(({ stage, input, reply }) => {
+      const info = old.find(entry => entry.terminal.runtime.sessionId === input.toString('ascii', 20)).terminal.runtime;
+      reply(stage === 1 ? info : Buffer.alloc(32));
+    }, () => blocked ? Object.assign(Error('denied'), { code: 'EACCES' }) : undefined);
+    const f = fixture({ broker, answer: () => confirmed ? 'Close Old Session' : 'Cancel' });
+    old = f.old;
+    if (route === 'view') f.registry.legacySessions = [old[0]];
+    const info = old[0].terminal.runtime;
+    const background = () => broker.selection('shutdown').prepare(info, undefined, undefined,
+      { port: info.port, protocolVersion: info.protocolVersion });
+    const close = () => route === 'notice' ? f.manageLegacySessions(f.registry) : f.closeLegacyConsoleView(f.registry, info.pid);
+    await assert.rejects(background(), { stage: 'launch' });
+    assert.equal(broker.launches.length, 1);
+    await close();
+    assert.equal(broker.launches.length, 2, 'confirmed Close tries one new helper');
+    assert.equal(f.calls.some(([kind]) => kind === 'forget'), false);
+    blocked = false;
+    await assert.rejects(background(), { stage: 'launch' });
+    assert.equal(broker.launches.length, 2);
+    confirmed = false; await close();
+    assert.equal(broker.launches.length, 2, 'Cancel leaves helper launches blocked');
+    confirmed = true; await close();
+    assert.equal(broker.launches.length, 3, 'selected old sessions share the successful helper');
+    assert.equal(f.calls.filter(([kind]) => kind === 'forget').length, f.registry.legacySessions.length);
+    assert.equal(broker.native.nativeHostLaunchPaused('/helper'), false);
+  });
