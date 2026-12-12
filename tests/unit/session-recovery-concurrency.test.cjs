@@ -79,15 +79,15 @@ test('concurrent runtime starts share one denied OS launch', async t => {
 test('closing a runtime queued behind another launch cancels its process creation', async () => {
   let finish, spawns = 0;
   const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
-    execFile(_file, _args, _options, callback) {
+    spawn(_file, args) {
+      if (args[0] !== 'discovery') { spawns++; throw new Error('cancelled startup must not spawn'); }
       const child = new EventEmitter();
-      finish = () => { child.emit('spawn'); callback(null, Buffer.alloc(0), Buffer.alloc(0)); };
+      finish = () => child.emit('spawn');
       return child;
     },
-    spawn() { spawns++; throw new Error('cancelled startup must not spawn'); },
   } });
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', { '../sessions/sessionFailure': native });
-  const first = native.execNativeHost('/host', [], 'discovery', 4096);
+  const first = new Promise(resolve => native.spawnNativeHost('/host', ['discovery'], {}, 'discovery').once('spawn', resolve));
   const backend = new RustSidecarRuntimeBackend('/host'), handle = backend.start([], {});
   backend.close(handle); finish(); await first;
   await assert.rejects(backend.sessionStates.get(handle).startup, /cancelled/);

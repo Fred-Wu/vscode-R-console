@@ -71,6 +71,8 @@ async function fixture() {
         discovery = { complete: true };
         async discover() { return []; }
         retry() {}
+        runtimeSelection() { return {}; }
+        beginClose() { return () => {}; }
         async restoreReplay(entry) { return entry; }
         async prepareReattachment(entry) { return { entry, connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } }; }
         async clearReplay() {}
@@ -78,10 +80,10 @@ async function fixture() {
       },
       hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid,
     },
-    './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': {},
+    './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': { windowsAttachmentOptions: async () => ({ rPath: '/R', rArgs: [] }) },
     './Terminal/rTerminal/legacySessionNotice': {}, './Runtime/sessions/sessionRegistryKey': {}, './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
     './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['handleRunningConsoleClose', 'closeConsoleRecordPermanently', 'managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
+  }, {}, ['persistentRegistry', 'closePersistentSessions', 'handleRunningConsoleClose', 'closeConsoleRecordPermanently', 'managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
   await api.activate(context);
   await new Promise(resolve => setImmediate(resolve));
   function add(id, outcome) {
@@ -260,4 +262,25 @@ test('ordinary close retains identity and replay while shutdown is pending', asy
   finish();
   assert.equal(await closing, true);
   assert.equal(f.persistentSessionRecords.has('pending-close'), false);
+});
+
+test('confirmed Close invalidates pending preparation for only its own runtime', { skip: process.platform !== 'win32' }, async () => {
+  const f = await fixture(), first = f.add('closing'), peer = f.add('peer');
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const credential = Buffer.alloc(64, 65);
+  const prepare = f.persistentRegistry.prepareReattachment.bind(f.persistentRegistry);
+  f.persistentRegistry.prepareReattachment = async entry => {
+    if (entry !== first.entry) return prepare(entry);
+    started.resolve(); await resume.promise;
+    return { entry, connection: { credential, release() {} } };
+  };
+  const attaching = f.attachPersistentSessions([first, peer], f.context);
+  await started.promise;
+  await f.closePersistentSessions([first], f.context);
+  resume.resolve();
+  await attaching;
+  assert.deepEqual(f.starts, ['peer']);
+  assert.deepEqual(f.closed, ['closing']);
+  assert.ok(credential.every(byte => byte === 0));
+  assert.equal(f.errors.length, 0);
 });

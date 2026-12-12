@@ -4,7 +4,7 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { execFileSync } from "child_process";
-import { execNativeHost, SessionFailure, sessionFailure, type SessionOperation } from "./sessionFailure";
+import { SessionFailure, sessionFailure, type SessionOperation } from "./sessionFailure";
 
 export type SessionRegistryIdentity = { sessionId: string; pid: number };
 export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer>;
@@ -64,13 +64,13 @@ export function sessionRegistryKeyEndpoints(identity: SessionRegistryIdentity): 
 /** The broker uses a private Unix directory/socket or a local-only named pipe
  * with a user-only DACL. Its key is created and retained by the Rust runtime.
  * Endpoints are derived locally; a saved record cannot choose a network path. */
-export async function readSessionRegistryKey(identity: SessionRegistryIdentity, nativeHelper?: string): Promise<Buffer> {
-  return readSessionSecret(identity, nativeHelper, false);
+export async function readSessionRegistryKey(identity: SessionRegistryIdentity): Promise<Buffer> {
+  return readSessionSecret(identity, false);
 }
 
 /** Returned ASCII token belongs to one authentication operation; callers must zero it. */
-export async function readSessionCredential(identity: SessionRegistryIdentity, nativeHelper?: string, deadline?: number): Promise<Buffer> {
-  const secret = await readSessionSecret(identity, nativeHelper, true, deadline);
+export async function readSessionCredential(identity: SessionRegistryIdentity): Promise<Buffer> {
+  const secret = await readSessionSecret(identity, true);
   const token = Buffer.alloc(64);
   const hex = Buffer.from("0123456789abcdef", "ascii");
   try {
@@ -79,17 +79,10 @@ export async function readSessionCredential(identity: SessionRegistryIdentity, n
   } finally { secret.fill(0); }
 }
 
-async function readSessionSecret(identity: SessionRegistryIdentity, nativeHelper: string | undefined, credential: boolean, deadline?: number): Promise<Buffer> {
+async function readSessionSecret(identity: SessionRegistryIdentity, credential: boolean): Promise<Buffer> {
   if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session key identity");
   if (process.platform === "win32") {
-    if (!nativeHelper) throw new Error("Native session key verification is unavailable");
-    const secret = await execNativeHost(nativeHelper,
-      [credential ? "--read-session-credential" : "--read-session-key", identity.sessionId, String(identity.pid)], "key", 4096, classifyBrokerFailure, deadline);
-    if (secret.length !== 32) {
-      secret.fill(0);
-      throw new BackendAuthenticationError("Invalid session key response");
-    }
-    return secret;
+    throw new Error("Windows secrets require a session operation");
   }
   const request = Buffer.alloc(37);
   request.write(credential ? "RCA1" : "RCK1", "ascii");
@@ -246,6 +239,11 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
 
 export type SessionConnectionInfo = SessionRegistryIdentity & { port: number; protocolVersion: number };
 
+/** Only these non-secret values may outlive the broker response. */
+export function connectionMetadata({ sessionId, pid, port, protocolVersion }: SessionConnectionInfo): SessionConnectionInfo {
+  return { sessionId, pid, port, protocolVersion };
+}
+
 export function isSessionConnectionInfo(value: unknown): value is SessionConnectionInfo {
   const item = value as SessionConnectionInfo;
   return isSessionRegistryIdentity(item) && Number.isInteger(item.port) && item.port > 0 && item.port <= 65535 &&
@@ -253,16 +251,11 @@ export function isSessionConnectionInfo(value: unknown): value is SessionConnect
 }
 
 /** Discover identity through the same protected broker used for credentials. */
-export async function readSessionConnection(sessionId: string, nativeHelper?: string, pid?: number, deadline?: number): Promise<SessionConnectionInfo> {
+export async function readSessionConnection(sessionId: string, pid?: number): Promise<SessionConnectionInfo> {
   if (!isSessionRegistryIdentity({ sessionId, pid: pid ?? 1 })) throw new BackendAuthenticationError("Invalid session connection identity");
-  let response: Buffer;
-  if (process.platform === "win32") {
-    if (!nativeHelper) throw new Error("Native session verification is unavailable");
-    response = await execNativeHost(nativeHelper, ["--session-connection", sessionId, String(pid ?? 0)], "discovery", 4096, classifyBrokerFailure, deadline);
-  } else {
-    const request = Buffer.alloc(37); request.write("RCI1");
-    response = await exchangeUnixBroker({ sessionId, pid }, request, false);
-  }
+  if (process.platform === "win32") throw new Error("Windows connection information requires a session operation");
+  const request = Buffer.alloc(37); request.write("RCI1");
+  const response = await exchangeUnixBroker({ sessionId, pid }, request, false);
   try {
     let info: unknown;
     try { info = JSON.parse(response.toString("utf8")); }

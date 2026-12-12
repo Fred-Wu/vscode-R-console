@@ -11,7 +11,7 @@ import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionD
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 import { nativeHostLaunchFailure, SessionFailure, sessionFailure, SessionRetryState } from "./sessionFailure";
-import { prepareSessionAttachment, type PreparedSessionAttachment } from "./sessionBroker";
+import { WindowsRuntimeSelection, type PreparedSessionAttachment } from "./windowsRuntimeSelection";
 
 // Only pre-broker sessions need a durable discovery fallback.
 const LEGACY_DISCOVERY_KEY = "rConsole.incompatibleSessions";
@@ -584,38 +584,31 @@ export class PersistentSessionStorage {
     return await this.replay.load(identity, entry, readKey) ?? entry;
   }
 
-  async prepareReattachment(entry: PersistedConsoleRecord, isCurrent?: () => boolean):
+  runtimeSelection(mode: "attach" | "shutdown"): WindowsRuntimeSelection {
+    return new WindowsRuntimeSelection(this.nativeHelper, mode);
+  }
+
+  async prepareReattachment(entry: PersistedConsoleRecord, isCurrent?: () => boolean,
+    selection = this.runtimeSelection("attach"), signal?: AbortSignal):
     Promise<{ entry: PersistedConsoleRecord; connection: PreparedSessionAttachment }> {
-    const checkActive = () => {
-      if (this.disposed || isCurrent?.() === false) throw new DOMException("Session reattachment cancelled", "AbortError");
-    };
-    checkActive();
+    const current = () => !this.disposed && !signal?.aborted && isCurrent?.() !== false;
+    if (!current()) throw new DOMException("Session reattachment cancelled", "AbortError");
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
-    let pending: Promise<PreparedSessionAttachment> | undefined;
-    let connection: PreparedSessionAttachment | undefined;
-    try {
-      entry = await this.restoreReplay(entry, async () => {
-        checkActive();
-        pending = prepareSessionAttachment(this.nativeHelper, identity, true, checkActive);
-        // The caller awaits pending below to report a required connection failure.
-        connection = await pending.catch(() => undefined);
-        if (!connection) return;
-        checkActive();
-        if (!connection.replayKey) throw connection.replayFailure ?? new Error("Replay key unavailable");
-        const key = connection.replayKey;
-        connection.replayKey = undefined;
-        return key;
-      });
-      checkActive();
-      connection = await (pending ?? prepareSessionAttachment(this.nativeHelper, identity, false, checkActive));
-      checkActive();
-      return { entry, connection };
-    } catch (error) {
-      connection?.credential.fill(0);
-      connection?.replayKey?.fill(0);
-      throw error;
+    const connection = await selection.prepare(identity, signal, async read => {
+      entry = await this.restoreReplay(entry, () => current() ? read() : Promise.resolve(undefined));
+    });
+    if (!current()) {
+      connection.credential.fill(0);
+      connection.release();
+      throw new DOMException("Session reattachment cancelled", "AbortError");
     }
+    return { entry, connection };
+  }
+
+  beginClose(entry: PersistedConsoleRecord): () => void {
+    const identity = identityOf(entry);
+    return identity ? this.replay.beginClose(identity) : () => {};
   }
 
   async clearReplay(entry: PersistedConsoleRecord): Promise<void> {

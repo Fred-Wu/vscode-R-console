@@ -1,4 +1,5 @@
-import type { PreparedSessionAttachment } from "../Runtime/sessions/sessionBroker";
+import type { PreparedSessionAttachment, WindowsRuntimeSelection } from "../Runtime/sessions/windowsRuntimeSelection";
+import type { PipeMember } from "../Runtime/sessions/windowsHelper";
 import { SessionAttachment, type AttachmentResult } from "../Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
 import { Terminal as HeadlessTerminal, type IBufferCell, type IBufferLine } from "@xterm/headless";
@@ -3070,9 +3071,9 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   private permanentClose: Promise<void> | undefined;
 
-  forceClose(): Promise<void> {
+  forceClose(selection?: WindowsRuntimeSelection): Promise<void> {
     if (this.permanentClose) return this.permanentClose;
-    const closing = this.forceCloseInternal();
+    const closing = this.forceCloseInternal(selection);
     this.permanentClose = closing;
     void closing.catch(() => {
       if (this.permanentClose === closing) this.permanentClose = undefined;
@@ -3080,10 +3081,10 @@ export class RTerminal implements vscode.Pseudoterminal {
     return closing;
   }
 
-  private async forceCloseInternal(): Promise<void> {
+  private async forceCloseInternal(selection?: WindowsRuntimeSelection): Promise<void> {
     if (this.rProcess && this.runtimeBackend &&
         (this.restoringPersistentSession || this.runtimeBackend.getReconnectInfo(this.rProcess))) {
-      await this.closePersistentRuntime();
+      await this.closePersistentRuntime(selection);
     }
     const cleanup = this.releaseExtensionResources();
 
@@ -3158,16 +3159,17 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.nameEmitter = new vscode.EventEmitter<string>();
   }
 
-  retrySessionAttachment(): Promise<AttachmentResult> {
+  retrySessionAttachment(pipe?: PipeMember): Promise<AttachmentResult> {
     if (this.attachment.state === "pending") return this.attachment.result;
+    this.attachment.pipe = pipe;
     const result = this.attachment.begin("vscode-r");
     requestRuntimeSessionAttachment(this.runtimeHost());
     return result;
   }
 
-  async closePersistentRuntime(): Promise<void> {
+  async closePersistentRuntime(selection?: WindowsRuntimeSelection): Promise<void> {
     if (!this.rProcess || !this.runtimeBackend) throw new Error("Runtime connection unavailable.");
-    await this.runtimeBackend.closeAndWait(this.rProcess);
+    await this.runtimeBackend.closeAndWait(this.rProcess, selection);
     this.attachment.cancel();
     closeRuntimeVscodeRIntegration(this.runtimeHost());
     this.rProcess = null;

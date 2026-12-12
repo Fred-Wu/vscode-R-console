@@ -10,6 +10,7 @@ const loadSource = require("../helpers/load-source.cjs");
 const { runPowerShell } = require("../helpers/run-powershell.cjs");
 const runtimeHostPath = path.resolve(__dirname, "../../bundled/bin/R_CONSOLE_HOST.exe");
 
+const windows = process.platform === "win32";
 const workspace = { search: [".GlobalEnv"], loaded_namespaces: ["base"], globalenv: {} };
 const attach = { jsonrpc: "2.0", method: "attach", params: {
   protocol_version: 1, session_id: "stable-r-session", host: "test-host",
@@ -183,6 +184,7 @@ test(`verified permanent closure disposes the ${restored ? 'reattached' : 'origi
     integration.disposeUi();
     integration = fixture.create(terminal.runtimeHostAdapter);
     integration.attachRuntime();
+    if (windows) integration.handleRuntimeState();
     integration.setActive(true);
     await waitFor(() => integration.proxy === proxy);
   }
@@ -392,6 +394,7 @@ test("restored runtime uses new preparation and waits for confirmed attach", asy
   fixture.host.inputState.text = "unfinished";
   const integration = fixture.create();
   integration.setActive(true, { name: "R Console" });
+  if (windows) integration.handleRuntimeState();
   integration.handleMainPrompt();
   await delay(20);
   assert.deepEqual(fixture.commands, []);
@@ -417,6 +420,11 @@ test("restored runtime uses new preparation and waits for confirmed attach", asy
   t.mock.timers.tick(1499);
   assert.equal(fixture.commands.length, 1);
   t.mock.timers.tick(1);
+  if (windows) {
+    await waitFor(() => integration.reconnectRetryBlocked);
+    assert.equal(integration.proxy, undefined);
+    integration.requestAttachment();
+  }
   await waitFor(() => fixture.commands.length === 2);
   assert.equal(fixture.commands[1].code,
     `Sys.setenv(SESS_PLOT_BACKEND = "jgd", SESS_RSTUDIOAPI = "TRUE"); ${fixture.preparations[1].command}`);
@@ -478,6 +486,7 @@ test("runtime exit cancels pending connection discovery", async (t) => {
   fixture.host.rProcess = { sessionId: randomUUID() };
   const integration = fixture.create();
   integration.setActive(true);
+  if (windows) integration.handleRuntimeState();
   await waitFor(() => resolve);
   integration.handleRuntimeExit();
   resolve({ protocolVersion: 1, endpoint: "upstream", plotBackend: "standard" });
@@ -502,6 +511,12 @@ test("disconnect invalidates cached connection and reconnects through a new prox
   integration.handleMainPrompt();
   const original = integration.connection.pipePath;
   r.socket.destroy();
+  if (windows) {
+    await waitFor(() => integration.reconnectRetryBlocked);
+    integration.setActive(false); integration.setActive(true); integration.handleMainPrompt();
+    assert.equal(fixture.commands.length, 0);
+    integration.requestAttachment();
+  }
   await waitFor(() => integration.reconnectPending);
   integration.handleMainPrompt();
   await waitFor(() => fixture.commands.length === 1);
@@ -1145,7 +1160,7 @@ for (const stage of ['helper', 'timeout']) test(`optional proxy ${stage} failure
   assert.match(fixture.warnings[0], /without.*session|remains usable/);
 });
 
-for (const trigger of ['attachRuntime', 'handleHostConnected', 'setActive']) test(`${trigger} consumes launch rejection and records only an integration failure`, async t => {
+for (const trigger of windows ? ['handleRuntimeState'] : ['attachRuntime', 'handleHostConnected', 'setActive']) test(`${trigger} consumes launch rejection and records only an integration failure`, async t => {
   const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
   const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const fixture = integrationFixture(t, { endpoint: 'upstream' }, {}, {
@@ -1176,7 +1191,7 @@ test("CI cancels superseded branch builds instead of retaining a queue", () => {
 
 
 for (const manual of [false, true]) {
-  test(`${manual ? 'manual' : 'automatic'} vscode-R attachment stops after three attempts and preserves the console`, async t => {
+  test(`${manual ? 'manual' : 'automatic'} vscode-R attachment stops at the safe retry limit and preserves the console`, async t => {
     const fixture = integrationFixture(t, { endpoint: 'unavailable-upstream' });
     const runtime = { sessionId: randomUUID() };
     fixture.host.rProcess = runtime;
@@ -1193,7 +1208,7 @@ for (const manual of [false, true]) {
     else integration.setActive(true);
     await waitFor(() => fixture.commands.length === 1);
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= (windows ? 1 : 3); attempt++) {
       await waitFor(() => fixture.commands.length === attempt);
       // A slow R command must finish before its confirmation timeout and retry.
       t.mock.timers.tick(5000);
@@ -1206,8 +1221,8 @@ for (const manual of [false, true]) {
     }
     await waitFor(() => fixture.warnings.length === 1);
     if (manual) assert.equal(await result, false);
-    assert.match(fixture.warnings[0], /after 3 attempts.*console remains usable/);
-    assert.equal(fixture.commands.length, 3);
+    assert.match(fixture.warnings[0], windows ? /after 1 attempt.*console remains usable/ : /after 3 attempts.*console remains usable/);
+    assert.equal(fixture.commands.length, windows ? 1 : 3);
     assert.equal(fixture.host.rProcess, runtime);
     assert.equal(fixture.host.mode, 'ready');
     assert.equal(integration.reconnectRetryBlocked, true);
@@ -1215,7 +1230,7 @@ for (const manual of [false, true]) {
     for (let i = 0; i < 4; i++) integration.handleMainPrompt();
     t.mock.timers.tick(10000);
     await delay(10);
-    assert.equal(fixture.commands.length, 3);
+    assert.equal(fixture.commands.length, windows ? 1 : 3);
     assert.equal(fixture.warnings.length, 1);
     assert.equal(fixture.host.runtimeBackend.sendSessionCommand(runtime, { type: 'submit', code: '1 + 1' }), true);
     assert.equal(fixture.commands.at(-1).code, '1 + 1');
@@ -1236,6 +1251,10 @@ test('third vscode-R attachment succeeds and ignores acceptance for an earlier a
   for (let attempt = 1; attempt < 3; attempt++) {
     fixture.host.mode = 'ready'; integration.handleMainPrompt();
     t.mock.timers.tick(1500);
+    if (windows) {
+      await waitFor(() => integration.reconnectRetryBlocked);
+      integration.requestAttachment();
+    }
     await waitFor(() => fixture.commands.length === attempt + 1);
     endpoints.push(integration.connection.pipePath);
   }
@@ -1255,7 +1274,7 @@ test('third vscode-R attachment succeeds and ignores acceptance for an earlier a
   await delay(10);
   assert.equal(integration.reconnectPending, false);
   assert.equal(fixture.commands.length, 3);
-  assert.deepEqual(fixture.warnings, []);
+  assert.equal(fixture.warnings.length, windows ? 2 : 0);
   assert.equal(fixture.activationOptions.at(-1).connectionId, 'current');
 });
 
@@ -1296,9 +1315,10 @@ test('user input defers remaining attempts without resetting the attempt count',
     assert.equal(fixture.host.inputState.text, 'unfinished');
     fixture.host.inputState.text = '';
     integration.handleMainPrompt();
+    if (windows) { assert.equal(integration.reconnectRetryBlocked, true); break; }
     if (attempt < 3) await waitFor(() => fixture.commands.length === attempt + 1);
   }
-  assert.equal(fixture.commands.length, 3);
+  assert.equal(fixture.commands.length, windows ? 1 : 3);
   assert.equal(fixture.warnings.length, 1);
 });
 
@@ -1345,7 +1365,7 @@ test('managed background reattachment waits for live runtime state and retries w
   integration.handleMainPrompt();
   await waitFor(() => fixture.commands.length === 1);
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= (windows ? 1 : 3); attempt++) {
     await waitFor(() => fixture.commands.length === attempt);
     t.mock.timers.tick(5000);
     assert.equal(fixture.commands.length, attempt, 'no second command while R is executing');
@@ -1354,7 +1374,7 @@ test('managed background reattachment waits for live runtime state and retries w
   }
   const result = await fixture.host.attachment.result;
   assert.equal(result.status, 'failed'); assert.equal(result.stage, 'vscode-r');
-  assert.equal(fixture.commands.length, 3);
+  assert.equal(fixture.commands.length, windows ? 1 : 3);
   assert.deepEqual(fixture.warnings, [], 'manager owns the batch notification');
   assert.equal(fixture.host.mode, 'ready');
 });
@@ -1420,27 +1440,17 @@ test('input changes preserve attachment safety and the exhausted retry limit', a
 });
 
 for (const deferred of ['busy', 'typed input', 'typed input with refocus', 'busy with host event', 'cancelled']) test(`explicit helper Retry survives deferred attachment: ${deferred}`, async t => {
-  const { EventEmitter } = require('node:events');
-  let launches = 0, blocked = true;
-  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
-    execFile(_file, _args, _options, callback) {
-      launches++; const child = new EventEmitter();
-      queueMicrotask(() => {
-        if (!blocked) child.emit('spawn');
-        const error = blocked ? Object.assign(new Error('denied'), { code: 'EACCES' }) : null;
-        callback(error, Buffer.alloc(0), Buffer.alloc(0));
-        if (error) child.emit('error', error);
-      });
-      return child;
-    },
-  } });
-  const helper = '/extension/bundled/bin/R_CONSOLE_HOST.exe';
-  await assert.rejects(native.execNativeHost(helper, [], 'attachment', 4096)); blocked = false;
+  let blocked = true;
+  const { fixture: broker } = require('../helpers/broker-helper.cjs');
+  const f = broker(({ reply }) => reply(Buffer.alloc(0)), () => blocked && Object.assign(new Error('denied'), { code: 'EACCES' }));
+  const native = f.native, helper = '/extension/bundled/bin/R_CONSOLE_HOST.exe';
+  const secure = () => new f.security.PipeSecuritySelection().member().secure(helper, '\\\\.\\pipe\\vscode-r-console-abcdef012345');
+  await assert.rejects(secure()); blocked = false;
   const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const fixture = integrationFixture(t, { endpoint: 'upstream' }, {}, {
     '../../sessions/sessionFailure': native,
     './sessProxy': { SessProxy: class {
-      async start() { await native.execNativeHost(helper, [], 'attachment', 4096); return 'private-pipe'; }
+      async start() { await secure(); return 'private-pipe'; }
       dispose() {} setWorkspaceDataListener() {} setConnectionListener() {} getSessionId() {} isConnected() { return false; }
     } },
   });
@@ -1449,21 +1459,88 @@ for (const deferred of ['busy', 'typed input', 'typed input with refocus', 'busy
   const integration = fixture.create(); integration.handleMainPrompt();
   if (deferred.startsWith('typed input')) fixture.host.inputState.text = 'unfinished'; else fixture.host.mode = 'executing';
   native.retryNativeHost(helper, () => integration.requestAttachment());
-  assert.equal(launches, 1);
+  assert.equal(f.launches.length, 1);
   if (deferred.endsWith('refocus')) integration.setActive(true);
   if (deferred.endsWith('host event')) { integration.active = true; integration.handleHostConnected(); }
-  if (deferred.includes(' with ')) {
-    await waitFor(() => launches === 2 || fixture.host.attachment.failure);
-    assert.equal(launches, 2);
+  if ((windows && deferred !== 'cancelled') || deferred.includes(' with ')) {
+    await waitFor(() => f.launches.length === 2 || fixture.host.attachment.failure);
+    assert.equal(f.launches.length, 2);
     assert.equal(fixture.commands.length, 0, 'proxy recovery cannot submit R code while input or execution is pending');
   }
   if (deferred === 'cancelled') integration.disposeUi();
   fixture.host.mode = 'ready'; fixture.host.inputState.text = ''; integration.handleMainPrompt();
-  if (deferred === 'cancelled') { await delay(20); assert.equal(launches, 1); }
+  if (deferred === 'cancelled') { await delay(20); assert.equal(f.launches.length, 1); }
   else {
     await waitFor(() => fixture.commands.length === 1 || fixture.host.attachment.failure);
-    assert.equal(launches, 2);
+    assert.equal(f.launches.length, 2);
     assert.equal(fixture.commands.length, 1, 'deferred Retry reaches upstream preparation and submits its attachment command');
     assert.equal(fixture.host.attachment.failure, undefined);
   }
+});
+
+test('Windows secures ten real proxies with one short-lived helper while R is busy', { skip: !windows, timeout: 15000 }, async t => {
+  const cp = require('node:child_process');
+  const children = [];
+  const { PipeSecuritySelection } = loadSource('src/Runtime/sessions/windowsHelper.ts', {
+    child_process: { ...cp, spawn(file, args, options) {
+      assert.deepEqual(args, ['--secure-session-pipes']);
+      const child = cp.spawn(file, args, options);
+      children.push(child);
+      return child;
+    } },
+  });
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const selection = new PipeSecuritySelection();
+  const fixture = integrationFixture(t, { endpoint: 'upstream' });
+  const sessions = Array.from({ length: 10 }, (_, index) => {
+    const attachment = new SessionAttachment(true);
+    attachment.pipe = selection.member();
+    const host = { ...fixture.host, attachment, mode: 'executing', rProcess: { sessionId: randomUUID() },
+      inputState: { text: index % 2 ? 'typing' : '' } };
+    return { host, integration: fixture.create(host) };
+  });
+  const start = ({ host, integration }) => {
+    host.attachment.runtimeReady = true;
+    integration.handleRuntimeState();
+    integration.handleRuntimeState();
+  };
+  sessions.slice(0, 4).forEach(start);
+  await waitFor(() => sessions.slice(0, 4).every(({ integration }) => integration.connection));
+  assert.equal(children.length, 1);
+  assert.equal(children[0].exitCode, null);
+  sessions.slice(4).forEach(start);
+  await waitFor(() => sessions.every(({ integration }) => integration.connection));
+  await waitFor(() => children[0].exitCode === 0);
+  assert.equal(new Set(sessions.map(({ integration }) => integration.connection.pipePath)).size, 10);
+  assert.equal(fixture.commands.length, 0);
+  assert.equal(fixture.discoveries(), 1);
+  sessions[0].host.mode = 'ready';
+  sessions[0].integration.handleMainPrompt();
+  await waitFor(() => fixture.commands.length === 1);
+  assert.equal(children.length, 1);
+});
+
+test('Windows only resumes exhausted same-pipe preparation through deliberate sess recovery', { skip: !windows }, async t => {
+  const endpoints = [];
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {
+    prepareAttachment: async ({ connection }) => { endpoints.push(connection.endpoint); return undefined; },
+  });
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  const integration = fixture.create(), terminal = { name: 'retry' };
+  integration.setActive(true, terminal); integration.handleMainPrompt();
+  await waitFor(() => integration.reconnectRetryBlocked && fixture.terminalIntegrations.has(terminal));
+  assert.equal(endpoints.length, 3);
+  for (let index = 0; index < 4; index++) {
+    integration.setActive(false); integration.setActive(true);
+    integration.handleInputChanged(); integration.handleMainPrompt(); integration.handleHostConnected();
+  }
+  await delay(10);
+  assert.equal(endpoints.length, 3);
+  assert.equal(integration.reconnectAttempts, 3);
+  assert.equal(await fixture.terminalIntegrations.get(terminal).attach({
+    isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }),
+  }), false);
+  assert.equal(endpoints.length, 6);
+  assert.equal(new Set(endpoints).size, 1);
+  assert.deepEqual(fixture.commands, []);
 });

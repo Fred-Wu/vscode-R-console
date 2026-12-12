@@ -30,17 +30,62 @@ function fixture(t, mocks = {}) {
   return { directory, file, create, register, restore, keys, copies, memory, errors };
 }
 
+test('Windows looks up the live address on each attach, retry and detached shutdown after discovery', async t => {
+  const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
+  const entry = session(), info = entry.terminal.runtime;
+  const response = { ...info, credential: 'unexpected', replayKey: 'unexpected', other: { value: 1 } };
+  const stages = [];
+  let port = info.port;
+  const helper = brokerFixture(({ stage, reply }) => {
+    stages.push(stage);
+    reply(stage === 1 ? { ...response, port: ++port } : Buffer.alloc(32, 1));
+  });
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts',
+    { './windowsRuntimeSelection': helper.runtime }, { 'process.platform': '"win32"' });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-metadata-'));
+  const registry = new PersistentSessionStorage(path.join(directory, 'sessions.json'), undefined, assert.fail, '/helper', {
+    save: async () => response,
+    load: async () => ({ complete: true, records: [{ terminal: { runtime: response, options: entry.terminal.options } }] }),
+  });
+  t.after(() => {
+    registry.dispose();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  await registry.registerRuntime(info, entry.terminal.options);
+  const [discovered] = await registry.discover();
+  assert.deepEqual(discovered.terminal.runtime, info);
+  const { connection } = await registry.prepareReattachment(discovered);
+  try {
+    assert.deepEqual(connection.info, { ...info, port: info.port + 1 });
+    const retry = await connection.retry();
+    try { assert.deepEqual(retry.info, { ...info, port: info.port + 2 }); }
+    finally { retry.credential.fill(0); }
+  } finally { connection.credential.fill(0); connection.release(); }
+  const closing = await registry.runtimeSelection('shutdown').prepare(discovered.terminal.runtime);
+  try { assert.deepEqual(closing.info, { ...info, port: info.port + 3 }); }
+  finally { closing.credential.fill(0); closing.release(); }
+  assert.deepEqual(stages, [1, 2, 1, 2, 1, 2]);
+  assert.deepEqual(helper.launches.map(item => item.args.at(-1)), ['attach', 'shutdown']);
+});
+
 for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid', 'unavailable key', 'required failure']) {
   test(`Windows reattachment prepares one connection after inspecting replay: ${replay}`, async t => {
     const calls = [], secrets = [];
-    let f;
-    f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async (_helper, identity, withReplay = false) => {
-      calls.push(withReplay);
-      if (replay === 'required failure') throw new Error('connection unavailable');
-      const credential = Buffer.alloc(64, 65);
-      const replayKey = withReplay && replay !== 'unavailable key' ? await f.keys.readKey(identity) : undefined;
-      secrets.push(credential); if (replayKey) secrets.push(replayKey);
-      return { info: entry.terminal.runtime, credential, replayKey, replayFailure: new Error('key unavailable') };
+    const f = fixture(t, { './windowsRuntimeSelection': { WindowsRuntimeSelection: class {
+      async prepare(identity, _signal, replayReader) {
+        calls.push(false);
+        if (replay === 'required failure') throw new Error('connection unavailable');
+        const credential = Buffer.alloc(64, 65);
+        secrets.push(credential);
+        await replayReader(async () => {
+          calls[0] = true;
+          if (replay === 'unavailable key') throw new Error('key unavailable');
+          const key = await f.keys.readKey(identity);
+          secrets.push(key);
+          return key;
+        });
+        return { info: entry.terminal.runtime, credential, release() {} };
+      }
     } } });
     const entry = session(), writer = f.create();
     await f.register(writer, [entry]);
@@ -63,7 +108,7 @@ for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid'
       assert.equal(prepared.connection.replayKey, undefined);
       prepared.connection.credential.fill(0);
     }
-    const expectsKey = ['valid', 'unavailable key', 'required failure'].includes(replay);
+    const expectsKey = ['valid', 'unavailable key'].includes(replay);
     const expectsReplayError = ['empty ciphertext', 'invalid', 'unavailable key'].includes(replay);
     assert.deepEqual(calls, [expectsKey]);
     assert.deepEqual(f.errors, expectsReplayError ? ['R Console could not read saved session data.'] : []);
@@ -74,22 +119,25 @@ for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid'
 for (const timing of ['before helper launch', 'while helper is running']) {
   test(`disposing Windows reattachment storage ${timing} prevents use of the connection`, async t => {
     const started = Promise.withResolvers(), reply = Promise.withResolvers();
-    const credential = Buffer.alloc(64, 65), replayKey = Buffer.alloc(32, 7);
+    const credential = Buffer.alloc(64, 65);
     let calls = 0;
-    const f = fixture(t, { './sessionBroker': { prepareSessionAttachment: async () => {
-      calls++; started.resolve();
-      return reply.promise;
+    const f = fixture(t, { './windowsRuntimeSelection': { WindowsRuntimeSelection: class {
+      async prepare() {
+        calls++; started.resolve();
+        return reply.promise;
+      }
     } } });
     const store = f.create(), entry = session();
     await f.register(store, [entry]);
     if (timing === 'while helper is running') assert.equal(await store.save([entry]), true);
+    if (timing === 'before helper launch') store.dispose();
     const pending = store.prepareReattachment(entry);
     if (timing === 'while helper is running') await started.promise;
     store.dispose();
-    reply.resolve({ info: entry.terminal.runtime, credential, replayKey });
+    reply.resolve({ info: entry.terminal.runtime, credential, release() {} });
     await assert.rejects(pending, /disposed|cancelled/i);
     assert.equal(calls, timing === 'while helper is running' ? 1 : 0);
-    if (calls) assert.ok(credential.every(byte => byte === 0) && replayKey.every(byte => byte === 0));
+    if (calls) assert.ok(credential.every(byte => byte === 0));
   });
 }
 
@@ -329,4 +377,44 @@ test('failed runtime registration creates no replay file', async t => {
   await assert.rejects(store.registerRuntime(entry.terminal.runtime, entry.terminal.options));
   assert.deepEqual(fs.readdirSync(f.directory), []);
   assert.equal(f.copies.length, 0);
+});
+
+test('confirmed Close cancels only the selected pending key and preserves the previous replay', async t => {
+  const f = fixture(t), first = session(), peer = session(), writer = f.create();
+  await f.register(writer, [first, peer]);
+  assert.equal(await writer.save([first, peer]), true);
+  const file = writer.replay.filePath(first.terminal.runtime);
+  const before = fs.readFileSync(file);
+  const key = Promise.withResolvers(), started = Promise.withResolvers();
+  const store = f.create(identity => {
+    if (identity.sessionId !== first.terminal.runtime.sessionId) return f.keys.readKey(identity);
+    started.resolve();
+    return key.promise;
+  });
+  await store.discover();
+  peer.terminal.ui.replay.lines = ['peer saved'];
+  const pending = store.save([first, peer]);
+  await started.promise;
+  const endClose = store.beginClose(first);
+  const late = Buffer.alloc(32, 9);
+  key.resolve(late);
+  assert.equal(await pending, true);
+  await store.clearReplay(first);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.ok(late.every(byte => byte === 0));
+  endClose();
+  assert.deepEqual((await f.restore(f.create(), peer.terminal.runtime.sessionId)).terminal.ui.replay.lines, ['peer saved']);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('confirmed Close removes already flushed items before replay helper dispatch', async () => {
+  const { ReplayLifecycle } = loadSource('src/Runtime/sessions/replayLifecycle.ts');
+  const lifecycle = new ReplayLifecycle(() => true, () => assert.fail('unexpected replay failure'));
+  const first = session(), second = session();
+  lifecycle.capture(first); lifecycle.capture(second);
+  let saved;
+  const flush = lifecycle.flush(async entries => { saved = entries; return true; });
+  lifecycle.cancelSave(first.terminal.runtime.sessionId);
+  await flush;
+  assert.deepEqual(saved.map(item => item.terminal.runtime.sessionId), [second.terminal.runtime.sessionId]);
 });

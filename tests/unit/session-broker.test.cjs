@@ -20,79 +20,132 @@ test('registration streams success before a later connection failure in one help
   assert.equal(f.launches.length, 1);
 });
 
-for (const replay of [false, true]) test(`one reattachment helper requests only needed fields (replay=${replay})`, async () => {
-  const info = identity();
-  const f = fixture(({ args, input, send, child }) => {
-    assert.deepEqual(args, ['--attach-session', info.sessionId, String(info.pid), replay ? '1' : '0']);
-    assert.equal(input.length, 8);
-    const connection = frame(0, 1, info);
-    send(connection.subarray(0, 7)); send(connection.subarray(7));
-    send(frame(0, 2, Buffer.alloc(32, 0xab)));
-    if (replay) send(frame(0, 3, Buffer.alloc(32, 7)));
-    close(child);
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+for (const count of [0, 1, 4, 5, 10, 256]) for (const mode of ['attach', 'shutdown']) {
+  test(`one shared Windows ${mode} operation looks up ${count} sessions with mixed replay`, async () => {
+    const entries = Array.from({ length: count }, identity), reads = [];
+    const f = fixture(({ args, input, stage, worker, id, reply }) => {
+      assert.deepEqual(args, ['--session-requests', mode]);
+      assert.equal(input.length, 56);
+      assert.equal(entries[id & 65535].sessionId, input.toString('ascii', 20));
+      reads.push({ stage, worker, id, deadline: input.readBigUInt64LE() });
+      reply(stage === 1 ? entries[id & 65535] : Buffer.alloc(32, stage));
+    });
+    const selection = f.selection(mode);
+    const handles = await Promise.all(entries.map((entry, i) => selection.prepare(entry, undefined,
+      mode === 'attach' && i % 2 ? async read => { const key = await read(); assert.equal(key[0], 3); key.fill(0); } : undefined)));
+    handles.forEach(handle => { handle.credential.fill(0); handle.release(); });
+    await tick();
+    assert.equal(f.launches.length, count ? 1 : 0);
+    assert.ok(f.launches.every(({ child }) => child.exitCode === 0));
+    assert.equal(reads.filter(r => r.stage === 2).length, count);
+    assert.equal(reads.filter(r => r.stage === 3).length, mode === 'attach' ? Math.floor(count / 2) : 0);
+    assert.equal(reads.filter(r => r.stage === 1).length, count);
+    assert.equal(new Set(reads.map(r => r.id)).size, reads.length);
+    assert.ok(reads.every(r => r.worker < 4));
+    for (let first = 0; first < count; first += 4) {
+      const group = reads.filter(r => (r.id & 65535) >>> 2 === first >>> 2);
+      assert.equal(new Set(group.map(r => r.deadline)).size, 1);
+    }
   });
-  const result = await f.broker.readSessionAttachment('/helper', info, replay);
-  assert.deepEqual(result.info, info);
-  assert.equal(result.credential.toString(), 'ab'.repeat(32));
-  assert.equal(result.replayKey?.length, replay ? 32 : undefined);
+}
+
+for (const expire of [true, false]) test(`earlier retry waits for a worker within its own cutoff (expire=${expire})`, async t => {
+  const entries = Array.from({ length: 8 }, identity), stalled = [], requests = [];
+  const f = fixture(({ id, stage, reply }) => {
+    const index = id & 65535;
+    if (stage === 1) return reply(entries[index]);
+    requests.push(index);
+    if (index >= 4) stalled.push(() => reply(Buffer.alloc(32)));
+    else reply(Buffer.alloc(32));
+  });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const selection = f.selection();
+  const first = await Promise.all(entries.slice(0, 4).map(info => selection.prepare(info)));
+  t.mock.timers.tick(500);
+  const rest = Promise.all(entries.slice(4).map(info => selection.prepare(info)));
+  await tick();
+  const retry = first[0].retry();
+  await tick();
+  assert.equal(stalled.length, 4);
+  assert.equal(requests.length, 8);
+  if (expire) {
+    t.mock.timers.tick(14500);
+    await assert.rejects(retry, { stage: 'timeout' });
+  } else {
+    stalled.pop()();
+    (await retry).credential.fill(0);
+    assert.equal(requests.at(-1), 0);
+  }
+  stalled.forEach(resume => resume());
+  for (const value of first.concat(await rest)) { value.credential.fill(0); value.release(); }
+  assert.equal(requests.length, expire ? 8 : 9);
   assert.equal(f.launches.length, 1);
-  assert.equal(f.launches[0].options.shell, false);
-  assert.equal(f.launches[0].options.windowsHide, true);
-  result.credential.fill(0); result.replayKey?.fill(0);
 });
 
-for (const fault of ['reply', 'exit']) test(`optional replay failure preserves required connection data (${fault})`, async () => {
-  const info = identity();
-  const f = fixture(({ send, child }) => {
-    send(frame(0, 1, info)); send(frame(0, 2, Buffer.alloc(32, 1)));
-    if (fault === 'reply') send(frame(0, 3, 'session key transfer timed out', info.pid, true));
-    close(child, fault === 'exit' ? 1 : 0);
+for (const fault of ['pid', 'uuid', 'credential length', 'duplicate', 'oversized', 'foreign user']) {
+  test(`reattachment rejects invalid broker data: ${fault}`, async () => {
+    const info = identity();
+    const f = fixture(({ id, stage, reply, send }) => {
+      if (stage === 2) return reply(Buffer.alloc(31));
+      if (fault === 'pid') return send(frame(id, 1, info, info.pid + 1));
+      if (fault === 'uuid') return reply(identity());
+      if (fault === 'oversized') return reply(Buffer.alloc(4097));
+      if (fault === 'foreign user') return reply('session key pipe belongs to a different user', true);
+      const bytes = frame(id, 1, info);
+      send(bytes.subarray(0, 5)); send(bytes.subarray(5));
+      if (fault === 'duplicate') reply(info);
+    });
+    await assert.rejects(f.selection().prepare(info));
+    assert.equal(f.launches.length, 1);
   });
-  const result = await f.broker.prepareSessionAttachment('/helper', info, true);
+}
+
+test('a failed child retains completed data and cannot respawn for pending or later groups', async () => {
+  const entries = Array.from({ length: 10 }, identity);
+  const f = fixture(({ id, child, stage, reply }) => {
+    if (stage === 1) return reply(entries[id & 65535]);
+    if ((id & 65535) === 0) reply(Buffer.alloc(32, 1));
+    else close(child, 1);
+  });
+  const selection = f.selection();
+  const results = await Promise.allSettled(entries.map(entry => selection.prepare(entry)));
+  assert.equal(results[0].value.credential.length, 64);
+  results[0].value.credential.fill(0); results[0].value.release();
+  assert.ok(results.slice(1).every(r => r.status === 'rejected'));
   assert.equal(f.launches.length, 1);
-  assert.deepEqual(result.info, info); assert.equal(result.credential.length, 64);
-  assert.ok(result.replayFailure); assert.equal(result.replayKey, undefined);
-  result.credential.fill(0);
 });
 
-for (const fault of ['pid', 'uuid', 'credential length', 'duplicate', 'oversized', 'foreign user']) test(`reattachment rejects invalid broker data: ${fault}`, async () => {
-  const info = identity();
-  const f = fixture(({ send, child }) => {
-    if (fault === 'foreign user') { send(frame(0, 1, 'session key pipe belongs to a different user', 0, true)); close(child); return; }
-    send(frame(0, 1, { ...info, ...(fault === 'pid' ? { pid: info.pid + 1 } : fault === 'uuid' ? { sessionId: randomUUID() } : {}) }));
-    if (fault === 'duplicate') send(frame(0, 1, info));
-    send(frame(0, 2, Buffer.alloc(fault === 'credential length' ? 31 : 32)));
-    if (fault === 'oversized') send(frame(0, 3, Buffer.alloc(65537))); else send(frame(0, 3, Buffer.alloc(32)));
-    close(child);
-  });
-  await assert.rejects(f.broker.prepareSessionAttachment('/helper', info, true));
-  assert.equal(f.launches.length, 1);
+test('cancelled preparation cannot issue a delayed retry', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const f = fixture(({ reply }) => { calls++; reply('broken pipe (os error 109)', true); setImmediate(() => controller.abort()); });
+  await assert.rejects(f.selection().prepare(identity(), controller.signal), /cancelled/);
+  assert.equal(calls, 1);
 });
 
-for (const expired of [false, true]) test(`managed broker retries stop at the attempt or time limit (expired=${expired})`, async t => {
-  const info = identity();
-  let now = Date.now();
-  t.mock.method(Date, 'now', () => now);
-  const f = fixture(({ input, send, child }) => {
-    if (expired) now = Number(input.readBigUInt64LE());
-    send(frame(0, 1, 'broken pipe (os error 109)', info.pid, true));
-    close(child);
+test('stalled pipe requests cannot obstruct healthy requests before and after expiry', async t => {
+  const stalled = [];
+  const f = fixture(({ args, id, reply }) => {
+    assert.deepEqual(args, ['--secure-session-pipes']);
+    if ((id & 65535) < 4) stalled.push(reply);
+    else reply(Buffer.alloc(0));
   });
-  await assert.rejects(f.broker.prepareSessionAttachment('/helper', info), { code: 'EPIPE' });
-  assert.equal(f.launches.length, expired ? 1 : 3);
-});
-
-test('cancelled preparation cannot launch another helper after a retryable failure', async () => {
-  const info = identity();
-  let active = true;
-  const f = fixture(({ send, child }) => {
-    send(frame(0, 1, 'broken pipe (os error 109)', info.pid, true));
-    close(child);
-    active = false;
-  });
-  const checkActive = () => { if (!active) throw new Error('cancelled'); };
-  await assert.rejects(f.broker.prepareSessionAttachment('/helper', info, false, checkActive), /cancelled/);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const selection = new f.security.PipeSecuritySelection();
+  const members = Array.from({ length: 6 }, () => selection.member());
+  const secure = member => member.secure('/helper', '\\\\.\\pipe\\vscode-r-console-' + randomUUID().slice(-12));
+  const pending = Promise.allSettled(members.slice(0, 4).map(secure));
+  await secure(members[4]);
+  assert.equal(stalled.length, 4);
+  t.mock.timers.tick(3500);
+  assert.ok((await pending).every(r => r.reason.stage === 'timeout'));
+  stalled[0](Buffer.alloc(0));
+  await secure(members[5]);
+  await tick();
   assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].child.exitCode, 0);
 });
 
 test('discovery batches ten runtimes in one helper without requesting secrets', async () => {
@@ -161,24 +214,22 @@ test('a missing helper is a launch failure while a missing runtime is a normal e
   assert.deepEqual(await stale.broker.discoverSessions('/helper', [info.sessionId], scope), { records: [], complete: true });
 });
 
-test('reattachment shares one 15-second deadline and retains credentials when replay times out', async t => {
+for (const fault of ['reply', 'exit', 'timeout']) test(`replay ${fault} leaves credentials usable`, async t => {
   const info = identity();
-  const f = fixture(({ send }) => {
-    send(frame(0, 1, info));
-    t.mock.timers.tick(10000);
-    send(frame(0, 2, Buffer.alloc(32, 1)));
+  const f = fixture(({ stage, reply, child }) => {
+    if (stage === 1) reply(info);
+    else if (stage === 2) reply(Buffer.alloc(32));
+    else if (fault === 'reply') reply('unavailable', true);
+    else if (fault === 'exit') close(child, 1);
   });
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
-  const pending = f.broker.readSessionAttachment('/helper', info, true);
-  await new Promise(resolve => setImmediate(resolve));
-  t.mock.timers.tick(4999);
-  assert.equal(f.launches[0].child.signalCode, null);
-  t.mock.timers.tick(1);
+  const pending = f.selection().prepare(info, undefined, async read => { await assert.rejects(read()); });
+  await tick();
+  if (fault === 'timeout') t.mock.timers.tick(15000);
   const result = await pending;
-  assert.equal(result.replayFailure.stage, 'timeout');
-  assert.deepEqual(result.info, info);
-  assert.equal(result.credential.length, 64); result.credential.fill(0);
-  assert.equal(f.launches[0].child.signalCode, 'SIGTERM');
+  assert.equal(result.credential.length, 64);
+  result.credential.fill(0); result.release();
+  assert.equal(f.launches.length, 1);
 });
 
 test('discovery retains eight completed results if the helper reaches its total bound', async t => {

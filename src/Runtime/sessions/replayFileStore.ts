@@ -27,6 +27,21 @@ function base64(value: unknown, size?: number): Buffer {
 export class ReplayFileStore {
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly saves = new Map<string, AbortController>();
+  private readonly closing = new Set<string>();
+  private readonly cancelled = new WeakSet<AbortController>();
+  private readonly writing = new WeakSet<AbortController>();
+
+  beginClose(identity: SessionRegistryIdentity): () => void {
+    const file = this.filePath(identity);
+    this.closing.add(file);
+    const save = this.saves.get(file);
+    if (save && !this.writing.has(save)) {
+      this.cancelled.add(save);
+      save.abort();
+    }
+    return () => this.closing.delete(file);
+  }
+
   private readonly pendingClears = new Set<string>();
   private disposed = false;
   failure: SessionFailure | undefined;
@@ -76,6 +91,7 @@ export class ReplayFileStore {
     let handle: fs.promises.FileHandle | undefined;
     try {
       handle = await this.open(file);
+      if (this.closing.has(file)) return;
       await handle.truncate(0);
       this.pendingClears.delete(file);
     } catch (error) {
@@ -87,6 +103,7 @@ export class ReplayFileStore {
 
   async clear(identity: SessionRegistryIdentity): Promise<void> {
     const file = this.filePath(identity);
+    if (this.closing.has(file)) return;
     this.saves.get(file)?.abort();
     await this.queue(file, () => this.clearFile(file));
   }
@@ -127,6 +144,7 @@ export class ReplayFileStore {
         key = await readKey(identity);
         if (!key) return;
         if (this.disposed || key.length !== 32) throw new Error("Replay key unavailable");
+        if (this.helper) await new Promise<void>(resolve => setImmediate(resolve));
         const decipher = createDecipheriv("aes-256-gcm", key, iv);
         decipher.setAAD(this.associatedData(identity));
         decipher.setAuthTag(tag);
@@ -144,6 +162,7 @@ export class ReplayFileStore {
   }
 
   async save(records: PersistedConsoleRecord[], canContinue?: ReplaySaveCheck): Promise<boolean> {
+    if (this.closing.size) records = records.filter(record => !this.closing.has(this.filePath(record.terminal.runtime as SessionRegistryIdentity)));
     if (this.disposed || !records.length) return !this.disposed;
     if (records.length > MAX_SESSIONS) { this.failed(new Error("Too many replay files"), "save"); return false; }
     const identities = records.map(record => record.terminal.runtime as SessionRegistryIdentity);
@@ -190,6 +209,7 @@ export class ReplayFileStore {
               handle = await fs.promises.open(file, "wx", 0o600);
             }
             check();
+            this.writing.add(controller);
             await handle.truncate(0);
             check();
             await handle.writeFile(encoded, { signal: controller.signal });
@@ -197,6 +217,8 @@ export class ReplayFileStore {
             this.pendingClears.delete(file);
             return true;
           } catch (error) {
+            // Permanent close cancels only work that has not touched the previous file.
+            if (this.cancelled.has(controller) || (this.closing.has(file) && !this.writing.has(controller))) return true;
             this.failed(error, "save");
             if (handle) {
               try { await handle.truncate(0); this.pendingClears.delete(file); }

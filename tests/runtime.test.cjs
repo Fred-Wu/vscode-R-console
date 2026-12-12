@@ -258,7 +258,7 @@ test(`a future protocol upgrade closes a real authenticated protocol ${BACKEND_P
   const entry = savedSession({ ...runtime, cwd: directory });
   assert.equal(registry.isLegacyConsoleRecord(entry), true);
   const binary = getBundledRustSidecarPath(path.resolve(__dirname, ".."));
-  const { readSessionRegistryKey } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
+  const { readSessionRegistryKey } = require("./helpers/runtime-reader.cjs");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
   const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
   const file = path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
@@ -384,7 +384,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   stage = "invalid-client rejection";
   const bootstrap = path.join(os.tmpdir(), `r-console-session-${session.sessionId}.json`);
   assert.equal(fs.existsSync(bootstrap), false, "runtime connection information must never be written to a bootstrap file");
-  const { readSessionConnection } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
+  const { readSessionConnection } = require("./helpers/runtime-reader.cjs");
   const sessionData = await readSessionConnection(session.sessionId, binary, pid);
   assert.equal(sessionData.authToken, undefined);
   assert.equal(sessionData.protocolVersion, BACKEND_PROTOCOL_VERSION);
@@ -527,7 +527,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const { PersistentSessionStorage } = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
   const { session: savedSession } = require("./helpers/persistent-session.cjs");
   const registryFile = path.join(dir, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
-  const { readSessionRegistryKey } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts");
+  const { readSessionRegistryKey } = require("./helpers/runtime-reader.cjs");
   const keyReader = identity => readSessionRegistryKey(identity, binary);
   const registry = new PersistentSessionStorage(registryFile, keyReader, undefined, binary);
   assert.deepEqual(await registry.discover(), []);
@@ -618,7 +618,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   assert.equal(fs.existsSync(registryFile + ".credentials"), false, "the last ended session must remove the credential file");
 });
 
-test('exhausted vscode-R attachment leaves real R evaluation available', { timeout: 30000 }, async t => {
+test('failed vscode-R attachment leaves real R evaluation available', { timeout: 30000 }, async t => {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-sess-retry-'));
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
@@ -682,12 +682,18 @@ test('exhausted vscode-R attachment leaves real R evaluation available', { timeo
   integration = new SessVscodeRIntegration(host);
   integration.handleMainPrompt(); integration.setActive(true);
   await waitFor(() => warnings.length === 1);
-  assert.equal(attempts, 3);
-  assert.match(warnings[0], /after 3 attempts.*console remains usable/);
+  const limit = process.platform === 'win32' ? 1 : 3;
+  assert.equal(attempts, limit);
+  assert.match(warnings[0], new RegExp('after ' + limit + ' attempts?.*console remains usable'));
+  if (process.platform === 'win32') {
+    integration.setActive(false); integration.setActive(true);
+    integration.handleMainPrompt(); integration.handleInputChanged();
+  }
   assert.equal(host.mode, 'ready');
-  for (let attempt = 1; attempt <= 3; attempt++) assert.ok(output.includes(`ATTACHMENT_ATTEMPT_${attempt}`));
+  for (let attempt = 1; attempt <= limit; attempt++) assert.ok(output.includes(`ATTACHMENT_ATTEMPT_${attempt}`));
   assert.equal(backend.sendSessionCommand(runtime, { type: 'submit', code: 'cat("STILL_USABLE:", 6 * 7, "\\n")' }), true);
   await waitFor(() => output.includes('STILL_USABLE: 42'));
+  assert.equal(attempts, limit);
   assert.equal(backend.getPid(runtime), pid);
 });
 
