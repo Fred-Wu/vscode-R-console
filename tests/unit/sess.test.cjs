@@ -739,16 +739,27 @@ test("two concurrent consoles retain independent proxy bindings and switch only 
   assert.equal(fixture.activationOptions[3].select, true);
 });
 
-test("cancelled manual recovery does not submit R code after preparation resolves", { timeout: 10000 }, async (t) => {
-  let resolvePreparation;
-  let preparationStarted = false;
-  const fixture = integrationFixture(t, { protocolVersion: 2, endpoint: "upstream" }, {
-    prepareAttachment: () => {
-      preparationStarted = true;
-      return new Promise((resolve) => { resolvePreparation = resolve; });
+for (const late of ['resolve', 'reject']) for (const returnBeforeCompletion of [false, true]) {
+test(`console switching resumes attachment (${late}, return before old preparation=${returnBeforeCompletion})`, { timeout: 10000 }, async (t) => {
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const server = await upstream(t);
+  let settlePreparation;
+  const fixture = integrationFixture(t, { endpoint: server.endpoint }, {
+    prepareAttachment: ({ connection }) => {
+      const index = fixture.preparations.length + 1;
+      const preparation = { attachmentId: `prep-${index}`, command: `source("/prepared/${index}.R")`,
+        endpoint: connection.endpoint, disposed: false, dispose() { this.disposed = true; } };
+      fixture.preparations.push(preparation);
+      if (index > 1) return Promise.resolve(preparation);
+      return new Promise((resolve, reject) => {
+        settlePreparation = () => late === 'resolve' ? resolve(preparation) : reject(new Error('Old preparation failed'));
+      });
     },
   });
   fixture.host.rProcess = { sessionId: randomUUID() };
+  const attachment = fixture.host.attachment = new SessionAttachment();
+  attachment.runtimeReady = true;
+  attachment.fail('vscode-r', 'Previous attachment failed.');
   const integration = fixture.create();
   const terminal = { name: "R Console recovery" };
   integration.setTerminal(terminal);
@@ -761,18 +772,102 @@ test("cancelled manual recovery does not submit R code after preparation resolve
     onCancellationRequested: (fn) => { onCancel = fn; return { dispose() {} }; },
   };
   const pending = fixture.terminalIntegrations.get(terminal).attach(token);
-  await waitFor(() => preparationStarted);
+  integration.setActive(true, terminal);
+  await waitFor(() => settlePreparation);
+  assert.equal(attachment.state, 'pending');
+  const attachmentResult = attachment.result;
+  integration.setActive(false);
   cancelled = true;
   onCancel();
   assert.equal(await pending, false);
-  const preparation = {
-    attachmentId: "cancelled-prep", command: 'source("cancelled")', scriptPath: "/cancelled",
-    disposed: false, dispose() { this.disposed = true; },
-  };
-  resolvePreparation(preparation);
-  await waitFor(() => preparation.disposed);
-  assert.deepEqual(fixture.commands, []);
+  assert.equal(attachment.state, 'pending');
+  assert.equal(attachment.failure, undefined);
+  assert.equal(attachment.runtimeReady, true);
+  if (!returnBeforeCompletion) {
+    settlePreparation();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(fixture.commands, [], 'old preparation cannot submit after switching away');
+  }
+  integration.setActive(true, terminal);
+  await waitFor(() => fixture.commands.length === 1);
+  if (returnBeforeCompletion) {
+    settlePreparation();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  if (late === 'resolve') assert.equal(fixture.preparations[0].disposed, true);
+  assert.equal(fixture.commands[0].code.endsWith(fixture.preparations[1].command), true);
+  assert.equal(attachment.result, attachmentResult, 'switching preserves the console attachment outcome');
+  assert.equal(attachment.state, 'pending');
+  assert.deepEqual(fixture.warnings, []);
+  const client = await connectR(t, integration.connection.pipePath);
+  send(client.socket, attachV2);
+  assert.equal((await attachmentResult).status, 'ready');
 });
+}
+
+for (const timing of ['return while R runs', 'prompt before return', 'waiting for confirmation']) {
+  test(`switching between consoles resumes attachment after submission (${timing})`, { timeout: 10000 }, async t => {
+    const returnWhileRunning = timing === 'return while R runs';
+    const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+    const server = await upstream(t);
+    const fixture = integrationFixture(t, { endpoint: server.endpoint });
+    fixture.host.rProcess = { sessionId: randomUUID() };
+    const attachment = fixture.host.attachment = new SessionAttachment(true);
+    attachment.runtimeReady = true;
+    const integration = fixture.create(), terminal = { name: 'cancelled attachment' };
+    integration.setTerminal(terminal);
+    integration.handleRuntimeState(); integration.handleMainPrompt();
+    await waitFor(() => fixture.commands.length === 1 && fixture.terminalIntegrations.has(terminal));
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (let attempt = 1; attempt <= (windows ? 1 : 3); attempt++) {
+      await waitFor(() => fixture.commands.length === attempt);
+      fixture.host.mode = 'ready'; integration.handleMainPrompt();
+      t.mock.timers.tick(1500);
+    }
+    await waitFor(() => attachment.state === 'failed' && !integration.reconnectInFlight);
+    const beforeManual = fixture.commands.length;
+    let onCancel;
+    const hook = fixture.terminalIntegrations.get(terminal);
+    const pending = hook.attach({ isCancellationRequested: false,
+      onCancellationRequested: fn => { onCancel = fn; return { dispose() {} }; } });
+    integration.setActive(true, terminal);
+    await waitFor(() => fixture.commands.length === beforeManual + 1);
+    const result = attachment.result;
+    assert.equal(attachment.state, 'pending');
+    if (timing === 'waiting for confirmation') { fixture.host.mode = 'ready'; integration.handleMainPrompt(); }
+    integration.setActive(false);
+    onCancel();
+    assert.equal(await pending, false);
+    assert.equal(attachment.state, 'pending');
+    assert.equal(attachment.failure, undefined);
+    assert.equal(attachment.runtimeReady, true);
+    if (timing === 'prompt before return') { fixture.host.mode = 'ready'; integration.handleMainPrompt(); }
+    t.mock.timers.tick(10000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fixture.commands.length, beforeManual + 1, 'inactive console waits for focus');
+    const other = integrationFixture(t, { endpoint: server.endpoint });
+    other.host.rProcess = { sessionId: randomUUID() };
+    const second = other.create(), secondTerminal = { name: 'second console' };
+    second.setTerminal(secondTerminal); second.handleMainPrompt(); second.setActive(true, secondTerminal);
+    await waitFor(() => other.commands.length === 1);
+    const secondClient = await connectR(t, second.connection.pipePath);
+    send(secondClient.socket, { ...attachV2, params: { ...attachV2.params, session_id: 'second-console' } });
+    await waitFor(() => other.activations.length === 1);
+    second.setActive(false);
+    integration.setActive(true, terminal);
+    if (returnWhileRunning) {
+      assert.equal(fixture.commands.length, beforeManual + 1, 'returning focus cannot interrupt a running R command');
+      fixture.host.mode = 'ready'; integration.handleMainPrompt();
+    }
+    await waitFor(() => fixture.commands.length === beforeManual + 2);
+    const client = await connectR(t, integration.connection.pipePath);
+    send(client.socket, attachV2);
+    assert.equal((await result).status, 'ready');
+    assert.equal(attachment.result, result);
+    assert.equal(other.commands.length, 1, 'the other console keeps its attachment');
+    assert.equal(fixture.activationOptions.at(-1).select, true);
+  });
+}
 
 test("proxy forwards protocol 2 attach metadata and caches workspace without inspecting members", { timeout: 10000 }, async (t) => {
   const server = await upstream(t);

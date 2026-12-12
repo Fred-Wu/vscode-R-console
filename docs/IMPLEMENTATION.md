@@ -679,16 +679,20 @@ confirmation period starts when the command returns to the main prompt.
 A Windows integration attachment allows up to three attempts. An automatic retry
 requires a usable secured proxy and a preparation failure before command submission.
 A lost proxy, uncertain delivery or a confirmation timeout retires the endpoint.
-Creating a replacement requires explicit **Retry**, a new manager attachment or a
+Creating a replacement after a failure requires explicit **Retry**, a new manager attachment or a
 manual **Attach R Session** request through vscode-R, regardless of the remaining
 automatic attempt count. Sessions selected together share one security operation,
 which launches a helper only when a fresh pipe needs security. Focus selects connected
-sessions and can advance pending work. Failed attachments require explicit recovery.
+sessions and can advance pending work. Switching terminals cancels the current manual
+attach request and keeps its console eligible for attachment when focus returns.
+The next attempt waits for R's main prompt and reuses the secured endpoint only when
+the previous attempt did not submit a command. Cancelled operations cannot delay or
+modify later attempts. Failed attachments require explicit recovery.
 Console input and output remain available during integration preparation and recovery.
 
 On Unix, a failed attempt retires its proxy before the next attempt. Refocusing
-the console can start another recovery cycle. On all platforms, cancellation,
-UI disposal and runtime exit stop further attempts.
+the console can start another recovery cycle. On all platforms, UI disposal,
+permanent closure and runtime exit stop further attempts.
 
 The backend launch environment includes:
 

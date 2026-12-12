@@ -434,7 +434,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       this.releasePreparation();
       if (this.reconnectPending) {
         // R has finished the command; upstream acceptance can arrive afterwards.
-        this.startAttachmentTimeout();
+        if (this.attachmentWaiter) this.startAttachmentTimeout();
+        else void this.reconnectRestoredRuntime();
       } else {
         this.flushActivation();
       }
@@ -659,8 +660,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
     if (!this.connectionRefresh) {
       const generation = this.reconnectGeneration;
-      this.connectionRefresh = this.retryLaunch(() => this.createProxiedConnection(member)).catch(error => {
-        if (this.disposed || (windows && generation !== this.reconnectGeneration)) return undefined;
+      const refresh = this.retryLaunch(() => this.createProxiedConnection(member)).catch(error => {
+        if (this.disposed || generation !== this.reconnectGeneration) return undefined;
         this.reconnectPending = true;
         this.reconnectRetryBlocked = true;
         const failure = sessionFailure(error, "attachment");
@@ -676,8 +677,9 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         this.finishManualAttach(false);
         return undefined;
       }).finally(() => {
-        this.connectionRefresh = undefined;
+        if (this.connectionRefresh === refresh) this.connectionRefresh = undefined;
       });
+      this.connectionRefresh = refresh;
     }
     await this.connectionRefresh;
     return this.connection;
@@ -769,14 +771,25 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     return reference;
   }
 
-  private finishManualAttach(result: boolean): void {
+  private finishManualAttach(result: boolean, resumeOnFocus = false): void {
     const waiter = this.manualWaiter;
     this.manualWaiter = undefined;
     if (!waiter) { return; }
-    if (!result) {
+    if (!result && !(resumeOnFocus && this.currentReference())) {
       this.cancelAttachmentWait();
       if (this.reconnectPending && (!windows || this.submitted)) this.clearConnection();
-      if (windows) { this.reconnectPending = false; this.reconnectRetryBlocked = true; }
+      const attachment = this.host.attachment;
+      const resume = resumeOnFocus && !this.disposed && !attachment?.closing &&
+        !!this.host.rProcess && this.registeredTerminal === waiter.terminal;
+      this.reconnectPending = resume;
+      this.reconnectRetryBlocked = !resume;
+      if (resume) {
+        this.managedRequest = false;
+        this.reconnectAttempts = 0;
+        this.securityStarted = !!this.connection;
+      } else if (!this.disposed && attachment?.runtimeReady && attachment.state === "pending") {
+        attachment.fail("vscode-r", "vscode-R session attachment was cancelled.");
+      }
     }
     this.manualPipe?.finish();
     this.manualPipe = undefined;
@@ -811,17 +824,18 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.reconnectRetryBlocked = false;
     this.activationPending = true;
     return new Promise<boolean>((resolve) => {
-      const cancellation = token.onCancellationRequested(() => this.finishManualAttach(false));
-      this.manualWaiter = { terminal, resolve, cancellation };
-      if (token.isCancellationRequested) { this.finishManualAttach(false); return; }
+      const cancellation = token.onCancellationRequested(() => this.finishManualAttach(false, true));
+      const waiter = this.manualWaiter = { terminal, resolve, cancellation };
+      if (token.isCancellationRequested) { this.finishManualAttach(false, true); return; }
       void this.reconnectRestoredRuntime(true).then(() => {
+        if (this.manualWaiter !== waiter) return;
         if (!this.reconnectInFlight && !this.reconnectCommandRunning &&
             !this.currentReference() && !this.proxy?.getSessionId()) {
           this.finishManualAttach(false);
         } else {
           this.flushActivation();
         }
-      }, () => this.finishManualAttach(false));
+      }, () => { if (this.manualWaiter === waiter) this.finishManualAttach(false); });
     });
   }
 
@@ -877,10 +891,14 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private cancelAttachmentWait(): void {
     this.retryLaunch = action => action();
     this.reconnectGeneration++;
+    this.reconnectOperation = undefined;
+    this.reconnectInFlight = false;
+    this.connectionGeneration++;
+    this.connectionRefresh = undefined;
     if (windows) {
       this.preparingPipe = false;
-      this.connectionGeneration++;
       this.host.attachment?.pipe?.finish();
+      if (this.host.attachment) this.host.attachment.pipe = undefined;
       this.manualPipe?.finish();
     }
     this.completeAttachmentWait(false);
@@ -957,6 +975,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
           }
           if (await accepted) return;
         } catch {
+          if (!current()) return;
           // Preparation/transport failure consumes this attempt; R stays available.
           this.completeAttachmentWait(false);
         }
