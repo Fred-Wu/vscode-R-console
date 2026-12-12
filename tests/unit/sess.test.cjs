@@ -211,7 +211,8 @@ test(`verified permanent closure disposes the ${restored ? 'reattached' : 'origi
   assert.equal(fixture.proxiesByRuntimeSession.get(handle.sessionId), proxy);
   assert.equal(server.listening, true);
   assert.equal(client.socket.destroyed, false);
-  assert.equal(fixture.preparations[0].disposed, false);
+  assert.equal(fixture.preparations[0].disposed, windows && !restored,
+    'Windows closure releases its own prepared script while preserving the accepted proxy');
 
   const shutdown = deferred();
   terminal.runtimeBackend.closeAndWait = () => shutdown.promise;
@@ -303,6 +304,71 @@ test("sess startup uses opaque upstream attachment preparation per proxy", async
       assert.equal(fixture.preparations[0].disposed, true);
     });
   }
+});
+
+for (const prompted of [false, true]) test(`closing a new runtime retires bootstrap confirmation before a late main prompt (already prompted=${prompted})`, { skip: !windows }, async t => {
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const fixture = integrationFixture(t, { endpoint: 'upstream' });
+  const attachment = fixture.host.attachment = new SessionAttachment(false);
+  const integration = fixture.create();
+  await integration.prepareStart({});
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  attachment.runtimeReady = true;
+  integration.afterRuntimeStarted();
+  const proxy = integration.proxy;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  if (prompted) integration.handleMainPrompt();
+  attachment.beginClose();
+  assert.equal(fixture.preparations[0].disposed, true);
+  assert.equal(proxy.getPipePath(), undefined);
+  integration.handleMainPrompt();
+  assert.equal(integration.attachmentWaiter, undefined, 'shutdown must not start another confirmation timer');
+  t.mock.timers.tick(1500);
+  assert.equal(attachment.state, 'cancelled');
+  assert.deepEqual(fixture.warnings, []);
+  assert.deepEqual(fixture.commands, []);
+  attachment.endClose(true); // Verified shutdown failed; the runtime remains usable.
+  integration.handleMainPrompt(); integration.handleInputChanged(); integration.setActive(true);
+  assert.equal(attachment.state, 'failed');
+  assert.equal(integration.attachmentWaiter, undefined);
+  assert.deepEqual(fixture.commands, []);
+  attachment.begin('vscode-r'); integration.requestAttachment();
+  await waitFor(() => fixture.commands.length === 1);
+  assert.equal(fixture.preparations.length, 2, 'explicit Retry starts fresh attachment work');
+});
+
+test('permanent closure prevents delayed reattachment preparation from submitting a hidden command', { skip: !windows }, async t => {
+  const { createTerminal } = require('../helpers/submission-terminal.cjs');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const preparation = Promise.withResolvers(), started = Promise.withResolvers(), shutdown = Promise.withResolvers();
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {
+    prepareAttachment: () => { started.resolve(); return preparation.promise; },
+  });
+  const { terminal, commands } = createTerminal();
+  terminal.extensionPath = path.resolve(__dirname, '../..');
+  terminal.rProcess = { sessionId: randomUUID() };
+  terminal.attachment = new SessionAttachment(true);
+  terminal.attachment.runtimeReady = true;
+  const integration = fixture.create(terminal.runtimeHostAdapter);
+  integration.handleRuntimeState(); integration.handleMainPrompt();
+  await started.promise;
+  terminal.runtimeBackend.getReconnectInfo = () => ({ sessionId: terminal.rProcess.sessionId });
+  terminal.runtimeBackend.closeAndWait = () => shutdown.promise;
+  const closing = assert.rejects(terminal.forceClose(), /shutdown failed/);
+  assert.equal(terminal.attachment.closing, true);
+  let disposed = false;
+  preparation.resolve({ attachmentId: 'delayed', command: 'source("late.R")', dispose() { disposed = true; } });
+  await waitFor(() => !integration.reconnectInFlight);
+  integration.handleMainPrompt();
+  assert.equal(disposed, true);
+  assert.deepEqual(commands, []);
+  assert.equal(integration.attachmentWaiter, undefined);
+  shutdown.reject(Error('shutdown failed')); await closing;
+  assert.equal(terminal.attachment.closing, false);
+  assert.equal(terminal.attachment.state, 'failed');
+  integration.handleMainPrompt(); integration.handleInputChanged(); integration.setActive(true);
+  assert.deepEqual(commands, []);
+  assert.deepEqual(fixture.warnings, []);
 });
 
 test("missing plot backend preference falls back to auto in the R launch environment", async (t) => {

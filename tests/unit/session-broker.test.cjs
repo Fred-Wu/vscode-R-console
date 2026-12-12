@@ -125,6 +125,90 @@ test('cancelled preparation cannot issue a delayed retry', async () => {
   assert.equal(calls, 1);
 });
 
+for (const mode of ['attach', 'shutdown']) for (const stalledStage of mode === 'attach' ? [1, 2, 3] : [1, 2]) {
+  test(`cancelled ${mode} stage ${stalledStage} reserves its native worker while the next group progresses`, async t => {
+    const entries = Array.from({ length: 8 }, identity), requests = [];
+    const controller = new AbortController();
+    let stalled;
+    const f = fixture(({ id, stage, worker, reply }) => {
+      const index = id & 65535;
+      requests.push({ index, stage, worker });
+      if (index === 0 && stage === stalledStage) { stalled = { worker, reply }; return; }
+      assert.notEqual(worker, stalled?.worker, 'a cancelled request still occupies its native worker');
+      reply(stage === 1 ? entries[index] : Buffer.alloc(32, stage));
+    });
+    const selection = f.selection(mode);
+    t.after(() => selection.helper.dispose());
+    const cancelled = assert.rejects(selection.prepare(entries[0], controller.signal,
+      stalledStage === 3 ? async read => { await read(); } : undefined), /cancelled/);
+    const healthy = entries.slice(1).map(entry => selection.prepare(entry));
+    // Consume rejections immediately even if the scheduling assertion fails.
+    const completed = Promise.allSettled(healthy);
+    await tick();
+    assert.ok(stalled);
+    assert.equal(requests.some(request => request.index >= 4), false);
+    controller.abort();
+    await cancelled;
+    const results = await completed;
+    assert.ok(results.every(result => result.status === 'fulfilled'));
+    assert.equal(requests.filter(request => request.stage === 2 && request.index >= 4).length, 4);
+    // Drain the cancelled reply and prove the same native worker can be used again.
+    const retired = stalled; stalled = undefined;
+    retired.reply(stalledStage === 1 ? entries[0] : Buffer.alloc(32));
+    await tick();
+    if (mode === 'attach') {
+      const retry = await results[0].value.retry();
+      retry.credential.fill(0);
+      assert.equal(requests.at(-1).worker, retired.worker);
+    }
+    for (const result of results) { result.value.credential.fill(0); result.value.release(); }
+    await tick();
+    assert.equal(f.launches.length, 1);
+    assert.equal(f.launches[0].child.exitCode, 0);
+  });
+}
+
+test('cancelling all native workers postpones the next group budget until a worker actually finishes', async t => {
+  const entries = Array.from({ length: 5 }, identity), stalled = [];
+  const controller = new AbortController();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const f = fixture(({ id, stage, input, reply }) => {
+    const index = id & 65535;
+    if (index < 4) stalled.push(reply);
+    else {
+      assert.equal(Number(input.readBigUInt64LE()), 130000, 'the next group gets a fresh budget');
+      reply(stage === 1 ? entries[index] : Buffer.alloc(32));
+    }
+  });
+  const selection = f.selection();
+  t.after(() => selection.helper.dispose());
+  const cancelled = Promise.allSettled(entries.slice(0, 4).map(entry => selection.prepare(entry, controller.signal)));
+  const healthy = selection.prepare(entries[4]);
+  await tick();
+  assert.equal(stalled.length, 4);
+  controller.abort();
+  assert.ok((await cancelled).every(result => result.reason.name === 'AbortError'));
+  t.mock.timers.tick(15000);
+  stalled[0](entries[0]);
+  const result = await healthy;
+  result.credential.fill(0); result.release();
+  assert.equal(f.launches.length, 1);
+});
+
+test('helper exit releases cancelled worker reservations and fails queued sessions without respawning', async t => {
+  const controller = new AbortController(), entries = Array.from({ length: 5 }, identity);
+  const f = fixture(() => {}), selection = f.selection();
+  t.after(() => selection.helper.dispose());
+  const cancelled = Promise.allSettled(entries.slice(0, 4).map(entry => selection.prepare(entry, controller.signal)));
+  const queued = assert.rejects(selection.prepare(entries[4]), { stage: 'helper' });
+  await tick();
+  controller.abort();
+  assert.ok((await cancelled).every(result => result.reason.name === 'AbortError'));
+  close(f.launches[0].child, 1);
+  await queued;
+  assert.equal(f.launches.length, 1);
+});
+
 test('stalled pipe requests cannot obstruct healthy requests before and after expiry', async t => {
   const stalled = [];
   const f = fixture(({ args, id, reply }) => {

@@ -399,6 +399,12 @@ attachment and process exit. Reattachment retries use the same helper within
 their original group's deadline, including after terminal creation. Detached
 shutdown performs one retrieval and connection attempt per session.
 
+Cancelling a caller settles its preparation immediately, but a native worker remains
+reserved until its outstanding reply is drained or the helper exits. Healthy members
+of later groups use available workers without waiting for the cancelled request.
+If every worker remains occupied, the next group's deadline starts only when a
+worker becomes available. Cancellation does not change the runtime broker protocol.
+
 The runtime helper stays available for pending groups and eligible reattachment
 retries. Each session releases its use of the helper on completion, final failure,
 cancellation or expiry of its original group deadline. The helper exits after all
@@ -1387,6 +1393,12 @@ Permanent closure of an attached persistent console uses the same verified shutd
 procedure for manager actions, terminal and editor-tab closure, and keyboard closure.
 Concurrent close requests share one operation. Runtime shutdown completes before
 frontend resources and saved replay are removed. Failed operations remain retryable.
+The extension resolves the runtime identity before selecting the shutdown path,
+including for newly started consoles whose initial vscode-R attachment is pending.
+Ctrl+D enters the same coordinator. Closure retires pending attachment preparation
+and confirmation, and late main prompts cannot restart them. If shutdown fails,
+explicit Retry can restart the cancelled attachment; an already accepted vscode-R
+connection remains available until runtime shutdown succeeds.
 
 An attached console sends the shutdown frame through its authenticated runtime
 connection. On Windows, confirmed closure cancels pending attachment and queued

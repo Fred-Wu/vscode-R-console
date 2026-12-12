@@ -224,12 +224,14 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.reconnectPending = Boolean(host.rProcess);
     this.mainPromptObserved = !this.reconnectPending;
     if (windows && host.attachment) host.attachment.onClosing = () => {
+      const pendingAttachment = !this.currentReference();
+      this.initialBootstrapPending = false;
       this.cancelAttachmentWait();
       this.finishManualAttach(false);
       this.releasePreparation();
-      if (this.reconnectPending) {
+      if (pendingAttachment) {
         this.reconnectRetryBlocked = true;
-        if (this.submitted) this.clearConnection();
+        this.clearConnection();
       }
     };
   }
@@ -405,6 +407,10 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
   override handleMainPrompt(): void {
     this.mainPromptObserved = true;
+    if (windows && this.host.attachment?.closing) {
+      this.reconnectCommandRunning = false;
+      return;
+    }
     if (this.initialBootstrapPending) {
       this.initialBootstrapPending = false;
       this.releasePreparation();

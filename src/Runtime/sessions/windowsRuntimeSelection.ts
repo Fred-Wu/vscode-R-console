@@ -53,7 +53,7 @@ export class WindowsRuntimeSelection {
   }
 
   private pump(): void {
-    if (!this.remaining && this.initial.length) {
+    if (!this.remaining && this.initial.length && this.free.length) {
       const group = this.initial.splice(0, 4);
       this.remaining = group.length;
       const deadline = Date.now() + WINDOWS_BROKER_BUDGET_MS;
@@ -65,7 +65,12 @@ export class WindowsRuntimeSelection {
     this.queue.sort((a, b) => a.deadline - b.deadline);
     while (this.queue.length && this.free.length) {
       const job = this.queue.shift()!, worker = this.free.pop()!;
-      void job.run(worker).finally(() => { this.free.push(worker); this.pump(); });
+      void job.run(worker).finally(() => {
+        // A cancelled caller no longer holds up its group, but its native worker
+        // stays reserved until the reply is drained or the helper is disposed.
+        void this.helper.waitForWorker(worker).then(() => { this.free.push(worker); this.pump(); });
+        this.pump();
+      });
     }
   }
 

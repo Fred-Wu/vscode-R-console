@@ -96,6 +96,40 @@ test('Windows broker helpers consolidate real startup, discovery, reattachment a
     return records;
   }
   await start(4);
+  await t.test('cancelled stalled retrieval leaves the next healthy group free to use available native workers', { timeout: 10000 }, async t => {
+    const silentInfo = { sessionId: randomUUID(), pid: process.pid };
+    const sockets = new Set(), received = Promise.withResolvers();
+    const silent = net.createServer(socket => {
+      sockets.add(socket);
+      socket.on('data', () => received.resolve());
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise((resolve, reject) => {
+      silent.once('error', reject);
+      silent.listen(`\\\\.\\pipe\\r-console-key-${silentInfo.sessionId}`, resolve);
+    });
+    const selected = reader.runtimeSelection('attach'), controller = new AbortController();
+    const handles = [];
+    t.after(() => {
+      controller.abort();
+      for (const handle of handles) { handle.credential.fill(0); handle.release(); }
+      for (const socket of sockets) socket.destroy();
+      return new Promise(resolve => silent.close(resolve));
+    });
+    const before = launches.length;
+    const cancelled = assert.rejects(selected.prepare(silentInfo, controller.signal), { name: 'AbortError' });
+    const healthy = runtimes.map(runtime => selected.prepare(backend.getReconnectInfo(runtime.handle)).then(handle => {
+      handles.push(handle); return handle;
+    }));
+    const completed = Promise.all(healthy);
+    // All four workers have started: one is blocked in native broker I/O.
+    await Promise.all([received.promise, ...healthy.slice(0, 3)]);
+    const started = performance.now();
+    controller.abort(); await cancelled;
+    await completed;
+    assert.ok(performance.now() - started < 5000, 'the next group must not wait for the cancelled 15-second broker deadline');
+    assert.equal(launches.length - before, 1, 'cancellation does not launch another helper');
+  });
   await t.test('discovery retains healthy runtimes and continues to the next group after a silent broker times out', async t => {
     const healthy = runtimes.map(runtime => runtime.handle.sessionId).sort();
     // Discovery sorts pipe names. Put the silent broker with the first three live runtimes.

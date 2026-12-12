@@ -3044,8 +3044,11 @@ export class RTerminal implements vscode.Pseudoterminal {
     }
     this.writeEmitter.fire("\r\n");
     try {
-      await this.forceClose();
-      this.closeEmitter.fire(0);
+      if (this.requestPermanentClose) await this.requestPermanentClose();
+      else {
+        await this.forceClose();
+        this.closeEmitter.fire(0);
+      }
     } catch (error) {
       void vscode.window.showErrorMessage(`Could not close R Console: ${String(error)}. Its session record has been kept.`);
     }
@@ -3070,10 +3073,15 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   private permanentClose: Promise<void> | undefined;
+  requestPermanentClose?: () => Promise<void>;
 
   forceClose(selection?: WindowsRuntimeSelection): Promise<void> {
     if (this.permanentClose) return this.permanentClose;
-    const closing = this.forceCloseInternal(selection);
+    const ownsClose = !!this.attachment && !this.attachment.closing;
+    if (ownsClose) this.attachment.beginClose();
+    const closing = this.forceCloseInternal(selection).finally(() => {
+      if (ownsClose) this.attachment.endClose(this.isRunning());
+    });
     this.permanentClose = closing;
     void closing.catch(() => {
       if (this.permanentClose === closing) this.permanentClose = undefined;

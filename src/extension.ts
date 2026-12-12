@@ -1088,6 +1088,7 @@ function createConsoleRecord(
   record.pidSubscription = rTerminal.onDidChangePid((pid) => {
     updateConsoleRecordPid(record, pid);
   });
+  rTerminal.requestPermanentClose = async () => { await closeConsoleRecordPermanently(record); };
 
   const cleanupEndedSessions = (): void => {
     if (!newSession || !rTerminal.attachment.runtimeReady) return;
@@ -1155,6 +1156,7 @@ function disposeConsoleRecord(record: ConsoleRecord): void {
   record.rTerminal.attachment.onFailure = undefined;
   record.rTerminal.attachment.onReady = undefined;
   record.rTerminal.attachment.onRuntimeReady = undefined;
+  record.rTerminal.requestPermanentClose = undefined;
   record.rTerminal.setVscodeRSessionTerminal(undefined);
   rTerminalToRecord.delete(record.rTerminal);
 
@@ -1172,8 +1174,15 @@ function disposeConsoleRecord(record: ConsoleRecord): void {
 }
 
 async function closeConsoleRecordPermanently(record: ConsoleRecord, selection?: WindowsRuntimeSelection): Promise<boolean> {
-  const terminalToDispose = record.terminal;
   record.sessionId ??= getPersistentSessionIdForRecord(record);
+  if (process.platform === "win32" && !selection && persistentRegistry && record.sessionId) {
+    const session = collectManagedPersistentSessions().find(item => item.attachedRecord === record);
+    if (session) {
+      await closeWindowsSessions([session], undefined);
+      return !rTerminalToRecord.has(record.rTerminal);
+    }
+  }
+  const terminalToDispose = record.terminal;
   try {
     const closing = record.rTerminal.forceClose(selection);
     trackTerminalCleanup(closing);
@@ -1252,10 +1261,6 @@ async function handleRunningConsoleClose(record: ConsoleRecord): Promise<void> {
     );
 
     if (result === "Close" || !record.rTerminal.requiresCloseConfirmation()) {
-      if (process.platform === "win32" && persistentRegistry && record.sessionId) {
-        const session = collectManagedPersistentSessions().find(item => item.attachedRecord === record);
-        if (session) { await closeWindowsSessions([session], undefined); return; }
-      }
       await closeConsoleRecordPermanently(record);
       return;
     }

@@ -16,6 +16,8 @@ This update addresses these issues with the following changes.
 
 - Limited console output saving to once per detachment, extension restart, VS Code reload or closure.
 - Reduced helper launches when starting consoles, discovering persistent sessions, reattaching persistent R consoles and permanently closing detached sessions.
+- Fixed healthy sessions waiting behind a cancelled session retrieval.
+- Fixed Ctrl+D and direct console closure bypassing attachment cancellation, including newly started consoles still waiting for vscode-R attachment. Late prompts can no longer restart cancelled attachment confirmation during shutdown.
 - Prioritised persistent console reconnection over saved output restoration.
 - Fixed duplicate error notifications when reconnecting to a Windows R console with saved output.
 - Fixed missing notifications when the session manager finds no persistent consoles after a helper launch failure.

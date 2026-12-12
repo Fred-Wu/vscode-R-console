@@ -5,6 +5,7 @@ import { nativeHostLaunchFailure, SessionFailure, spawnNativeHost, withNativeHos
 type Mode = "attach" | "shutdown" | "security";
 type Pending = {
   stage: number; pid: number; deadline: number;
+  worker: number; sent: boolean; settled: Promise<void>; complete: () => void;
   finish: (error?: Error, bytes?: Buffer) => void;
 };
 
@@ -18,7 +19,7 @@ export class WindowsHelper {
   private error?: Error;
   private sequence = 0;
   private readonly pending = new Map<number, Pending>();
-  private readonly retired = new Set<number>();
+  private readonly retired = new Map<number, Pending>();
   private carry: Buffer = Buffer.alloc(0);
   private readonly purpose: "key" | "attachment";
 
@@ -27,6 +28,12 @@ export class WindowsHelper {
   }
 
   get failed(): boolean { return !!this.error; }
+
+  /** Cancellation settles the caller before a sent request leaves its native worker. */
+  async waitForWorker(worker: number): Promise<void> {
+    await Promise.all([...this.pending.values(), ...this.retired.values()]
+      .filter(item => item.sent && item.worker === worker).map(item => item.settled));
+  }
 
   private launch(): Promise<void> {
     return this.launching ??= withNativeHostLaunch(this.file, () => {
@@ -51,15 +58,17 @@ export class WindowsHelper {
     try {
       while (data.length - offset >= 16) {
         const id = data.readUInt32LE(offset), size = data.readUInt32LE(offset + 4);
-        const item = this.pending.get(id);
+        const pending = this.pending.get(id);
+        const item = pending ?? this.retired.get(id);
         const pid = data.readUInt32LE(offset + 8), stage = data[offset + 12], status = data[offset + 13];
         if (size > MAX_REPLY || status > 1 || data.readUInt16LE(offset + 14) ||
-            (!item && !this.retired.has(id)) || (item && (stage !== item.stage || pid !== item.pid))) {
+            !item || stage !== item.stage || pid !== item.pid) {
           return this.dispose(new SessionFailure(this.purpose, "invalid"));
         }
         if (data.length - offset < 16 + size) break;
         const bytes = data.subarray(offset + 16, offset + 16 + size);
-        if (item) {
+        item.complete();
+        if (pending) {
           if (Date.now() >= item.deadline) item.finish(new SessionFailure(this.purpose, "timeout"));
           else if (status) item.finish(classifyBrokerFailure(bytes, this.purpose) ?? new SessionFailure(this.purpose, "helper"));
           else if (stage === 1 ? !size : size !== (stage === 5 ? 0 : 32)) item.finish(new SessionFailure(this.purpose, "invalid"));
@@ -92,20 +101,28 @@ export class WindowsHelper {
     frame[16] = stage; frame[17] = worker;
     frame.write(typeof target === "string" ? target.slice(securityPrefix.length) : target.sessionId, 20, "ascii");
     return new Promise<Buffer>((resolve, reject) => {
+      let complete!: () => void;
+      const settled = new Promise<void>(resolve => { complete = resolve; });
       const finish = (error?: Error, bytes?: Buffer) => {
         this.pending.delete(id);
         clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
         if (error) reject(error); else resolve(bytes!);
       };
-      const cancel = (error: Error) => { this.retired.add(id); finish(error); };
+      const cancel = (error: Error) => {
+        if (item.sent) this.retired.set(id, item);
+        else complete();
+        finish(error);
+      };
       const abort = () => cancel(new DOMException("Session request cancelled", "AbortError"));
       const timer = setTimeout(() => cancel(new SessionFailure(this.purpose, "timeout")), deadline - Date.now());
       signal?.addEventListener("abort", abort, { once: true });
-      this.pending.set(id, { stage, pid, deadline, finish });
+      const item: Pending = { stage, pid, deadline, worker, sent: false, settled, complete, finish };
+      this.pending.set(id, item);
       void this.launch().then(() => {
         if (!this.pending.has(id)) return;
         if (Date.now() >= deadline) return cancel(new SessionFailure(this.purpose, "timeout"));
+        item.sent = true;
         this.child!.stdin!.write(frame);
       }).catch(() => this.dispose(new SessionFailure(this.purpose, "helper")));
     });
@@ -114,7 +131,9 @@ export class WindowsHelper {
   dispose(error?: Error): void {
     if (this.error) return;
     this.error = error ?? new SessionFailure(this.purpose, "helper");
-    for (const item of this.pending.values()) item.finish(this.error);
+    for (const item of this.pending.values()) { item.complete(); item.finish(this.error); }
+    for (const item of this.retired.values()) item.complete();
+    this.retired.clear();
     this.carry.fill(0);
     const child = this.child;
     if (!child || child.exitCode !== null || child.signalCode !== null) return;

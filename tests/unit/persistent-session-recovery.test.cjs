@@ -86,7 +86,7 @@ async function fixture() {
     './Language/consoleLspClient': {}, './Terminal/history': {}, './Terminal/rTerminal/options': { windowsAttachmentOptions: async () => ({ rPath: '/R', rArgs: [] }) },
     './Terminal/rTerminal/legacySessionNotice': {}, './Runtime/sessions/sessionRegistryKey': {}, './Runtime/backend/runtimeBackend': { getBundledRustSidecarPath: () => '/helper' },
     './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, {}, ['persistentRegistry', 'closePersistentSessions', 'handleRunningConsoleClose', 'closeConsoleRecordPermanently', 'managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
+  }, {}, ['persistentRegistry', 'createConsoleRecord', 'closePersistentSessions', 'handleRunningConsoleClose', 'closeConsoleRecordPermanently', 'managePersistentSessions', 'attachPersistentSessions', 'collectManagedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachmentFailures', 'attachmentOperations']);
   await api.activate(context);
   await new Promise(resolve => setImmediate(resolve));
   function add(id, outcome) {
@@ -95,7 +95,7 @@ async function fixture() {
     api.persistentSessionRecords.set(id, entry);
     return { sessionId: id, entry, attached: false, pid: entry.terminal.runtime.pid };
   }
-  return { ...api, add, context, errors, picks, confirmations, commands, starts, retries, closed, outcomes, closeErrors, initialPipes, retryPipes,
+  return { ...api, Terminal, add, context, errors, picks, confirmations, commands, starts, retries, closed, outcomes, closeErrors, initialPipes, retryPipes,
     chooseError: fn => { chooseError = fn; }, choosePick: fn => { choosePick = fn; }, chooseConfirmation: fn => { chooseConfirmation = fn; } };
 }
 
@@ -270,10 +270,65 @@ test('ordinary close retains identity and replay while shutdown is pending', asy
   const closing = f.closeConsoleRecordPermanently(record);
   assert.equal(f.persistentSessionRecords.has('pending-close'), true);
   assert.equal(f.rTerminalToRecord.has(record.rTerminal), true);
+  await new Promise(resolve => setImmediate(resolve));
   finish();
   assert.equal(await closing, true);
   assert.equal(f.persistentSessionRecords.has('pending-close'), false);
 });
+
+for (const route of ['panel', 'editor', 'keyboard']) for (const fails of [false, true]) {
+  test(`${route} closure coordinates a new console with pending vscode-R attachment (shutdown fails=${fails})`,
+    { skip: process.platform !== 'win32' }, async () => {
+      const f = await fixture(), id = 'new-session';
+      const { entry } = f.add(id, 'pending');
+      f.persistentSessionRecords.delete(id);
+      const attachment = new SessionAttachment(false);
+      attachment.runtimeReady = true;
+      const terminal = new f.Terminal(entry.terminal.options, '/extension', entry.terminal, undefined, undefined, attachment);
+      const record = f.createConsoleRecord(terminal, { kind: route === 'editor' ? 'editor' : 'panel' }, true);
+      assert.equal(record.sessionId, undefined, 'initial attachment has not assigned the cached identity');
+      const guards = new Set(), shutdown = Promise.withResolvers();
+      f.persistentRegistry.beginClose = entry => {
+        guards.add(entry.terminal.runtime.sessionId);
+        return () => guards.delete(entry.terminal.runtime.sessionId);
+      };
+      terminal.forceClose = async () => {
+        assert.equal(attachment.closing, true);
+        assert.equal(guards.has(id), true);
+        await shutdown.promise;
+        if (fails) throw Error('shutdown unavailable');
+        terminal.running = false;
+      };
+      const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+        vscode: { EventEmitter: class {}, window: { showWarningMessage: async () => 'Yes' } },
+        './rTerminal/lang': {}, './rTerminal/runtime': {},
+      });
+      terminal.writeEmitter = { fire() {} };
+      terminal.closeEmitter = { fire() { assert.fail('the coordinator owns view closure'); } };
+      const closing = route === 'keyboard' ? RTerminal.prototype.confirmAndClose.call(terminal) : f.handleRunningConsoleClose(record);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(record.sessionId, id);
+      assert.equal(attachment.closing, true);
+      assert.deepEqual(await attachment.result, { status: 'cancelled' });
+      assert.equal(guards.has(id), true);
+      attachment.ready();
+      assert.equal(attachment.state, 'cancelled', 'late attachment acceptance cannot revive the closing console');
+      assert.equal(f.rTerminalToRecord.has(terminal), true);
+      shutdown.resolve(); await closing;
+      assert.equal(guards.size, 0);
+      assert.equal(attachment.closing, false);
+      assert.equal(f.rTerminalToRecord.has(terminal), fails);
+      assert.equal(f.persistentSessionRecords.has(id), fails);
+      assert.equal(f.errors.length, fails ? 1 : 0);
+      if (fails) {
+        assert.equal(attachment.state, 'failed');
+        f.outcomes.set(id, undefined);
+        await f.managePersistentSessions(f.context, { action: 'retry', sessionIds: [id] });
+        assert.deepEqual(f.retries, [id]);
+        assert.equal(attachment.state, 'ready');
+      } else assert.equal(terminal.requestPermanentClose, undefined);
+    });
+}
 
 test('confirmed Close invalidates pending preparation for only its own runtime', { skip: process.platform !== 'win32' }, async () => {
   const f = await fixture(), first = f.add('closing'), peer = f.add('peer');
