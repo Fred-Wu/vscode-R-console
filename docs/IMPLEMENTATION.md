@@ -376,26 +376,34 @@ Reconnect uses `RuntimeSessionReconnectInfo`:
 
 `RustSidecarRuntimeBackend.reconnect(...)` creates a new
 `RuntimeSessionHandle` around that information and authenticates a connection
-to the existing backend's loopback TCP server. Each connection obtains its
-credential from the protected runtime broker and clears that operation's buffer
-when authentication completes or fails. Backend session state retains only
-non-secret connection identity. The initial connection uses the generated startup
-credential for its bounded authentication operation and releases it on completion
-or cancellation. Runtime reattachment allows up to three sequential attempts,
-including credential retrieval. Each attempt validates the runtime identity and
-protocol, authenticates TCP and waits for the ordered `backend-ready`,
-`host-connected` and live `session-state` confirmation. Temporary failures
-wait 100 ms before the next attempt. Protocol incompatibility and invalid
-authentication fail immediately.
+to the existing backend's loopback TCP server. Every reattachment attempt reads
+current connection information from the protected runtime broker, validates the
+runtime identity and protocol, and retrieves a fresh credential copy. The extension
+authenticates TCP and waits for the ordered `backend-ready`, `host-connected` and
+live `session-state` confirmation. The credential buffer is cleared when
+authentication completes or fails. Backend session state retains only non-secret
+connection identity. The initial connection uses the generated startup credential
+for its bounded authentication operation and releases it on completion or cancellation.
+
+Runtime reattachment allows up to three sequential attempts, including broker
+retrieval failures, with a 100 ms delay between temporary failures. Protocol
+incompatibility and invalid authentication fail immediately.
 
 On Windows, registration has a 15-second broker deadline starting when the
-runtime supplies its startup information. Reattachment and detached shutdown
-process the selection in groups of up to four, with one 15-second retrieval
-deadline per group. Each session can connect as soon as its information arrives.
-The next group starts when retrieval for the previous group finishes or expires.
-TCP confirmation, vscode-R attachment and process exit proceed independently.
-Reattachment retries use the same helper and the original group's remaining time,
-including after terminal creation. Detached shutdown has no automatic retry loop.
+runtime supplies its startup information. One runtime helper serves each confirmed
+reattachment or detached shutdown selection. Retrieval runs in groups of up to
+four sessions, with a shared 15-second deadline per group. Each completed session
+preparation proceeds independently. The next group starts when retrieval for the
+current group finishes or expires, independently of TCP confirmation, vscode-R
+attachment and process exit. Reattachment retries use the same helper within
+their original group's deadline, including after terminal creation. Detached
+shutdown performs one retrieval and connection attempt per session.
+
+The runtime helper stays available for pending groups and eligible reattachment
+retries. Each session releases its use of the helper on completion, final failure,
+cancellation or expiry of its original group deadline. The helper exits after all
+selected sessions have released it. Runtime socket confirmation and shutdown exit
+checks have their own timeouts.
 
 Unix broker requests, TCP authentication and live-state confirmation
 each have a three-second timeout. A failed socket is closed before the next
@@ -613,17 +621,21 @@ requests begin after that message arrives. The proxy admits at most eight
 pending connections, each with a three-second deadline and a 16 MiB line limit.
 vscode-R validates the forwarded attachment handshake.
 
-On Windows, the first new proxy in an attachment selection starts a separate
-`--secure-session-pipes` helper. It applies a protected DACL granting access only
-to the current user and denying network logons. All instances of a named pipe
-share that descriptor. Each request has its own 3.5-second deadline. The proxy
-closes connections accepted during setup and publishes its endpoint only after
-successful acknowledgement. Failure or cancellation closes the listener.
+On Windows, each confirmed attachment selection owns a `PipeSecuritySelection`.
+Each session reuses a live secured proxy or creates its pipe on demand. The first
+pipe requiring security starts a separate `--secure-session-pipes` helper shared
+by all selected consoles, including later runtime groups. It applies a protected
+DACL granting access only to the current user and denying network logons. All
+instances of a named pipe share that descriptor. Each security request has a
+3.5-second deadline, including time queued for the helper. The proxy closes
+connections accepted during setup and publishes its endpoint after successful
+acknowledgement. Failure or cancellation closes the listener.
 
-The helper serves all selected consoles, including later groups. It exits once
-all initial pipe decisions and security requests have completed, failed or been
-cancelled. It never waits for R to become idle or for a possible retry. Reusing
-a live secured proxy needs no helper. Each new selection owns its own requests.
+Each session can proceed as soon as its own runtime and secured pipe are ready.
+The helper exits once all selected sessions have resolved their initial pipe
+requirements and all submitted security requests have completed, failed or been
+cancelled. Its lifetime is independent of the R prompt and integration acceptance.
+Each subsequent explicit attachment selection owns a separate security operation.
 On Unix the socket resides in a private directory with owner-only permissions.
 
 Forwarding follows Node's [stream backpressure contract](https://nodejs.org/api/stream.html#event-drain):
@@ -648,21 +660,21 @@ respectively; vscode-R's managed bootstrap configures the corresponding sess opt
 Reconnection refreshes both variables from the current configuration before
 sourcing the newly prepared managed bootstrap.
 Inherited `SESS_DISCOVERY_FILE` values are cleared during environment preparation.
-After a window reload, Windows starts preparing the proxy when live runtime
-state arrives, even for a busy or unfocused console. Detached consoles in the
-same window can reuse a live proxy. The managed command waits for an empty
-main prompt. The console rechecks queued input and submission state immediately
-before sending it. The 1.5-second confirmation period starts when the command
-returns to the main prompt.
+Windows resolves each selected session's pipe requirements when authenticated
+live runtime state arrives, regardless of console focus or R execution state.
+The managed R command waits for an empty main prompt. The console rechecks queued
+input and submission state immediately before sending it. The 1.5-second
+confirmation period starts when the command returns to the main prompt.
 
-A Windows attachment allows up to three attempts on the same secured pipe if
-preparation fails before submission. A lost proxy, uncertain delivery or a
-confirmation timeout retires the endpoint. A replacement is created only on
-explicit **Retry**, a new manager attachment or a manual **Attach R Session**
-request through vscode-R. Several sessions selected for Retry share one new security
-helper if any need replacement pipes. No spare endpoints are reserved. Focus
-selects connected sessions and can advance pending work. It cannot restart a
-failed attachment. Failure leaves R input and output available.
+A Windows integration attachment allows up to three attempts. An automatic retry
+requires a usable secured proxy and a preparation failure before command submission.
+A lost proxy, uncertain delivery or a confirmation timeout retires the endpoint.
+Creating a replacement requires explicit **Retry**, a new manager attachment or a
+manual **Attach R Session** request through vscode-R, regardless of the remaining
+automatic attempt count. Sessions selected together share one security operation,
+which launches a helper only when a fresh pipe needs security. Focus selects connected
+sessions and can advance pending work. Failed attachments require explicit recovery.
+Console input and output remain available during integration preparation and recovery.
 
 On Unix, a failed attempt retires its proxy before the next attempt. Refocusing
 the console can start another recovery cycle. On all platforms, cancellation,
@@ -1088,20 +1100,20 @@ On Windows, one registration helper stores the launch options and reads the
 connection information. Once registration is acknowledged, a retry requests
 only the missing information.
 
-One `--session-requests` helper serves the entire Windows selection in either
-`attach` or `shutdown` mode. Every reattachment attempt and detached shutdown
-requests the current connection information from the running R session, even
-immediately after discovery. The helper verifies the broker's identity and
-the extension validates the session ID, PID, port and protocol version before
-requesting a fresh credential. The extension opens the TCP connection directly.
-The session manager keeps records for display and selection. Reconnection
-does not use a cached address.
+`WindowsRuntimeSelection` owns one `--session-requests` helper in `attach` or
+`shutdown` mode for the entire confirmed selection. The session manager's records
+supply session identity, launch options and display state. Every reattachment
+attempt and detached shutdown obtains its connection address on demand through
+`RCI1`. The extension validates the returned session ID, PID, port and protocol
+version, then requests a credential copy through `RCA1` and opens TCP directly.
+Discovery results and earlier connection attempts are not used as an address cache.
 
-The helper retrieves a replay key only after the extension validates the
-encrypted replay envelope, once per restore. A socket retry repeats the live
-connection and credential requests within the original deadline. It never
-requests the replay key again. If the helper fails, completed results remain
-usable and unfinished sessions require explicit Retry.
+In attachment mode, `RCK1` retrieves a replay key once per restore after validation
+of the encrypted replay envelope. Runtime authentication retries repeat `RCI1` and
+`RCA1` within the original group deadline. Replay restoration is separate from
+those retries. Shutdown mode permits connection and credential requests only.
+Helper failure preserves completed results and leaves unfinished sessions available
+for explicit **Retry**. Each explicit retry selection owns a new shared helper.
 
 The helper holds the pipe while checking the server PID and comparing the
 server's Windows user SID with its own.
@@ -1380,10 +1392,10 @@ connection. On Windows, confirmed closure cancels pending attachment and queued
 replay saves for those sessions. A write that has already truncated its file
 settles before cleanup of that file. Permanent closure never initiates a save.
 
-All selected detached Windows consoles share one shutdown helper. Each uses
-verified connection information and a fresh credential to send the same frame
-as soon as it can authenticate. The detached socket has a two-second inactivity
-timeout. Each process has an independent five-second exit check. Both paths
+Detached Windows closure uses the shared runtime selection described in section 2.2.
+Each session retrieves live connection information and a credential copy, then sends
+the shutdown frame as soon as it authenticates. The detached socket has a two-second
+inactivity timeout. Each process has an independent five-second exit check. Both paths
 wait for the known R process to exit before deleting its persistent record and
 cleaning up the console's sess proxy. Shutdown failure keeps the record and
 reports the failure. Process-exit verification runs programmatically within the
