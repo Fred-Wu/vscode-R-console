@@ -574,12 +574,12 @@ export class PersistentSessionStorage {
   }
 
   /** Optional output is retrieved only for the selected discovered runtime. */
-  async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader): Promise<PersistedConsoleRecord> {
+  async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader, signal?: AbortSignal): Promise<PersistedConsoleRecord> {
     if (this.disposed) return entry;
     entry = runtimeOnlyRecord(entry) ?? entry;
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) return entry;
-    return await this.replay.load(identity, entry, readKey) ?? entry;
+    return await this.replay.load(identity, entry, readKey, signal) ?? entry;
   }
 
   runtimeSelection(mode: "attach" | "shutdown"): WindowsRuntimeSelection {
@@ -593,8 +593,9 @@ export class PersistentSessionStorage {
     if (!current()) throw new DOMException("Session reattachment cancelled", "AbortError");
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
-    const connection = await selection.prepare(identity, signal, async read => {
-      entry = await this.restoreReplay(entry, () => current() ? read() : Promise.resolve(undefined));
+    const connection = await selection.prepare(identity, signal, async (read, replaySignal) => {
+      const restored = await this.restoreReplay(entry, () => current() ? read() : Promise.resolve(undefined), replaySignal);
+      if (current() && !replaySignal?.aborted) entry = restored;
     });
     if (!current()) {
       connection.credential.fill(0);

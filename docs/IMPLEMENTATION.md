@@ -1421,9 +1421,12 @@ does not start a helper, and another launch failure keeps background attempts bl
 until a later explicit action succeeds.
 
 An attached console sends the shutdown frame through its authenticated runtime
-connection. On Windows, confirmed closure cancels pending attachment and queued
-replay saves for those sessions. A write that has already truncated its file
-settles before cleanup of that file. Permanent closure never initiates a save.
+connection. On Windows, confirmed closure cancels pending attachment, queued and
+active replay reads, and queued replay saves for those sessions. Replay readers
+check cancellation after asynchronous operations and before decryption and decoding;
+cancelled reads clear their secret buffers and finish without error notifications.
+A write that has already truncated its file settles before cleanup of that file.
+Permanent closure never initiates a save.
 
 Detached Windows closure uses the shared runtime selection described in section 2.2.
 Each session retrieves live connection information and a credential copy, then sends

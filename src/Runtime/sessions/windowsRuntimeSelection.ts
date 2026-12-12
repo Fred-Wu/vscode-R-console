@@ -13,7 +13,7 @@ export type PreparedSessionAttachment = RuntimeAccess & {
   release: () => void;
 };
 type Job = { deadline: number; run: (worker: number) => Promise<void> };
-type Replay = (read: () => Promise<Buffer | undefined>) => Promise<void>;
+type Replay = (read: () => Promise<Buffer | undefined>, signal: AbortSignal) => Promise<void>;
 
 function token(secret: Buffer): Buffer {
   const credential = Buffer.alloc(64);
@@ -147,18 +147,21 @@ export class WindowsRuntimeSelection {
   }
 
   private async restore(replay: Replay, read: Parameters<Replay>[0], deadline: number, signal?: AbortSignal): Promise<void> {
+    const controller = new AbortController();
     let skip!: () => void;
-    const expired = new Promise<void>(resolve => { skip = resolve; });
+    const expired = new Promise<void>(resolve => { skip = () => { controller.abort(); resolve(); }; });
     const timer = setTimeout(skip, Math.max(0, deadline - Date.now()));
     signal?.addEventListener("abort", skip, { once: true });
+    if (signal?.aborted || Date.now() >= deadline) skip();
     try {
       // ReplayFileStore reports optional file/key errors separately. A cancelled
       // or expired load never invalidates an otherwise usable credential.
-      await Promise.race([replay(read), expired]);
+      await Promise.race([replay(read, controller.signal), expired]);
     } catch { /* Optional replay only. */ }
     finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", skip);
+      controller.abort();
     }
   }
 

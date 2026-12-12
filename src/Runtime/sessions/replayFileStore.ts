@@ -27,6 +27,7 @@ function base64(value: unknown, size?: number): Buffer {
 export class ReplayFileStore {
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly saves = new Map<string, AbortController>();
+  private readonly loads = new Map<string, Set<AbortController>>();
   private readonly closing = new Set<string>();
   private readonly cancelled = new WeakSet<AbortController>();
   private readonly writing = new WeakSet<AbortController>();
@@ -34,6 +35,7 @@ export class ReplayFileStore {
   beginClose(identity: SessionRegistryIdentity): () => void {
     const file = this.filePath(identity);
     this.closing.add(file);
+    for (const load of this.loads.get(file) ?? []) load.abort();
     const save = this.saves.get(file);
     if (save && !this.writing.has(save)) {
       this.cancelled.add(save);
@@ -116,48 +118,73 @@ export class ReplayFileStore {
     } catch (error) { await handle.close(); throw error; }
   }
 
-  async load(identity: SessionRegistryIdentity, entry: PersistedConsoleRecord, readKey: ReplayLoadKeyReader = this.readKey): Promise<PersistedConsoleRecord | undefined> {
+  async load(identity: SessionRegistryIdentity, entry: PersistedConsoleRecord,
+    readKey: ReplayLoadKeyReader = this.readKey, signal?: AbortSignal): Promise<PersistedConsoleRecord | undefined> {
     const file = this.filePath(identity);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const check = () => {
+      if (controller.signal.aborted) throw new DOMException("Session replay restoration cancelled", "AbortError");
+    };
+    if (this.disposed || this.closing.has(file) || signal?.aborted) abort();
+    check();
+    signal?.addEventListener("abort", abort, { once: true });
+    const loads = this.loads.get(file) ?? new Set<AbortController>();
+    loads.add(controller);
+    this.loads.set(file, loads);
     this.saves.get(file)?.abort();
     return this.queue(file, async () => {
-      if (this.disposed) return;
       let key: Buffer | undefined, partial: Buffer | undefined, plaintext: Buffer | undefined;
       try {
+        check();
         const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
         let contents: Buffer;
         try {
+          check();
           const stat = await handle.stat();
+          check();
           if (!stat.isFile() || stat.size > MAX_BYTES) throw new Error("Invalid replay file");
           const chunks: Buffer[] = [];
           let size = 0;
-          for await (const chunk of handle.createReadStream({ autoClose: false, end: MAX_BYTES })) {
+          for await (const chunk of handle.createReadStream({ autoClose: false, end: MAX_BYTES, signal: controller.signal })) {
+            check();
             size += chunk.length;
             if (size > MAX_BYTES) throw new Error("Replay is too large");
             chunks.push(chunk);
           }
+          check();
           contents = Buffer.concat(chunks);
         } finally { await handle.close(); }
+        check();
         if (!contents.length) return;
         const value = JSON.parse(contents.toString("utf8"));
         if (value?.format !== FORMAT || value.version !== 1 || value.pid !== identity.pid) throw new Error("Invalid replay identity");
         const iv = base64(value.iv, 12), tag = base64(value.tag, 16), ciphertext = base64(value.ciphertext);
         key = await readKey(identity);
+        check();
         if (!key) return;
-        if (this.disposed || key.length !== 32) throw new Error("Replay key unavailable");
+        if (key.length !== 32) throw new Error("Replay key unavailable");
         if (this.helper) await new Promise<void>(resolve => setImmediate(resolve));
+        check();
         const decipher = createDecipheriv("aes-256-gcm", key, iv);
         decipher.setAAD(this.associatedData(identity));
         decipher.setAuthTag(tag);
         partial = decipher.update(ciphertext);
         plaintext = Buffer.concat([partial, decipher.final()]);
+        check();
         const record = this.codec.decode(JSON.parse(plaintext.toString("utf8")), entry);
         this.failure = undefined;
         return record;
       } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") throw error;
+        check();
+        if ((error as Error)?.name === "AbortError") throw error;
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.failed(error, "read");
       }
       finally { key?.fill(0); partial?.fill(0); plaintext?.fill(0); }
+    }).finally(() => {
+      signal?.removeEventListener("abort", abort);
+      loads.delete(controller);
+      if (!loads.size) this.loads.delete(file);
     });
   }
 
@@ -282,5 +309,6 @@ export class ReplayFileStore {
   dispose(): void {
     this.disposed = true;
     for (const controller of this.saves.values()) controller.abort();
+    for (const loads of this.loads.values()) for (const controller of loads) controller.abort();
   }
 }

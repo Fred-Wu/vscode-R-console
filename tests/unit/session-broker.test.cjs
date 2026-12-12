@@ -22,6 +22,26 @@ test('registration streams success before a later connection failure in one help
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('optional replay deadline cancels its reader and preserves completed runtime credentials', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const info = identity();
+  const f = fixture(({ stage, reply }) => reply(stage === 1 ? info : Buffer.alloc(32, stage)));
+  let readerSignal;
+  const pending = f.selection().prepare(info, undefined, async (read, signal) => {
+    const key = await read(); key.fill(0);
+    readerSignal = signal;
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  });
+  await tick();
+  assert.equal(readerSignal.aborted, false);
+  t.mock.timers.tick(15000);
+  const prepared = await pending;
+  assert.equal(readerSignal.aborted, true);
+  assert.deepEqual(prepared.info, info);
+  assert.equal(prepared.credential.toString(), '02'.repeat(32));
+  prepared.credential.fill(0); prepared.release();
+});
+
 for (const count of [0, 1, 4, 5, 10, 256]) for (const mode of ['attach', 'shutdown']) {
   test(`one shared Windows ${mode} operation looks up ${count} sessions with mixed replay`, async () => {
     const entries = Array.from({ length: count }, identity), reads = [];
