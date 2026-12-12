@@ -1252,8 +1252,12 @@ a read failure preserves entries whose original historical file is unavailable.
 
 The historical `persistent-sessions.json` stays in place, byte-for-byte,
 while any recorded historical session remains alive or unidentified. Its credentials
-are used only after explicit shutdown confirmation. Historical backend connection
-files (`r-console-session-<id>.json`) for supported older sessions also remain until
+are used only after explicit shutdown confirmation. Discovery scans this shared
+JSON file and indexes each runtime object's UTF-8 byte range in memory. A confirmed
+selection reads the indexed runtime fields for each chosen session. Concurrent
+lookups share an open file handle. A changed registry revision triggers one shared
+rescan and each selected identity is checked against the new index.
+Historical backend connection files (`r-console-session-<id>.json`) for supported older sessions also remain until
 that session exits. These metadata files are separate from vscode-R attachment
 scripts. New consoles use their individual
 replay files without modifying historical files. Historical replay is not restored
