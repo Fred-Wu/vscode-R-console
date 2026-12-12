@@ -296,132 +296,60 @@ test('historical metadata inspection identifies survivors without broker or repl
   assert.equal(fs.readFileSync(bootstrap, 'utf8'), 'not read');
 });
 
-function observeHistoricalReads(t, f) {
-  const io = { opens: 0, scans: 0, ranges: [] };
+for (const platform of ['win32', 'linux']) test(`confirmed historical close reads once and keeps only the selection on ${platform}`, async t => {
+  const f = fixture(t);
+  let reads = 0;
   const { PersistentSessionStorage: Storage } = legacyRegistry({ fs: { ...fs, promises: { ...fs.promises,
-    async open(file, ...args) {
-      const handle = await fs.promises.open(file, ...args);
-      if (file !== f.historicalFile) return handle;
-      io.opens++;
-      const stream = handle.createReadStream.bind(handle), read = handle.read.bind(handle);
-      let scanning = false;
-      handle.createReadStream = options => { scanning = true; io.scans++; return stream(options); };
-      handle.read = async (buffer, offset, length, position) => {
-        const result = await read(buffer, offset, length, position);
-        if (!scanning) {
-          io.ranges.push([position, result.bytesRead]);
-          io.onRange?.();
-        }
-        return result;
-      };
-      return handle;
+    open(file, ...args) {
+      if (file === f.historicalFile) reads++;
+      return fs.promises.open(file, ...args);
     },
   } } });
   const registry = new Storage(f.file, f.keys.readKey, undefined, '/helper', f.store, f.discoveryState);
   t.after(() => registry.dispose());
-  return { io, registry };
-}
-
-for (const selected of [[], [2], [0, 2], [0, 1, 2, 3]]) {
-  test(`historical close picker reads only the selected runtime ranges (${selected.length} of 4)`, async t => {
-    const f = fixture(t), { io, registry } = observeHistoricalReads(t, f);
-    const rows = Array.from({ length: 4 }, (_, i) => session({ protocolVersion: 2, authToken: String(i).repeat(64) }));
-    for (const row of rows) {
-      row.terminalName = '分析 🐈';
-      row.terminal.ui.replay.lines = ['"runtime": {}', 'large replay'.repeat(8000)];
-      row.terminal = { ui: row.terminal.ui, options: row.terminal.options, runtime: row.terminal.runtime };
-    }
-    delete rows[2].terminal.runtime.pid; // Historical versions also stored it in ui.backendChildPid.
-    const source = Buffer.from(JSON.stringify({ comment: '前', sessions: rows }));
-    fs.writeFileSync(f.historicalFile, source);
-    const entries = await registry.inspectLegacySessions();
-    await registry.inspectLegacySessions();
-    assert.equal(io.scans, 1);
-    io.opens = 0;
-    const closed = [];
-    const notice = loadSource('src/Terminal/rTerminal/legacySessionNotice.ts', {
-      vscode: { window: {
-        showWarningMessage: async () => 'Close Old Session',
-        showQuickPick: async items => selected.map(i => items[i]),
-        showErrorMessage: message => assert.fail(message),
-      } },
-      '../../Runtime/sessions/legacySession': { closeLegacySession: async entry => { closed.push(entry.terminal.runtime); } },
-    }, { 'process.platform': '"win32"' });
-    registry.forgetLegacySession = async () => true;
-    await notice.manageLegacySessions(registry, entries);
-    assert.equal(io.opens, selected.length ? 1 : 0);
-    assert.equal(io.scans, 1, 'closure does not start another full read');
-    const fields = io.ranges.map(([start, size]) => source.subarray(start, start + size).toString());
-    assert.deepEqual(fields.sort(), selected.map(i => JSON.stringify(rows[i].terminal.runtime)).sort());
-    assert.deepEqual(closed.map(runtime => runtime.authToken).sort(), selected.map(i => rows[i].terminal.runtime.authToken));
-    assert.ok(closed.every(runtime => runtime.pid === process.pid));
-    assert.ok(entries.every(entry => entry.terminal.runtime.authToken === undefined));
-  });
-}
-
-test('concurrent historical shutdown lookups share a refreshed index and revalidate the selection', async t => {
-  const f = fixture(t), { io, registry } = observeHistoricalReads(t, f);
-  const rows = Array.from({ length: 3 }, () => session({ protocolVersion: 2 }));
-  fs.writeFileSync(f.historicalFile, JSON.stringify({ sessions: rows }));
-  const [a, b, c] = await registry.inspectLegacySessions();
-  rows[0].terminal.runtime.authToken = 'b'.repeat(64);
-  rows[1].terminal.runtime.port++;
-  const replacement = f.historicalFile + '.next';
-  fs.writeFileSync(replacement, JSON.stringify({ comment: 'moved', sessions: [rows[1], rows[0]] }, null, 2));
-  fs.renameSync(replacement, f.historicalFile);
-  const result = await Promise.all([
-    registry.resolveLegacySession(a),
-    assert.rejects(registry.resolveLegacySession(b), /identity has changed/),
-    assert.rejects(registry.resolveLegacySession(c), /identity has changed/),
-  ]);
-  assert.equal(result[0].terminal.runtime.authToken, 'b'.repeat(64));
-  assert.equal(io.scans, 2, 'one discovery scan plus one scan of the replacement');
-  assert.equal(io.ranges.length, 1, 'only the unchanged selected identity can retrieve a credential');
-});
-
-test('a registry changed during a positional read cannot return its old credentials', async t => {
-  const f = fixture(t), { io, registry } = observeHistoricalReads(t, f);
-  const row = session({ protocolVersion: 2, authToken: 'a'.repeat(64) });
-  fs.writeFileSync(f.historicalFile, JSON.stringify({ sessions: [row] }));
-  const [selected] = await registry.inspectLegacySessions();
-  io.onRange = () => {
-    delete io.onRange;
-    row.terminal.runtime.authToken = 'b'.repeat(64);
-    fs.writeFileSync(f.historicalFile, JSON.stringify({ sessions: [row] }, null, 2));
+  const rows = Array.from({ length: 4 }, (_, i) => session({ protocolVersion: 2, authToken: String(i).repeat(64) }));
+  for (const row of rows) row.terminal.ui.replay.lines = ['saved output'.repeat(8000)];
+  delete rows[2].terminal.runtime.pid;
+  const write = () => fs.writeFileSync(f.historicalFile, JSON.stringify({ sessions: rows }));
+  write();
+  const entries = await registry.inspectLegacySessions();
+  assert.ok(entries.every(entry => entry.terminal.runtime.authToken === undefined));
+  registry.forgetLegacySession = async () => true; // Measure credential lookup independently of post-exit cleanup.
+  const resolve = registry.resolveLegacySession.bind(registry);
+  let selected, closed, failures;
+  registry.resolveLegacySession = async (entry, batch) => {
+    const result = await resolve(entry, batch);
+    const tokens = await batch.tokens;
+    assert.deepEqual([...tokens.values()].sort(), selected.map(i => rows[i].terminal.runtime.authToken).sort());
+    return result;
   };
-  const resolved = await registry.resolveLegacySession(selected);
-  assert.equal(resolved.terminal.runtime.authToken, 'b'.repeat(64));
-  assert.equal(io.scans, 2);
-});
-
-test('historical rows with duplicate identities retain the first valid shutdown credential', async t => {
-  const f = fixture(t), { io, registry } = observeHistoricalReads(t, f);
-  const row = session({ protocolVersion: 2, authToken: 'b'.repeat(64) });
-  const invalid = structuredClone(row);
-  invalid.terminal.runtime.authToken = 'invalid';
-  fs.writeFileSync(f.historicalFile, JSON.stringify({ sessions: [invalid, row] }));
-  const [selected] = await registry.inspectLegacySessions();
-  const resolved = await registry.resolveLegacySession(selected);
-  assert.equal(resolved.terminal.runtime.authToken, 'b'.repeat(64));
-  assert.equal(io.scans, 1);
-  assert.equal(io.ranges.length, 1);
-});
-
-test('partial shutdown cleanup uses the discovered survivor list and preserves the other session', async t => {
-  const f = fixture(t), { io, registry } = observeHistoricalReads(t, f);
-  const first = await runtimeProcess(t), peer = await runtimeProcess(t);
-  const rows = [first, peer].map(child => session({ protocolVersion: 2, pid: child.pid }));
-  const files = rows.map(row => historicalBootstrap(t, row));
-  const original = JSON.stringify({ sessions: rows });
-  fs.writeFileSync(f.historicalFile, original);
-  const [selected] = await registry.inspectLegacySessions();
-  await registry.resolveLegacySession(selected);
-  await first.stop();
-  assert.equal(await registry.forgetLegacySession(selected), true);
-  assert.equal(io.scans, 1);
-  assert.equal(io.ranges.length, 1);
-  assert.deepEqual(files.map(file => fs.existsSync(file)), [false, true]);
-  assert.equal(fs.readFileSync(f.historicalFile, 'utf8'), original);
+  const notice = loadSource('src/Terminal/rTerminal/legacySessionNotice.ts', {
+    vscode: { window: {
+      showWarningMessage: async () => 'Close Old Session',
+      showQuickPick: async items => selected.map(i => items[i]),
+      showErrorMessage: message => failures.push(message),
+    } },
+    '../../Runtime/sessions/legacySession': { closeLegacySession: async entry => closed.push(entry.terminal.runtime.authToken) },
+  }, { 'process.platform': JSON.stringify(platform) });
+  for (selected of [[], [2], [0, 2], [0, 1, 2, 3]]) {
+    reads = 0; closed = []; failures = [];
+    rows[2].terminal.runtime.authToken = (selected.length + 4).toString().repeat(64);
+    write();
+    await notice.manageLegacySessions(registry, entries);
+    assert.deepEqual(failures, []);
+    assert.equal(reads, selected.length ? 1 : 0);
+    assert.deepEqual(closed.sort(), selected.map(i => rows[i].terminal.runtime.authToken).sort());
+  }
+  rows[0].terminal.runtime.port++;
+  write();
+  const batch = { selected: [entries[0], entries[2]] };
+  reads = 0;
+  await assert.rejects(resolve(entries[0], batch), /identity has changed/);
+  assert.equal((await resolve(entries[2], batch)).terminal.runtime.authToken, rows[2].terminal.runtime.authToken);
+  assert.equal(reads, 1);
+  assert.equal((await batch.tokens).size, 1);
+  await registry.cleanup();
+  assert.equal(reads, 1, 'cleanup reuses the identity metadata from the shutdown parse');
 });
 
 for (const saved of ['missing', 'encrypted']) test(`historical metadata inspection leaves ${saved} persistence alone`, async t => {

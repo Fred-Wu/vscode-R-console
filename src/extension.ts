@@ -27,6 +27,7 @@ import {
   isProcessAlive,
   runtimeOnlyTerminal,
   type LegacyConsoleRecord,
+  type LegacyShutdownBatch,
   type PersistedConsoleRecord,
   type TerminalContext,
 } from "./Runtime/sessions/persistentSessionRegistry";
@@ -948,8 +949,10 @@ async function closePersistentSessions(
     await closeWindowsSessions(liveSessions, context, failedOnly);
     return;
   }
-  for (const session of liveSessions) {
-    if (session.incompatible && persistentRegistry) await closeSelectedLegacySession(persistentRegistry, session.entry);
+  const legacy = liveSessions.filter(session => session.incompatible);
+  const batch: LegacyShutdownBatch = { selected: legacy.map(session => session.entry) };
+  for (const session of legacy) {
+    if (persistentRegistry) await closeSelectedLegacySession(persistentRegistry, session.entry, undefined, batch);
   }
   const compatible = selectedSessions(liveSessions.filter(isCompatibleSession).map(session => session.sessionId))
     .filter(session => hasLivePersistedRuntime(session.entry) && (!failedOnly || currentAttachmentFailure(session)));
@@ -970,6 +973,7 @@ async function closeWindowsSessions(sessions: readonly ManagedSession[], context
   if (!registry || registry.isDisposed || extensionHostDeactivating) return;
   await retryNativeHost(registry.nativeHelper, async () => {
     const selection = registry.runtimeSelection("shutdown");
+    const batch: LegacyShutdownBatch = { selected: sessions.filter(session => session.incompatible).map(session => session.entry) };
     const tasks: Promise<void>[] = [];
     for (const previous of sessions) {
       const id = previous.sessionId;
@@ -989,7 +993,7 @@ async function closeWindowsSessions(sessions: readonly ManagedSession[], context
       // Claim every selected identity before any asynchronous shutdown begins.
       const work = Promise.resolve().then(async () => {
         if (persistentRegistry !== registry || registry.isDisposed) return;
-        if (session.incompatible) await closeSelectedLegacySession(registry, session.entry, selection);
+        if (session.incompatible) await closeSelectedLegacySession(registry, session.entry, selection, batch);
         else if (session.attachedRecord) {
           if (await closeConsoleRecordPermanently(session.attachedRecord, selection)) attachmentFailures.delete(id);
         } else if (context) await closeDetachedPersistentSessions([session], context, selection);

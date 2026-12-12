@@ -2,7 +2,7 @@ import { WindowsRuntimeSelection } from "../../Runtime/sessions/windowsRuntimeSe
 import * as vscode from "vscode";
 import { closeLegacySession } from "../../Runtime/sessions/legacySession";
 import { retryNativeHost } from "../../Runtime/sessions/sessionFailure";
-import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type PersistentSessionStorage } from "../../Runtime/sessions/persistentSessionRegistry";
+import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type LegacyShutdownBatch, type PersistentSessionStorage } from "../../Runtime/sessions/persistentSessionRegistry";
 
 type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession" | "resolveLegacySession"> & {
   readonly nativeHelper?: string;
@@ -37,17 +37,19 @@ export async function manageLegacySessions(
   ))?.map((item) => item.entry);
   if (!selected?.length) return;
 
+  const batch: LegacyShutdownBatch = { selected };
   if (process.platform === "win32" && registry.nativeHelper) {
     const selection = new WindowsRuntimeSelection(registry.nativeHelper, "shutdown");
-    await Promise.all(selected.map(entry => closeSelectedLegacySession(registry, entry, selection)));
-  } else for (const entry of selected) await closeSelectedLegacySession(registry, entry);
+    await Promise.all(selected.map(entry => closeSelectedLegacySession(registry, entry, selection, batch)));
+  } else for (const entry of selected) await closeSelectedLegacySession(registry, entry, undefined, batch);
 }
 
 const closing = new Map<string, Promise<void>>();
 const confirming = new Set<string>();
 
 /** The caller has already obtained explicit shutdown confirmation. */
-export async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry: LegacyConsoleRecord, selection?: WindowsRuntimeSelection): Promise<void> {
+export async function closeSelectedLegacySession(registry: LegacySessionRegistry, entry: LegacyConsoleRecord,
+  selection?: WindowsRuntimeSelection, batch?: LegacyShutdownBatch): Promise<void> {
   const id = entry.terminal.runtime.sessionId;
   const pending = closing.get(id);
   if (pending) return pending;
@@ -56,7 +58,7 @@ export async function closeSelectedLegacySession(registry: LegacySessionRegistry
     try {
       const release = selection?.retain();
       let shutdown: Promise<void>;
-      try { shutdown = closeLegacySession(await registry.resolveLegacySession(entry), registry.nativeHelper, selection); }
+      try { shutdown = closeLegacySession(await registry.resolveLegacySession(entry, batch), registry.nativeHelper, selection); }
       finally { release?.(); }
       await shutdown;
       stopped = true;
