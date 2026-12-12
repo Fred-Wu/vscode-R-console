@@ -452,6 +452,65 @@ for (const protocolVersion of [2, 3]) test(`first activation offers supported hi
   assert.deepEqual(offered, [old]);
 });
 
+for (const protocolVersion of [undefined, 1]) test(`unsupported protocol ${protocolVersion} cannot reach startup offers or managed shutdown from any discovery source`, async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const { session } = require('../helpers/persistent-session.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-unsupported-management-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const rows = [undefined, 'a'.repeat(64)].map(authToken => {
+    const entry = session({ protocolVersion: 1, authToken });
+    if (protocolVersion === undefined) delete entry.terminal.runtime.protocolVersion;
+    return entry;
+  });
+  const file = path.join(directory, 'persistent-sessions.json'), original = JSON.stringify({ sessions: rows });
+  fs.writeFileSync(file, original);
+  const forbiddenCalls = [];
+  const forbid = operation => () => { forbiddenCalls.push(operation); assert.fail(operation); };
+  const processCalls = Object.fromEntries(['exec', 'execFile', 'execSync', 'execFileSync', 'spawn', 'spawnSync', 'fork']
+    .map(operation => [operation, forbid(`process launch: ${operation}`)]));
+  const networkCalls = { createConnection: forbid('TCP createConnection'), connect: forbid('TCP connect'),
+    Socket: class { constructor() { forbid('TCP Socket')(); } } };
+  const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    child_process: processCalls, net: networkCalls,
+  });
+  const catalogue = new Map([['rConsole.incompatibleSessions', rows]]);
+  const registry = new PersistentSessionStorage(path.join(directory, 'persistent-sessions-v4.json'),
+    forbid('replay key retrieval'), forbid('storage error'), '/helper',
+    { load: async () => ({ complete: true, records: rows }) },
+    { get: key => structuredClone(catalogue.get(key)), update: async (key, value) => catalogue.set(key, value) });
+  t.after(() => registry.dispose());
+  const f = await fixture(t, [], { registry });
+  await registry.discover();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...f.activationEvents, ...f.events], [], 'activation cannot offer unsupported shutdown');
+  assert.deepEqual(registry.legacySessions, []);
+  assert.deepEqual(f.collectManagedPersistentSessions(), []);
+  assert.equal(f.persistentSessionRecords.size, 0);
+  assert.equal(catalogue.get('rConsole.incompatibleSessions'), undefined);
+  f.vscode.window.showWarningMessage = forbid('shutdown confirmation');
+  f.vscode.window.showQuickPick = forbid('session picker');
+  f.setShutdown(forbid('runtime shutdown'));
+  registry.forgetLegacySession = forbid('forget unsupported runtime');
+  await f.managePersistentSessions(f.context);
+  await f.managePersistentSessions(f.context, { action: 'close', sessionIds: rows.map(row => row.terminal.runtime.sessionId) });
+  const notice = loadSource('src/Terminal/rTerminal/legacySessionNotice.ts', {
+    vscode: f.vscode, child_process: processCalls, net: networkCalls,
+  });
+  await notice.manageLegacySessions(registry);
+  await notice.closeLegacyConsoleView(registry, process.pid);
+  assert.deepEqual(f.errors, []);
+  for (const entry of rows) {
+    await assert.rejects(registry.resolveLegacySession(entry), /Invalid old session identity/);
+    // Even an obsolete caller that still holds the record cannot bypass validation.
+    await notice.closeSelectedLegacySession(registry, entry);
+  }
+  assert.equal(f.errors.length, rows.length);
+  assert.ok(f.errors.every(message => /Invalid old session identity/.test(message)));
+  assert.deepEqual(forbiddenCalls, []);
+  assert.deepEqual([...f.activationEvents, ...f.events], []);
+  assert.equal(fs.readFileSync(file, 'utf8'), original, 'unsupported live records remain on disk');
+});
+
 for (const stage of ['discovery', 'offer']) test(`a pending startup ${stage} cannot delay activation or a new console`, async t => {
   const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
   const pending = new Promise(() => {});

@@ -39,28 +39,43 @@ function fixture(t, { platform = "win32", currentVersion = 4, protocolVersion = 
     historicalReads.push(operation);
     assert.fail('Shutdown must not inspect historical files or processes');
   };
+  const inspect = operation => () => forbidden(operation);
+  const launch = operation => executable => forbidden(`${operation}: ${executable}`);
   const api = loadSource("src/Runtime/sessions/legacySession.ts", {
-    fs: { ...fs, promises: { ...fs.promises,
-      readlink: () => forbidden('process executable'),
-      readFile: () => forbidden('historical file'),
-      stat: () => forbidden('historical timestamps'),
-    } },
-    child_process: { execFile: () => forbidden('process inspection') },
-    ...(forbidConnection ? { net: { createConnection: () => assert.fail('Unsupported sessions must not connect') } } : {}),
-    "./persistentSessionRegistry": { ...registry, isProcessAlive: () => alive },
+    fs: { ...fs,
+      ...Object.fromEntries(['readlink', 'readFile', 'stat', 'open', 'readlinkSync', 'readFileSync', 'statSync', 'openSync']
+        .map(operation => [operation, inspect(`filesystem inspection: ${operation}`)])),
+      promises: { ...fs.promises, ...Object.fromEntries(['readlink', 'readFile', 'stat', 'open']
+        .map(operation => [operation, inspect(`filesystem inspection: promises.${operation}`)])) },
+    },
+    child_process: Object.fromEntries(['execFile', 'execFileSync', 'exec', 'execSync', 'spawn', 'spawnSync', 'fork']
+      .map(operation => [operation, launch(operation)])),
+    ...(forbidConnection ? {
+      net: { createConnection: inspect('TCP createConnection'), connect: inspect('TCP connect'),
+        Socket: class { constructor() { forbidden('TCP Socket'); } } },
+      './sessionRegistryKey': { readSessionConnection: inspect('broker metadata'), readSessionCredential: inspect('broker credential') },
+      './windowsRuntimeSelection': { WindowsRuntimeSelection: class { constructor() { forbidden('Windows helper'); } } },
+      '../backend/backendAuthentication': { authenticateBackendSocket: inspect('authentication') },
+      '../backend/backendProtocol': { encodeShutdownFrame: inspect('shutdown command'), parseBackendFrames: inspect('backend response') },
+    } : {}),
+    "./persistentSessionRegistry": { ...registry,
+      isProcessAlive: () => forbidConnection ? forbidden('process liveness inspection') : alive },
   }, { "process.platform": JSON.stringify(platform) });
   return { ...api, entry, bootstrap, writeBootstrap, historicalReads, stop: () => { alive = false; } };
 }
 
 for (const platform of ['win32', 'linux', 'darwin']) {
-  for (const version of [undefined, 1]) test('unsupported backend protocol ' + version + ' cannot launch inspection or connect (' + platform + ')', async t => {
+  for (const version of [undefined, 1]) test('unsupported backend protocol ' + version + ' rejects before process inspection, PowerShell, TCP or shutdown (' + platform + ')', async t => {
     const f = fixture(t, { platform, forbidConnection: true });
     if (version === undefined) delete f.entry.terminal.runtime.protocolVersion;
     else f.entry.terminal.runtime.protocolVersion = version;
     for (const credential of [undefined, 'a'.repeat(64)]) {
       if (credential === undefined) delete f.entry.terminal.runtime.authToken;
       else f.entry.terminal.runtime.authToken = credential;
-      await assert.rejects(f.closeLegacySession(f.entry), /older protocol version/);
+      const selection = { prepare: () => { f.historicalReads.push('selected broker request'); assert.fail('Unsupported sessions cannot use a broker'); } };
+      for (const args of [[], ['/helper'], ['/helper', selection]]) {
+        await assert.rejects(f.closeLegacySession(f.entry, ...args), /older protocol version/);
+      }
     }
     assert.deepEqual(f.historicalReads, []);
   });
