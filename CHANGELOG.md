@@ -11,10 +11,13 @@ All notable changes to R Console will be documented in this file.
 In v0.6.0, session credentials and encryption keys moved into the running R session's memory. On Windows, retrieving this information required a helper process. Separate requests and periodic output saving caused repeated helper launches and repeated connections to the same runtime.
 
 - Console output is now saved only once per detachment, extension restart, VS Code reload or closure, with one encrypted file per session.
-- Starting or reconnecting a console and closing a detached console now retrieve the information they need through a single helper. When you reconnect several consoles, each one opens as soon as its own session is ready.
+- Starting a console now retrieves the information it needs through a single helper.
+- Reconnecting or permanently closing several detached consoles through **Manage Persistent Sessions** now uses one helper for all selected consoles, with or without saved output. Each console reconnects as soon as its own session is ready. Permanently closing a console does not save its output.
+- Reconnecting to vscode-R uses one additional helper for all selected consoles that need a new connection pipe. Existing connections are reused where possible.
 - The **Refresh** command in **Manage Persistent Sessions** checks existing R Console runtimes, up to four at a time. It reuses the active helper if a check is already running; otherwise, it starts one helper for the whole check. No helper is launched when there are no R Console runtimes to check.
 - Prioritised persistent console reconnection over the restoration of console replay. The saving of this output is cancelled when reattachment begins. Failure to restore the replay file or retrieve its encryption key does not prevent reconnection to the live R console.
 - Fixed duplicate error notifications when reconnecting to a Windows R console with saved output. If the connection fails, one notification offers **Retry** and **Close**.
+- If reconnecting to vscode-R requires a replacement pipe, select **Retry** or use **Attach R Session** in vscode-R. Switching back to the console no longer restarts a failed connection. You can continue using R while vscode-R is disconnected.
 - The session manager reports when it finds no persistent consoles, even if a previous Windows helper launch failed. R sessions started outside R Console are ignored.
 - **Retry Cleanup** replaces **Retry Saving and Cleanup**.
 
