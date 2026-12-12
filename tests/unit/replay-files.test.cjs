@@ -316,6 +316,24 @@ test('orphan cleanup removes only confirmed dead runtime files without keys or h
   assert.equal(f.copies.length, 0);
 });
 
+test('confirmed exit deletes only the selected replay without enumerating the directory', async t => {
+  const ended = new Set();
+  const f = fixture(t, {
+    './persistentSessionRegistry': { isProcessAlive: pid => !ended.has(pid) },
+    fs: { ...fs, promises: { ...fs.promises, readdir: () => assert.fail('scanned all replay files') } },
+  });
+  const store = f.create(), a = session({ pid: 4242 }), b = session({ pid: 4243 });
+  await f.register(store, [a, b]);
+  const fileA = store.replay.filePath(a.terminal.runtime), fileB = store.replay.filePath(b.terminal.runtime);
+  await store.removeEndedSession(a);
+  assert.ok(fs.existsSync(fileA));
+  ended.add(4242); ended.add(4243);
+  await store.removeEndedSession(a);
+  assert.equal(fs.existsSync(fileA), false);
+  assert.ok(fs.existsSync(fileB));
+  assert.deepEqual(f.errors, []);
+});
+
 test('runtime and workspace binding reject replay copied to another identity or scope', async t => {
   const f = fixture(t), a = session(), b = session(), writer = f.create(async () => Buffer.alloc(32, 7));
   await f.register(writer, [a, b]); await writer.save([a]);
@@ -350,6 +368,16 @@ test('invalid identities and credentials cannot enter replay storage; discovery 
   assert.equal(await store.save([entry]), true);
   f.memory.clear();
   assert.deepEqual(await f.create().discover(), [], 'replay alone cannot reconnect a runtime');
+});
+
+for (const reason of ['unregistered', 'duplicate', 'invalid']) test(`a ${reason} replay cannot prevent a peer from saving`, async t => {
+  const f = fixture(t), store = f.create(), a = session(), b = session();
+  await f.register(store, reason === 'unregistered' ? [b] : [a, b]);
+  if (reason === 'invalid') a.terminal.runtime.authToken = 'a'.repeat(64);
+  const records = reason === 'duplicate' ? [a, b, a] : [a, b];
+  assert.equal(await store.save(records), false);
+  assert.equal(f.copies.length, 1);
+  assert.deepEqual((await f.restore(store, b.terminal.runtime.sessionId)).terminal.ui, b.terminal.ui);
 });
 
 test('cancelling a write in progress clears partial content before reattachment can read it', async t => {

@@ -178,8 +178,7 @@ export class PersistentSessionRegistry {
   get cleanupRetryable(): boolean { return !!this.readFailure || (this.cleanupPending && this.cleanupRetry.retryable); }
   get failure(): SessionFailure | undefined { return this.cleanupRetry.failure ?? this.readFailure; }
 
-  retry(): void { this.retryCleanup(); }
-  retryCleanup(): void {
+  retry(): void {
     this.cleanupRetry.retry();
     this.initialized = false;
     this.readFailure = undefined;
@@ -284,21 +283,23 @@ function runtimeOnlyRecord(value: unknown): PersistedConsoleRecord | undefined {
   const { runtime, options } = value.terminal;
   if (!identity || !isRuntimeSessionReconnectInfo(runtime) || !isPersistedRTerminalOptions(options)) return;
   return {
-    terminal: {
+    terminal: runtimeOnlyTerminal({
       runtime: { ...identity, port: runtime.port, protocolVersion: runtime.protocolVersion },
       options: { rPath: options.rPath, rArgs: [...options.rArgs], bracketedPaste: options.bracketedPaste,
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}) },
-      ui: {
-        replay: { lines: [], finalRow: 0, cursorRow: 0, cursorCol: 0 },
-        replayColumns: 80, replayRows: 24, mode: "starting", promptReady: false, promptKind: "main",
-        promptVisible: false, replyPromptText: "", pendingPromptToken: false, pendingInitialPromptGap: false,
-        lastWriteEndedWithNewline: true, hasReceivedOutput: false,
-        backendChildPid: identity.pid,
-      },
-    },
+    }),
     location: { kind: "panel" },
     runtimeOnly: true,
   };
+}
+
+export function runtimeOnlyTerminal(metadata: Pick<PersistedRTerminalState, "runtime" | "options">): PersistedRTerminalState {
+  return { ...metadata, ui: {
+    replay: { lines: [], finalRow: 0, cursorRow: 0, cursorCol: 0 },
+    replayColumns: 80, replayRows: 24, mode: "starting", promptReady: false, promptKind: "main",
+    promptVisible: false, replyPromptText: "", pendingPromptToken: false, pendingInitialPromptGap: false,
+    lastWriteEndedWithNewline: true, hasReceivedOutput: false, backendChildPid: metadata.runtime.pid,
+  } };
 }
 
 /** Reconnect data belongs to the live runtime; each replay file contains only optional UI state. */
@@ -384,11 +385,14 @@ export class PersistentSessionStorage {
     return this.replay.failure ?? this.historical.find(store => store.failure)?.failure ?? this.catalogRetry.failure ?? nativeHostLaunchFailure(this.nativeHelper) ?? this.registrationFailures.values().next().value;
   }
 
-  retry(): void {
+  retryCleanup(): void {
     for (const store of this.historical) store.retry();
     this.catalogRetry.retry();
-    this.registrationFailures.clear();
-    this.reportedErrors.clear();
+  }
+
+  retryRegistration(entry: PersistedConsoleRecord): void {
+    const identity = identityOf(entry);
+    if (identity) this.registrationFailures.delete(identityKey(identity));
   }
 
   /** Called only after the user confirms shutdown of this historical identity. */
@@ -413,10 +417,7 @@ export class PersistentSessionStorage {
   cleanup(canContinue?: PersistenceCheck, retry = false): Promise<boolean> {
     const pending = this.queue.then(async () => {
       if (this.disposed) return false;
-      if (retry) {
-        for (const store of this.historical) store.retryCleanup();
-        this.catalogRetry.retry();
-      }
+      if (retry) this.retryCleanup();
       const complete = await this.replay.cleanup();
       const historicalComplete = await this.cleanupHistorical(canContinue);
       await this.saveLegacyCatalog();
@@ -433,7 +434,7 @@ export class PersistentSessionStorage {
       try {
         const runtime = shutdownRecord(entry)?.terminal.runtime;
         if (this.disposed || !runtime || isProcessAlive(runtime.pid)) return false;
-        let complete = await this.replay.cleanup();
+        let complete = await this.replay.removeEndedSession(runtime);
         for (const store of this.historical) {
           await store.prepare();
           if (!await store.forgetLegacySession(entry) && store.failure) complete = false;
@@ -610,6 +611,15 @@ export class PersistentSessionStorage {
     return identity ? this.replay.beginClose(identity) : () => {};
   }
 
+  async removeEndedSession(entry: PersistedConsoleRecord): Promise<void> {
+    const identity = identityOf(entry);
+    if (!identity || this.disposed) return;
+    if (await this.replay.removeEndedSession(identity)) {
+      this.registered.delete(identityKey(identity));
+      this.registrationFailures.delete(identityKey(identity));
+    }
+  }
+
   async clearReplay(entry: PersistedConsoleRecord): Promise<void> {
     const identity = identityOf(entry);
     if (identity) {
@@ -618,21 +628,30 @@ export class PersistentSessionStorage {
     }
   }
 
-  save(sessions: PersistedConsoleRecord[], canContinue?: PersistenceCheck): Promise<boolean> {
-    if (this.disposed || (canContinue && !canContinue())) return Promise.resolve(false);
+  async save(sessions: PersistedConsoleRecord[], canContinue?: PersistenceCheck): Promise<boolean> {
+    if (this.disposed || (canContinue && !canContinue())) return false;
     sessions = sessions.filter(entry => !entry.runtimeOnly);
-    const identities = sessions.map(identityOf);
-    if (sessions.length > MAX_REGISTRY_SESSIONS || identities.some(identity => !identity) ||
-        new Set(identities.map(identity => identityKey(identity!))).size !== sessions.length ||
-        sessions.some(entry => !runtimeOnlyRecord(entry) || !isPersistedConsoleRecord(entry))) {
-      this.report("R Console cannot save invalid, duplicate or credential-bearing replay.");
-      return Promise.resolve(false);
+    if (sessions.length > MAX_REGISTRY_SESSIONS) {
+      this.report("R Console cannot save that many replay files in one batch.");
+      return false;
     }
-    if (identities.some(identity => !this.registered.has(identityKey(identity!)))) {
-      this.report("R Console cannot save replay for an unregistered runtime.");
-      return Promise.resolve(false);
+    const eligible = new Map<string, PersistedConsoleRecord>();
+    const seen = new Set<string>();
+    for (const entry of sessions) {
+      const identity = identityOf(entry);
+      const id = identity && identityKey(identity);
+      if (!id || seen.has(id) || !isPersistedConsoleRecord(entry)) {
+        if (id) eligible.delete(id);
+        this.report("R Console cannot save invalid, duplicate or credential-bearing replay.");
+      } else if (!this.registered.has(id)) {
+        this.report("R Console cannot save replay for an unregistered runtime.");
+      } else {
+        eligible.set(id, entry);
+      }
+      if (id) seen.add(id);
     }
-    return this.replay.save(sessions, canContinue);
+    const saved = await this.replay.save([...eligible.values()], canContinue);
+    return saved && eligible.size === sessions.length;
   }
 
   private pruneRegistrations(): void {

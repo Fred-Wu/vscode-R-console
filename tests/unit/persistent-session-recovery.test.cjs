@@ -31,7 +31,8 @@ async function fixture(broker) {
       return result;
     }
     isRunning() { return this.running; }
-    exportPersistentState() { return this.state; }
+    getPersistentSessionMetadata() { return { options: this.options, runtime: this.state.runtime }; }
+    exportPersistentState() { assert.fail('session management serialized scrollback'); }
     onDidChangePid() { return { dispose() {} }; }
     getPid() { return this.state.runtime.pid; }
     requiresCloseConfirmation() { return this.running; }
@@ -72,19 +73,21 @@ async function fixture(broker) {
     './Terminal/rTerminal': { RTerminal: Terminal, resolveRTerminalOptions: () => ({ rPath: '/R', rArgs: [] }) },
     './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: shutdown }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
     './Runtime/sessions/persistentSessionRegistry': {
+      runtimeOnlyTerminal: loadSource('src/Runtime/sessions/persistentSessionRegistry.ts').runtimeOnlyTerminal,
       getPersistentSessionRegistryPath: async () => '/registry',
       PersistentSessionStorage: class {
         nativeHelper = '/helper';
         legacySessions = [];
         discovery = { complete: true };
         async discover() { return []; }
-        retry() {}
+        retryRegistration() {}
         runtimeSelection() { return broker?.selection('shutdown') ?? {}; }
         beginClose() { return () => {}; }
         async restoreReplay(entry) { return entry; }
         async prepareReattachment(entry) { return { entry, connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } }; }
         async clearReplay() {}
         async cleanup() {}
+        async removeEndedSession() {}
       },
       hasLivePersistedRuntime: entry => entry.live !== false, getPersistedRuntimePid: terminal => terminal.runtime.pid,
     },
@@ -264,6 +267,29 @@ for (const kind of ['panel', 'editor']) test(`ordinary ${kind} close preserves t
   await f.handleRunningConsoleClose(record);
   assert.equal(f.persistentSessionRecords.has('ordinary'), false);
   assert.equal(f.rTerminalToRecord.has(record.rTerminal), false);
+});
+
+test('a failure, a retry and Ctrl+D on one attached console leave its peer untouched', async () => {
+  const f = await fixture();
+  await f.attachPersistentSessions([f.add('A'), f.add('B')], f.context);
+  const [a, b] = f.collectManagedPersistentSessions();
+  const peer = b.attachedRecord.rTerminal;
+  peer.isRunning = peer.getPersistentSessionMetadata = () => assert.fail('inspected B during an action on A');
+  const peerEntry = f.persistentSessionRecords.get('B');
+  const removed = [];
+  f.persistentRegistry.removeEndedSession = async entry => removed.push(entry.terminal.runtime.sessionId);
+  f.persistentRegistry.cleanup = () => assert.fail('unexpected workspace cleanup');
+  const retried = [];
+  f.persistentRegistry.retryRegistration = entry => retried.push(entry.terminal.runtime.sessionId);
+  a.attachedRecord.rTerminal.attachment.fail('vscode-r', 'connection unavailable');
+  await f.managePersistentSessions(f.context, { action: 'retry', sessionIds: ['A'] });
+  assert.deepEqual(f.retries, ['A']);
+  assert.deepEqual(retried, [], 'a vscode-R retry does not touch runtime registration');
+  await a.attachedRecord.rTerminal.requestPermanentClose();
+  assert.deepEqual(f.closed, ['A']);
+  assert.deepEqual(removed, ['A']);
+  assert.equal(f.persistentSessionRecords.get('B'), peerEntry);
+  assert.ok(f.rTerminalToRecord.has(peer));
 });
 
 test('ordinary close retains identity and replay while shutdown is pending', async () => {

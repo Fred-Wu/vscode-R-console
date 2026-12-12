@@ -161,7 +161,7 @@ test('failed bootstrap deletion retains the registry and retries cleanup after p
     assert.equal(fs.readFileSync(file, 'utf8'), original);
     assert.equal(fs.existsSync(bootstrap), true);
   } finally { fs.promises.unlink = unlink; }
-  registry.retry();
+  registry.retryCleanup();
   assert.equal(await registry.cleanup(), true);
   assert.equal(fs.existsSync(file), false);
   assert.equal(fs.existsSync(bootstrap), false);
@@ -208,7 +208,7 @@ for (const cleanupError of [undefined, 'EBUSY', 'EACCES']) test(`last incompatib
     assert.equal(registry.hasLegacyPersistence, true);
     assert.equal(registry.hasPendingCleanup, true);
     historical.cleanup = cleanup;
-    registry.retry();
+    registry.retryCleanup();
   }
   assert.equal(await registry.cleanup(), true);
   assert.equal(fs.existsSync(f.file), false);
@@ -434,7 +434,7 @@ for (const source of ['missing', 'malformed', 'non-file', 'retained']) test(`dis
   assert.doesNotMatch(f.errors.join('\n'), /SECRET/);
   assert.deepEqual((await registry.restoreReplay((await registry.discover())[0])).terminal.ui, current.terminal.ui);
   if (operation === 'write') assert.equal(fs.readFileSync(f.historicalFile, 'utf8'), original);
-  blocked = false; registry.retry();
+  blocked = false; registry.retryCleanup();
   await registry.discover();
   assert.deepEqual(registry.legacySessions.map(entry => entry.terminal.runtime.sessionId), [old.terminal.runtime.sessionId]);
   assert.equal(await save(registry, [current]), true);
@@ -503,11 +503,13 @@ test('concurrent activation and manager discovery share one pass, then Refresh r
 });
 
 test('failed registration stays retryable and rejects after disposal', async t => {
-  const f = fixture(t), registry = f.create(), entry = session(), save = f.store.save;
+  const f = fixture(t), registry = f.create(), entry = session(), peer = session(), save = f.store.save;
   f.store.save = async () => { throw new Error('broker unavailable'); };
   await assert.rejects(registry.registerRuntime(entry.terminal.runtime, entry.terminal.options), /could not register/);
-  f.store.save = save; registry.retry();
+  await assert.rejects(registry.registerRuntime(peer.terminal.runtime, peer.terminal.options), /could not register/);
+  f.store.save = save; registry.retryRegistration(entry);
   await registry.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+  await assert.rejects(registry.registerRuntime(peer.terminal.runtime, peer.terminal.options), /could not register/);
   assert.equal(f.memory.size, 1);
   registry.dispose();
   await assert.rejects(registry.registerRuntime(entry.terminal.runtime, entry.terminal.options), /disposed/);

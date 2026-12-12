@@ -224,9 +224,9 @@ export class ReplayFileStore {
             const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
             const encoded = Buffer.from(JSON.stringify({ format: FORMAT, version: 1, pid: identity.pid,
               iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") }));
-            totalBytes += encoded.length;
-            if (totalBytes > MAX_BYTES) throw new Error("Replay is too large");
             check();
+            if (totalBytes + encoded.length > MAX_BYTES) throw new Error("Replay is too large");
+            totalBytes += encoded.length;
             try { handle = await this.open(file); }
             catch (error) {
               if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -282,6 +282,27 @@ export class ReplayFileStore {
     });
   }
 
+  private removeEndedFile(file: string, pid: number): Promise<boolean> {
+    if (this.disposed || isProcessAlive(pid)) return Promise.resolve(false);
+    this.saves.get(file)?.abort();
+    return this.queue(file, async () => {
+      if (this.disposed || isProcessAlive(pid)) return false;
+      try { await fs.promises.unlink(file); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.failed(error, "cleanup");
+          return false;
+        }
+      }
+      this.pendingClears.delete(file);
+      return true;
+    });
+  }
+
+  removeEndedSession(identity: SessionRegistryIdentity): Promise<boolean> {
+    return this.removeEndedFile(this.filePath(identity), identity.pid);
+  }
+
   async cleanup(): Promise<boolean> {
     if (this.disposed) return false;
     this.hasPendingCleanup = false;
@@ -292,14 +313,9 @@ export class ReplayFileStore {
       const files = await fs.promises.readdir(this.directory);
       await Promise.all(files.map(async name => {
         const match = /^([1-9][0-9]*)-[0-9a-f]{64}\.replay$/.exec(name);
-        if (!match || !Number.isSafeInteger(Number(match[1])) || isProcessAlive(Number(match[1]))) return;
-        const file = path.join(this.directory, name);
-        this.saves.get(file)?.abort();
-        await this.queue(file, async () => {
-          if (isProcessAlive(Number(match[1]))) return;
-          try { await fs.promises.unlink(file); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.failed(error, "cleanup"); }
-        });
+        if (match && Number.isSafeInteger(Number(match[1]))) {
+          await this.removeEndedFile(path.join(this.directory, name), Number(match[1]));
+        }
       }));
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.failed(error, "cleanup"); }
     if (!this.hasPendingCleanup && this.failure?.operation === "cleanup") this.failure = undefined;

@@ -1213,14 +1213,18 @@ replay for that session triggers a replay-key request. Live session discovery va
 launch options; replay is independently validated against that identity. Missing,
 invalid or unavailable replay permits an empty console view. A discovered record
 carries an explicit runtime-only marker and cannot overwrite historical output.
-After attachment, snapshots exported by the live terminal can update saved replay.
+The session manager lists attached consoles using their reconnect metadata and view names.
+Attach, retry, detach and close resolve each selected session ID to its current console
+record. Only detach and extension deactivation capture live scrollback for persistence.
 
 Each replay file belongs to one runtime in a workspace or folderless window.
 Cleanup checks process liveness without retrieving encryption keys or launching a
 helper. Other live runtime files remain intact. File failures use sanitized messages
 and do not prevent runtime reconnection.
 
-Confirmed exits trigger cleanup, and a new runtime launch retries leftover cleanup.
+Confirmed exit removes the replay file for that runtime and workspace. A new runtime
+launch retries leftover cleanup. A replay save batch checks each identity independently
+and writes eligible sessions even when another record is rejected.
 **Retry Cleanup** manually retries failed file clearing or deletion. It never retries
 an expired save, captures replay or retrieves keys. There are no periodic retries.
 Historical shared files remain intact while any recorded runtime is alive or cannot

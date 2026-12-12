@@ -3216,11 +3216,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     return terminalName;
   }
 
-  exportPersistentState(): PersistedRTerminalState | undefined {
-    if (!this.runtimeBackend || !this.rProcess) {
-      return undefined;
-    }
-    const runtime = this.runtimeBackend.getReconnectInfo(this.rProcess);
+  getPersistentSessionMetadata(): Pick<PersistedRTerminalState, "options" | "runtime"> | undefined {
+    const runtime = this.runtimeBackend?.getReconnectInfo(this.rProcess);
     if (!runtime) {
       return undefined;
     }
@@ -3233,6 +3230,14 @@ export class RTerminal implements vscode.Pseudoterminal {
         cwd: this.options.cwd,
       },
       runtime,
+    };
+  }
+
+  exportPersistentState(): PersistedRTerminalState | undefined {
+    const metadata = this.getPersistentSessionMetadata();
+    if (!metadata) return undefined;
+    return {
+      ...metadata,
       ui: {
         replay: this.buildTerminalReplay(),
         replayColumns: this.dimensions.columns,
