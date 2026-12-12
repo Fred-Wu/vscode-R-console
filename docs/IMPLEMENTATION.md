@@ -403,7 +403,7 @@ Cancelling a caller settles its preparation immediately, but a native worker rem
 reserved until its outstanding reply is drained or the helper exits. Healthy members
 of later groups use available workers without waiting for the cancelled request.
 If every worker remains occupied, the next group's deadline starts only when a
-worker becomes available. Retired requests may drain until 250 ms after their
+worker becomes available. Retired runtime requests may drain until 250 ms after their
 original deadline, including requests cancelled early. If any reply is still
 missing then, the helper is terminated and all unfinished requests and queued
 sessions fail. Completed results remain usable. A drained reply or helper disposal
@@ -636,8 +636,10 @@ Each session reuses a live secured proxy or creates its pipe on demand. The firs
 pipe requiring security starts a separate `--secure-session-pipes` helper shared
 by all selected consoles, including later runtime groups. It applies a protected
 DACL granting access only to the current user and denying network logons. All
-instances of a named pipe share that descriptor. Each security request has a
-3.5-second deadline, including time queued for the helper. The proxy closes
+instances of a named pipe share that descriptor. Security requests run on independent
+threads, each with a 3.5-second deadline including time queued for the helper.
+Expired or cancelled request IDs remain tracked until their late replies arrive or
+the selection ends, preserving other requests' deadlines. The proxy closes
 connections accepted during setup and publishes its endpoint after successful
 acknowledgement. Failure or cancellation closes the listener.
 

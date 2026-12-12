@@ -357,12 +357,73 @@ test('stalled pipe requests cannot obstruct healthy requests before and after ex
   assert.equal(stalled.length, 4);
   t.mock.timers.tick(3500);
   assert.ok((await pending).every(r => r.reason.stage === 'timeout'));
+  t.mock.timers.tick(300);
+  await tick();
+  assert.equal(f.launches[0].child.signalCode, null, 'expired security requests do not terminate the shared helper');
   stalled[0](Buffer.alloc(0));
   await secure(members[5]);
   await tick();
   assert.equal(f.launches.length, 1);
   assert.equal(f.launches[0].child.exitCode, 0);
 });
+
+for (const cancelled of [false, true]) for (const lateReply of ['success', 'failure', 'missing']) {
+  test(`security requests keep independent deadlines after an earlier request retires (cancelled=${cancelled}, late=${lateReply})`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+    const replies = new Map(), results = new Map(), controller = new AbortController();
+    const f = fixture(({ args, id, reply }) => {
+      assert.deepEqual(args, ['--secure-session-pipes']);
+      replies.set(id & 65535, reply);
+    });
+    const selection = new f.security.PipeSecuritySelection();
+    const members = [selection.member(controller.signal), selection.member(), selection.member(), selection.member()];
+    t.after(() => members.forEach(member => member.finish()));
+    const secure = index => members[index].secure('/helper', '\\\\.\\pipe\\vscode-r-console-' + randomUUID().slice(-12)).then(
+      () => results.set(index, { status: 'fulfilled' }),
+      reason => results.set(index, { status: 'rejected', reason }),
+    );
+    const first = secure(0);
+    await tick();
+    if (cancelled) {
+      t.mock.timers.tick(500); controller.abort(); await first;
+      t.mock.timers.tick(2900);
+    } else t.mock.timers.tick(3400);
+    const second = secure(1);
+    await tick();
+    t.mock.timers.tick(100);
+    await first;
+    assert.equal(results.get(0).status, 'rejected');
+    if (cancelled) assert.equal(results.get(0).reason.name, 'AbortError');
+    else assert.equal(results.get(0).reason.stage, 'timeout');
+    t.mock.timers.tick(300);
+    await tick();
+    assert.equal(results.has(1), false, 'B still has its own deadline after A passes 3,750 ms');
+    assert.equal(f.launches[0].child.signalCode, null);
+    replies.get(1)(Buffer.alloc(0));
+    await second;
+    assert.equal(results.get(1).status, 'fulfilled', 'B accepts its successful reply at 3,800 ms');
+    const third = secure(2), fourth = secure(3);
+    await tick();
+    assert.equal(replies.size, 4, 'later sessions are submitted to the same helper');
+    if (lateReply !== 'missing') replies.get(0)(lateReply === 'success' ? Buffer.alloc(0) : 'access denied', lateReply === 'failure');
+    await tick();
+    assert.equal(results.has(2), false, 'a late reply cannot satisfy another session');
+    assert.equal(results.has(3), false);
+    t.mock.timers.tick(3499);
+    await tick();
+    assert.equal(results.has(2), false);
+    assert.equal(results.has(3), false);
+    replies.get(2)(Buffer.alloc(0));
+    await third;
+    assert.equal(results.get(2).status, 'fulfilled', 'C receives its full 3.5-second allowance');
+    t.mock.timers.tick(1);
+    await fourth;
+    assert.equal(results.get(3).reason.stage, 'timeout', 'D expires at its own deadline');
+    await tick();
+    assert.equal(f.launches.length, 1);
+    assert.equal(f.launches[0].child.exitCode, 0, 'the helper exits after the selection finishes');
+  });
+}
 
 test('discovery batches ten runtimes in one helper without requesting secrets', async () => {
   const infos = Array.from({ length: 10 }, identity);

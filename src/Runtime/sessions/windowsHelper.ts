@@ -116,10 +116,12 @@ export class WindowsHelper {
       const cancel = (error: Error) => {
         if (item.sent) {
           this.retired.set(id, item);
-          // Early cancellation leaves the native request its original budget.
-          // A missing reply must not reserve this worker beyond that budget plus grace.
-          drainTimer = setTimeout(() => this.dispose(new SessionFailure(this.purpose, "timeout")),
-            Math.max(0, deadline + RETIRED_DRAIN_GRACE_MS - Date.now()));
+          if (!security) {
+            // Runtime workers retain their original budget after cancellation.
+            // A missing reply must not reserve a worker beyond that budget plus grace.
+            drainTimer = setTimeout(() => this.dispose(new SessionFailure(this.purpose, "timeout")),
+              Math.max(0, deadline + RETIRED_DRAIN_GRACE_MS - Date.now()));
+          }
         } else complete();
         finish(error);
       };
