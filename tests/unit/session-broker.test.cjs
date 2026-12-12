@@ -209,6 +209,118 @@ test('helper exit releases cancelled worker reservations and fails queued sessio
   assert.equal(f.launches.length, 1);
 });
 
+for (const mode of ['attach', 'shutdown']) for (const completedCount of [0, 4]) for (const cancel of [false, true]) {
+  test(`stalled ${mode} helper drains within a bound (completed=${completedCount}, cancelled=${cancel})`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+    const entries = Array.from({ length: completedCount + 5 }, identity), requests = [], results = [];
+    const controller = new AbortController();
+    const f = fixture(({ id, stage, reply }) => {
+      const index = id & 65535;
+      requests.push(index);
+      if (index < completedCount) reply(stage === 1 ? entries[index] : Buffer.alloc(32, 1));
+    });
+    const selection = f.selection(mode);
+    t.after(() => {
+      selection.helper.dispose();
+      for (const result of results) result?.value?.credential.fill(0);
+    });
+    const pending = Promise.all(entries.map((entry, index) => selection.prepare(entry,
+      index >= completedCount && index < completedCount + 4 ? controller.signal : undefined).then(
+      value => { results[index] = { status: 'fulfilled', value }; },
+      reason => { results[index] = { status: 'rejected', reason }; },
+    )));
+    await tick();
+    assert.equal(requests.filter(index => index >= completedCount).length, 4);
+    assert.equal(f.launches.length, 1);
+    const child = f.launches[0].child;
+    t.mock.method(child, 'kill', () => { child.signalCode = 'SIGTERM'; return true; });
+    if (cancel) {
+      t.mock.timers.tick(500);
+      controller.abort();
+      await tick();
+    }
+    t.mock.timers.tick(cancel ? 14500 : 15000);
+    await tick();
+    for (let index = completedCount; index < completedCount + 4; index++) {
+      assert.equal(results[index]?.status, 'rejected');
+      if (cancel) assert.equal(results[index].reason.name, 'AbortError');
+      else assert.equal(results[index].reason.stage, 'timeout');
+    }
+    assert.equal(results.at(completedCount + 4), undefined, 'the last session still waits for a worker');
+    t.mock.timers.tick(249);
+    await tick();
+    assert.equal(child.signalCode, null, 'late replies can drain through the original deadline plus grace');
+    assert.equal(child.exitCode, null);
+    t.mock.timers.tick(1);
+    await tick();
+    assert.equal(child.signalCode, 'SIGTERM', 'a live but unresponsive helper is terminated');
+    assert.equal(results[completedCount + 4]?.status, 'rejected', 'queued sessions settle without an exit reply');
+    assert.equal(results[completedCount + 4].reason.stage, 'timeout');
+    await pending;
+    for (const result of results.slice(0, completedCount)) {
+      assert.equal(result.status, 'fulfilled');
+      assert.equal(result.value.credential.toString(), '01'.repeat(32), 'completed credentials remain usable');
+      result.value.credential.fill(0); result.value.release();
+    }
+    t.mock.timers.tick(120000);
+    await tick();
+    assert.equal(requests.filter(index => index >= completedCount).length, 4, 'no work is sent to the failed helper');
+    assert.equal(f.launches.length, 1, 'the failed selection cannot respawn');
+  });
+}
+
+for (const drain of [false, true]) test(`retired request deadline bounds other pending work (drained=${drain})`, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const replies = [], controller = new AbortController(), laterController = new AbortController();
+  const f = fixture(({ reply }) => replies.push(reply));
+  const helper = new f.security.WindowsHelper('/helper', 'attach');
+  t.after(() => helper.dispose());
+  const cancelled = assert.rejects(helper.request(0, 0, identity(), 2, 101000, controller.signal), { name: 'AbortError' });
+  const laterCancelled = assert.rejects(helper.request(1, 1, identity(), 2, 102000, laterController.signal), { name: 'AbortError' });
+  let result;
+  const pending = helper.request(2, 2, identity(), 2, 105000).then(
+    value => { result = { value }; }, reason => { result = { reason }; },
+  );
+  await tick();
+  controller.abort();
+  await cancelled;
+  t.mock.timers.tick(500);
+  laterController.abort();
+  await laterCancelled;
+  let workerReleased = false;
+  const worker = helper.waitForWorker(0).then(() => { workerReleased = true; });
+  await tick();
+  assert.equal(workerReleased, false);
+  t.mock.timers.tick(749);
+  if (drain) replies[0](Buffer.alloc(32));
+  t.mock.timers.tick(1);
+  await tick();
+  assert.equal(workerReleased, true, 'a reply or drain expiry releases the reserved worker');
+  const child = f.launches[0].child;
+  if (drain) {
+    assert.equal(child.signalCode, null, 'draining clears the earlier deadline');
+    assert.equal(result, undefined, 'pending work retains its original budget');
+    t.mock.timers.tick(999);
+    replies[1](Buffer.alloc(32));
+    t.mock.timers.tick(1);
+    await tick();
+    assert.equal(child.signalCode, null, 'each retired request clears its own deadline');
+    replies[2](Buffer.alloc(32, 1));
+    await pending;
+    assert.ok(result.value.equals(Buffer.alloc(32, 1)));
+    result.value.fill(0);
+  } else {
+    assert.equal(child.signalCode, 'SIGTERM', 'later retirements cannot postpone the first drain deadline');
+    assert.equal(result?.reason?.stage, 'timeout', 'pending requests fail before their own deadlines');
+  }
+  await Promise.all([pending, worker, helper.waitForWorker(1), helper.waitForWorker(2)]);
+  helper.dispose();
+  await tick();
+  t.mock.timers.tick(10000);
+  await tick();
+  assert.equal(f.launches.length, 1);
+});
+
 test('stalled pipe requests cannot obstruct healthy requests before and after expiry', async t => {
   const stalled = [];
   const f = fixture(({ args, id, reply }) => {

@@ -403,7 +403,11 @@ Cancelling a caller settles its preparation immediately, but a native worker rem
 reserved until its outstanding reply is drained or the helper exits. Healthy members
 of later groups use available workers without waiting for the cancelled request.
 If every worker remains occupied, the next group's deadline starts only when a
-worker becomes available. Cancellation does not change the runtime broker protocol.
+worker becomes available. Retired requests may drain until 250 ms after their
+original deadline, including requests cancelled early. If any reply is still
+missing then, the helper is terminated and all unfinished requests and queued
+sessions fail. Completed results remain usable. A drained reply or helper disposal
+clears its drain timer.
 
 The runtime helper stays available for pending groups and eligible reattachment
 retries. Each session releases its use of the helper on completion, final failure,

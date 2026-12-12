@@ -11,6 +11,7 @@ type Pending = {
 
 const securityPrefix = "\\\\.\\pipe\\vscode-r-console-";
 const MAX_REPLY = 4096;
+const RETIRED_DRAIN_GRACE_MS = 250;
 
 /** One operation owns stdin. Each field has its own correlation ID and deadline. */
 export class WindowsHelper {
@@ -101,8 +102,11 @@ export class WindowsHelper {
     frame[16] = stage; frame[17] = worker;
     frame.write(typeof target === "string" ? target.slice(securityPrefix.length) : target.sessionId, 20, "ascii");
     return new Promise<Buffer>((resolve, reject) => {
+      let drainTimer: NodeJS.Timeout | undefined;
       let complete!: () => void;
-      const settled = new Promise<void>(resolve => { complete = resolve; });
+      const settled = new Promise<void>(resolve => {
+        complete = () => { clearTimeout(drainTimer); resolve(); };
+      });
       const finish = (error?: Error, bytes?: Buffer) => {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -110,8 +114,13 @@ export class WindowsHelper {
         if (error) reject(error); else resolve(bytes!);
       };
       const cancel = (error: Error) => {
-        if (item.sent) this.retired.set(id, item);
-        else complete();
+        if (item.sent) {
+          this.retired.set(id, item);
+          // Early cancellation leaves the native request its original budget.
+          // A missing reply must not reserve this worker beyond that budget plus grace.
+          drainTimer = setTimeout(() => this.dispose(new SessionFailure(this.purpose, "timeout")),
+            Math.max(0, deadline + RETIRED_DRAIN_GRACE_MS - Date.now()));
+        } else complete();
         finish(error);
       };
       const abort = () => cancel(new DOMException("Session request cancelled", "AbortError"));
