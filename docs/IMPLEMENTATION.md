@@ -1400,6 +1400,12 @@ and confirmation, and late main prompts cannot restart them. If shutdown fails,
 explicit Retry can restart the cancelled attachment; an already accepted vscode-R
 connection remains available until runtime shutdown succeeds.
 
+On Windows, each confirmed Close may start a new helper after a previous helper
+launch failed. This applies to manager actions, console closure and old-session
+shutdown offers. The selected sessions share one helper. Cancelling confirmation
+does not start a helper, and another launch failure keeps background attempts blocked
+until a later explicit action succeeds.
+
 An attached console sends the shutdown frame through its authenticated runtime
 connection. On Windows, confirmed closure cancels pending attachment and queued
 replay saves for those sessions. A write that has already truncated its file

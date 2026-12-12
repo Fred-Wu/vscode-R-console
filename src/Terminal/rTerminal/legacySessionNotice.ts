@@ -1,6 +1,7 @@
 import { WindowsRuntimeSelection } from "../../Runtime/sessions/windowsRuntimeSelection";
 import * as vscode from "vscode";
 import { closeLegacySession } from "../../Runtime/sessions/legacySession";
+import { retryNativeHost } from "../../Runtime/sessions/sessionFailure";
 import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type PersistentSessionStorage } from "../../Runtime/sessions/persistentSessionRegistry";
 
 type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "forgetLegacySession" | "resolveLegacySession"> & {
@@ -50,7 +51,7 @@ export async function closeSelectedLegacySession(registry: LegacySessionRegistry
   const id = entry.terminal.runtime.sessionId;
   const pending = closing.get(id);
   if (pending) return pending;
-  const operation = (async () => {
+  const close = async () => {
     let stopped = false;
     try {
       const release = selection?.retain();
@@ -66,7 +67,9 @@ export async function closeSelectedLegacySession(registry: LegacySessionRegistry
       const result = stopped ? `${label(entry)} has stopped; saved-file cleanup is pending.` : `Could not close ${label(entry)}:`;
       void vscode.window.showErrorMessage(`${result} ${error instanceof Error ? error.message : String(error)}`);
     }
-  })();
+  };
+  const operation = process.platform === "win32" && registry.nativeHelper
+    ? retryNativeHost(registry.nativeHelper, close) : close();
   closing.set(id, operation);
   try { await operation; }
   finally { closing.delete(id); }

@@ -962,38 +962,40 @@ async function closePersistentSessions(
 async function closeWindowsSessions(sessions: readonly ManagedSession[], context: vscode.ExtensionContext | undefined, failedOnly = false): Promise<void> {
   const registry = persistentRegistry;
   if (!registry || registry.isDisposed || extensionHostDeactivating) return;
-  const selection = registry.runtimeSelection("shutdown");
-  const views = new Map(includeLegacySessions(refreshManagedPersistentSessions()).map(view => [view.sessionId, view]));
-  const tasks: Promise<void>[] = [];
-  for (const previous of sessions) {
-    const id = previous.sessionId;
-    const pending = permanentClosures.get(id);
-    if (pending) { tasks.push(pending); continue; }
-    const session = views.get(id);
-    if (!session || session.pid !== getPersistedRuntimePid(previous.entry.terminal) ||
-        !!previous.incompatible !== !!session.incompatible ||
-        (failedOnly && (session.incompatible || !currentAttachmentFailure(session)))) continue;
-    activeAttachments.get(id)?.abort();
-    replayLifecycle.cancelSave(id);
-    const release = !session.incompatible ? registry.beginClose(session.entry) : undefined;
-    const terminal = !session.incompatible ? session.attachedRecord?.rTerminal : undefined;
-    terminal?.attachment.beginClose();
-    // Claim every selected identity before any asynchronous shutdown begins.
-    const work = Promise.resolve().then(async () => {
-      if (persistentRegistry !== registry || registry.isDisposed) return;
-      if (session.incompatible) await closeSelectedLegacySession(registry, session.entry, selection);
-      else if (session.attachedRecord) {
-        if (await closeConsoleRecordPermanently(session.attachedRecord, selection)) attachmentFailures.delete(id);
-      } else if (context) await closeDetachedPersistentSessions([session], context, selection);
-    }).finally(() => {
-      terminal?.attachment.endClose(terminal.isRunning());
-      release?.();
-      permanentClosures.delete(id);
-    });
-    permanentClosures.set(id, work);
-    tasks.push(work);
-  }
-  await Promise.all(tasks);
+  await retryNativeHost(registry.nativeHelper, async () => {
+    const selection = registry.runtimeSelection("shutdown");
+    const views = new Map(includeLegacySessions(refreshManagedPersistentSessions()).map(view => [view.sessionId, view]));
+    const tasks: Promise<void>[] = [];
+    for (const previous of sessions) {
+      const id = previous.sessionId;
+      const pending = permanentClosures.get(id);
+      if (pending) { tasks.push(pending); continue; }
+      const session = views.get(id);
+      if (!session || session.pid !== getPersistedRuntimePid(previous.entry.terminal) ||
+          !!previous.incompatible !== !!session.incompatible ||
+          (failedOnly && (session.incompatible || !currentAttachmentFailure(session)))) continue;
+      activeAttachments.get(id)?.abort();
+      replayLifecycle.cancelSave(id);
+      const release = !session.incompatible ? registry.beginClose(session.entry) : undefined;
+      const terminal = !session.incompatible ? session.attachedRecord?.rTerminal : undefined;
+      terminal?.attachment.beginClose();
+      // Claim every selected identity before any asynchronous shutdown begins.
+      const work = Promise.resolve().then(async () => {
+        if (persistentRegistry !== registry || registry.isDisposed) return;
+        if (session.incompatible) await closeSelectedLegacySession(registry, session.entry, selection);
+        else if (session.attachedRecord) {
+          if (await closeConsoleRecordPermanently(session.attachedRecord, selection)) attachmentFailures.delete(id);
+        } else if (context) await closeDetachedPersistentSessions([session], context, selection);
+      }).finally(() => {
+        terminal?.attachment.endClose(terminal.isRunning());
+        release?.();
+        permanentClosures.delete(id);
+      });
+      permanentClosures.set(id, work);
+      tasks.push(work);
+    }
+    await Promise.all(tasks);
+  });
 }
 
 async function closeDetachedPersistentSessions(

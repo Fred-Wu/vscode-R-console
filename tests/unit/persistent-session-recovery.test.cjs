@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
 
-async function fixture() {
+async function fixture(broker) {
   const errors = [], picks = [], confirmations = [], commands = [], starts = [], retries = [], closed = [];
   const initialPipes = [], retryPipes = [];
   const outcomes = new Map(), closeErrors = new Set();
@@ -39,12 +39,16 @@ async function fixture() {
     preserveTerminalName() {}
     getTerminalName() { return 'R Console'; }
     setVscodeRSessionTerminal() {}
-    async closePersistentRuntime() { await shutdown(this.state.runtime); }
-    async forceClose() { await this.closePersistentRuntime(); this.running = false; }
+    async closePersistentRuntime(selection) { await shutdown(this.state.runtime, selection); }
+    async forceClose(selection) { await this.closePersistentRuntime(selection); this.running = false; }
   }
-  async function shutdown(runtime) {
+  async function shutdown(runtime, selection) {
     closed.push(runtime.sessionId);
     if (closeErrors.has(runtime.sessionId)) throw Error('broker unavailable');
+    if (broker) {
+      const prepared = await (selection ?? broker.selection('shutdown')).prepare(runtime);
+      prepared.credential.fill(0); prepared.release();
+    }
   }
   const subscribe = () => ({ dispose() {} });
   const vscode = {
@@ -64,6 +68,7 @@ async function fixture() {
   };
   const api = loadSource('src/extension.ts', {
     vscode,
+    ...(broker ? { './Runtime/sessions/sessionFailure': broker.native } : {}),
     './Terminal/rTerminal': { RTerminal: Terminal, resolveRTerminalOptions: () => ({ rPath: '/R', rArgs: [] }) },
     './Terminal/rTerminal/runtime': { createRuntimeBackend: () => ({ reconnect: runtime => runtime, closeAndWait: shutdown }), isDefaultRuntimeTerminalName: name => /^R Console/.test(name) },
     './Runtime/sessions/persistentSessionRegistry': {
@@ -74,7 +79,7 @@ async function fixture() {
         discovery = { complete: true };
         async discover() { return []; }
         retry() {}
-        runtimeSelection() { return {}; }
+        runtimeSelection() { return broker?.selection('shutdown') ?? {}; }
         beginClose() { return () => {}; }
         async restoreReplay(entry) { return entry; }
         async prepareReattachment(entry) { return { entry, connection: { info: entry.terminal.runtime, credential: Buffer.alloc(64, 97) } }; }
@@ -350,3 +355,47 @@ test('confirmed Close invalidates pending preparation for only its own runtime',
   assert.ok(credential.every(byte => byte === 0));
   assert.equal(f.errors.length, 0);
 });
+
+for (const route of ['manager', 'view', 'keyboard']) test(`confirmed ${route} Close retries a failed helper launch without enabling background retries`,
+  { skip: process.platform !== 'win32' }, async () => {
+    const { randomUUID } = require('node:crypto');
+    const infos = new Map();
+    let blocked = true;
+    const broker = require('../helpers/broker-helper.cjs').fixture(({ stage, input, reply }) => {
+      const info = infos.get(input.toString('ascii', 20));
+      reply(stage === 1 ? info : Buffer.alloc(32));
+    }, () => blocked ? Object.assign(Error('denied'), { code: 'EACCES' }) : undefined);
+    const f = await fixture(broker);
+    const selected = Array.from({ length: route === 'manager' ? 5 : 1 }, () => {
+      const session = f.add(randomUUID());
+      Object.assign(session.entry.terminal.runtime, { port: 12345, protocolVersion: 4 });
+      infos.set(session.sessionId, session.entry.terminal.runtime);
+      return session;
+    });
+    if (route !== 'manager') await f.attachPersistentSessions(selected, f.context);
+    const terminal = f.collectManagedPersistentSessions()[0].attachedRecord;
+    const close = () => route === 'manager' ? f.closePersistentSessions(selected, f.context)
+      : route === 'view' ? f.handleRunningConsoleClose(terminal) : terminal.rTerminal.requestPermanentClose();
+    const background = () => broker.selection('shutdown').prepare(selected[0].entry.terminal.runtime);
+    await assert.rejects(background(), { stage: 'launch' });
+    assert.equal(broker.launches.length, 1);
+    await close();
+    assert.equal(broker.launches.length, 2, 'confirmed Close attempts one new helper even if it still cannot start');
+    assert.equal(f.errors.length, selected.length);
+    assert.ok(selected.every(session => f.persistentSessionRecords.has(session.sessionId)));
+    blocked = false;
+    await assert.rejects(background(), { stage: 'launch' });
+    assert.equal(broker.launches.length, 2, 'background work remains blocked after the second failure');
+    if (route !== 'keyboard') {
+      f.chooseConfirmation(() => undefined);
+      await close();
+      assert.equal(broker.launches.length, 2, 'cancelled confirmation cannot start a helper');
+      f.chooseConfirmation(() => 'Close');
+    }
+    await close();
+    assert.equal(broker.launches.length, 3, 'the entire selection shares one successful helper');
+    assert.ok(broker.launches.every(launch => launch.args.join(' ') === '--session-requests shutdown'));
+    assert.ok(selected.every(session => !f.persistentSessionRecords.has(session.sessionId)));
+    assert.equal(broker.native.nativeHostLaunchPaused('/helper'), false);
+    assert.equal(f.errors.length, selected.length, 'successful shutdown adds no error');
+  });
