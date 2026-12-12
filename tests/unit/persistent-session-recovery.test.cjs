@@ -5,6 +5,7 @@ const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment
 
 async function fixture() {
   const errors = [], picks = [], confirmations = [], commands = [], starts = [], retries = [], closed = [];
+  const initialPipes = [], retryPipes = [];
   const outcomes = new Map(), closeErrors = new Set();
   let chooseError, choosePick, chooseConfirmation;
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, globalState: {}, subscriptions: [] };
@@ -12,6 +13,7 @@ async function fixture() {
     constructor(options, _path, state, _name, _history, attachment) {
       this.options = options; this.state = state; this.attachment = attachment; this.running = true;
       starts.push(state.runtime.sessionId);
+      initialPipes.push(attachment.pipe);
       queueMicrotask(() => this.settle());
     }
     settle() {
@@ -21,8 +23,9 @@ async function fixture() {
       this.running = stage !== 'runtime';
       if (stage) this.attachment.fail(stage, `${stage} unavailable`); else this.attachment.ready();
     }
-    retrySessionAttachment() {
+    retrySessionAttachment(pipe) {
       retries.push(this.state.runtime.sessionId);
+      retryPipes.push(pipe);
       const result = this.attachment.begin('vscode-r');
       queueMicrotask(() => this.settle());
       return result;
@@ -92,7 +95,7 @@ async function fixture() {
     api.persistentSessionRecords.set(id, entry);
     return { sessionId: id, entry, attached: false, pid: entry.terminal.runtime.pid };
   }
-  return { ...api, add, context, errors, picks, confirmations, commands, starts, retries, closed, outcomes, closeErrors,
+  return { ...api, add, context, errors, picks, confirmations, commands, starts, retries, closed, outcomes, closeErrors, initialPipes, retryPipes,
     chooseError: fn => { chooseError = fn; }, choosePick: fn => { choosePick = fn; }, chooseConfirmation: fn => { chooseConfirmation = fn; } };
 }
 
@@ -119,13 +122,21 @@ for (const scenario of ['one', 'mixed', 'all']) test(`recovery review preselects
   if (scenario === 'mixed') assert.equal(f.collectManagedPersistentSessions().find(s => s.sessionId === 'success').attached, true);
 });
 
-test('manager retries IPC for disconnected consoles and only sess for usable consoles', async () => {
+test('manager shares a new pipe-security operation across selected sess retries while recovering disconnected IPC', async () => {
   const f = await fixture();
-  await f.attachPersistentSessions([f.add('ipc', 'runtime'), f.add('sess', 'vscode-r')], f.context);
-  f.outcomes.set('ipc', undefined); f.outcomes.set('sess', undefined);
-  await f.managePersistentSessions(f.context, { action: 'retry', sessionIds: ['ipc', 'sess'] });
-  assert.deepEqual(f.starts, ['ipc', 'sess', 'ipc']);
-  assert.deepEqual(f.retries, ['sess']);
+  await f.attachPersistentSessions([f.add('ipc', 'runtime'), f.add('sess-a', 'vscode-r'), f.add('sess-b', 'vscode-r')], f.context);
+  for (const id of ['ipc', 'sess-a', 'sess-b']) f.outcomes.set(id, undefined);
+  await f.managePersistentSessions(f.context, { action: 'retry', sessionIds: ['ipc', 'sess-a', 'sess-b'] });
+  assert.deepEqual(f.starts, ['ipc', 'sess-a', 'sess-b', 'ipc']);
+  assert.deepEqual(f.retries, ['sess-a', 'sess-b']);
+  if (process.platform === 'win32') {
+    const [first, second] = f.retryPipes;
+    assert.ok(first && second);
+    assert.notEqual(first, second, 'each selected session owns its security request');
+    assert.equal(first.selection, second.selection, 'the selected retries share one security operation');
+    assert.equal(first.selection, f.initialPipes[3].selection, 'the IPC retry shares the same selection');
+    assert.notEqual(first.selection, f.initialPipes[0].selection, 'explicit Retry creates a new operation');
+  }
   assert.equal(f.errors.length, 1, 'successful retry adds no error notification');
   assert.ok(f.collectManagedPersistentSessions().every(s => s.attachedRecord.rTerminal.attachment.state === 'ready'));
 });

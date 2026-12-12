@@ -1520,6 +1520,82 @@ test('Windows secures ten real proxies with one short-lived helper while R is bu
   assert.equal(children.length, 1);
 });
 
+for (const replacementCount of [0, 3]) test(`Windows grouped explicit Retry after helper exit replaces ${replacementCount} pipes on demand`, {
+  skip: !windows, timeout: 15000,
+}, async t => {
+  const cp = require('node:child_process'), children = [];
+  const observed = { ...cp, spawn(file, args, options) {
+    assert.deepEqual(args, ['--secure-session-pipes']);
+    const child = cp.spawn(file, args, options);
+    children.push(child);
+    return child;
+  } };
+  const { PipeSecuritySelection } = loadSource('src/Runtime/sessions/windowsHelper.ts', { child_process: observed });
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const reusable = new Set();
+  let retrying = false;
+  const fixture = integrationFixture(t, { endpoint: 'upstream' }, {
+    prepareAttachment: async ({ connection }) => {
+      if (!retrying && reusable.has(connection.endpoint)) return undefined;
+      return { scriptPath: '/prepared.R', command: 'source("/prepared.R")', attachmentId: randomUUID(), dispose() {} };
+    },
+  }, { child_process: observed });
+  const original = new PipeSecuritySelection();
+  const sessions = Array.from({ length: 4 }, () => {
+    const attachment = new SessionAttachment(true);
+    attachment.pipe = original.member();
+    const host = { ...fixture.host, attachment, mode: 'executing', rProcess: { sessionId: randomUUID() }, inputState: { text: '' } };
+    return { host, integration: fixture.create(host) };
+  });
+  for (const { host, integration } of sessions) {
+    host.attachment.runtimeReady = true;
+    integration.handleRuntimeState();
+  }
+  await waitFor(() => sessions.every(({ integration }) => integration.connection));
+  await waitFor(() => children[0].exitCode === 0);
+  assert.equal(children.length, 1);
+  const endpoints = sessions.map(({ integration }) => integration.connection.pipePath);
+  endpoints.slice(replacementCount).forEach(endpoint => reusable.add(endpoint));
+
+  for (const { host, integration } of sessions) {
+    host.mode = 'ready'; integration.handleMainPrompt();
+  }
+  await waitFor(() => sessions.every(({ host, integration }) => integration.submitted || host.attachment.state === 'failed'));
+  assert.equal(fixture.commands.length, replacementCount);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const { host, integration } of sessions.slice(0, replacementCount)) {
+    host.mode = 'ready'; integration.handleMainPrompt();
+  }
+  t.mock.timers.tick(1500);
+  await waitFor(() => sessions.every(({ host }) => host.attachment.state === 'failed'));
+  t.mock.timers.reset();
+  for (const { integration } of sessions) {
+    integration.setActive(true); integration.setActive(false);
+    integration.handleMainPrompt(); integration.handleInputChanged();
+  }
+  await delay(10);
+  assert.equal(children.length, 1, 'failed attachment never launches an automatic replacement helper');
+  assert.equal(fixture.commands.length, replacementCount);
+
+  retrying = true;
+  const retry = new PipeSecuritySelection();
+  const members = sessions.map(() => retry.member());
+  sessions.forEach(({ host, integration }, index) => {
+    host.mode = 'executing';
+    host.attachment.pipe = members[index];
+    host.attachment.begin('vscode-r');
+    integration.requestAttachment();
+  });
+  await waitFor(() => sessions.every(({ integration }) => integration.connection));
+  await waitFor(() => children.every(child => child.exitCode === 0));
+  assert.equal(children.length, replacementCount ? 2 : 1, 'all fresh pipes share one new helper; usable pipes require none');
+  sessions.forEach(({ integration }, index) => {
+    if (index < replacementCount) assert.notEqual(integration.connection.pipePath, endpoints[index]);
+    else assert.equal(integration.connection.pipePath, endpoints[index]);
+  });
+  assert.equal(fixture.commands.length, replacementCount, 'security finishes while R is busy without submitting more commands');
+});
+
 test('Windows only resumes exhausted same-pipe preparation through deliberate sess recovery', { skip: !windows }, async t => {
   const endpoints = [];
   const fixture = integrationFixture(t, { endpoint: 'upstream' }, {
