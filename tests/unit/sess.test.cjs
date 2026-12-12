@@ -306,6 +306,118 @@ test("sess startup uses opaque upstream attachment preparation per proxy", async
   }
 });
 
+for (const recovery of ['none', 'manager Retry', 'manual attachment']) {
+test(`Windows startup disconnect retires bootstrap confirmation (${recovery})`, { skip: !windows }, async t => {
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const server = await upstream(t);
+  const fixture = integrationFixture(t, { endpoint: server.endpoint }, { getSessionReference: () => undefined });
+  const attachment = fixture.host.attachment = new SessionAttachment(false);
+  const integration = fixture.create(), terminal = { name: 'startup recovery' };
+  await integration.prepareStart({});
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  fixture.host.mode = 'executing';
+  attachment.runtimeReady = true;
+  integration.afterRuntimeStarted();
+  integration.setTerminal(terminal);
+  await waitFor(() => fixture.terminalIntegrations.has(terminal));
+  const initial = await connectR(t, integration.connection.pipePath, false);
+  send(initial.socket, attachV2);
+  await waitFor(() => server.messages.some(message => message.method === 'attach'));
+  server.sockets[0].destroy();
+  await waitFor(() => attachment.state === 'failed');
+  assert.equal(fixture.warnings.length, 1);
+  assert.match(fixture.warnings[0], /disconnected/);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  fixture.host.mode = 'ready';
+  integration.handleMainPrompt();
+  t.mock.timers.tick(1000);
+  if (recovery === 'none') {
+    t.mock.timers.tick(500);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attachment.state, 'failed');
+    assert.match(attachment.failure.message, /disconnected/);
+    assert.equal(fixture.warnings.length, 1, 'the first prompt cannot report the failed bootstrap again');
+    assert.deepEqual(fixture.commands, []);
+    return;
+  }
+
+  let manual;
+  if (recovery === 'manager Retry') {
+    attachment.begin('vscode-r');
+    integration.requestAttachment();
+  } else {
+    manual = fixture.terminalIntegrations.get(terminal).attach({
+      isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }),
+    });
+  }
+  await waitFor(() => fixture.commands.length === 1);
+  t.mock.timers.tick(500); // The abandoned bootstrap's confirmation would expire here.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attachment.state, 'pending');
+  assert.equal(fixture.host.mode, 'executing');
+  t.mock.timers.tick(5000);
+  assert.equal(attachment.state, 'pending', 'R execution has no confirmation deadline');
+  fixture.host.mode = 'ready';
+  integration.handleMainPrompt();
+  t.mock.timers.tick(1499);
+  assert.equal(attachment.state, 'pending', 'the retry receives its own full confirmation period');
+  t.mock.timers.tick(1);
+  await waitFor(() => attachment.state === 'failed');
+  if (manual) assert.equal(await manual, false);
+  assert.match(attachment.failure.message, /after 1 attempt/);
+  assert.equal(fixture.commands.length, 1);
+  assert.equal(fixture.warnings.length, recovery === 'manager Retry' ? 1 : 2);
+});
+}
+
+test('a retired bootstrap timeout callback cannot reject a manager Retry', { skip: !windows }, async t => {
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const server = await upstream(t);
+  const fixture = integrationFixture(t, { endpoint: server.endpoint }, { getSessionReference: () => undefined });
+  const attachment = fixture.host.attachment = new SessionAttachment(false);
+  const integration = fixture.create();
+  await integration.prepareStart({});
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  attachment.runtimeReady = true;
+  integration.afterRuntimeStarted();
+  const initial = await connectR(t, integration.connection.pipePath, false);
+  send(initial.socket, attachV2);
+  await waitFor(() => server.messages.some(message => message.method === 'attach'));
+  // Leave upstream acceptance pending while the initial command returns to its prompt.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const schedule = global.setTimeout;
+  let expired;
+  t.mock.method(global, 'setTimeout', (callback, ms, ...args) => {
+    if (ms === 1500 && !expired) expired = callback;
+    return schedule(callback, ms, ...args);
+  });
+  integration.handleMainPrompt();
+  assert.equal(typeof expired, 'function');
+  server.sockets[0].destroy();
+  await waitFor(() => attachment.state === 'failed');
+  attachment.begin('vscode-r');
+  integration.requestAttachment();
+  await waitFor(() => fixture.commands.length === 1);
+  // Exercise the ownership guard independently of clearTimeout cancelling dispatch.
+  expired();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attachment.state, 'pending');
+  const client = await connectR(t, integration.connection.pipePath);
+  send(client.socket, attachV2);
+  await waitFor(() => integration.proxy?.getSessionId());
+  fixture.emitConnection({ kind: 'connected', session: {
+    sessionId: attachV2.params.session_id, connectionId: 'retry', attachmentId: fixture.preparations[1].attachmentId,
+  } });
+  assert.equal((await attachment.result).status, 'ready');
+  fixture.host.mode = 'ready';
+  integration.handleMainPrompt();
+  t.mock.timers.tick(10000);
+  assert.equal(attachment.state, 'ready');
+  assert.equal(fixture.warnings.length, 1);
+  assert.equal(fixture.commands.length, 1);
+});
+
 for (const prompted of [false, true]) test(`closing a new runtime retires bootstrap confirmation before a late main prompt (already prompted=${prompted})`, { skip: !windows }, async t => {
   const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const fixture = integrationFixture(t, { endpoint: 'upstream' });

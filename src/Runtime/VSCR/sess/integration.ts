@@ -553,6 +553,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         this.flushActivation();
       } else {
         if (windows) {
+          this.initialBootstrapPending = false;
           this.cancelAttachmentWait();
           this.clearConnection();
           this.releasePreparation();
@@ -905,7 +906,9 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private startAttachmentTimeout(): void {
     const waiter = this.attachmentWaiter;
     if (!waiter || waiter.timer) return;
-    waiter.timer = setTimeout(() => this.completeAttachmentWait(false), ATTACHMENT_CONFIRMATION_TIMEOUT_MS);
+    waiter.timer = setTimeout(() => {
+      if (this.attachmentWaiter === waiter) this.completeAttachmentWait(false);
+    }, ATTACHMENT_CONFIRMATION_TIMEOUT_MS);
   }
 
   private async reconnectRestoredRuntime(force = false): Promise<void> {
