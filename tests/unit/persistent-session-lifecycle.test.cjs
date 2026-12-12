@@ -444,7 +444,7 @@ test('reattaching an existing console does not schedule startup cleanup', async 
 });
 
 
-for (const protocolVersion of [2, 4]) test(`first activation offers discovered protocol ${protocolVersion} session shutdown without opening the manager`, async t => {
+for (const protocolVersion of [2, 3]) test(`first activation offers supported historical protocol ${protocolVersion} shutdown without opening the manager`, async t => {
   const old = require('../helpers/persistent-session.cjs').session({ protocolVersion });
   let offered;
   const f = await fixture(t, [], { discover: () => [old], offer: entries => { offered = entries; } });

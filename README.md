@@ -96,9 +96,9 @@ Use `R Console: Manage Persistent Sessions...` to manage running R Console sessi
 - Detach and reattach a console to pick up startup-related setting changes.
 - Restore a dropped console UI after workspace folder changes or an extension host reload.
 - Close a session and stop its R process.
-- Close incompatible sessions that can no longer reconnect after a connection protocol update.
+- Close supported, authenticated older sessions that can no longer reconnect after a console connection protocol update.
 
-After a connection protocol update, a one-time notice offers to close older sessions that can no longer reconnect.
+After a console connection protocol update, a one-time notice offers authenticated shutdown of supported older R Console sessions, including protocol 2 sessions from v0.5.6. These sessions cannot reattach. Protocol 1 and records without a protocol version are unsupported and are not offered for shutdown. Existing historical files are preserved while their recorded runtimes may still be running.
 
 ### Delete All Command History
 

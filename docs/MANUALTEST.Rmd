@@ -1055,10 +1055,11 @@ Type or paste the same unsubmitted assignment again, then repeat with
 **R Console: Manage Persistent Sessions...** after reload to reattach.
 Unsubmitted input should again be absent and should never execute.
 
-### Protocol upgrades
+### Authenticated historical session shutdown
 
-With a detached R Console session from v0.5.6 still running, upgrade to v0.6.0
-and invoke **R Console: Manage Persistent Sessions...**. Cancel the offer to
+With a detached R Console session from v0.5.6 using console connection protocol 2
+still running, upgrade to the current R Console release and invoke
+**R Console: Manage Persistent Sessions...**. Cancel the offer to
 close the old session, create a new console, and reload the window.
 
 Expected:
@@ -1066,8 +1067,14 @@ Expected:
 - opening the manager again still lists the old session as incompatible
 - the old session is available for **Close Session...**, but cannot be attached
 - creating a new console leaves the running old session's saved files intact
-- confirmed shutdown closes only the selected session; failed verification keeps
-  its record available and reports the failure
+- confirmed shutdown authenticates and closes only the selected session; failed
+  authentication or an unconfirmed process exit keeps its record available and
+  reports the failure
+
+If historical metadata also contains protocol-1 records or records without a
+protocol version, those records must not appear in shutdown offers or as manageable
+sessions. Existing shared historical files remain intact while any recorded
+runtime may still be running. No process-inspection fallback is used.
 
 ## 22. Two Concurrent Consoles
 

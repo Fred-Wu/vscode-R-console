@@ -100,6 +100,20 @@ for (const protocolVersion of [2, 3]) {
   });
 }
 
+for (const protocolVersion of [undefined, 1]) {
+  test(`unsupported protocol ${protocolVersion} is never manageable while its live historical file is preserved`, async t => {
+    const unsupported = session({ protocolVersion: 1 });
+    if (protocolVersion === undefined) delete unsupported.terminal.runtime.protocolVersion;
+    const { registry, file } = fixture(t, { sessions: [unsupported] }, { plaintext: true });
+    const original = fs.readFileSync(file);
+    await registry.prepare();
+    assert.deepEqual(registry.legacySessions, []);
+    assert.equal(await registry.forgetLegacySession(unsupported), false);
+    assert.equal(await registry.cleanup(), true);
+    assert.deepEqual(fs.readFileSync(file), original);
+  });
+}
+
 for (const other of [session(), session({ protocolVersion: 99 }), null, session({ protocolVersion: 2, authToken: "bad" })]) {
   test(`mixed plaintext preserves unclosed or unidentifiable records: ${other?.terminal.runtime.protocolVersion ?? "unknown"}`, async t => {
     const old = session({ protocolVersion: 2 });

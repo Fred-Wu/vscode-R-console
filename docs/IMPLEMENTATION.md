@@ -1041,7 +1041,7 @@ bound to the SHA-256 digest of the absolute unversioned workspace registry path.
 The scope remains stable across protocol-specific replay filenames. A live runtime can restore
 an empty console view when replay is missing, malformed or cannot be decrypted.
 Valid replay restores its saved UI state after matching a runtime in the same scope.
-Historical incompatible runtimes remain available for manual shutdown.
+Supported authenticated historical runtimes remain available for manual shutdown.
 
 On Unix, the broker registers a process-exit handler so normal R shutdown removes
 its socket even when R exits without unwinding Rust stack frames. Rust destruction
@@ -1178,7 +1178,7 @@ Extension activation creates the storage infrastructure and registers commands.
 Contributed R Console commands activate the extension on demand. VS Code startup,
 editor language and file type have no console activation event. Activation starts
 one background broker discovery pass for surviving sessions and
-automatically offers verified shutdown of incompatible runtimes. The requested command runs independently
+automatically offers authenticated shutdown of supported incompatible runtimes. The requested command runs independently
 of discovery and the notification response. Discovery reads workspace-scoped
 runtime metadata without retrieving credentials, decrypting replay or reading
 bootstraps. Windows uses the native broker helper. The manager shares a pending
@@ -1219,9 +1219,15 @@ that its contents have not changed.
 
 Broker-backed sessions retain discovery metadata in runtime memory. Activation
 compares discovered protocols with the current protocol and offers shutdown of
-incompatible runtimes, including sessions surviving a protocol upgrade. Both
+supported incompatible runtimes, including sessions surviving a protocol upgrade. Both
 compatible and incompatible broker metadata stay in extension-host memory while
 the extension is active.
+
+Historical shutdown supports backend connection protocols 2 and 3 and always
+requires mutual authentication. Protocol-1 records and records without a protocol
+version are excluded from the shutdown catalogue and workspace-state index. There
+is no process-inspection or unauthenticated fallback. Removing support does not
+delete existing protocol-1 connection files.
 
 Authenticated pre-broker historical sessions use a bounded workspace-state fallback containing
 UUID, PID, protocol, port, working directory and available display names, without
@@ -1230,15 +1236,17 @@ are unavailable; attempted shutdown then reports an actionable error. Fallback
 writes merge successfully read saved metadata before persisting, so recovery from
 a read failure preserves entries whose original historical file is unavailable.
 
-The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
+The historical `persistent-sessions.json` stays in place, byte-for-byte,
 while any recorded historical session remains alive or unidentified. Its credentials
-are used only after explicit shutdown confirmation. Historical bootstrap files
-also remain until that session exits. New consoles use their individual
+are used only after explicit shutdown confirmation. Historical backend connection
+files (`r-console-session-<id>.json`) for supported older sessions also remain until
+that session exits. These metadata files are separate from vscode-R attachment
+scripts. New consoles use their individual
 replay files without modifying historical files. Historical replay is not restored
 or migrated; runtime discovery remains available independently of it.
 
 The startup notification retains its existing Close Old Session and Cancel actions.
-After dismissal, Manage Persistent Sessions includes incompatible runtimes under
+After dismissal, Manage Persistent Sessions includes supported incompatible runtimes under
 Close Session and Close All Sessions, with incompatible counts in the action menu.
 Their first-line description is “Incompatible — cannot attach; shutdown recommended.”
 The detail line retains the working directory and session ID. Attach and Detach
@@ -1252,35 +1260,33 @@ Confirmed shutdown uses the saved port and session-specific credential for mutua
 authentication. The backend must report the recorded PID, protocol version,
 embedded-R identity and shutdown capability before receiving the sole command,
 `shutdown`. After process exit is confirmed, cleanup unlinks that session's
-bootstrap. The old registry is removed when all its recorded sessions have exited.
+backend connection file. The old registry is removed when all its recorded sessions have exited.
 Partial shutdown preserves the remaining old registry and live sessions' files.
 Permanent shutdown uses cleanup-only persistence operations, preserving surviving
 encrypted rows without exporting snapshots or retrieving their replay keys.
 Historical shutdown cleanup operates on historical files independently of current
 replay availability. Each historical file is attempted even when another file has
 failed; affected files retain their failure and retry state.
-Successful bootstrap cleanup clears its failure state even while that registry is
+Successful connection-file cleanup clears its failure state even while that registry is
 retained for other sessions.
 Authentication or shutdown failure is reported and never triggers process killing.
 
-Cancel leaves the old process and files untouched. If an old R session later
+Cancel leaves the old process and files untouched. If a supported old R session later
 exits while detached, its saved files are cleaned on the next successful new
 console launch or an explicit cleanup. There is no periodic cleanup heartbeat.
 
 A successfully started new R Console schedules cleanup of already-ended sessions.
-Living incompatible sessions keep their historical files, bootstraps and indexed
+Living supported incompatible sessions keep their historical files, backend connection files and indexed
 metadata. File deletion failures preserve the affected data and remain available for
 explicit retry. Current runtime startup and individual replay saving remain independent.
 
 Old replay and credentials are never migrated or written to SecretStorage. Historical shared files
 are deleted only after confirming all recorded runtimes have ended and checking
-that the file contents have not changed. Bootstrap cleanup uses
+that the file contents have not changed. Supported historical connection-file cleanup uses
 unlink with a validated session UUID, tolerates an absent file and leaves symlink
-targets untouched. Authenticated shutdown reads neither bootstrap metadata nor
+targets untouched. Authenticated shutdown reads neither those connection files nor
 process environments. Broker-enabled sessions use the protected runtime-memory
-transport. Backend protocol 1 and unversioned unauthenticated records are unsupported
-and excluded from session management. Shutdown always requires mutual authentication;
-there is no process-inspection or unauthenticated fallback.
+transport.
 
 ### 4.4 Creating A Console
 

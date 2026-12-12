@@ -309,7 +309,8 @@ for (const saved of ['missing', 'encrypted']) test(`historical metadata inspecti
 
 for (const protocolVersion of [undefined, 1]) test(`unsupported protocol ${protocolVersion} is excluded from historical management and its saved catalog`, async t => {
   const f = fixture(t);
-  const unsupported = session({ legacy: true, ...(protocolVersion !== undefined ? { protocolVersion } : {}) });
+  const unsupported = session({ protocolVersion: 1 });
+  if (protocolVersion === undefined) delete unsupported.terminal.runtime.protocolVersion;
   const authenticated = session({ protocolVersion: 2 });
   const original = JSON.stringify({ sessions: [unsupported, authenticated] });
   fs.writeFileSync(f.historicalFile, original);
