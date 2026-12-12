@@ -23,13 +23,11 @@ function greeting(pid, protocolVersion = 2, capabilities = ["shutdown"]) {
   ]);
 }
 
-function fixture(t, { platform = "win32", currentVersion = 4, protocolVersion = 2, forbidConnection = false } = {}) {
+function fixture(t, { platform = "win32", protocolVersion = 2, forbidConnection = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-old-process-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const entry = session({ pid: 4242, protocolVersion });
-  const registry = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts", {
-    "../backend/backendProtocol": { BACKEND_PROTOCOL_VERSION: currentVersion },
-  });
+  const registry = loadSource("src/Runtime/sessions/persistentSessionRegistry.ts");
   const bootstrap = path.join(directory, 'r-console-session-' + entry.terminal.runtime.sessionId + '.json');
   const writeBootstrap = () => fs.writeFileSync(bootstrap, JSON.stringify({ pid: 4242, port: entry.terminal.runtime.port, protocolVersion }));
   writeBootstrap();
@@ -65,7 +63,7 @@ function fixture(t, { platform = "win32", currentVersion = 4, protocolVersion = 
 }
 
 for (const platform of ['win32', 'linux', 'darwin']) {
-  for (const version of [undefined, 1]) test('unsupported backend protocol ' + version + ' rejects before process inspection, PowerShell, TCP or shutdown (' + platform + ')', async t => {
+  for (const version of [undefined, 1, 3]) test('unsupported backend protocol ' + version + ' rejects before process inspection, PowerShell, TCP or shutdown (' + platform + ')', async t => {
     const f = fixture(t, { platform, forbidConnection: true });
     if (version === undefined) delete f.entry.terminal.runtime.protocolVersion;
     else f.entry.terminal.runtime.protocolVersion = version;
@@ -146,16 +144,16 @@ async function authenticatedEndpoint(t, f, { forgedProof = false, liveVersion = 
 }
 
 for (const platform of ["win32", "linux", "darwin"]) {
-  test(`protocol 2 to 3 cleanup authenticates then shuts down (${platform})`, async t => {
-    const f = fixture(t, { platform, protocolVersion: 2, currentVersion: 3 });
+  test(`protocol 2 shutdown after upgrade to 4 requires authentication (${platform})`, async t => {
+    const f = fixture(t, { platform });
     const commands = await authenticatedEndpoint(t, f);
     await f.closeLegacySession(f.entry);
     assert.deepEqual(Buffer.concat(commands), frame(17, Buffer.alloc(0)));
   });
 }
 
-test("protocol 3 cleanup after upgrade to 4 accepts only minimal shutdown credentials", async t => {
-  const f = fixture(t, { protocolVersion: 3, currentVersion: 4 });
+test("protocol 2 shutdown after upgrade to 4 accepts minimal shutdown credentials", async t => {
+  const f = fixture(t);
   const commands = await authenticatedEndpoint(t, f);
   const { sessionId, pid, port, protocolVersion, authToken } = f.entry.terminal.runtime;
   const minimal = { terminal: { runtime: { sessionId, pid, port, protocolVersion, authToken } } };
@@ -163,9 +161,9 @@ test("protocol 3 cleanup after upgrade to 4 accepts only minimal shutdown creden
   assert.deepEqual(Buffer.concat(commands), frame(17, Buffer.alloc(0)));
 });
 
-for (const options of [{ forgedProof: true }, { liveVersion: 1 }, { livePid: 4243 }, { liveCapabilities: [] }]) {
+for (const options of [{ forgedProof: true }, { liveVersion: 1 }, { liveVersion: 3 }, { livePid: 4243 }, { liveCapabilities: [] }]) {
   test(`authenticated cleanup rejects mismatched identity: ${JSON.stringify(options)}`, async t => {
-    const f = fixture(t, { protocolVersion: 2, currentVersion: 3 });
+    const f = fixture(t);
     const commands = await authenticatedEndpoint(t, f, options);
     const original = fs.readFileSync(f.bootstrap);
     await assert.rejects(f.closeLegacySession(f.entry));
@@ -176,7 +174,7 @@ for (const options of [{ forgedProof: true }, { liveVersion: 1 }, { livePid: 424
 }
 
 test("an authenticated old session never falls back to unauthenticated shutdown", async t => {
-  const f = fixture(t, { protocolVersion: 2, currentVersion: 3 });
+  const f = fixture(t);
   const received = await endpoint(t, f, greeting(4242, 1));
   await assert.rejects(f.closeLegacySession(f.entry));
   assert.deepEqual(received, []);
@@ -185,7 +183,7 @@ test("an authenticated old session never falls back to unauthenticated shutdown"
 for (const platform of ['win32', 'linux', 'darwin']) {
   for (const bootstrapState of ['missing', 'malformed']) {
     test(`authenticated shutdown ignores ${bootstrapState} bootstrap and environment (${platform})`, async t => {
-      const f = fixture(t, { platform, protocolVersion: 2, currentVersion: 4 });
+      const f = fixture(t, { platform });
       const commands = await authenticatedEndpoint(t, f);
       if (bootstrapState === 'missing') fs.rmSync(f.bootstrap);
       else fs.writeFileSync(f.bootstrap, '{broken');
@@ -197,7 +195,7 @@ for (const platform of ['win32', 'linux', 'darwin']) {
 }
 
 test('mutual authentication and matching backend identity allow shutdown when OS inspection is unavailable', async t => {
-  const f = fixture(t, { protocolVersion: 2, currentVersion: 4 });
+  const f = fixture(t);
   const commands = await authenticatedEndpoint(t, f);
   await f.closeLegacySession(f.entry);
   assert.deepEqual(Buffer.concat(commands), frame(17, Buffer.alloc(0)));
@@ -205,7 +203,7 @@ test('mutual authentication and matching backend identity allow shutdown when OS
 });
 
 test('unavailable OS inspection never permits shutdown without a valid mutual-authentication proof', async t => {
-  const f = fixture(t, { protocolVersion: 2, currentVersion: 4 });
+  const f = fixture(t);
   const commands = await authenticatedEndpoint(t, f, { forgedProof: true });
   const original = fs.readFileSync(f.bootstrap);
   await assert.rejects(f.closeLegacySession(f.entry), /identity verification failed/);

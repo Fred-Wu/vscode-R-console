@@ -1223,11 +1223,11 @@ supported incompatible runtimes, including sessions surviving a protocol upgrade
 compatible and incompatible broker metadata stay in extension-host memory while
 the extension is active.
 
-Historical shutdown supports backend connection protocols 2 and 3 and always
+Historical shutdown supports released backend connection protocol 2 and always
 requires mutual authentication. Protocol-1 records and records without a protocol
 version are excluded from the shutdown catalogue and workspace-state index. There
 is no process-inspection or unauthenticated fallback. Removing support does not
-delete existing protocol-1 connection files.
+delete existing unsupported connection files.
 
 Authenticated pre-broker historical sessions use a bounded workspace-state fallback containing
 UUID, PID, protocol, port, working directory and available display names, without

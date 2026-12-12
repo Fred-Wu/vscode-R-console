@@ -444,21 +444,21 @@ test('reattaching an existing console does not schedule startup cleanup', async 
 });
 
 
-for (const protocolVersion of [2, 3]) test(`first activation offers supported historical protocol ${protocolVersion} shutdown without opening the manager`, async t => {
-  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion });
+test('first activation offers supported historical protocol 2 shutdown without opening the manager', async t => {
+  const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
   let offered;
   const f = await fixture(t, [], { discover: () => [old], offer: entries => { offered = entries; } });
   assert.deepEqual([...f.activationEvents, ...f.events], ['discover', 'legacy-offer']);
   assert.deepEqual(offered, [old]);
 });
 
-for (const protocolVersion of [undefined, 1]) test(`unsupported protocol ${protocolVersion} cannot reach startup offers or managed shutdown from any discovery source`, async t => {
+for (const protocolVersion of [undefined, 1, 3]) test(`unsupported protocol ${protocolVersion} cannot reach startup offers or managed shutdown from any discovery source`, async t => {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
   const { session } = require('../helpers/persistent-session.cjs');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-unsupported-management-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const rows = [undefined, 'a'.repeat(64)].map(authToken => {
-    const entry = session({ protocolVersion: 1, authToken });
+    const entry = session({ protocolVersion: protocolVersion ?? 1, authToken });
     if (protocolVersion === undefined) delete entry.terminal.runtime.protocolVersion;
     return entry;
   });

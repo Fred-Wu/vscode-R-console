@@ -113,7 +113,8 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
   const { runtime, ui } = value.terminal;
   if (!isObjectRecord(runtime)) return;
   const version = runtime.protocolVersion;
-  if (!isPositiveInteger(version) || version < 2 || version >= BACKEND_PROTOCOL_VERSION) return;
+  // Protocol 3 was an unreleased intermediate backend connection version.
+  if (!isPositiveInteger(version) || version < 2 || version === 3 || version >= BACKEND_PROTOCOL_VERSION) return;
   const credentialsValid = runtime.authToken === undefined ||
     (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
   const identity = { sessionId: runtime.sessionId, pid: runtime.pid ?? ui?.backendChildPid };
@@ -232,7 +233,7 @@ export class PersistentSessionRegistry {
       try {
         checkPersistence(canContinue);
         for (const entry of this.legacyRecords) {
-          if (entry.terminal.runtime.protocolVersion >= 4 || isProcessAlive(entry.terminal.runtime.pid)) continue;
+          if (entry.terminal.runtime.protocolVersion !== 2 || isProcessAlive(entry.terminal.runtime.pid)) continue;
           const bootstrap = path.join(os.tmpdir(), "r-console-session-" + entry.terminal.runtime.sessionId + ".json");
           try { await fs.promises.unlink(bootstrap); }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -466,7 +467,7 @@ export class PersistentSessionStorage {
     this.legacyFileRecords = records;
     for (const entry of records) {
       const id = identityKey(entry.terminal.runtime);
-      if (entry.terminal.runtime.protocolVersion < 4 && isProcessAlive(entry.terminal.runtime.pid) && (this.legacyCatalog.has(id) || this.legacyCatalog.size < MAX_REGISTRY_SESSIONS)) {
+      if (entry.terminal.runtime.protocolVersion === 2 && isProcessAlive(entry.terminal.runtime.pid) && (this.legacyCatalog.has(id) || this.legacyCatalog.size < MAX_REGISTRY_SESSIONS)) {
         this.legacyCatalog.set(id, entry);
       }
     }
@@ -502,7 +503,7 @@ export class PersistentSessionStorage {
     if (!Array.isArray(value) || value.length > MAX_REGISTRY_SESSIONS) return;
     for (const item of value) {
       const entry = shutdownRecord(item, false);
-      if (!entry || entry.terminal.runtime.protocolVersion >= 4 || !isProcessAlive(entry.terminal.runtime.pid)) continue;
+      if (!entry || entry.terminal.runtime.protocolVersion !== 2 || !isProcessAlive(entry.terminal.runtime.pid)) continue;
       const id = identityKey(entry.terminal.runtime);
       if (!this.legacyCatalog.has(id) && this.legacyCatalog.size < MAX_REGISTRY_SESSIONS) this.legacyCatalog.set(id, entry);
     }
