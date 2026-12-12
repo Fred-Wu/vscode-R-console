@@ -1217,7 +1217,7 @@ incompatible runtimes, including sessions surviving a protocol upgrade. Both
 compatible and incompatible broker metadata stay in extension-host memory while
 the extension is active.
 
-Pre-broker historical sessions use a bounded workspace-state fallback containing
+Authenticated pre-broker historical sessions use a bounded workspace-state fallback containing
 UUID, PID, protocol, port, working directory and available display names, without
 credentials or replay. This preserves their visibility when historical credentials
 are unavailable; attempted shutdown then reports an actionable error. Fallback
@@ -1226,8 +1226,8 @@ a read failure preserves entries whose original historical file is unavailable.
 
 The existing unversioned `persistent-sessions.json` stays in place, byte-for-byte,
 while any recorded historical session remains alive or unidentified. Its credentials
-are used only after explicit shutdown confirmation. Historical bootstrap identity
-evidence also remains until that session exits. New consoles use their individual
+are used only after explicit shutdown confirmation. Historical bootstrap files
+also remain until that session exits. New consoles use their individual
 replay files without modifying historical files. Historical replay is not restored
 or migrated; runtime discovery remains available independently of it.
 
@@ -1272,8 +1272,9 @@ that the file contents have not changed. Bootstrap cleanup uses
 unlink with a validated session UUID, tolerates an absent file and leaves symlink
 targets untouched. Authenticated shutdown reads neither bootstrap metadata nor
 process environments. Broker-enabled sessions use the protected runtime-memory
-transport. Protocol 1 predates authentication and retains its historical checks;
-authentication failures never fall back to that protocol.
+transport. Backend protocol 1 and unversioned unauthenticated records are unsupported
+and excluded from session management. Shutdown always requires mutual authentication;
+there is no process-inspection or unauthenticated fallback.
 
 ### 4.4 Creating A Console
 

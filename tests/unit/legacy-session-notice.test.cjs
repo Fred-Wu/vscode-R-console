@@ -5,7 +5,7 @@ const { session } = require("../helpers/persistent-session.cjs");
 
 function fixture({ answer, selection, failClose = false } = {}) {
   const calls = [];
-  const old = [session({ legacy: true, cwd: "/project-a" }), session({ legacy: true, cwd: "/project-b" })];
+  const old = [session({ protocolVersion: 2, cwd: "/project-a" }), session({ protocolVersion: 2, cwd: "/project-b" })];
   const registry = {
     legacySessions: old,
     resolveLegacySession: async entry => entry,

@@ -96,7 +96,7 @@ export type LegacyConsoleRecord = {
   terminalName?: string;
   terminal: {
     options?: { cwd?: string };
-    runtime: { sessionId: string; pid?: number; port: number; protocolVersion?: number; authToken?: string };
+    runtime: { sessionId: string; pid?: number; port: number; protocolVersion: number; authToken?: string };
     ui?: { backendChildPid?: number };
   };
 };
@@ -112,13 +112,10 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
   if (!isObjectRecord(value) || !isObjectRecord(value.terminal)) return;
   const { runtime, ui } = value.terminal;
   if (!isObjectRecord(runtime)) return;
-  // Only the historical unauthenticated format omitted both fields.
-  const version = !Object.hasOwn(runtime, "protocolVersion") && !Object.hasOwn(runtime, "authToken")
-    ? 1 : runtime.protocolVersion;
-  if (!isPositiveInteger(version) || version >= BACKEND_PROTOCOL_VERSION) return;
-  const credentialsValid = version === 1
-    ? !Object.hasOwn(runtime, "authToken")
-    : runtime.authToken === undefined || (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
+  const version = runtime.protocolVersion;
+  if (!isPositiveInteger(version) || version < 2 || version >= BACKEND_PROTOCOL_VERSION) return;
+  const credentialsValid = runtime.authToken === undefined ||
+    (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
   const identity = { sessionId: runtime.sessionId, pid: runtime.pid ?? ui?.backendChildPid };
   if ((credentials && !credentialsValid) || !isSessionRegistryIdentity(identity) ||
       !isPositiveInteger(runtime.port) || runtime.port > 65535) return;
@@ -127,7 +124,7 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
   return { ...(typeof value.terminalName === "string" ? { terminalName: value.terminalName } : {}),
     terminal: { ...(cwd !== undefined ? { options: { cwd } } : {}),
       runtime: { ...identity, port: runtime.port, protocolVersion: version,
-        ...(credentials && version >= 2 && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
+        ...(credentials && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
 }
 
 /** Read historical shutdown metadata without decoding encrypted replay or opening bootstraps. */

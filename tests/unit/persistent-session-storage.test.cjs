@@ -307,8 +307,26 @@ for (const saved of ['missing', 'encrypted']) test(`historical metadata inspecti
 });
 
 
-for (const protocolVersion of [1, 2]) test(`declined protocol ${protocolVersion} session survives new-console saves and reload independently of replay`, async t => {
-  const f = fixture(t), old = session({ legacy: protocolVersion === 1, protocolVersion });
+for (const protocolVersion of [undefined, 1]) test(`unsupported protocol ${protocolVersion} is excluded from historical management and its saved catalog`, async t => {
+  const f = fixture(t);
+  const unsupported = session({ legacy: true, ...(protocolVersion !== undefined ? { protocolVersion } : {}) });
+  const authenticated = session({ protocolVersion: 2 });
+  const original = JSON.stringify({ sessions: [unsupported, authenticated] });
+  fs.writeFileSync(f.historicalFile, original);
+  const bootstrap = historicalBootstrap(t, unsupported, 'unsupported session');
+  f.state.set('rConsole.incompatibleSessions', [unsupported, authenticated]);
+  const registry = f.create(() => { throw new Error('historical discovery must not retrieve keys'); });
+  assert.deepEqual(await registry.discover(), []);
+  assert.deepEqual(registry.legacySessions.map(entry => entry.terminal.runtime.sessionId), [authenticated.terminal.runtime.sessionId]);
+  assert.deepEqual(f.state.get('rConsole.incompatibleSessions').map(entry => entry.terminal.runtime.sessionId), [authenticated.terminal.runtime.sessionId]);
+  assert.equal(await registry.cleanup(), true);
+  assert.equal(fs.readFileSync(f.historicalFile, 'utf8'), original, 'removing support must not rewrite a shared historical file');
+  assert.equal(fs.readFileSync(bootstrap, 'utf8'), 'unsupported session');
+  assert.deepEqual(f.events, ['discover']);
+});
+
+for (const protocolVersion of [2, 3]) test(`declined protocol ${protocolVersion} session survives new-console saves and reload independently of replay`, async t => {
+  const f = fixture(t), old = session({ protocolVersion });
   const original = JSON.stringify({ sessions: [old] });
   fs.writeFileSync(f.historicalFile, original);
   const bootstrap = historicalBootstrap(t, old, 'retained identity evidence');
@@ -335,7 +353,7 @@ for (const protocolVersion of [1, 2]) test(`declined protocol ${protocolVersion}
     assert.deepEqual(reloaded.legacySessions, [selected]);
     assert.deepEqual(await reloaded.resolveLegacySession(selected), {
       ...selected, terminal: { ...selected.terminal, runtime: { ...selected.terminal.runtime,
-        ...(protocolVersion === 2 ? { authToken: old.terminal.runtime.authToken } : {}) } },
+        authToken: old.terminal.runtime.authToken } },
     });
     reloaded.dispose();
   }

@@ -6,6 +6,8 @@ All notable changes to R Console will be documented in this file.
 
 ### Fixed
 
+- Removed obsolete backend protocol-1 shutdown support and its PowerShell process-verification path. Authenticated legacy sessions remain available for shutdown.
+
 #### Fewer launches of the `R_CONSOLE_HOST.exe` helper on Windows
 
 In v0.6.0, session credentials and encryption keys moved into the running R session's memory. On Windows, retrieving this information required a helper process. Separate requests and periodic output saving caused repeated helper launches and repeated connections to the same runtime.
