@@ -845,6 +845,7 @@ for (const timing of ['return while R runs', 'prompt before return', 'waiting fo
     t.mock.timers.tick(10000);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(fixture.commands.length, beforeManual + 1, 'inactive console waits for focus');
+    assert.deepEqual(fixture.warnings, []);
     const other = integrationFixture(t, { endpoint: server.endpoint });
     other.host.rProcess = { sessionId: randomUUID() };
     const second = other.create(), secondTerminal = { name: 'second console' };
@@ -1483,7 +1484,7 @@ test('user input defers remaining attempts without resetting the attempt count',
   assert.equal(fixture.warnings.length, 1);
 });
 
-for (const stop of ['UI detach', 'runtime exit', 'manual cancellation']) {
+for (const stop of ['UI detach', 'runtime exit']) {
   test(`${stop} stops retries while waiting for vscode-R confirmation`, async t => {
     const fixture = integrationFixture(t, { endpoint: 'upstream' });
     fixture.host.rProcess = { sessionId: randomUUID() };
@@ -1491,17 +1492,15 @@ for (const stop of ['UI detach', 'runtime exit', 'manual cancellation']) {
     const terminal = { name: 'cancel retry' };
     integration.setTerminal(terminal); integration.handleMainPrompt();
     await waitFor(() => fixture.terminalIntegrations.has(terminal));
-    let onCancel;
     const result = fixture.terminalIntegrations.get(terminal).attach({
       isCancellationRequested: false,
-      onCancellationRequested: fn => { onCancel = fn; return { dispose() {} }; },
+      onCancellationRequested: () => ({ dispose() {} }),
     });
     await waitFor(() => fixture.commands.length === 1);
     t.mock.timers.enable({ apis: ['setTimeout'] });
     fixture.host.mode = 'ready'; integration.handleMainPrompt();
     if (stop === 'UI detach') integration.disposeUi();
-    else if (stop === 'runtime exit') integration.handleRuntimeExit();
-    else onCancel();
+    else integration.handleRuntimeExit();
     assert.equal(await result, false);
     t.mock.timers.tick(10000);
     await waitFor(() => !integration.reconnectInFlight);

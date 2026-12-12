@@ -264,8 +264,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.activationPending = false;
     this.activationInFlight = false;
     this.activationTriggeredWhileInFlight = false;
-    this.reconnectInFlight = false;
-    this.reconnectOperation = undefined;
     this.reconnectAttempts = 0;
     this.reconnectNoiseUntil = 0;
   }
