@@ -28,19 +28,9 @@ function getRConfig(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration("r");
 }
 
-function getPlatformConfigEntry(kind: "rpath"): string {
-  const platform =
-    process.platform === "win32"
-      ? "windows"
-      : process.platform === "darwin"
-      ? "mac"
-      : "linux";
-  return `${kind}.${platform}`;
-}
-
-export function getPlatformRPathConfigEntry(): string {
-  return getPlatformConfigEntry("rpath");
-}
+const R_NOT_FOUND_MESSAGE = "Cannot find R. Configure r.executablePath or install R on PATH.";
+const legacyRPathSetting = process.platform === "win32" ? "rpath.windows"
+  : process.platform === "darwin" ? "rpath.mac" : "rpath.linux";
 
 function getActiveFileWorkspaceFolderPath(): string | undefined {
   const active = vscode.window.activeTextEditor?.document.uri;
@@ -85,10 +75,7 @@ function substituteVariables(value: string): string {
   return result;
 }
 
-function resolveConfiguredExecutablePath(
-  configEntry: string,
-  showErrors: boolean = true
-): string | undefined {
+function resolveConfiguredExecutablePath(configEntry: string): string | undefined {
   const configured = getRConfig().get<string>(configEntry) || "";
   if (!configured) {
     return undefined;
@@ -98,27 +85,16 @@ function resolveConfiguredExecutablePath(
     .trim()
     .replace(/^"(.*)"$/, "$1")
     .replace(/^'(.*)'$/, "$1");
-  const candidate =
-    !resolved.includes("/") && !resolved.includes("\\")
-      ? findExecutableOnPath(resolved)
-      : fs.existsSync(resolved)
-      ? resolved
-      : undefined;
-  if (!candidate) {
-    if (showErrors) {
-      void vscode.window.showErrorMessage(
-        `Cannot find R at ${resolved}. Check setting r.${configEntry}.`
-      );
-    }
-    return undefined;
+  if (!resolved.includes("/") && !resolved.includes("\\")) {
+    return findExecutableOnPath(resolved);
   }
-  return candidate;
+  return fs.existsSync(resolved) ? resolved : undefined;
 }
 
 function configuredOrPath(): string | undefined {
   return (
-    resolveConfiguredExecutablePath("executablePath", false) ??
-    resolveConfiguredExecutablePath(getPlatformRPathConfigEntry(), false) ??
+    resolveConfiguredExecutablePath("executablePath") ??
+    resolveConfiguredExecutablePath(legacyRPathSetting) ??
     findROnPath()
   );
 }
@@ -519,9 +495,7 @@ function resolveRBinaryPath(): string | undefined {
     return rPath;
   }
 
-  void vscode.window.showErrorMessage(
-    `Cannot find R. Configure r.executablePath or r.${getPlatformRPathConfigEntry()}, or install R on PATH.`
-  );
+  void vscode.window.showErrorMessage(R_NOT_FOUND_MESSAGE);
   return undefined;
 }
 
@@ -597,7 +571,7 @@ function probe(executable: string, args: string[]): Promise<string> {
 export async function windowsAttachmentOptions(): Promise<RTerminalOptions | undefined> {
   const rPath = configuredOrPath() ?? windowsRExecutable(await probe("reg", R_REGISTRY_QUERY));
   if (!rPath) {
-    void vscode.window.showErrorMessage("Cannot find R. Configure r.executablePath or r.rpath.windows, or install R on PATH.");
+    void vscode.window.showErrorMessage(R_NOT_FOUND_MESSAGE);
     return;
   }
   const home = await probe(rPath, ["RHOME"]);

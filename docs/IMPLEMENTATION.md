@@ -585,6 +585,10 @@ R Console resolves the R executable in this order:
 3. `R` on `PATH`
 4. the Windows R registry entry on Windows
 
+The **Change R Path** action opens `r.executablePath` on every platform.
+Missing-executable messages recommend that setting or installing R on `PATH`.
+Existing platform-specific settings remain available for compatibility.
+
 R Console derives `R_HOME` from the selected executable, anchoring the embedded
 runtime to that R installation.
 

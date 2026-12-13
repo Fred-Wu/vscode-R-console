@@ -382,6 +382,23 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
 });
 
 for (const platform of ['win32', 'linux', 'darwin']) {
+  test(`Change R Path opens the current executable setting once and keeps both sessions on ${platform}`, async t => {
+    const f = await fixture(t, [], { platform });
+    const { session } = require('../helpers/persistent-session.cjs');
+    const commands = [];
+    for (const entry of [session(), session()]) {
+      entry.terminal.options.rPath = '/previous/R';
+      f.persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+    }
+    f.vscode.window.showWarningMessage = async () => 'Change R Path';
+    f.vscode.commands.executeCommand = async (...args) => { commands.push(args); };
+    await f.attachPersistentSessions(f.collectManagedPersistentSessions(), f.context);
+    assert.deepEqual(commands, [['workbench.action.openSettings', 'r.executablePath']]);
+    assert.equal(f.persistentSessionRecords.size, 2);
+    assert.deepEqual(f.events, []);
+    assert.deepEqual(f.errors, []);
+  });
+
   test(`one R path warning covers only mismatched sessions on ${platform}`, { timeout: 5000 }, async t => {
     const { session } = require('../helpers/persistent-session.cjs');
     const first = session(), second = session(), matching = session(), cancelled = session();

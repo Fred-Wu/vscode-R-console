@@ -17,9 +17,6 @@ import {
 } from "./Terminal/rTerminal/runtime";
 import { disposeVscodeRIntegrationForRuntimeSession } from "./Runtime/VSCR";
 import {
-  getPlatformRPathConfigEntry,
-} from "./Terminal/rTerminal/options";
-import {
   PersistentSessionStorage,
   getPersistentSessionRegistryPath,
   getPersistedRuntimePid,
@@ -729,7 +726,7 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
     if (answer === "Close R Sessions" && registry === persistentRegistry && !extensionHostDeactivating) {
       await closeConfirmedSessions(changed.filter(item => !item.signal.aborted).map(item => item.session), context);
     } else if (answer === "Change R Path") {
-      await vscode.commands.executeCommand("workbench.action.openSettings", `r.${getPlatformRPathConfigEntry()}`);
+      await vscode.commands.executeCommand("workbench.action.openSettings", "r.executablePath");
     }
   };
   await Promise.all(unique.map(async session => {
