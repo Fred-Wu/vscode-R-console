@@ -5,7 +5,6 @@ const parser = loadSource("src/Language/syntax/parser.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Text: 0, Function: 2, Field: 4, Variable: 5, Value: 11 },
   Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
-  SnippetString: class {},
 } });
 const { createTerminal } = require("../helpers/inline-terminal.cjs");
 const contextAt = marked => {

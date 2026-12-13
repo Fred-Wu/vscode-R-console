@@ -299,7 +299,7 @@ test("UTF-8 escape requests never reach an older persistent backend", async () =
 
 test("escaped root metadata cannot bypass the native locale check", async () => {
   const completion = loadSource("src/Language/completion.ts", { vscode: {
-    CompletionItemKind: {Field:4, Function:2, Property:9}, SnippetString: class {},
+    CompletionItemKind: {Field:4, Function:2, Property:9},
   } });
   const input = '`line\\xe2\\x80\\xa8name`$';
   const context = completion.getCompletionContext(input, input.length);

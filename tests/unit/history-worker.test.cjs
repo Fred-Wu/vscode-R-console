@@ -205,15 +205,18 @@ test("legacy duplicate records retain distinct IDs after compaction and reload",
   const f = fixture(t);
   const file = path.join(f.dir, "history");
   fs.writeFileSync(file, Array.from({ length: 20001 }, (_, i) =>
-    "\\n# time: original\\n+" + (i === 1001 || i === 15001 ? "repeat()" : "item-" + i) + "\\n").join("")
-    .replaceAll("\\n", "\n"));
+    "\n# time: original\n+" + (i === 1001 || i === 15001 ? "repeat()" : "item-" + i) + "\n").join(""));
   const history = f.create();
   history.load();
   await waitFor(() => history.getEntries().length === 200);
+  const [latest] = (await history.getPage("", false, 0, 1)).entries;
+  assert.equal(history.selectPickerEntry(latest), true);
+  assert.equal(history.navigate(0), "item-20000");
   const duplicates = (await history.getPage("repeat()", false)).entries;
   assert.equal(duplicates.length, 2);
   assert.ok(duplicates[0].id);
   assert.notEqual(duplicates[0].id, duplicates[1].id);
+  assert.ok(duplicates[0].order > duplicates[1].order);
   assert.equal(await history.selectPickerEntryOnDemand(duplicates[1]), true);
   assert.equal(history.navigate(0), "repeat()");
 });

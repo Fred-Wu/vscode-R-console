@@ -1,7 +1,7 @@
 import type { PipeMember } from "./windowsHelper";
 
 /** UI-only state for one console's ordered runtime and vscode-R attachment. */
-export type AttachmentStage = "runtime" | "vscode-r";
+type AttachmentStage = "runtime" | "vscode-r";
 export type AttachmentResult =
   | { status: "ready" | "cancelled" }
   | { status: "failed"; stage: AttachmentStage; message: string };

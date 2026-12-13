@@ -90,7 +90,6 @@ export function getCompletionContext(
       triggerCharacter: prefix.length === 0 ? operator : undefined,
       objectName: isPlaceholderMember
         ? dataObjectName + member.objectName.slice(member.baseObject.length) : member.objectName,
-      indexedObject: member.hasSubscript,
       operator,
       dataObjectName: isPlaceholderMember ? dataObjectName : undefined,
       snapshotInput,

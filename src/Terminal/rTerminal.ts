@@ -2557,10 +2557,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     };
   }
 
-  private serializeReplayRow(
-    line: IBufferLine | undefined,
-    trimTrailingWhitespace = false
-  ): SerializedReplayRow {
+  private serializeReplayRow(line: IBufferLine | undefined): SerializedReplayRow {
     if (!line) {
       return {
         plainText: "",
@@ -2573,26 +2570,9 @@ export class RTerminal implements vscode.Pseudoterminal {
     let styledText = "";
     let activeStyleKey = this.serializeCellStyleKey(this.getDefaultSerializedCellStyle());
     const defaultStyleKey = activeStyleKey;
-    let lastCellIndex = line.length - 1;
+    const length = line.length;
 
-    if (trimTrailingWhitespace) {
-      while (lastCellIndex >= 0) {
-        const cell = line.getCell(lastCellIndex);
-        if (!cell || cell.getWidth() === 0) {
-          lastCellIndex -= 1;
-          continue;
-        }
-
-        const chars = cell.getChars();
-        const text = chars.length > 0 ? chars : " ";
-        if (text !== " ") {
-          break;
-        }
-        lastCellIndex -= 1;
-      }
-    }
-
-    for (let index = 0; index <= lastCellIndex; index += 1) {
+    for (let index = 0; index < length; index += 1) {
       const cell = line.getCell(index);
       if (!cell) {
         continue;

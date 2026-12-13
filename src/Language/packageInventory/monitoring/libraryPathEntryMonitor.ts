@@ -6,7 +6,7 @@ type Entry = { library: string; name: string; parentIdentity: string };
 type Entries = Map<string, Entry>;
 type ParentWatch = { watcher: fs.FSWatcher; entries: Entries; identity: string };
 type Failure = { entries: Entries; attempts: number; lastAttemptAt: number; nextAttemptAt?: number };
-export type EntryRetryClock = {
+type EntryRetryClock = {
   now(): number;
   after(callback: () => void, delay: number): NodeJS.Timeout;
   cancel(timer: NodeJS.Timeout): void;

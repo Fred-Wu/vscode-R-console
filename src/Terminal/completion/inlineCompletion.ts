@@ -3,7 +3,7 @@ import { completionMatch } from "../../Language/completion/presentation/completi
 
 type DisplayRow = { item: CompletionQuickPickItem; choice?: number };
 
-export type InlineCompletionColors = {
+type InlineCompletionColors = {
   matchForeground: string;
   selectedBackground: string;
 };

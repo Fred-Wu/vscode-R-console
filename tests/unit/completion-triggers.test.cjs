@@ -4,7 +4,6 @@ const loadSource = require("../helpers/load-source.cjs");
 const { createTerminal } = require("../helpers/inline-terminal.cjs");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Text: 0, Function: 2, Field: 4, Variable: 5, Value: 11 },
-  SnippetString: class {},
 } });
 
 function contextAt(marked) {

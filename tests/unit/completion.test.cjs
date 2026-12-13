@@ -7,7 +7,6 @@ const completion = loadSource("src/Language/completion.ts", {
     QuickPickItemKind: { Separator: -1 },
     Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
     CompletionItemKind: { Method: 1, Field: 4, Function: 2, Variable: 5, Property: 9, Module: 8, Text: 0, Snippet: 14 },
-    SnippetString,
   },
 });
 
@@ -429,7 +428,7 @@ test("bare session functions supply their own arguments, including quoted callab
           { label: "a b", insertText: "`a b` = ", detail: "parameter", kind: 5 },
           { label: "normal", insertText: "normal = ", detail: "parameter", kind: 5 },
         ] }),
-      }, async expression => {
+      }, async () => {
         requests++;
         assert.fail("workspace arguments must not query sess");
       });
@@ -453,10 +452,9 @@ test("unknown session signatures never borrow inferred package arguments", async
     const entries = await completion.collectCompletionEntries(
       completion.getCompletionContext(input, input.length), { getText: () => input },
       { line: 0, character: input.length }, { globalenv: { print: { type: "closure" } } },
-      [], [], { provideCompletionItems: async () => result }, async expression => {
+      [], [], { provideCompletionItems: async () => result }, async () => {
         probes++;
         assert.fail("unknown signatures must not query sess");
-        return [{ name: "custom_arg" }];
       });
     assert.equal(probes, 0);
     assert.deepEqual(entries.map(entry => entry.insertText), []);
@@ -543,6 +541,7 @@ test("member completion parses token-derived objects without evaluating draft co
     const line = input.split("\n").at(-1);
     const context = completion.getCompletionContext(line, line.length, input);
     assert.equal(context.kind, "member", input);
+    assert.equal(context.objectName, objectName, input);
     assert.equal(context.prefix, prefix, input);
     assert.equal(context.replaceStart, line.length - prefix.length, input);
     await completion.collectCompletionEntries(context, undefined, undefined, undefined, [], [], undefined,

@@ -11,7 +11,6 @@ export type CompletionContext = {
   replaceEnd?: number;
   triggerCharacter?: string;
   objectName?: string;
-  indexedObject?: boolean;
   operator?: "$" | "@";
   bracketOperator?: "[" | "[[";
   bracketQuote?: "\"" | "'";
@@ -109,7 +108,7 @@ export type StaticCompletionResult = vscode.CompletionList<StaticCompletionCandi
 
 export type CompletionAnalysisMode = "runtime" | "static";
 
-export type BindingLookup = "function" | "value" | "identity";
+type BindingLookup = "function" | "value" | "identity";
 export type StaticBindingQuery = {
   name: string;
   lookup: BindingLookup;

@@ -5,23 +5,11 @@ mod sessions;
 use runtime::host;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(windows)]
-    if args.first().map(String::as_str) == Some("--replay-keys") {
-        if let Err(error) = sessions::replay_keys::read() {
-            eprintln!("R_CONSOLE_HOST error: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     #[cfg(windows)]
     if let Err(error) = windows_launch_or_run_real_host() {
         eprintln!("R_CONSOLE_HOST error: {error}");
         std::process::exit(1);
     }
-
-    #[cfg(windows)]
-    return;
 
     #[cfg(not(windows))]
     run_host(std::env::args().skip(1).collect());
@@ -39,6 +27,10 @@ fn windows_launch_or_run_real_host() -> Result<(), Box<dyn std::error::Error>> {
     const REAL_HOST_ENV: &str = "VSC_R_CONSOLE_REAL_HOST";
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--replay-keys") {
+        sessions::replay_keys::read()?;
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("--register-session") {
         if args.len() != 3 { return Err("--register-session requires UUID and PID".into()); }
         sessions::broker_operations::register(&args[1], args[2].parse()?)?;

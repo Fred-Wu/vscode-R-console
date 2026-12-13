@@ -2022,7 +2022,7 @@ for (const scenario of ["dirty", "unconfirmed", "failed publication"]) {
 
 test("inventory publishes metadata-only changes without opening package files", async t => {
   const forbidden = [];
-  const deny = method => (file, ...args) => {
+  const deny = method => file => {
     forbidden.push([method, String(file)]);
     throw new Error("package content access forbidden");
   };

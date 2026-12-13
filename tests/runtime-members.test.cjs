@@ -11,7 +11,6 @@ const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src
 const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/context/runtimeMembers.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
-  SnippetString: class {},
 } });
 
 test("real embedded R completion inspects nested storage without running user code", { timeout: 60000 }, async t => {
@@ -378,7 +377,7 @@ test("real embedded R completion inspects nested storage without running user co
     vscode: {
       Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
       CompletionItemKind: { Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
-      QuickPickItemKind: { Separator: -1 }, SnippetString: class {},
+      QuickPickItemKind: { Separator: -1 },
       window: { createQuickPick: () => currentPick },
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
@@ -1098,11 +1097,7 @@ test("static routing preserves search-path identity, opaque callables and stored
     constructor(line, character) {
       Object.assign(this, { line, character });
     }
-  }, CompletionItemKind: { Method: 1, Function: 2, Field: 4, Variable: 5, Property: 9, Text: 0, Snippet: 14 }, QuickPickItemKind: { Separator: -1 }, SnippetString: class {
-    constructor(value) {
-      this.value = value;
-    }
-  }, window: { createOutputChannel: () => ({ appendLine() {
+  }, CompletionItemKind: { Method: 1, Function: 2, Field: 4, Variable: 5, Property: 9, Text: 0, Snippet: 14 }, QuickPickItemKind: { Separator: -1 }, window: { createOutputChannel: () => ({ appendLine() {
   }, dispose() {
   } }) } };
   const completion = loadSource("src/Language/completion.ts", { vscode });

@@ -357,7 +357,7 @@ for (const method of ['readSessionCredential', 'readSessionConnection']) {
 }
 
 for (const scenario of ['stale', 'new', 'replaced socket', 'replaced directory', 'permission failure', 'timeout', 'authentication failure', 'symlink', 'foreign socket', 'unsafe directory']) {
-  test(`Unix discovery cleanup preserves safety for ${scenario}`, { skip: process.platform === 'win32' }, async t => {
+  test(`Unix discovery cleanup preserves safety for ${scenario}`, { skip: process.platform === 'win32' }, async () => {
     const { EventEmitter } = require('node:events');
     const identity = { sessionId: randomUUID(), pid: process.pid }, removed = [];
     let socketStats = 0, directoryStats = 0;

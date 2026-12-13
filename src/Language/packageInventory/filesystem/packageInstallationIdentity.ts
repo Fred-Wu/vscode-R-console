@@ -5,7 +5,7 @@ import { libraryLstat } from "./libraryFilesystem";
 export type InstallationIdentity = { directory: string; identity: string; linked?: boolean };
 
 /** Directory identity excludes timestamps, which can change during installation. */
-export function sameDirectory(a: fs.Stats, b: fs.Stats): boolean {
+function sameDirectory(a: fs.Stats, b: fs.Stats): boolean {
   return a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino &&
     (a.ino !== 0 || a.birthtimeMs === b.birthtimeMs);
 }
@@ -15,7 +15,7 @@ function changedDirectory(directory: string): Error {
 }
 
 /** Validate an observed ordinary directory, never resolve a replacement. */
-export function verifyDirectory(directory: string, expected: fs.Stats): void {
+function verifyDirectory(directory: string, expected: fs.Stats): void {
   let actual: fs.Stats;
   try { actual = fs.lstatSync(directory); }
   catch (error) {

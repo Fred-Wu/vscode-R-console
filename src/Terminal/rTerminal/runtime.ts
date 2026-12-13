@@ -90,7 +90,7 @@ export function wakeRuntimeParser(host: RuntimeHost): void {
   waiting?.resolve();
 }
 
-export async function requestRuntimeParseStatus(host: RuntimeHost, code: string): Promise<number> {
+async function requestRuntimeParseStatus(host: RuntimeHost, code: string): Promise<number> {
   const generation = host.submissionGeneration;
   const process = host.rProcess;
   const backend = host.runtimeBackend;
@@ -647,7 +647,7 @@ export function handleBackendInputRequest(
   host.scheduleReplyPrompt();
 }
 
-export function splitReplyPrompt(
+function splitReplyPrompt(
   prompt: string
 ): { prelude: string; inlinePrompt: string } {
   const normalized = prompt.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -885,7 +885,7 @@ async function ensureTrailingNewline(targetUri: vscode.Uri): Promise<void> {
   await fs.promises.appendFile(targetUri.fsPath, newline);
 }
 
-export function renderRuntimeOutput(host: RuntimeHost, text: string): void {
+function renderRuntimeOutput(host: RuntimeHost, text: string): void {
   if (!text) {
     return;
   }
@@ -899,7 +899,7 @@ export function renderRuntimeOutput(host: RuntimeHost, text: string): void {
   renderRuntimeText(host, formatted, didOutputEndWithLineFeed(formatted));
 }
 
-export function handleRuntimeError(host: RuntimeHost, error: string): void {
+function handleRuntimeError(host: RuntimeHost, error: string): void {
   host.hasReceivedOutput = true;
   host.clearPromptRenderTimer();
   host.clearReplyPromptRenderTimer();
@@ -1114,7 +1114,7 @@ export function sendRuntimeReply(host: RuntimeHost, text: string): void {
   host.replyPromptText = "";
 }
 
-export function startRuntimeSubmission(host: RuntimeHost, task: Submission): void {
+function startRuntimeSubmission(host: RuntimeHost, task: Submission): void {
   const bytes = Buffer.byteLength(task.code, "utf8");
   const sizeError = bytes > MAX_BACKEND_FRAME_BYTES ? new BackendFrameSizeError(bytes) : undefined;
   // A rejected expression must cancel and restore unsent work just like a delivery failure.

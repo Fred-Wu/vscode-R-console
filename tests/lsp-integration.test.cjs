@@ -17,7 +17,6 @@ const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspS
 const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backend/backendAuthentication.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Value: 11, Snippet: 14 },
-  SnippetString: class {},
   Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
 } });
 
@@ -229,7 +228,7 @@ test("typing and accepting package functions opens real argument suggestions wit
       Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
       Uri: { parse: value => ({ toString: () => value }) },
       CompletionItemKind: { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Snippet: 14 },
-      QuickPickItemKind: { Separator: -1 }, SnippetString: class {},
+      QuickPickItemKind: { Separator: -1 },
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class { constructor() { return client; } } },
   });
@@ -409,7 +408,7 @@ test("accepting a chained method opens its inferred arguments without executing 
       Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
       Uri: { parse: value => ({ toString: () => value }) },
       CompletionItemKind: { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5 },
-      QuickPickItemKind: { Separator: -1 }, SnippetString: class {},
+      QuickPickItemKind: { Separator: -1 },
     },
     '../../Language/consoleLspClient': { ConsoleLspClient: class { constructor() { return client; } } },
   });
@@ -588,7 +587,7 @@ test("unfinished multiline definitions complete immediately without executing or
       Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
       Uri: { parse: value => ({ toString: () => value }) },
       CompletionItemKind: { Text: 0, Function: 2, Variable: 5, Snippet: 14 },
-      QuickPickItemKind: { Separator: -1 }, SnippetString: class {},
+      QuickPickItemKind: { Separator: -1 },
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class { constructor() { return client; } } },
   });
@@ -710,7 +709,7 @@ test("accepting a console-defined function opens its live arguments and values",
       Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
       CompletionItemKind: { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Value: 11, Snippet: 14 },
       Uri: { parse: value => ({ toString: () => value }) },
-      QuickPickItemKind: { Separator: -1 }, SnippetString: class {},
+      QuickPickItemKind: { Separator: -1 },
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class { constructor() { return client; } } },
   });

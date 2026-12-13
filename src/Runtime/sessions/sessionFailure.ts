@@ -7,13 +7,13 @@ export const RECONNECT_RETRY_MS = 100;
 export const WINDOWS_BROKER_BUDGET_MS = 15_000;
 
 export type SessionOperation = "runtime" | "discovery" | "key" | "registration" | "attachment" | "read" | "save" | "cleanup";
-export type SessionFailureStage = "launch" | "helper" | "timeout" | "transport" | "file" | "invalid" | "changed";
+type SessionFailureStage = "launch" | "helper" | "timeout" | "transport" | "file" | "invalid" | "changed";
 
 // Error messages, paths and helper output may contain credentials or replay data.
 // Only these known OS codes are suitable for a notification.
 const safeCodes = new Set(["EACCES", "EPERM", "ENOENT", "ENOEXEC", "EBUSY", "EAGAIN", "EWOULDBLOCK",
   "ETXTBSY", "ENOSPC", "EROFS", "EIO", "EMFILE", "ENFILE", "EINVAL", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"]);
-export function sessionErrorCode(error: unknown): string | undefined {
+function sessionErrorCode(error: unknown): string | undefined {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return typeof code === "string" && safeCodes.has(code) ? code : undefined;
 }
@@ -45,10 +45,10 @@ export class SessionFailure extends Error {
       (this.stage === "timeout" || (this.stage === "helper" && this.temporary) ||
         (this.stage === "transport" && ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "EBUSY", "EAGAIN", "ETIMEDOUT"].includes(this.code ?? "")));
   }
-  report(onError: (message: string) => void, retrying = false, prefix = ""): void {
+  report(onError: (message: string) => void, retrying = false): void {
     if (this.reported) return;
     this.reported = true;
-    try { onError(prefix + this.message + (retrying ? " Retry at the next eligible lifecycle event or in Manage Persistent Sessions."
+    try { onError(this.message + (retrying ? " Retry at the next eligible lifecycle event or in Manage Persistent Sessions."
       : " Automatic retries are paused. Use Retry in Manage Persistent Sessions.")); }
     catch { /* Reporting must not interrupt session operations. */ }
   }
