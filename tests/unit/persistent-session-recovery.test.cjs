@@ -7,7 +7,7 @@ async function fixture(broker) {
   const errors = [], picks = [], confirmations = [], commands = [], starts = [], retries = [], closed = [];
   const initialPipes = [], retryPipes = [];
   const outcomes = new Map(), closeErrors = new Set();
-  let chooseError, choosePick, chooseConfirmation;
+  let chooseError, choosePick, chooseConfirmation, changeActiveTerminal;
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, globalState: {}, subscriptions: [] };
   class Terminal {
     constructor(options, _path, state, _name, _history, attachment) {
@@ -57,7 +57,8 @@ async function fixture(broker) {
     Disposable: class { dispose() {} }, ThemeIcon: class {},
     workspace: { getConfiguration: () => ({ get: () => false }), onDidChangeConfiguration: subscribe },
     window: { terminals: [], tabGroups: { all: [], onDidChangeTabs: subscribe },
-      onDidOpenTerminal: subscribe, onDidChangeActiveTerminal: subscribe, onDidCloseTerminal: subscribe, onDidChangeActiveColorTheme: subscribe,
+      onDidOpenTerminal: subscribe, onDidChangeActiveTerminal(listener) { changeActiveTerminal = listener; return subscribe(); },
+      onDidCloseTerminal: subscribe, onDidChangeActiveColorTheme: subscribe,
       createTerminal(options) { const terminal = { name: options.name, creationOptions: options, show() {}, dispose() {} }; this.terminals.push(terminal); return terminal; },
       async showErrorMessage(message, ...buttons) { const options = typeof buttons[0] === 'object' ? buttons.shift() : {};
         errors.push({ message, options, buttons }); return chooseError?.(message); },
@@ -104,8 +105,43 @@ async function fixture(broker) {
     return { sessionId: id, entry, attached: false, pid: entry.terminal.runtime.pid };
   }
   return { ...api, Terminal, add, context, errors, picks, confirmations, commands, starts, retries, closed, outcomes, closeErrors, initialPipes, retryPipes,
+    focus(terminal) { vscode.window.activeTerminal = terminal; return changeActiveTerminal(terminal); },
     chooseError: fn => { chooseError = fn; }, choosePick: fn => { choosePick = fn; }, chooseConfirmation: fn => { chooseConfirmation = fn; } };
 }
+
+test('grouped Retry keeps the first console attaching when the manager reveals the second', async () => {
+  const f = await fixture();
+  await f.attachPersistentSessions([f.add('A', 'vscode-r'), f.add('B', 'vscode-r')], f.context);
+  const [a, b] = f.collectManagedPersistentSessions().map(s => s.attachedRecord);
+  const vscode = { EventEmitter: class {}, extensions: { getExtension: () => undefined } };
+  const { SessVscodeRIntegration } = loadSource('src/Runtime/VSCR/sess/integration.ts', { vscode });
+  const { RTerminal } = loadSource('src/Terminal/rTerminal.ts', {
+    vscode, './rTerminal/lang': {}, '../../Runtime/VSCR': { getVscodeRIntegration: host => host.integration },
+  });
+  const shown = [];
+  for (const record of [a, b]) {
+    const terminal = record.rTerminal;
+    f.outcomes.set(record.sessionId, 'pending');
+    record.terminal.show = () => shown.push(record.terminal);
+    terminal.rProcess = terminal.state.runtime;
+    terminal.integration = new SessVscodeRIntegration(terminal);
+    terminal.runtimeHost = () => terminal;
+    terminal.setVscodeRSessionActive = RTerminal.prototype.setVscodeRSessionActive;
+  }
+  await f.focus(a.terminal);
+  const retry = f.managePersistentSessions(f.context, { action: 'retry', sessionIds: ['A', 'B'] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.retries, ['A', 'B']);
+  assert.deepEqual(shown, [a.terminal, b.terminal]);
+  // A is already active, so VS Code only emits the change to B.
+  await f.focus(b.terminal);
+  assert.equal(a.rTerminal.integration.active, false);
+  assert.equal(a.rTerminal.integration.waitingForFocus, false);
+  await f.focus(a.terminal);
+  assert.equal(b.rTerminal.integration.waitingForFocus, true, 'a subsequent user switch still interrupts B');
+  for (const record of [a, b]) record.rTerminal.attachment.cancel();
+  await retry;
+});
 
 for (const scenario of ['one', 'mixed', 'all']) test(`recovery review preselects only the requested failures (${scenario})`, async () => {
   const f = await fixture();

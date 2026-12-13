@@ -693,15 +693,18 @@ which launches a helper only when a fresh pipe needs security. Windows can reuse
 secured endpoint after interruption if the previous attempt submitted no command.
 On Unix, failed and interrupted attempts retire their proxies.
 
-Focusing a connected console selects its session. When a console loses focus
-during vscode-R attachment, including **Retry** or **Attach R Session**, the
-console discards the in-progress attempts and ignores late results. Returning
-focus starts a fresh attachment with up to three attempts. If a command is
-still running, the next attempt waits for R's main prompt. Other selected
-consoles can continue attaching in the background. A completed failure requires
-explicit **Retry** or **Attach R Session**. Console input and output remain
-available during preparation and recovery. UI disposal, permanent closure and
-runtime exit stop further attempts.
+The manager requests vscode-R attachment for each selected console. Once R is
+ready, a console can attach in the background. Focusing a connected console
+selects its session. When VS Code activates a terminal that the manager reveals
+during a grouped attachment or retry, the other selected consoles keep attaching.
+
+When the user switches away during vscode-R attachment, including **Retry** or
+**Attach R Session**, the console discards the in-progress attempts and ignores
+late results. Returning focus starts a fresh attachment with up to three attempts.
+If a command is still running, the next attempt waits for R's main prompt.
+A completed failure requires explicit **Retry** or **Attach R Session**.
+Console input and output remain available during preparation and recovery.
+UI disposal, permanent closure and runtime exit stop further attempts.
 
 The backend launch environment includes:
 

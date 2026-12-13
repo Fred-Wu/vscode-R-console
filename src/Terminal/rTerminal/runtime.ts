@@ -218,9 +218,10 @@ export function setRuntimeVscodeRTerminal(
 export function setRuntimeVscodeRSessionActive(
   host: RuntimeHost,
   active: boolean,
-  terminal?: vscode.Terminal
+  terminal?: vscode.Terminal,
+  keepAttaching?: boolean
 ): void {
-  vscodeRIntegration(host).setActive(active, terminal);
+  vscodeRIntegration(host).setActive(active, terminal, keepAttaching);
 }
 
 export function getCachedRuntimeWorkspaceData(

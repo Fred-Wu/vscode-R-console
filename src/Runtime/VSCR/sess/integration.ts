@@ -458,13 +458,11 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.flushActivation();
   }
 
-  override setActive(active: boolean, terminal?: vscode.Terminal): void {
+  override setActive(active: boolean, terminal?: vscode.Terminal, keepAttaching = false): void {
     const lostFocus = this.active && !active;
     this.active = active;
     if (this.host.attachment?.closing) return;
-    // A manager selection can include consoles that have never had focus.
-    // Interrupt only the console being left, once runtime IPC is ready.
-    if (lostFocus && this.reconnectPending && !this.reconnectRetryBlocked && !this.waitingForFocus &&
+    if (lostFocus && !keepAttaching && this.reconnectPending && !this.reconnectRetryBlocked && !this.waitingForFocus &&
         this.host.attachment?.runtimeReady !== false && !this.currentReference()) {
       this.interruptAttachment();
     }

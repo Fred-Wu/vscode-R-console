@@ -2306,8 +2306,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     finishRuntimeSubmission(this.runtimeHost());
   }
 
-  setVscodeRSessionActive(active: boolean, terminal?: vscode.Terminal): void {
-    setRuntimeVscodeRSessionActive(this.runtimeHost(), active, terminal);
+  setVscodeRSessionActive(active: boolean, terminal?: vscode.Terminal, keepAttaching?: boolean): void {
+    setRuntimeVscodeRSessionActive(this.runtimeHost(), active, terminal, keepAttaching);
   }
 
   private async enqueueRSubmission(
