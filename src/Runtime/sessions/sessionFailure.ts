@@ -1,4 +1,4 @@
-import { spawn, execFile, type ChildProcess, type SpawnOptions } from "child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "child_process";
 import * as path from "path";
 import { AsyncLocalStorage } from "async_hooks";
 
@@ -129,36 +129,6 @@ export function spawnNativeHost(file: string, args: string[], options: SpawnOpti
   child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); finished(); });
   child.once("error", error => { if (!spawned) { launchFailed(file, operation, error); finished(); } });
   return child;
-}
-
-/** Windows broker operations retain bounded output, anonymous pipes and no shell. */
-export function execNativeHost(file: string, args: string[], operation: SessionOperation,
-  maxBuffer: number, classify?: (stderr: Buffer, operation: SessionOperation) => Error | undefined, deadline?: number): Promise<Buffer> {
-  return withNativeHostLaunch(file, () => new Promise<Buffer>((resolve, reject) => {
-    const timeout = deadline === undefined ? 3500 : Math.min(3500, deadline - Date.now());
-    if (timeout <= 0) throw new SessionFailure(operation, "timeout");
-    const probe = beginLaunch(file);
-    const finished = trackLaunch(file);
-    let spawned = false;
-    let launchError: SessionFailure | undefined;
-    let child: ChildProcess;
-    try {
-      child = execFile(file, args, { encoding: "buffer", timeout, maxBuffer, windowsHide: true }, (error, stdout, stderr) => {
-        const classified = error && spawned ? classify?.(stderr, operation) : undefined;
-        stderr.fill(0);
-        if (!error) { resolve(stdout); return; }
-        stdout.fill(0);
-        const failure = !spawned ? launchError ??= launchFailed(file, operation, error)
-          : new SessionFailure(operation, error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "invalid" : error.killed ? "timeout" : "helper", sessionErrorCode(error),
-            typeof error.code === "number" ? error.code : undefined);
-        if (!spawned) finished();
-        reject(classified ?? failure);
-      });
-    } catch (error) { reject(launchFailed(file, operation, error)); finished(); return; }
-    child.once("spawn", () => { spawned = true; launchSucceeded(file, probe); finished(); });
-    child.once("error", error => { if (!spawned) { launchError ??= launchFailed(file, operation, error); finished(); } });
-    child.stdin?.on("error", () => {});
-  }));
 }
 
 /** Only confirmed temporary contention permits five retries, five seconds apart. */

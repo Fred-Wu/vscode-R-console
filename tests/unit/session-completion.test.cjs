@@ -36,7 +36,7 @@ test("missing cached member names cannot abort member or global index completion
       const entries = await completion.collectCompletionEntries(
         completion.getCompletionContext(input, input.length), undefined, undefined,
         workspace, [], [], undefined, async (_receiver, target) => available
-          ? { status: "available", names: target === "@" ? ["slot"] : ["NA"] }
+          ? { status: "available", names: target === "@" ? ["slot"] : ["NA"], kinds: [0] }
           : { status: "unavailable" });
       assert.equal(entries.find(entry => entry.label === label)?.insertText, insertText, input);
       assert.ok(entries.every(entry => typeof entry.label === "string"));
@@ -51,7 +51,7 @@ test("unboxed workspace classes preserve native freshness and custom member sche
     const entries = await completion.collectCompletionEntries(
       completion.getCompletionContext(input, input.length), undefined, undefined,
       { globalenv: { x: { type: "list", class: klass, names: [null, "public"] } } },
-      [], [], undefined, async () => ({ status: "available", names: ["fresh"] }));
+      [], [], undefined, async () => ({ status: "available", names: ["fresh"], kinds: [0] }));
     assert.deepEqual(entries.map(item => item.label), expected, klass);
   }
   for (const names of [null, [null], "", [null, ""], [null, 3, false, {}]]) {
@@ -89,7 +89,7 @@ test("guarded bracket names merge verified package symbols and method formals wi
       data: { type: "subscript_parameter" } },
     { label: "obsolete", kind: 4, data: { type: "member" } },
   ] }) };
-  const request = async () => ({ status: "available", names: ["xtest", "by"], bracketKind: "data.table" });
+  const request = async () => ({ status: "available", names: ["xtest", "by"], kinds: [0, 0], bracketKind: "data.table" });
   const entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(input, input.length),
     { getText: () => input }, { line: 0, character: input.length },
@@ -139,7 +139,7 @@ test("bracket metadata comes from guarded inspection even when sess workspace st
             data: { type: "subscript_parameter" } },
           { label: ".SD", kind: 4, data: { type: "subscript_special" } },
         ] };
-      } }, undefined, input, Promise.resolve({ status: 'available', names: ['xtest'],
+      } }, undefined, input, Promise.resolve({ status: 'available', names: ['xtest'], kinds: [0],
         bracketKind: nativeKind }));
   }
   assert.deepEqual(observed, [
@@ -210,7 +210,7 @@ test("safe existing-session nested members override runtime-only LSP and retain 
       items: [{ label: "source_only", kind: 4, data: { type: "member" } }] }) },
     async (expression, operator) => {
       requested.push([expression, operator]);
-      return { status: "available", names: ["alpha", "a b"] };
+      return { status: "available", names: ["alpha", "a b"], kinds: [0, 0] };
     });
   assert.deepEqual(requested, [["obj$inner", "$"]]);
   assert.deepEqual(entries.map(item => item.label), ["alpha", "a b"]);
@@ -222,7 +222,7 @@ test("nested bracket fields use the same safe session result and quote names", a
   const input = "obj$inner[[";
   const entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(input, input.length), undefined, undefined,
-    undefined, [], [], undefined, async () => ({ status: "available", names: ["a b"] }));
+    undefined, [], [], undefined, async () => ({ status: "available", names: ["a b"], kinds: [0] }));
   assert.deepEqual(entries.filter(item => item.label === "a b").map(item => item.insertText), ['"a b"']);
 });
 
@@ -240,7 +240,7 @@ test("nested single brackets use guarded live names with correct data-frame inse
       context, undefined, undefined, undefined, [], [], undefined,
       async (expression, target) => {
         called.push([expression, target]);
-        return { status: "available", names: ["a b"], bracketKind };
+        return { status: "available", names: ["a b"], kinds: [0], bracketKind };
       });
     assert.deepEqual(called, [["obj$inner", "["]], input);
     assert.deepEqual(entries.filter(item => item.label === "a b").map(item => item.insertText),
@@ -263,7 +263,7 @@ test("two-dimensional nested data-frame row indexing does not suggest columns", 
     assert.equal(context.bracketDimensions, 2, marked);
     const entries = await completion.collectCompletionEntries(
       context, undefined, undefined, undefined, [], [], undefined,
-      async () => ({ status: "available", names: ["column"], bracketKind }));
+      async () => ({ status: "available", names: ["column"], kinds: [0], bracketKind }));
     assert.equal(entries.some(entry => entry.label === "column"), shouldInclude, marked);
   }
 });
@@ -359,7 +359,7 @@ test("escaped member selectors reach the native inspection without evaluating co
         calls++;
         const query = parseRuntimeMemberQuery(receiver, operator);
         assert.equal(query.steps.at(-1).name, name);
-        return { status: "available", names: ["inner"] };
+        return { status: "available", names: ["inner"], kinds: [0] };
       });
     assert.equal(calls, 1, input);
     assert.deepEqual(entries.map(entry => entry.label), ["inner"], input);
@@ -404,17 +404,6 @@ test("native classification overrides cached list names without evaluating metho
     });
   assert.deepEqual(entries.map(entry => [entry.label, entry.insertText, entry.kind]), [
     ["method", "method()", 2], ["field", "field", 4],
-  ]);
-});
-
-test("member kind metadata remains optional for legacy inspector results", async () => {
-  const input = "obj$";
-  const entries = await completion.collectCompletionEntries(
-    completion.getCompletionContext(input, input.length),
-    undefined, undefined, undefined, [], [], undefined,
-    async () => ({ status: "available", names: ["field"] }));
-  assert.deepEqual(entries.map(entry => [entry.label, entry.kind, entry.insertText]), [
-    ["field", 4, "field"],
   ]);
 });
 

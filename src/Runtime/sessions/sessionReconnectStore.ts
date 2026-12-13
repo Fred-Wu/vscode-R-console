@@ -71,7 +71,7 @@ export class RuntimeSessionReconnectStore implements SessionReconnectStore {
       while (next < count && Date.now() < deadline) {
         const sessionId = candidates[(start + next++) % candidates.length];
         try {
-          const identity = await readSessionConnection(sessionId, this.nativeHelper);
+          const identity = await readSessionConnection(sessionId);
           const record = await exchangeSessionRecord(identity, scope, undefined);
           const terminal = (record as { terminal?: { runtime?: SessionRegistryIdentity } })?.terminal;
           const runtime = terminal?.runtime;

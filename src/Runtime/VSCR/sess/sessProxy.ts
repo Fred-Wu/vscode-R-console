@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { execNativeHost } from "../../sessions/sessionFailure";
+import { PipeSecuritySelection, type PipeMember } from "../../sessions/windowsHelper";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
@@ -16,6 +16,7 @@ type PendingRequest = {
 type SessProxyOptions = {
   upstreamPipePath: string;
   runtimeHostPath?: string;
+  security?: PipeMember;
 };
 
 const REQUEST_TIMEOUT_MS = 2000;
@@ -26,10 +27,10 @@ const MAX_SESS_LINE_BYTES = 16 * 1024 * 1024;
 const ATTACH_TIMEOUT_MS = 3000;
 const MAX_PENDING_R_SOCKETS = 8;
 
-async function setOwnerOnlyPermissions(filePath: string, runtimeHostPath?: string): Promise<void> {
+async function setOwnerOnlyPermissions(filePath: string, runtimeHostPath?: string, security?: PipeMember): Promise<void> {
   if (process.platform === "win32") {
     if (!runtimeHostPath) throw new Error("R Console runtime host is required to secure the session pipe.");
-    (await execNativeHost(runtimeHostPath, ["--secure-session-pipe", filePath], "attachment", 4096)).fill(0);
+    await (security ?? new PipeSecuritySelection().member()).secure(runtimeHostPath, filePath);
     return;
   }
   await fs.promises.chmod(filePath, 0o600);
@@ -83,7 +84,8 @@ export class SessProxy {
           resolve();
         });
       });
-      await setOwnerOnlyPermissions(pipePath, this.options.runtimeHostPath);
+      await setOwnerOnlyPermissions(pipePath, this.options.runtimeHostPath, this.options.security);
+      this.options.security = undefined;
       if (this.server !== server) throw new Error("Session proxy startup was cancelled.");
       permissionsReady = true;
       this.proxyPipePath = pipePath;

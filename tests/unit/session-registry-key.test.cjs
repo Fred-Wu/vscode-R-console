@@ -222,30 +222,14 @@ for (const endpointBytes of [107, 108, "multibyte"]) {
   });
 }
 
-test("Windows key reads require the native verifier and clear rejected output", async () => {
-  const identity = { sessionId: randomUUID(), pid: process.pid };
-  let fail = false, output;
-  const calls = [];
-  const { readSessionRegistryKey: read } = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
-    child_process: { execFile: (file, args, options, callback) => {
-      calls.push({ file, args, options });
-      output = Buffer.alloc(32, 42);
-      const child = new (require('node:events').EventEmitter)();
-      queueMicrotask(() => { child.emit('spawn'); callback(fail ? new Error("wrong server identity") : null, output,
-        Buffer.from(fail ? 'session key pipe belongs to a different process' : '')); });
-      return child;
-    } },
-    net: { createConnection: () => { throw new Error("must not accept an unverified pipe response"); } },
+test("Windows direct key reads cannot bypass an operation", async () => {
+  const api = loadSource("src/Runtime/sessions/sessionRegistryKey.ts", {
+    child_process: { spawn: () => assert.fail(), execFile: () => assert.fail() },
   }, { "process.platform": '"win32"' });
-  await assert.rejects(read(identity), /verification is unavailable/);
-  assert.equal(calls.length, 0);
-  assert.deepEqual(await read(identity, "/packaged/R_CONSOLE_HOST.exe"), Buffer.alloc(32, 42));
-  assert.deepEqual(calls[0].args, ["--read-session-key", identity.sessionId, String(identity.pid)]);
-  assert.equal(calls[0].options.windowsHide, true);
-  assert.ok(calls[0].options.timeout <= 4000);
-  fail = true;
-  await assert.rejects(read(identity, "/packaged/R_CONSOLE_HOST.exe"), /authenticated/);
-  assert.deepEqual(output, Buffer.alloc(32));
+  const identity = { sessionId: randomUUID(), pid: process.pid };
+  await assert.rejects(api.readSessionRegistryKey(identity), /session operation/);
+  await assert.rejects(api.readSessionCredential(identity), /session operation/);
+  await assert.rejects(api.readSessionConnection(identity.sessionId, identity.pid), /session operation/);
 });
 
 test("private key broker supports fragmented replies without migration requests", { skip: process.platform === "win32" }, async t => {
@@ -327,10 +311,10 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
       socket.end(Buffer.concat([header, body]));
     }, { identity });
     if (scenario === 'valid') {
-      assert.deepEqual(await readSessionConnection(identity.sessionId, undefined, identity.pid),
+      assert.deepEqual(await readSessionConnection(identity.sessionId, identity.pid),
         { ...identity, port: 12345, protocolVersion: 4 });
       assert.equal((await readSessionConnection(identity.sessionId)).pid, identity.pid);
-      await assert.rejects(readSessionConnection(identity.sessionId, undefined, identity.pid + 1));
+      await assert.rejects(readSessionConnection(identity.sessionId, identity.pid + 1));
     } else await assert.rejects(readSessionConnection(identity.sessionId));
   });
 }
@@ -338,22 +322,21 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
 for (const method of ['readSessionCredential', 'readSessionConnection']) {
   for (const reason of ['session key pipe belongs to a different user', 'session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out', 'All pipe instances are busy. (os error 231)', 'The system cannot find the file specified. (os error 2)', 'The pipe has been ended. (os error 109)']) {
     test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
-      const output = Buffer.alloc(32, 42), diagnostics = Buffer.from(reason);
-      const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
-        child_process: { execFile: (_file, _args, _options, callback) => {
-          const child = new (require('node:events').EventEmitter)();
-          queueMicrotask(() => { child.emit('spawn'); callback(new Error('helper failed'), output, diagnostics); });
-          return child;
-        } },
-      }, { 'process.platform': '"win32"' });
+      const { fixture, frame } = require('../helpers/broker-helper.cjs');
+      let output;
+      const f = fixture(({ stage, id, pid, send }) => {
+        output = frame(id, stage, reason, pid, true);
+        send(output);
+      });
+      const helper = new f.security.WindowsHelper('/helper', 'attach');
       const identity = { sessionId: randomUUID(), pid: process.pid };
-      const pending = method === 'readSessionCredential' ? api[method](identity, '/helper') : api[method](identity.sessionId, '/helper', identity.pid);
+      const pending = helper.request(0, 0, identity, method === 'readSessionCredential' ? 2 : 1, Date.now() + 3500);
       await assert.rejects(pending, error => reason.includes('timed out') ? error.stage === 'timeout' && error.runtimeRetryable :
         reason.includes('os error 231') ? error.code === 'EBUSY' && error.runtimeRetryable :
         /os error (2|109)\)/.test(reason) ? error.stage === 'transport' && error.runtimeRetryable : error.name === 'BackendAuthenticationError' && !error.retryable);
-      if (reason.includes('different user')) await assert.rejects(pending, error => error instanceof api.SessionForeignUserError);
+      if (reason.includes('different user')) await assert.rejects(pending, error => /different user/.test(error.message));
       assert.ok(output.every(byte => byte === 0));
-      assert.ok(diagnostics.every(byte => byte === 0));
+      helper.dispose();
     });
   }
 }

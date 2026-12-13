@@ -17,7 +17,11 @@ test('Windows broker helpers consolidate real startup, discovery, reattachment a
   const observed = { ...cp,
     spawn(executable, args, options) {
       const child = cp.spawn(executable, args, options);
-      if (args[0]?.startsWith('--')) launches.push({ args, child });
+      if (args[0]?.startsWith('--')) {
+        // Replay saving may terminate its helper after the last key arrives.
+        // A signalled child keeps a null exitCode even after close has fired.
+        launches.push({ args, closed: new Promise(resolve => child.once('close', resolve)) });
+      }
       return child;
     },
     execFile(...args) { launches.push({ args: args[1] }); return cp.execFile(...args); },
@@ -92,6 +96,40 @@ test('Windows broker helpers consolidate real startup, discovery, reattachment a
     return records;
   }
   await start(4);
+  await t.test('cancelled stalled retrieval leaves the next healthy group free to use available native workers', { timeout: 10000 }, async t => {
+    const silentInfo = { sessionId: randomUUID(), pid: process.pid };
+    const sockets = new Set(), received = Promise.withResolvers();
+    const silent = net.createServer(socket => {
+      sockets.add(socket);
+      socket.on('data', () => received.resolve());
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise((resolve, reject) => {
+      silent.once('error', reject);
+      silent.listen(`\\\\.\\pipe\\r-console-key-${silentInfo.sessionId}`, resolve);
+    });
+    const selected = reader.runtimeSelection('attach'), controller = new AbortController();
+    const handles = [];
+    t.after(() => {
+      controller.abort();
+      for (const handle of handles) { handle.credential.fill(0); handle.release(); }
+      for (const socket of sockets) socket.destroy();
+      return new Promise(resolve => silent.close(resolve));
+    });
+    const before = launches.length;
+    const cancelled = assert.rejects(selected.prepare(silentInfo, controller.signal), { name: 'AbortError' });
+    const healthy = runtimes.map(runtime => selected.prepare(backend.getReconnectInfo(runtime.handle)).then(handle => {
+      handles.push(handle); return handle;
+    }));
+    const completed = Promise.all(healthy);
+    // All four workers have started: one is blocked in native broker I/O.
+    await Promise.all([received.promise, ...healthy.slice(0, 3)]);
+    const started = performance.now();
+    controller.abort(); await cancelled;
+    await completed;
+    assert.ok(performance.now() - started < 5000, 'the next group must not wait for the cancelled 15-second broker deadline');
+    assert.equal(launches.length - before, 1, 'cancellation does not launch another helper');
+  });
   await t.test('discovery retains healthy runtimes and continues to the next group after a silent broker times out', async t => {
     const healthy = runtimes.map(runtime => runtime.handle.sessionId).sort();
     // Discovery sorts pipe names. Put the silent broker with the first three live runtimes.
@@ -132,33 +170,39 @@ test('Windows broker helpers consolidate real startup, discovery, reattachment a
   assert.equal(reader.discovery.complete, true);
   await start(6); const discovered = await discover(10);
 
-  for (const replay of [true, false]) {
-    const runtime = runtimes[replay ? 0 : 1], info = backend.getReconnectInfo(runtime.handle);
-    const record = session(info); record.terminal.options = options;
-    if (replay) {
-      record.terminal.ui.replay.lines = ['saved console output'];
-      assert.equal(await storage.save([record]), true);
-    }
-    backend.detach(runtime.handle);
-    const before = launches.length;
-    const prepared = await reader.prepareReattachment(discovered.find(entry => entry.terminal.runtime.sessionId === info.sessionId));
-    if (replay) assert.deepEqual(prepared.entry.terminal.ui.replay.lines, ['saved console output']);
+  const attached = reader.runtimeSelection('attach');
+  const records = runtimes.map(({ handle }, index) => {
+    const record = session(backend.getReconnectInfo(handle));
+    record.terminal.options = options;
+    record.terminal.ui.replay.lines = ['saved console output ' + index];
+    return record;
+  });
+  assert.equal(await storage.save(records.slice(0, 5)), true);
+  runtimes.forEach(runtime => backend.detach(runtime.handle));
+  let before = launches.length;
+  await Promise.all(runtimes.map(async (runtime, index) => {
+    const entry = discovered.find(entry => entry.terminal.runtime.sessionId === runtime.handle.sessionId);
+    const prepared = await reader.prepareReattachment(entry, undefined, attached);
+    assert.deepEqual(prepared.entry.terminal.ui.replay.lines, index < 5 ? records[index].terminal.ui.replay.lines : []);
     runtime.handle = backend.reconnect(prepared.connection.info, prepared.connection);
     prepared.connection.credential.fill(0);
-    attach(runtime); await ready([runtime]);
-    assert.equal(launches.length - before, 1);
-    assert.deepEqual(launches[before].args, ['--attach-session', info.sessionId, String(info.pid), replay ? '1' : '0']);
+    attach(runtime);
+    await ready([runtime]);
     await reader.clearReplay(prepared.entry);
-    assert.equal(fs.statSync(reader.replay.filePath(info)).size, 0);
-  }
-  let before = launches.length;
+    assert.equal(fs.statSync(reader.replay.filePath(prepared.connection.info)).size, 0);
+  }));
+  assert.equal(launches.length - before, 1);
+  assert.deepEqual(launches[before].args, ['--session-requests', 'attach']);
+  before = launches.length;
   await backend.closeAndWait(runtimes[0].handle);
   assert.equal(launches.length, before, 'attached shutdown uses its authenticated connection');
-  backend.detach(runtimes[2].handle);
-  before = launches.length;
-  await backend.closeAndWait(runtimes[2].handle);
+  const shutdown = reader.runtimeSelection('shutdown');
+  await Promise.all(runtimes.slice(1).map(runtime => {
+    backend.detach(runtime.handle);
+    return backend.closeAndWait(runtime.handle, shutdown);
+  }));
   assert.equal(launches.length - before, 1);
-  assert.equal(launches[before].args[0], '--attach-session');
-  assert.equal(launches[before].args[3], '0');
+  assert.deepEqual(launches[before].args, ['--session-requests', 'shutdown']);
+  await Promise.all(launches.map(({ closed }) => closed));
   assert.deepEqual(messages, []);
 });

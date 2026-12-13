@@ -16,6 +16,12 @@ export async function beforeDeadline(work: Promise<unknown>, deadline: number): 
 
 export class ReplayLifecycle {
   private readonly pending = new Map<string, PersistedConsoleRecord>();
+  private readonly flushing = new Set<Set<string>>();
+  cancelSave(id: string): void {
+    this.forget(id);
+    for (const excluded of this.flushing) excluded.add(id);
+  }
+
   constructor(private readonly isLive: (entry: PersistedConsoleRecord) => boolean,
     private readonly onError: () => void, private readonly budgetMs = DEACTIVATION_BUDGET_MS) {}
 
@@ -34,7 +40,13 @@ export class ReplayLifecycle {
     if (Date.now() >= deadline) { this.onError(); return; }
     let finished = false, cancelled = false;
     const canContinue: ReplaySaveCheck = Object.assign(() => !cancelled && Date.now() < deadline, { deadline });
-    const work = Promise.resolve().then(() => save(entries, canContinue)).catch(() => this.onError())
+    const excluded = new Set<string>();
+    this.flushing.add(excluded);
+    const work = Promise.resolve().then(() => {
+      this.flushing.delete(excluded);
+      const eligible = entries.filter(entry => !excluded.has(entry.terminal.runtime.sessionId));
+      return !eligible.length || save(eligible, canContinue);
+    }).catch(() => this.onError())
       .finally(() => { finished = true; });
     await beforeDeadline(work, deadline);
     cancelled = true;

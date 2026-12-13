@@ -12,7 +12,7 @@ test('Windows saves four real runtimes through one batch helper and restores eve
   skip: process.platform !== 'win32', timeout: 60000,
 }, async t => {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
-  const { readSessionRegistryKey } = loadSource('src/Runtime/sessions/sessionRegistryKey.ts');
+  const { readSessionRegistryKey } = require('./helpers/runtime-reader.cjs');
   const { BACKEND_PROTOCOL_VERSION } = loadSource('src/Runtime/backend/backendProtocol.ts');
   const launches = [];
   const { PersistentSessionStorage } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {

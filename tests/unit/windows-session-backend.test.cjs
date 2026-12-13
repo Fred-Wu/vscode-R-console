@@ -10,12 +10,16 @@ const { BackendAuthenticationError } = loadSource('src/Runtime/backend/backendAu
 const identity = () => ({ sessionId: randomUUID(), pid: process.pid, port: 12345, protocolVersion: 4 });
 
 function backendFixture(info, respond) {
-  const f = fixture(respond ?? (({ send, child }) => { send(frame(0, 1, info)); send(frame(0, 2, Buffer.alloc(32, 1))); close(child); }));
+  const f = fixture(respond ?? (({ stage, reply }) => reply(stage === 1 ? info : Buffer.alloc(32, 1))));
   const credentials = [];
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
     '../sessions/sessionFailure': f.native,
-    '../sessions/sessionBroker': { ...f.broker, readSessionAttachment: async (...args) => {
-      const result = await f.broker.readSessionAttachment(...args); credentials.push(result.credential); return result;
+    '../sessions/windowsRuntimeSelection': { WindowsRuntimeSelection: class extends f.runtime.WindowsRuntimeSelection {
+      async prepare(...args) {
+        const value = await super.prepare(...args);
+        credentials.push(value.credential);
+        return value;
+      }
     } },
     '../sessions/sessionRegistryKey': { ...keys,
       readSessionConnection: () => assert.fail('no separate connection helper'),
@@ -30,7 +34,7 @@ function backendFixture(info, respond) {
   return { ...f, backend, handle, state, credentials };
 }
 
-for (const retry of [false, true]) test(`Windows reconnect uses one helper per attempt and clears credentials (retry=${retry})`, async () => {
+for (const retry of [false, true]) test(`Windows reconnect uses one helper per operation and clears credentials (retry=${retry})`, async () => {
   const info = identity(), f = backendFixture(info);
   let attempts = 0;
   f.backend.connectSocket = async (connection, credential) => {
@@ -39,7 +43,7 @@ for (const retry of [false, true]) test(`Windows reconnect uses one helper per a
     return { destroy() {} };
   };
   await f.backend.connectSocketWithRetry(f.state, 1);
-  assert.equal(f.launches.length, retry ? 2 : 1);
+  assert.equal(f.launches.length, 1);
   assert.ok(f.credentials.every(value => value.every(byte => byte === 0)));
 });
 
@@ -50,6 +54,11 @@ for (const operation of ['registration', 'registered runtime lookup', 'unprepare
     t.mock.method(Date, 'now', () => now);
     const f = backendFixture(info, ({ input, send, child }) => {
       deadlines.push(Number(input.readBigUInt64LE()));
+      if (operation === 'unprepared reconnect') {
+        now = start + 15000;
+        send(frame(input.readUInt32LE(8), 1, 'session key transfer timed out', info.pid, true));
+        return;
+      }
       const stage = operation === 'registration' ? 0 : 1;
       if (operation === 'registered runtime lookup') send(frame(0, 0, Buffer.alloc(0)));
       now = deadlines.length === 1 && operation !== 'registered runtime lookup' ? start + 500 : start + 15000;
@@ -72,46 +81,20 @@ for (const operation of ['registration', 'registered runtime lookup', 'unprepare
       }, deadline);
     }
     await assert.rejects(f.backend.connectSocketWithRetry(f.state, 1), { stage: 'timeout' });
-    assert.deepEqual(deadlines, Array(operation === 'registered runtime lookup' ? 1 : 2).fill(start + 15000));
+    assert.deepEqual(deadlines, [start + 15000]);
     if (replayFile) assert.equal(fs.existsSync(replayFile), operation === 'registered runtime lookup');
   });
 }
 
-test('standalone Windows lookup and credential helpers use only the remaining broker time', async t => {
-  const info = identity(), deadline = Date.now() + 15000, calls = [];
-  let now = deadline - 260;
-  t.mock.method(Date, 'now', () => now);
-  const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts', {
-    child_process: { execFile(_exe, args, options, done) {
-      calls.push([args[0], options.timeout]);
-      const child = new EventEmitter();
-      queueMicrotask(() => {
-        child.emit('spawn');
-        done(null, args[0] === '--session-connection' ? Buffer.from(JSON.stringify(info)) : Buffer.alloc(32, 7), Buffer.alloc(0));
-      });
-      return child;
-    } },
-  }, { 'process.platform': '"win32"' });
-  assert.deepEqual(await api.readSessionConnection(info.sessionId, '/helper', info.pid, deadline), info);
-  now += 200;
-  (await api.readSessionCredential(info, '/helper', deadline)).fill(0);
-  now = deadline;
-  await assert.rejects(api.readSessionConnection(info.sessionId, '/helper', info.pid, deadline), { stage: 'timeout' });
-  assert.deepEqual(calls, [['--session-connection', 260], ['--read-session-credential', 60]]);
-});
-
 test('managed preparation and socket retries share three attempts and one helper deadline', async () => {
-  const info = identity(), deadlines = [];
-  const f = backendFixture(info, ({ input, send, child }) => {
+  const info = identity(), deadlines = [], stages = [];
+  const f = backendFixture(info, ({ input, stage, reply }) => {
     deadlines.push(input.readBigUInt64LE());
-    if (deadlines.length === 1) send(frame(0, 1, 'broken pipe (os error 109)', info.pid, true));
-    else {
-      send(frame(0, 1, info));
-      send(frame(0, 2, Buffer.alloc(32, 1)));
-    }
-    close(child);
+    stages.push(stage);
+    if (deadlines.length === 1) reply('broken pipe (os error 109)', true);
+    else reply(stage === 1 ? info : Buffer.alloc(32, 1));
   });
-  const prepared = await f.broker.prepareSessionAttachment('/helper', info);
+  const prepared = await f.selection().prepare(info);
   const handle = f.backend.reconnect(info, prepared);
   prepared.credential.fill(0);
   const state = f.backend.sessionStates.get(handle);
@@ -122,15 +105,17 @@ test('managed preparation and socket retries share three attempts and one helper
   };
   await assert.rejects(f.backend.connectSocketWithRetry(state, state.attachGeneration), /closed/);
   assert.equal(connections, 2, 'the failed preparation consumed the first attempt');
-  assert.equal(deadlines.length, 3);
+  assert.deepEqual(stages, [1, 1, 2, 1, 2], 'each attempt starts with a live lookup');
+  assert.equal(f.launches.length, 1);
   assert.equal(new Set(deadlines).size, 1);
 });
 
 test('cancelling during a Windows helper request clears its late credential without connecting', async () => {
   const info = identity(); let release;
-  const f = backendFixture(info, async ({ send, child }) => {
+  const f = backendFixture(info, async ({ stage, reply }) => {
+    if (stage === 1) return reply(info);
     await new Promise(resolve => { release = resolve; });
-    send(frame(0, 1, info)); send(frame(0, 2, Buffer.alloc(32, 1))); close(child);
+    reply(Buffer.alloc(32, 1));
   });
   f.backend.connectSocket = () => assert.fail('cancelled request must not connect');
   const pending = f.backend.connectSocketWithRetry(f.state, 1);
@@ -142,7 +127,7 @@ test('cancelling during a Windows helper request clears its late credential with
 
 test('prepared replay reattachment does not launch a second helper or retain the credential for retries', async () => {
   const info = identity(), f = backendFixture(info), credential = Buffer.alloc(64, 97);
-  const handle = f.backend.reconnect(info, { info, credential });
+  const handle = f.backend.reconnect(info, { info, credential, attempt: 1, release() {} });
   const state = f.backend.sessionStates.get(handle); state.attachGeneration = 1;
   let first;
   f.backend.connectSocket = async (_info, copy) => { first = copy; return { destroy() {} }; };
@@ -177,6 +162,6 @@ test('detached shutdown obtains information and credential through one helper wi
   };
   await f.backend.shutdownDetachedSession(f.state);
   assert.equal(shutdown, true); assert.equal(f.launches.length, 1);
-  assert.equal(f.launches[0].args.at(-1), '0');
+  assert.equal(f.launches[0].args.at(-1), 'shutdown');
   assert.ok(f.credentials[0].every(byte => byte === 0));
 });

@@ -1,4 +1,4 @@
-import { spawnSync } from "child_process";
+import { execFile, spawnSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -115,13 +115,16 @@ function resolveConfiguredExecutablePath(
   return candidate;
 }
 
-export function discoverRBinaryPath(): string | undefined {
+function configuredOrPath(): string | undefined {
   return (
     resolveConfiguredExecutablePath("executablePath", false) ??
     resolveConfiguredExecutablePath(getPlatformRPathConfigEntry(), false) ??
-    findROnPath() ??
-    findRFromWindowsRegistry()
+    findROnPath()
   );
+}
+
+export function discoverRBinaryPath(): string | undefined {
+  return configuredOrPath() ?? findRFromWindowsRegistry();
 }
 
 function findExecutableOnPath(executableName: string): string | undefined {
@@ -142,6 +145,14 @@ function findROnPath(): string | undefined {
   return findExecutableOnPath("R");
 }
 
+const R_REGISTRY_QUERY = ["query", "HKLM\\Software\\R-Core\\R", "/v", "InstallPath"];
+
+function windowsRExecutable(stdout: string): string | undefined {
+  const directory = stdout.match(/InstallPath\s+REG_\w+\s+(.+)$/im)?.[1]?.trim();
+  const candidate = directory && path.join(directory, "bin", "R.exe");
+  return candidate && fs.existsSync(candidate) ? candidate : undefined;
+}
+
 function findRFromWindowsRegistry(): string | undefined {
   if (process.platform !== "win32") {
     return undefined;
@@ -150,17 +161,11 @@ function findRFromWindowsRegistry(): string | undefined {
   try {
     const result = spawnSync(
       "reg",
-      ["query", "HKLM\\Software\\R-Core\\R", "/v", "InstallPath"],
+      R_REGISTRY_QUERY,
       { encoding: "utf8", windowsHide: true }
     );
     const stdout = typeof result.stdout === "string" ? result.stdout : "";
-    const match = stdout.match(/InstallPath\s+REG_\w+\s+(.+)$/im);
-    const installPath = match?.[1]?.trim();
-    if (!installPath) {
-      return undefined;
-    }
-    const candidate = path.join(installPath, "bin", "R.exe");
-    return fs.existsSync(candidate) ? candidate : undefined;
+    return windowsRExecutable(stdout);
   } catch {
     return undefined;
   }
@@ -583,17 +588,32 @@ function buildRuntimeEnv(
   return env;
 }
 
+function probe(executable: string, args: string[]): Promise<string> {
+  return new Promise(resolve => execFile(executable, args,
+    { windowsHide: true, timeout: 5000, maxBuffer: 65536, encoding: "utf8" },
+    (error, stdout) => resolve(error ? "" : stdout.trim())));
+}
+
+export async function windowsAttachmentOptions(): Promise<RTerminalOptions | undefined> {
+  const rPath = configuredOrPath() ?? windowsRExecutable(await probe("reg", R_REGISTRY_QUERY));
+  if (!rPath) {
+    void vscode.window.showErrorMessage("Cannot find R. Configure r.executablePath or r.rpath.windows, or install R on PATH.");
+    return;
+  }
+  const home = await probe(rPath, ["RHOME"]);
+  return terminalOptions(rPath, home && fs.existsSync(home) ? home : guessRHomeFromExecutable(rPath));
+}
+
 export function resolveRTerminalOptions(): RTerminalOptions | undefined {
+  const rPath = resolveRBinaryPath();
+  return rPath ? terminalOptions(rPath, resolveRHome(rPath)) : undefined;
+}
+
+function terminalOptions(rPath: string, rHome: string | undefined): RTerminalOptions | undefined {
   const config = getRConfig();
   const sessionWatcherConfigured = config.get<boolean>("sessionWatcher") !== false;
   const bracketedPaste = config.get<boolean>("bracketedPaste") !== false;
 
-  const rPath = resolveRBinaryPath();
-  if (!rPath) {
-    return undefined;
-  }
-
-  const rHome = resolveRHome(rPath);
   if (!rHome) {
     void vscode.window.showErrorMessage(`Cannot determine R_HOME from ${rPath}.`);
     return undefined;

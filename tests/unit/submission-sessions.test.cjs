@@ -419,3 +419,19 @@ test('closing a restored console before attachment is ready still verifies the o
   assert.equal(terminal.rProcess, original);
   assert.equal(released, false);
 });
+
+test('Ctrl+D routes confirmed closure through the session coordinator', async () => {
+  const { RTerminal } = require('../helpers/load-source.cjs')('src/Terminal/rTerminal.ts', {
+    vscode: { EventEmitter: class {}, window: { showWarningMessage: async () => 'Yes' } },
+    './rTerminal/lang': {}, './rTerminal/runtime': {},
+  });
+  const { terminal } = createTerminal();
+  terminal.confirmAndClose = RTerminal.prototype.confirmAndClose;
+  const started = deferred(), finish = deferred();
+  terminal.requestPermanentClose = async () => { started.resolve(); await finish.promise; };
+  terminal.forceClose = () => assert.fail('keyboard closure must enter the coordinator first');
+  terminal.closeEmitter = { fire() { assert.fail('the coordinator owns view closure'); } };
+  terminal.handleInput('\x04');
+  await started.promise;
+  finish.resolve(); await settle();
+});

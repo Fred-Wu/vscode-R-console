@@ -11,7 +11,7 @@ import { RuntimeSessionReconnectStore, type SessionReconnectStore, type SessionD
 import { BACKEND_PROTOCOL_VERSION } from "../backend/backendProtocol";
 import { isSessionRegistryIdentity, readSessionRegistryKey, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 import { nativeHostLaunchFailure, SessionFailure, sessionFailure, SessionRetryState } from "./sessionFailure";
-import { prepareSessionAttachment, type PreparedSessionAttachment } from "./sessionBroker";
+import { WindowsRuntimeSelection, type PreparedSessionAttachment } from "./windowsRuntimeSelection";
 
 // Only pre-broker sessions need a durable discovery fallback.
 const LEGACY_DISCOVERY_KEY = "rConsole.incompatibleSessions";
@@ -96,7 +96,7 @@ export type LegacyConsoleRecord = {
   terminalName?: string;
   terminal: {
     options?: { cwd?: string };
-    runtime: { sessionId: string; pid?: number; port: number; protocolVersion?: number; authToken?: string };
+    runtime: { sessionId: string; pid?: number; port: number; protocolVersion: number; authToken?: string };
     ui?: { backendChildPid?: number };
   };
 };
@@ -108,17 +108,26 @@ type ShutdownRecord = {
   };
 };
 
+/** Owned by one confirmed Close operation and shared by its selected sessions. */
+export type LegacyShutdownBatch = {
+  selected: readonly LegacyConsoleRecord[];
+  tokens?: Promise<Map<string, string | undefined>>;
+};
+
+function shutdownIdentity(entry: ShutdownRecord): string {
+  const runtime = entry.terminal.runtime;
+  return `${identityKey(runtime)}:${runtime.port}:${runtime.protocolVersion}`;
+}
+
 function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | undefined {
   if (!isObjectRecord(value) || !isObjectRecord(value.terminal)) return;
   const { runtime, ui } = value.terminal;
   if (!isObjectRecord(runtime)) return;
-  // Only the historical unauthenticated format omitted both fields.
-  const version = !Object.hasOwn(runtime, "protocolVersion") && !Object.hasOwn(runtime, "authToken")
-    ? 1 : runtime.protocolVersion;
-  if (!isPositiveInteger(version) || version >= BACKEND_PROTOCOL_VERSION) return;
-  const credentialsValid = version === 1
-    ? !Object.hasOwn(runtime, "authToken")
-    : runtime.authToken === undefined || (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
+  const version = runtime.protocolVersion;
+  // Protocol 3 was an unreleased intermediate backend connection version.
+  if (!isPositiveInteger(version) || version < 2 || version === 3 || version >= BACKEND_PROTOCOL_VERSION) return;
+  const credentialsValid = runtime.authToken === undefined ||
+    (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
   const identity = { sessionId: runtime.sessionId, pid: runtime.pid ?? ui?.backendChildPid };
   if ((credentials && !credentialsValid) || !isSessionRegistryIdentity(identity) ||
       !isPositiveInteger(runtime.port) || runtime.port > 65535) return;
@@ -127,19 +136,22 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
   return { ...(typeof value.terminalName === "string" ? { terminalName: value.terminalName } : {}),
     terminal: { ...(cwd !== undefined ? { options: { cwd } } : {}),
       runtime: { ...identity, port: runtime.port, protocolVersion: version,
-        ...(credentials && version >= 2 && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
+        ...(credentials && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
 }
 
 /** Read historical shutdown metadata without decoding encrypted replay or opening bootstraps. */
-async function readHistoricalSessions(file: string, credentials = false): Promise<ShutdownRecord[]> {
+async function readHistoricalSessions<T>(file: string, select: (rows: unknown[], original?: string) => T): Promise<T> {
   const original = await readRegistryFile(file);
-  if (original === undefined) return [];
+  if (original === undefined) return select([]);
   const parsed: unknown = JSON.parse(original);
   if (!isObjectRecord(parsed) || !Array.isArray(parsed.sessions) || parsed.sessions.length > MAX_REGISTRY_SESSIONS) {
     throw new Error("Invalid historical registry");
   }
-  if (Object.hasOwn(parsed, "format")) return [];
-  return parsed.sessions.map(value => shutdownRecord(value, credentials)).filter((entry): entry is ShutdownRecord => entry !== undefined);
+  return Object.hasOwn(parsed, "format") ? select([]) : select(parsed.sessions, original);
+}
+
+function shutdownMetadataRows(rows: readonly unknown[]): ShutdownRecord[] {
+  return rows.map(value => shutdownRecord(value, false)).filter((entry): entry is ShutdownRecord => !!entry);
 }
 
 function shutdownMetadata(entry: LegacyConsoleRecord): ShutdownRecord {
@@ -180,8 +192,7 @@ export class PersistentSessionRegistry {
   get cleanupRetryable(): boolean { return !!this.readFailure || (this.cleanupPending && this.cleanupRetry.retryable); }
   get failure(): SessionFailure | undefined { return this.cleanupRetry.failure ?? this.readFailure; }
 
-  retry(): void { this.retryCleanup(); }
-  retryCleanup(): void {
+  retry(): void {
     this.cleanupRetry.retry();
     this.initialized = false;
     this.readFailure = undefined;
@@ -191,6 +202,31 @@ export class PersistentSessionRegistry {
     const pending = this.queue.then(() => this.loadInternal(canContinue));
     this.queue = pending.catch(() => {});
     return pending;
+  }
+
+  readShutdownTokens(selected: readonly LegacyConsoleRecord[]): Promise<Map<string, string | undefined>> {
+    const ids = new Set(shutdownMetadataRows(selected).map(shutdownIdentity));
+    return readHistoricalSessions(this.filePath, (rows, original) => {
+      if (!this.initialized && original !== undefined) {
+        // Post-exit cleanup can use the same parse. Keep only its usual non-secret metadata.
+        this.rememberPlaintext(rows);
+        this.originalDigest = digest(original);
+        this.initialized = true;
+      }
+      const tokens = new Map<string, string | undefined>();
+      for (const row of rows) {
+        const record = shutdownRecord(row);
+        if (!record) continue;
+        const id = shutdownIdentity(record);
+        if (ids.has(id) && !tokens.has(id)) tokens.set(id, record.terminal.runtime.authToken);
+      }
+      return tokens;
+    });
+  }
+
+  private rememberPlaintext(rows: unknown[]): void {
+    this.identities = rows.map(identityOf);
+    this.legacyRecords = shutdownMetadataRows(rows);
   }
 
   private async loadInternal(canContinue?: PersistenceCheck): Promise<void> {
@@ -215,9 +251,7 @@ export class PersistentSessionRegistry {
         });
         this.legacyRecords = [];
       } else {
-        this.identities = parsed.sessions.map(identityOf);
-        this.legacyRecords = parsed.sessions.map((row: unknown) => shutdownRecord(row, false))
-          .filter((entry: ShutdownRecord | undefined): entry is ShutdownRecord => entry !== undefined);
+        this.rememberPlaintext(parsed.sessions);
       }
       this.originalDigest = digest(original);
       this.readFailure = undefined;
@@ -235,7 +269,7 @@ export class PersistentSessionRegistry {
       try {
         checkPersistence(canContinue);
         for (const entry of this.legacyRecords) {
-          if (entry.terminal.runtime.protocolVersion >= 4 || isProcessAlive(entry.terminal.runtime.pid)) continue;
+          if (entry.terminal.runtime.protocolVersion !== 2 || isProcessAlive(entry.terminal.runtime.pid)) continue;
           const bootstrap = path.join(os.tmpdir(), "r-console-session-" + entry.terminal.runtime.sessionId + ".json");
           try { await fs.promises.unlink(bootstrap); }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -286,25 +320,28 @@ function runtimeOnlyRecord(value: unknown): PersistedConsoleRecord | undefined {
   const { runtime, options } = value.terminal;
   if (!identity || !isRuntimeSessionReconnectInfo(runtime) || !isPersistedRTerminalOptions(options)) return;
   return {
-    terminal: {
+    terminal: runtimeOnlyTerminal({
       runtime: { ...identity, port: runtime.port, protocolVersion: runtime.protocolVersion },
       options: { rPath: options.rPath, rArgs: [...options.rArgs], bracketedPaste: options.bracketedPaste,
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}) },
-      ui: {
-        replay: { lines: [], finalRow: 0, cursorRow: 0, cursorCol: 0 },
-        replayColumns: 80, replayRows: 24, mode: "starting", promptReady: false, promptKind: "main",
-        promptVisible: false, replyPromptText: "", pendingPromptToken: false, pendingInitialPromptGap: false,
-        lastWriteEndedWithNewline: true, hasReceivedOutput: false,
-        backendChildPid: identity.pid,
-      },
-    },
+    }),
     location: { kind: "panel" },
     runtimeOnly: true,
   };
 }
 
+export function runtimeOnlyTerminal(metadata: Pick<PersistedRTerminalState, "runtime" | "options">): PersistedRTerminalState {
+  return { ...metadata, ui: {
+    replay: { lines: [], finalRow: 0, cursorRow: 0, cursorCol: 0 },
+    replayColumns: 80, replayRows: 24, mode: "starting", promptReady: false, promptKind: "main",
+    promptVisible: false, replyPromptText: "", pendingPromptToken: false, pendingInitialPromptGap: false,
+    lastWriteEndedWithNewline: true, hasReceivedOutput: false, backendChildPid: metadata.runtime.pid,
+  } };
+}
+
 /** Reconnect data belongs to the live runtime; each replay file contains only optional UI state. */
 export class PersistentSessionStorage {
+  private readonly unversioned: PersistentSessionRegistry;
   private readonly replay: ReplayFileStore;
   private readonly historical: PersistentSessionRegistry[];
   private readonly scope: string;
@@ -324,7 +361,7 @@ export class PersistentSessionStorage {
   private queue: Promise<unknown> = Promise.resolve();
   private disposed = false;
 
-  constructor(private readonly filePath: string, readKey: SessionRegistryKeyReader = readSessionRegistryKey,
+  constructor(filePath: string, readKey: SessionRegistryKeyReader = readSessionRegistryKey,
     private readonly onError: (message: string) => void = () => {},
     readonly nativeHelper = path.resolve(__dirname, "../../../bundled/bin", process.platform === "win32" ? "R_CONSOLE_HOST.exe" : "R_CONSOLE_HOST"),
     private readonly reconnectStore: SessionReconnectStore = new RuntimeSessionReconnectStore(nativeHelper),
@@ -359,9 +396,9 @@ export class PersistentSessionStorage {
     });
     this.replay = new ReplayFileStore(path.dirname(filePath), this.scope, readKey, message => this.report(message), codec, useKeyHelper ? nativeHelper : undefined);
     const directory = path.dirname(filePath);
-    this.historical = ["persistent-sessions.json", ...Array.from({ length: BACKEND_PROTOCOL_VERSION },
-      (_, index) => `persistent-sessions-v${index + 1}.json`)]
-      .map(name => path.join(directory, name)).map(create);
+    this.unversioned = create(path.join(directory, "persistent-sessions.json"));
+    this.historical = [this.unversioned, ...Array.from({ length: BACKEND_PROTOCOL_VERSION },
+      (_, index) => create(path.join(directory, `persistent-sessions-v${index + 1}.json`)))];
   }
 
   get isDisposed(): boolean { return this.disposed; }
@@ -386,28 +423,32 @@ export class PersistentSessionStorage {
     return this.replay.failure ?? this.historical.find(store => store.failure)?.failure ?? this.catalogRetry.failure ?? nativeHostLaunchFailure(this.nativeHelper) ?? this.registrationFailures.values().next().value;
   }
 
-  retry(): void {
+  retryCleanup(): void {
     for (const store of this.historical) store.retry();
     this.catalogRetry.retry();
-    this.registrationFailures.clear();
-    this.reportedErrors.clear();
+  }
+
+  retryRegistration(entry: PersistedConsoleRecord): void {
+    const identity = identityOf(entry);
+    if (identity) this.registrationFailures.delete(identityKey(identity));
   }
 
   /** Called only after the user confirms shutdown of this historical identity. */
-  async resolveLegacySession(entry: LegacyConsoleRecord): Promise<LegacyConsoleRecord> {
+  async resolveLegacySession(entry: LegacyConsoleRecord, batch: LegacyShutdownBatch = { selected: [entry] }): Promise<LegacyConsoleRecord> {
     const selected = shutdownRecord(entry);
     if (!selected || this.disposed) throw new Error("Invalid old session identity");
     const id = identityKey(selected.terminal.runtime);
     if (this.legacyRuntimeRecords.has(id)) return shutdownMetadata(selected);
-    let records: ShutdownRecord[];
-    try { records = await readHistoricalSessions(path.join(path.dirname(this.filePath), "persistent-sessions.json"), true); }
+    let tokens: Map<string, string | undefined>;
+    try { tokens = await (batch.tokens ??= this.unversioned.readShutdownTokens(batch.selected)); }
     catch (error) { throw sessionFailure(error, "read", error instanceof SyntaxError ? "invalid" : "file"); }
-    const match = records.find(record => identityKey(record.terminal.runtime) === identityKey(selected.terminal.runtime)
-      && record.terminal.runtime.port === selected.terminal.runtime.port
-      && record.terminal.runtime.protocolVersion === selected.terminal.runtime.protocolVersion);
-    if (!match) {
+    const key = shutdownIdentity(selected);
+    if (this.disposed || !tokens.has(key)) {
       throw new Error("The old session's shutdown credentials are unavailable or its saved identity has changed. Its manager entry has been kept.");
     }
+    const match = shutdownMetadata(selected);
+    const token = tokens.get(key);
+    if (token !== undefined) match.terminal.runtime.authToken = token;
     return match;
   }
 
@@ -415,10 +456,7 @@ export class PersistentSessionStorage {
   cleanup(canContinue?: PersistenceCheck, retry = false): Promise<boolean> {
     const pending = this.queue.then(async () => {
       if (this.disposed) return false;
-      if (retry) {
-        for (const store of this.historical) store.retryCleanup();
-        this.catalogRetry.retry();
-      }
+      if (retry) this.retryCleanup();
       const complete = await this.replay.cleanup();
       const historicalComplete = await this.cleanupHistorical(canContinue);
       await this.saveLegacyCatalog();
@@ -435,7 +473,7 @@ export class PersistentSessionStorage {
       try {
         const runtime = shutdownRecord(entry)?.terminal.runtime;
         if (this.disposed || !runtime || isProcessAlive(runtime.pid)) return false;
-        let complete = await this.replay.cleanup();
+        let complete = await this.replay.removeEndedSession(runtime);
         for (const store of this.historical) {
           await store.prepare();
           if (!await store.forgetLegacySession(entry) && store.failure) complete = false;
@@ -459,7 +497,7 @@ export class PersistentSessionStorage {
     await this.saveLegacyCatalog();
     this.pruneLegacySessions();
     let records: ShutdownRecord[];
-    try { records = await readHistoricalSessions(path.join(path.dirname(this.filePath), "persistent-sessions.json")); }
+    try { records = await readHistoricalSessions(this.unversioned.filePath, shutdownMetadataRows); }
     catch (error) {
       if (!this.legacyCatalog.size) throw error;
       this.discovery = { complete: false, failure: sessionFailure(error, "read") };
@@ -469,7 +507,7 @@ export class PersistentSessionStorage {
     this.legacyFileRecords = records;
     for (const entry of records) {
       const id = identityKey(entry.terminal.runtime);
-      if (entry.terminal.runtime.protocolVersion < 4 && isProcessAlive(entry.terminal.runtime.pid) && (this.legacyCatalog.has(id) || this.legacyCatalog.size < MAX_REGISTRY_SESSIONS)) {
+      if (entry.terminal.runtime.protocolVersion === 2 && isProcessAlive(entry.terminal.runtime.pid) && (this.legacyCatalog.has(id) || this.legacyCatalog.size < MAX_REGISTRY_SESSIONS)) {
         this.legacyCatalog.set(id, entry);
       }
     }
@@ -505,7 +543,7 @@ export class PersistentSessionStorage {
     if (!Array.isArray(value) || value.length > MAX_REGISTRY_SESSIONS) return;
     for (const item of value) {
       const entry = shutdownRecord(item, false);
-      if (!entry || entry.terminal.runtime.protocolVersion >= 4 || !isProcessAlive(entry.terminal.runtime.pid)) continue;
+      if (!entry || entry.terminal.runtime.protocolVersion !== 2 || !isProcessAlive(entry.terminal.runtime.pid)) continue;
       const id = identityKey(entry.terminal.runtime);
       if (!this.legacyCatalog.has(id) && this.legacyCatalog.size < MAX_REGISTRY_SESSIONS) this.legacyCatalog.set(id, entry);
     }
@@ -576,45 +614,48 @@ export class PersistentSessionStorage {
   }
 
   /** Optional output is retrieved only for the selected discovered runtime. */
-  async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader): Promise<PersistedConsoleRecord> {
+  async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader, signal?: AbortSignal): Promise<PersistedConsoleRecord> {
     if (this.disposed) return entry;
     entry = runtimeOnlyRecord(entry) ?? entry;
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) return entry;
-    return await this.replay.load(identity, entry, readKey) ?? entry;
+    return await this.replay.load(identity, entry, readKey, signal) ?? entry;
   }
 
-  async prepareReattachment(entry: PersistedConsoleRecord, isCurrent?: () => boolean):
+  runtimeSelection(mode: "attach" | "shutdown"): WindowsRuntimeSelection {
+    return new WindowsRuntimeSelection(this.nativeHelper, mode);
+  }
+
+  async prepareReattachment(entry: PersistedConsoleRecord, isCurrent?: () => boolean,
+    selection = this.runtimeSelection("attach"), signal?: AbortSignal):
     Promise<{ entry: PersistedConsoleRecord; connection: PreparedSessionAttachment }> {
-    const checkActive = () => {
-      if (this.disposed || isCurrent?.() === false) throw new DOMException("Session reattachment cancelled", "AbortError");
-    };
-    checkActive();
+    const current = () => !this.disposed && !signal?.aborted && isCurrent?.() !== false;
+    if (!current()) throw new DOMException("Session reattachment cancelled", "AbortError");
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
-    let pending: Promise<PreparedSessionAttachment> | undefined;
-    let connection: PreparedSessionAttachment | undefined;
-    try {
-      entry = await this.restoreReplay(entry, async () => {
-        checkActive();
-        pending = prepareSessionAttachment(this.nativeHelper, identity, true, checkActive);
-        // The caller awaits pending below to report a required connection failure.
-        connection = await pending.catch(() => undefined);
-        if (!connection) return;
-        checkActive();
-        if (!connection.replayKey) throw connection.replayFailure ?? new Error("Replay key unavailable");
-        const key = connection.replayKey;
-        connection.replayKey = undefined;
-        return key;
-      });
-      checkActive();
-      connection = await (pending ?? prepareSessionAttachment(this.nativeHelper, identity, false, checkActive));
-      checkActive();
-      return { entry, connection };
-    } catch (error) {
-      connection?.credential.fill(0);
-      connection?.replayKey?.fill(0);
-      throw error;
+    const connection = await selection.prepare(identity, signal, async (read, replaySignal) => {
+      const restored = await this.restoreReplay(entry, () => current() ? read() : Promise.resolve(undefined), replaySignal);
+      if (current() && !replaySignal?.aborted) entry = restored;
+    });
+    if (!current()) {
+      connection.credential.fill(0);
+      connection.release();
+      throw new DOMException("Session reattachment cancelled", "AbortError");
+    }
+    return { entry, connection };
+  }
+
+  beginClose(entry: PersistedConsoleRecord): () => void {
+    const identity = identityOf(entry);
+    return identity ? this.replay.beginClose(identity) : () => {};
+  }
+
+  async removeEndedSession(entry: PersistedConsoleRecord): Promise<void> {
+    const identity = identityOf(entry);
+    if (!identity || this.disposed) return;
+    if (await this.replay.removeEndedSession(identity)) {
+      this.registered.delete(identityKey(identity));
+      this.registrationFailures.delete(identityKey(identity));
     }
   }
 
@@ -626,21 +667,30 @@ export class PersistentSessionStorage {
     }
   }
 
-  save(sessions: PersistedConsoleRecord[], canContinue?: PersistenceCheck): Promise<boolean> {
-    if (this.disposed || (canContinue && !canContinue())) return Promise.resolve(false);
+  async save(sessions: PersistedConsoleRecord[], canContinue?: PersistenceCheck): Promise<boolean> {
+    if (this.disposed || (canContinue && !canContinue())) return false;
     sessions = sessions.filter(entry => !entry.runtimeOnly);
-    const identities = sessions.map(identityOf);
-    if (sessions.length > MAX_REGISTRY_SESSIONS || identities.some(identity => !identity) ||
-        new Set(identities.map(identity => identityKey(identity!))).size !== sessions.length ||
-        sessions.some(entry => !runtimeOnlyRecord(entry) || !isPersistedConsoleRecord(entry))) {
-      this.report("R Console cannot save invalid, duplicate or credential-bearing replay.");
-      return Promise.resolve(false);
+    if (sessions.length > MAX_REGISTRY_SESSIONS) {
+      this.report("R Console cannot save that many replay files in one batch.");
+      return false;
     }
-    if (identities.some(identity => !this.registered.has(identityKey(identity!)))) {
-      this.report("R Console cannot save replay for an unregistered runtime.");
-      return Promise.resolve(false);
+    const eligible = new Map<string, PersistedConsoleRecord>();
+    const seen = new Set<string>();
+    for (const entry of sessions) {
+      const identity = identityOf(entry);
+      const id = identity && identityKey(identity);
+      if (!id || seen.has(id) || !isPersistedConsoleRecord(entry)) {
+        if (id) eligible.delete(id);
+        this.report("R Console cannot save invalid, duplicate or credential-bearing replay.");
+      } else if (!this.registered.has(id)) {
+        this.report("R Console cannot save replay for an unregistered runtime.");
+      } else {
+        eligible.set(id, entry);
+      }
+      if (id) seen.add(id);
     }
-    return this.replay.save(sessions, canContinue);
+    const saved = await this.replay.save([...eligible.values()], canContinue);
+    return saved && eligible.size === sessions.length;
   }
 
   private pruneRegistrations(): void {

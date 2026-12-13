@@ -37,57 +37,44 @@ test('Windows session-pipe preparation shares the executable launch pause', asyn
   let launches = 0;
   const executable = path.join(directory(t), 'missing-host.exe');
   const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
-    ...cp, execFile(...args) { launches++; return cp.execFile(...args); },
+    ...cp, spawn(...args) { launches++; return cp.spawn(...args); },
   } });
   const { setOwnerOnlyPermissions } = loadSource('src/Runtime/VSCR/sess/sessProxy.ts', {
-    '../../sessions/sessionFailure': native,
+    '../../sessions/windowsHelper': loadSource('src/Runtime/sessions/windowsHelper.ts', { './sessionFailure': native }),
   }, { 'process.platform': '"win32"' }, ['setOwnerOnlyPermissions']);
   for (let attempt = 0; attempt < 3; attempt++) {
-    await assert.rejects(setOwnerOnlyPermissions('pipe', executable), error => error.stage === 'launch' && error.operation === 'attachment');
+    await assert.rejects(setOwnerOnlyPermissions('\\\\.\\pipe\\vscode-r-console-123456789abc', executable), error => error.stage === 'launch' && error.operation === 'attachment');
   }
   assert.equal(launches, 1);
 });
 
 test('Windows helper launch failures are shared across operations; a successful explicit probe resumes work', async () => {
-  let launches = 0, blocked = true, spawnedFailure = false;
-  const buffers = [];
-  const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
-    execFile(_file, _args, _options, callback) {
-      launches++;
-      const child = new EventEmitter();
-      queueMicrotask(() => {
-        const stdout = Buffer.from('SECRET KEY'), stderr = Buffer.from('SECRET DIAGNOSTIC');
-        buffers.push(stdout, stderr);
-        if (blocked) {
-          const error = Object.assign(new Error('SECRET ARGUMENTS'), { code: 'EACCES' });
-          // execFile invokes its callback from its own earlier error listener.
-          callback(error, stdout, stderr); child.emit('error', error);
-        } else {
-          child.emit('spawn');
-          callback(spawnedFailure ? Object.assign(new Error('SECRET'), { code: 9 }) : null, stdout, stderr);
-        }
-      });
-      return child;
-    },
-  } }, { 'process.platform': '"win32"' });
-  await assert.rejects(native.execNativeHost('/host.exe', [], 'key', 4096), error => {
+  const { fixture, close } = require('../helpers/broker-helper.cjs');
+  let blocked = true, failChild = false;
+  const f = fixture(({ reply, child }) => failChild ? close(child, 9) : reply(Buffer.alloc(32)),
+    () => blocked ? Object.assign(new Error('SECRET'), { code: 'EACCES' }) : undefined);
+  const run = async () => {
+    const client = new f.security.WindowsHelper('/host.exe', 'attach');
+    try { return await client.request(0, 0, session().terminal.runtime, 2, Date.now() + 3500); }
+    finally { client.dispose(); }
+  };
+  const retry = () => f.native.retryNativeHost('/host.exe', run);
+  await assert.rejects(run(), error => {
     assert.equal(error.stage, 'launch'); assert.equal(error.code, 'EACCES');
     assert.doesNotMatch(error.message, /SECRET/); return true;
   });
-  const first = native.nativeHostLaunchFailure('/host.exe');
-  await assert.rejects(native.execNativeHost('/host.exe', [], 'registration', 4096), error => error === first);
-  assert.equal(launches, 1);
-  assert.ok(buffers.every(buffer => buffer.every(byte => byte === 0)));
-  await assert.rejects(native.retryNativeHost('/host.exe', () => native.execNativeHost('/host.exe', [], 'discovery', 4096)));
-  assert.equal(launches, 2);
+  const first = f.native.nativeHostLaunchFailure('/host.exe');
+  await assert.rejects(run(), error => error === first);
+  assert.equal(f.launches.length, 1);
+  await assert.rejects(retry());
   blocked = false;
-  await assert.rejects(native.execNativeHost('/host.exe', [], 'key', 4096));
-  assert.equal(launches, 2, 'permission recovery alone cannot restart a previous request');
-  (await native.retryNativeHost('/host.exe', () => native.execNativeHost('/host.exe', [], 'key', 4096))).fill(0);
-  assert.equal(native.nativeHostLaunchFailure('/host.exe'), undefined);
-  spawnedFailure = true;
-  await assert.rejects(native.execNativeHost('/host.exe', [], 'key', 4096), error => error.stage === 'helper' && error.exitCode === 9);
-  assert.equal(native.nativeHostLaunchFailure('/host.exe'), undefined, 'a nonzero exit is not a launch denial');
+  await assert.rejects(run());
+  assert.equal(f.launches.length, 2);
+  (await retry()).fill(0);
+  assert.equal(f.native.nativeHostLaunchFailure('/host.exe'), undefined);
+  failChild = true;
+  await assert.rejects(run(), { stage: 'helper' });
+  assert.equal(f.native.nativeHostLaunchFailure('/host.exe'), undefined);
 });
 
 test('Explicit cleanup retry rereads a recovered historical registry', async t => {
@@ -120,8 +107,7 @@ test('a temporary broker timeout keeps the existing bounded runtime connection r
   const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
     '../sessions/sessionFailure': native,
-    '../sessions/sessionBroker': { readSessionAttachment: async () => ({ info: await backend.resolveReconnectInfo(), credential: Buffer.alloc(64) }) },
-  });
+  }, { 'process.platform': '"linux"' });
   const backend = new RustSidecarRuntimeBackend('/host');
   const handle = backend.reconnect({ sessionId: require('node:crypto').randomUUID(), pid: process.pid, port: 12345, protocolVersion: 4 });
   const state = backend.sessionStates.get(handle); state.attachGeneration = 1;
@@ -140,19 +126,22 @@ for (const recover of [false, true]) test(`explicit retry stays with Start while
   const calls = [];
   let blocked = true;
   const native = loadSource('src/Runtime/sessions/sessionFailure.ts', { child_process: {
-    execFile(_file, args, _options, callback) {
+    spawn(_file, args) {
       calls.push(args[0]);
       const child = new EventEmitter();
       queueMicrotask(() => {
         if (!blocked) child.emit('spawn');
         const error = blocked ? Object.assign(new Error('denied'), { code: 'EACCES' }) : null;
-        callback(error, Buffer.alloc(0), Buffer.alloc(0));
+
         if (error) child.emit('error', error);
       });
       return child;
     },
   } });
-  const run = operation => native.execNativeHost('/host', [operation], operation, 4096);
+  const run = operation => native.withNativeHostLaunch('/host', () => new Promise((resolve, reject) => {
+    const child = native.spawnNativeHost('/host', [operation], {}, operation);
+    child.once('spawn', resolve); child.once('error', reject);
+  }));
   await assert.rejects(run('key'));
   let release;
   const ready = new Promise(resolve => { release = resolve; });
@@ -179,8 +168,7 @@ for (const [stage, code, expected] of [['helper', 'EBUSY', 3], ['timeout', undef
     const native = loadSource('src/Runtime/sessions/sessionFailure.ts');
     const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
       '../sessions/sessionFailure': native,
-      '../sessions/sessionBroker': { readSessionAttachment: async () => ({ info: await backend.resolveReconnectInfo(), credential: Buffer.alloc(64) }) },
-    });
+  }, { 'process.platform': '"linux"' });
     const backend = new RustSidecarRuntimeBackend('/host');
     const handle = backend.reconnect({ sessionId: require('node:crypto').randomUUID(), pid: process.pid, port: 12345, protocolVersion: 4 });
     const state = backend.sessionStates.get(handle); state.attachGeneration = 1;

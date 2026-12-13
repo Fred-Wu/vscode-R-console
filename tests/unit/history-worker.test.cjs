@@ -249,7 +249,8 @@ test("background compaction preserves the selected duplicate while F8 defers upd
 test("F8 keeps the foreground cache stable and replays deferred deltas and acknowledgements", async (t) => {
   const f = fixture(t);
   const history = f.create();
-  const initial = { id: history.id, start: 0, reset: true, remove: 0, entries: ["original()"] };
+  const initial = { id: history.id, start: 0, reset: true, remove: 0,
+    entries: ["original()"], ids: ["original-id"], orders: [0], persisted: [], deletedRules: [] };
   history.receive(initial);
   const resume = history.suspendUpdates();
   history.selectEntryAt(0);
@@ -258,9 +259,11 @@ test("F8 keeps the foreground cache stable and replays deferred deltas and ackno
   // Simulate successive worker deltas and durable acknowledgements received
   // while the picker is open and foreground worker updates are deferred.
   history.receive({ id: history.id, start: 0, reset: false, remove: 0,
-    entries: ["first()"], persisted: [] });
+    entries: ["first()"], ids: ["first-id"], orders: [1], persisted: [], deletedRules: [] });
+  history.sent = history.pending.splice(0);
   history.receive({ id: history.id, start: 0, reset: false, remove: 0,
-    entries: ["second()"], persisted: [pending.id] });
+    entries: ["second()", "local()"], ids: ["second-id", pending.id], orders: [2, 3],
+    persisted: [pending.id], deletedRules: [] });
   assert.deepEqual(history.getEntries(), ["original()", "local()"]);
   assert.equal(history.unconfirmed.length, 0, "acknowledgements are processed during F8");
   resume();
