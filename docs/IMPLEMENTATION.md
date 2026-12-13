@@ -1464,10 +1464,22 @@ An attached console sends the shutdown frame through its authenticated runtime
 connection. If the write fails and the process remains alive, the session stays
 available for explicit retry. A confirmed close opens a separate authenticated
 connection only when the original socket is absent or destroyed.
-The embedded host interrupts active evaluation and checks shutdown
-before serving queued input. A two-second deadline in the host ends the process
-if R masks interrupts or stays in native code. The extension verifies process
-exit before removing the session record and replay file.
+
+Confirmed Close ends the host without sending R an interrupt or returning EOF.
+An interrupt could invoke a user handler. EOF could start normal shutdown and
+run `.Last()` or resume an expression waiting for input.
+
+At a main prompt, continuation prompt or nested input request, the host discards
+queued input and wakes the input callback. The callback calls `R_CleanTempDir`
+when available on R's main thread and exits the process directly. When R is
+running code or starting up without an input wait, the command thread exits
+the process immediately. Only R's main thread can run R cleanup, so a forced
+exit can leave the session's temporary directory behind. A two-second deadline
+bounds a blocked input callback or cleanup. The extension verifies process exit
+before removing the session record and replay file.
+
+An explicit `q()` follows R's normal shutdown rules, including `.Last()` by
+default. Detach and Cancel leave the running R session in place.
 
 Detached Windows closure uses the shared runtime selection described in section 2.2.
 Each session retrieves live connection information and a credential copy, then sends
