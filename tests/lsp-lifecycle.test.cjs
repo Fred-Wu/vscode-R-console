@@ -11,7 +11,7 @@ const { staticFixtureAccess, staticFixtureProvider, completeStatic } = require("
 test("real R supplies abbreviation candidates with correct replacement ranges", { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
   const completion = loadSource("src/Language/completion.ts", { vscode: {
-    Position, Range: class {}, SnippetString: class {},
+    Position, Range: class {},
     CompletionItemKind: { Function: 3, Text: 1, Snippet: 15 },
   } });
   const { client } = createConsoleLsp(t);
@@ -228,7 +228,7 @@ test("installed package chain signatures also supply arguments without running t
   'native member metadata must be prepared before the first completion request');
   assert.equal(fs.existsSync(marker), false, 'background preparation must not run receiver expressions');
   const { getCompletionContext, collectCompletionEntries } = loadSource('src/Language/completion.ts', {
-    vscode: { CompletionItemKind: { Method: 1, Function: 2, Field: 4, Variable: 5, Text: 0 }, SnippetString: class {} },
+    vscode: { CompletionItemKind: { Method: 1, Function: 2, Field: 4, Variable: 5, Text: 0 } },
   });
   let staticMode = true;
   const collect = async marked => {

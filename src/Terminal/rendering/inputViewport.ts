@@ -14,7 +14,7 @@ type CollapsedRenderPlan = {
   promptKinds: Array<"main" | "cont">;
 };
 
-export type DisplayRenderPlan = {
+type DisplayRenderPlan = {
   lines: string[];
   sourceLineMap: Array<number | undefined>;
   promptKinds: Array<"main" | "cont">;

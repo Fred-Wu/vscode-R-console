@@ -1,6 +1,6 @@
 import { TokenType, tokenize, type Token } from "./lexer";
 export * from "../completion/context/contextParser";
-export { tokenizeForHighlighting, type HighlightToken, type HighlightTokenKind } from "./highlighting";
+export { tokenizeForHighlighting, type HighlightTokenKind } from "./highlighting";
 
 export type NativeParseCallback = (code: string) => Promise<number>;
 

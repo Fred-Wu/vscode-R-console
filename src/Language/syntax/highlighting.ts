@@ -10,7 +10,7 @@ export type HighlightTokenKind =
   | "keyword"
   | "operator";
 
-export interface HighlightToken {
+interface HighlightToken {
   kind: HighlightTokenKind;
   value: string;
   position: number;

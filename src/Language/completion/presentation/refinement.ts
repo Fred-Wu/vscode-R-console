@@ -2,7 +2,7 @@ import { allowsSymbolCompletions } from "../policy";
 import type { CompletionContext, CompletionEntries, CompletionEntry } from "../types";
 
 // Structural input contract shared by terminal snapshots and picker previews.
-export interface CompletionInput {
+interface CompletionInput {
   text: string;
   textBeforeCursor: string;
   cursorRow: number;

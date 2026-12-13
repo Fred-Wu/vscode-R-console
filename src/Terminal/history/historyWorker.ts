@@ -63,9 +63,7 @@ function applyDeletion(id: number, record: RecordState): boolean {
   }
   record.pendingDeletions.shift();
   publish(id, record);
-  port.postMessage({ id, start: record.previous.start, reset: false,
-    remove: 0, entries: [], deleted, deletionComplete: !errorText,
-    error: errorText } satisfies HistoryUpdate);
+  port.postMessage({ id, deleted, deletionComplete: !errorText, error: errorText } satisfies HistoryUpdate);
   return true;
 }
 
@@ -124,15 +122,11 @@ port.on("message", (request: HistoryRequest | { shutdown: true }) => {
       // A history entry can be removed by another VS Code window between
       // requests. Use its absolute index to continue at the boundary.
       // Never return arbitrary records if no position was supplied.
-      if (index < 0 && aroundId !== undefined) {
+      const hasPosition = beforeIndex !== undefined || afterIndex !== undefined ||
+        beforeOrder !== undefined || afterOrder !== undefined;
+      if (index < 0 && (aroundId !== undefined || !hasPosition)) {
         port.postMessage({ id: request.id, pageResult: { requestId,
-          entries: [], hasMore: false } });
-        return;
-      }
-      if (index < 0 && beforeIndex === undefined && afterIndex === undefined &&
-        beforeOrder === undefined && afterOrder === undefined) {
-        port.postMessage({ id: request.id, pageResult: { requestId,
-          entries: [], hasMore: false } });
+          entries: [], hasMore: false } } satisfies HistoryUpdate);
         return;
       }
       const anchor = index >= 0 ? index : beforeId !== undefined
@@ -178,7 +172,7 @@ port.on("message", (request: HistoryRequest | { shutdown: true }) => {
       next = effectiveStart + count < matched.length;
     }
     port.postMessage({ id: request.id, pageResult: { requestId, entries: page,
-      hasMore: next } });
+      hasMore: next } } satisfies HistoryUpdate);
     return;
   }
   for (const entry of request.entries) record.unconfirmed.add(entry.id);

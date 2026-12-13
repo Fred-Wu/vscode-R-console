@@ -290,7 +290,7 @@ for (const timing of ["during parsing", "after parsing", "after restoration"]) {
   });
 }
 
-test("Enter waits for the previous native check and checks only the combined continuation", async (t) => {
+test("Enter waits for the previous native check and checks only the combined continuation", async () => {
   const { terminal, commands } = createTerminal();
   const first = deferred();
   const checked = [];
@@ -663,7 +663,7 @@ test("rejected interrupt does not discard queued source", async () => {
   assert.equal(terminal.submissionQueue.length, 1);
 });
 
-function nativeChecks(t, terminal) {
+function nativeChecks(terminal) {
   const checked = [];
   terminal.runtimeBackend.requestParseStatus = (_session, code) => {
     checked.push(code);
@@ -674,9 +674,9 @@ function nativeChecks(t, terminal) {
 }
 
 for (const input of ["Enter", "editor", "paste"]) {
-  test(`${input === "paste" ? "paste + Enter" : input} reserves immediately and waits for readiness between native checks`, async t => {
+  test(`${input === "paste" ? "paste + Enter" : input} reserves immediately and waits for readiness between native checks`, async () => {
     const { terminal, commands } = createTerminal();
-    const checked = nativeChecks(t, terminal);
+    const checked = nativeChecks(terminal);
     let pending;
     if (input === "Enter") {
       terminal.inputState.insertText("1\n2\n3");
@@ -707,9 +707,9 @@ for (const input of ["Enter", "editor", "paste"]) {
 }
 
 for (const withNative of [false, true]) {
-  test(`busy reconnect keeps editor work cancellable (native=${withNative})`, async t => {
+  test(`busy reconnect keeps editor work cancellable (native=${withNative})`, async () => {
     const { terminal, commands } = createTerminal();
-    const checked = withNative ? nativeChecks(t, terminal) : [];
+    const checked = withNative ? nativeChecks(terminal) : [];
     terminal.mode = "executing";
     terminal.promptReady = false;
     terminal.handleInput('cat("must not execute")\n');
@@ -733,9 +733,9 @@ for (const withNative of [false, true]) {
   });
 }
 
-test("waiting native checks retain continuation semantics after readiness", async t => {
+test("waiting native checks retain continuation semantics after readiness", async () => {
   const { terminal, commands } = createTerminal();
-  const checked = nativeChecks(t, terminal);
+  const checked = nativeChecks(terminal);
   terminal.mode = "executing";
   terminal.promptReady = false;
   terminal.handleInput("if\n");
@@ -749,9 +749,9 @@ test("waiting native checks retain continuation semantics after readiness", asyn
   assert.deepEqual(commands.map(c => c.code), ["if\n(TRUE) 1"]);
 });
 
-test("cancelling a readiness wait releases its batch without an R event", async t => {
+test("cancelling a readiness wait releases its batch without an R event", async () => {
   const { terminal } = createTerminal();
-  const checked = nativeChecks(t, terminal);
+  const checked = nativeChecks(terminal);
   terminal.mode = "executing";
   terminal.promptReady = false;
   terminal.handleInput("42\n");
@@ -819,9 +819,9 @@ test("failed delivery retains an empty Enter queued inside a literal", async () 
   assert.equal(terminal.inputState.text, '1\nx <- "hello\n\nworld"');
 });
 
-test("a top-level session snapshot releases a native check without a separate prompt event", async t => {
+test("a top-level session snapshot releases a native check without a separate prompt event", async () => {
   const { terminal, commands } = createTerminal();
-  const checked = nativeChecks(t, terminal);
+  const checked = nativeChecks(terminal);
   terminal.runtimeBackend.hasCapability = () => true;
   runtime.handleRuntimeControl(terminal.runtimeHostAdapter, { type: "session-state", busy: true, wait: { kind: "none" } });
   terminal.handleInput("42\n");
@@ -833,9 +833,9 @@ test("a top-level session snapshot releases a native check without a separate pr
   assert.deepEqual(commands.map(c => c.code), ["42"]);
 });
 
-test("R exit cancels a waiting native check without sending it", async t => {
+test("R exit cancels a waiting native check without sending it", async () => {
   const { terminal, commands } = createTerminal();
-  const checked = nativeChecks(t, terminal);
+  const checked = nativeChecks(terminal);
   terminal.mode = "executing";
   terminal.promptReady = false;
   terminal.handleInput("42\n");
@@ -868,9 +868,9 @@ test("a later delivery failure preserves the cursor inside a queued continuation
   assert.equal(terminal.inputState.cursorPosition, 7);
 });
 
-test("recovery keeps a saved cursor relative to the unparsed remainder", async t => {
+test("recovery keeps a saved cursor relative to the unparsed remainder", async () => {
   const { terminal } = createTerminal();
-  nativeChecks(t, terminal);
+  nativeChecks(terminal);
   terminal.inputState.insertText("1\nc(1,2");
   terminal.inputState.cursorPosition = 6;
   await terminal.handleEnterKey();

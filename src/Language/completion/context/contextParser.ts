@@ -122,7 +122,7 @@ export type CallCompletionContext = {
     argumentTags?: (string | null)[] };
 };
 
-export type BracketCompletionContext = {
+type BracketCompletionContext = {
   objectName: string;
   operator: "[" | "[[";
   prefix: string;

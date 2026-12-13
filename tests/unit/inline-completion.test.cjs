@@ -315,7 +315,6 @@ for (const operator of ["$", "@", "::", ":::"]) {
   test(`qualified function acceptance reuses argument suggestions and existing parentheses (${operator})`, async t => {
     const completion = loadSource("src/Language/completion.ts", { vscode: {
       CompletionItemKind: { Function: 2, Field: 4, Variable: 5 },
-      SnippetString: class {},
     } });
     t.mock.timers.enable({ apis: ["setTimeout"] });
     for (const mode of ["typing", "tab"]) {
@@ -588,7 +587,7 @@ test("typing publishes an empty list when matches or the completion context disa
     vscode: {
       Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
       CompletionItemKind: { Field: 4, Variable: 5, Function: 2 },
-      QuickPickItemKind: { Separator: -1 }, SnippetString: class {},
+      QuickPickItemKind: { Separator: -1 },
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
     "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
@@ -1650,7 +1649,7 @@ test("inline selection respects displayed group order and explicit navigation", 
 });
 
 test("scrollbar click changes navigation but cannot accept a suggestion", t => {
-  const { terminal, screen } = createTerminal(t, 80, 24);
+  const { terminal } = createTerminal(t, 80, 24);
   terminal.inputState.insertText("a");
   const choices = Array.from({ length: 25 }, (_, i) => ({
     ...item("alpha" + i), snapshotInput: "a", snapshotCursor: 1,

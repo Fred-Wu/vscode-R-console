@@ -1,6 +1,6 @@
 import type { WorkspaceStrings } from "./workspaceMetadata";
 
-export type GlobalEnvItem = {
+type GlobalEnvItem = {
   class: WorkspaceStrings;
   type: string;
   length: number;

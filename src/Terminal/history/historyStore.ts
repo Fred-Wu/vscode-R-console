@@ -66,26 +66,24 @@ export class HistoryStore extends HistoryBuffer {
     private readonly historyFile: string
   ) { super(); }
 
-  protected override refreshFromDisk(force = false): void {
+  protected override refreshFromDisk(): void {
     if (this.pendingEntries.length) {
       this.flushPending();
       if (this.pendingEntries.length) return;
     }
     // No file lock or disk read is needed when nothing has changed.
-    if (!force) {
-      try {
-        const stat = fs.statSync(this.historyFile);
-        const stamp = stat.size + ":" + stat.mtimeMs;
-        if (stamp === this.diskStamp &&
-          stat.dev + ":" + stat.ino === this.diskFileId) return;
-      } catch {
-        // A missing/replaced file is handled under the lock below.
-      }
+    try {
+      const stat = fs.statSync(this.historyFile);
+      const stamp = stat.size + ":" + stat.mtimeMs;
+      if (stamp === this.diskStamp &&
+        stat.dev + ":" + stat.ino === this.diskFileId) return;
+    } catch {
+      // A missing/replaced file is handled under the lock below.
     }
     try {
       // A contended read retains its last complete snapshot until the next
       // history operation, instead of inspecting an in-progress append.
-      this.withFileLock(() => this.readHistoryFromDisk(force));
+      this.withFileLock(() => this.readHistoryFromDisk());
     } catch {
       // History storage is optional and must never block starting R.
     }
@@ -491,7 +489,7 @@ export class HistoryStore extends HistoryBuffer {
           ? fs.statSync(this.historyFile) : undefined;
         if (stat && stat.size > this.diskOffset) {
           fs.truncateSync(this.historyFile, this.diskOffset);
-          this.readHistoryFromDisk(false);
+          this.readHistoryFromDisk();
         }
         const blocked = this.pendingEntries.filter((entry) => this.isDeleted(entry));
         for (const entry of blocked) this.deletedIds.add(entry.id);

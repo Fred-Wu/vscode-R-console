@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/context/runtimeMembers.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
-  CompletionItemKind: { Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 }, SnippetString: class {},
+  CompletionItemKind: { Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
 } });
 
 test("workspace members and slots retain cached fallback when native inspection is unavailable", async () => {

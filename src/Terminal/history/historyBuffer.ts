@@ -35,8 +35,8 @@ export class HistoryBuffer {
     this.refreshFromDisk();
   }
 
-  getRecentSessionEntries(limit = 200): string[] {
-    return limit > 0 ? this.sessionEntries.slice(-limit) : [];
+  getRecentSessionEntries(): string[] {
+    return this.sessionEntries.slice(-200);
   }
 
   resetIndex(): void {
@@ -65,11 +65,10 @@ export class HistoryBuffer {
     return nextIndex === length ? null : this.historyBuffer[nextIndex];
   }
 
-  searchBackward(term: string, fromIndex?: number): string | null {
+  searchBackward(term: string): string | null {
     this.refreshFromDisk();
     if (!term) return null;
-    const start = fromIndex === undefined ? this.historyIndex - 1 : fromIndex;
-    for (let i = start; i >= 0; i--) {
+    for (let i = this.historyIndex - 1; i >= 0; i--) {
       if (this.historyBuffer[i].includes(term)) {
         this.historyIndex = i;
         return this.historyBuffer[i];

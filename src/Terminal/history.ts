@@ -21,9 +21,9 @@ export function getHistoryPickerTogglePresentation(collapseDuplicates: boolean):
     : { icon: "collapse-all", tooltip: "Collapse duplicate commands" };
 }
 
-export type HistoryPickerEntry = { code: string; historyIndex: number; id?: string; order?: number };
+type HistoryPickerEntry = { code: string; historyIndex: number; id?: string; order?: number };
 
-export type HistoryLocation = string | {
+type HistoryLocation = string | {
   storageFolder: string;
   scope: HistoryScope;
   workspaceFolder?: string;
@@ -40,21 +40,21 @@ export type HistoryRequest = {
     beforeIndex?: number; afterIndex?: number; beforeOrder?: number; afterOrder?: number };
 };
 
-export type HistoryUpdate = {
+type HistorySnapshotUpdate = {
   id: number;
   start: number;
   reset: boolean;
   remove: number;
   entries: string[];
-  ids?: string[];
-  orders?: number[];
-  persisted?: string[];
-  deleted?: string[];
-  deletionComplete?: boolean;
-  error?: string;
-  deletedRules?: readonly HistoryDeletion[];
-  pageResult?: { requestId: number; entries: HistoryPickerEntry[]; hasMore: boolean };
+  ids: string[];
+  orders: number[];
+  persisted: string[];
+  deletedRules: readonly HistoryDeletion[];
 };
+
+export type HistoryUpdate = HistorySnapshotUpdate
+  | { id: number; deletionComplete: boolean; deleted?: string[]; error?: string }
+  | { id: number; pageResult: { requestId: number; entries: HistoryPickerEntry[]; hasMore: boolean } };
 
 let worker: Worker | undefined;
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -423,21 +423,18 @@ export class HistoryManager extends HistoryBuffer {
     };
   }
 
-  private applyStoredUpdate(update: HistoryUpdate): void {
+  private applyStoredUpdate(update: HistorySnapshotUpdate): void {
     this.stored = update.reset ? update.entries
       : [...this.stored.slice(update.remove), ...update.entries];
-    const ids = update.ids ?? update.entries.map((_, index) =>
-      "legacy-test:" + (update.start + (update.reset ? 0 : this.storedIds.length - update.remove) + index));
-    this.storedIds = update.reset ? ids
-      : [...this.storedIds.slice(update.remove), ...ids];
-    // Older protocol snapshots may omit orders; retain positional fallback.
-    this.storedOrders = update.reset ? (update.orders ?? [])
-      : update.orders ? [...this.storedOrders.slice(update.remove), ...update.orders] : [];
+    this.storedIds = update.reset ? update.ids
+      : [...this.storedIds.slice(update.remove), ...update.ids];
+    this.storedOrders = update.reset ? update.orders
+      : [...this.storedOrders.slice(update.remove), ...update.orders];
     this.storedStart = update.start;
   }
 
-  private acknowledge(update: HistoryUpdate): void {
-    if (update.persisted?.length) {
+  private acknowledge(update: HistorySnapshotUpdate): void {
+    if (update.persisted.length) {
       const saved = new Set(update.persisted);
       this.unconfirmed = this.unconfirmed.filter((entry) => !saved.has(entry.id));
     }
@@ -481,7 +478,7 @@ export class HistoryManager extends HistoryBuffer {
 
   receive(update: HistoryUpdate): void {
     if (this.disabled) return;
-    if (update.pageResult) {
+    if ("pageResult" in update) {
       const request = this.pageRequests.get(update.pageResult.requestId);
       if (request) {
         this.pageRequests.delete(update.pageResult.requestId);
@@ -489,24 +486,7 @@ export class HistoryManager extends HistoryBuffer {
       }
       return;
     }
-    if (update.deletedRules?.length) {
-      this.browsingOlder = false;
-      const shouldRemove = (entry: HistoryWrite): boolean =>
-        update.deletedRules!.some((rule) =>
-          (entry.createdAt ?? 0) <= rule.before &&
-          (rule.all || rule.ids?.includes(entry.id) ||
-            rule.codeHashes?.includes(createHash("sha256").update(entry.code).digest("hex"))));
-      this.pending = this.pending.filter((entry) => !shouldRemove(entry));
-      this.unconfirmed = this.unconfirmed.filter((entry) => !shouldRemove(entry));
-      if (this.sent) this.sent = this.sent.filter((entry) => !shouldRemove(entry));
-      const kept = this.sessionIds.map((id, index) => ({
-        id, code: this.sessionEntries[index], createdAt: this.sessionTimestamps[index],
-      })).filter((entry) => !shouldRemove(entry));
-      this.sessionIds = kept.map((entry) => entry.id);
-      this.sessionEntries = kept.map((entry) => entry.code);
-      this.sessionTimestamps = kept.map((entry) => entry.createdAt!);
-    }
-    if (update.deletionComplete !== undefined) {
+    if ("deletionComplete" in update) {
       const operation = this.deleting.shift();
       this.inFlightDeletion = undefined;
       if (update.deletionComplete) {
@@ -528,24 +508,31 @@ export class HistoryManager extends HistoryBuffer {
       }
       return;
     }
-    if (this.suspended && !this.closing &&
-      (update.deleted?.length || update.deletedRules?.length)) {
-      this.applyStoredUpdate(update);
-      this.reconcileHistory();
-      this.acknowledge(update);
-      return;
+    if (update.deletedRules.length) {
+      this.browsingOlder = false;
+      const shouldRemove = (entry: HistoryWrite): boolean =>
+        update.deletedRules.some((rule) =>
+          (entry.createdAt ?? 0) <= rule.before &&
+          (rule.all || rule.ids?.includes(entry.id) ||
+            rule.codeHashes?.includes(createHash("sha256").update(entry.code).digest("hex"))));
+      this.pending = this.pending.filter((entry) => !shouldRemove(entry));
+      this.unconfirmed = this.unconfirmed.filter((entry) => !shouldRemove(entry));
+      if (this.sent) this.sent = this.sent.filter((entry) => !shouldRemove(entry));
+      const kept = this.sessionIds.map((id, index) => ({
+        id, code: this.sessionEntries[index], createdAt: this.sessionTimestamps[index],
+      })).filter((entry) => !shouldRemove(entry));
+      this.sessionIds = kept.map((entry) => entry.id);
+      this.sessionEntries = kept.map((entry) => entry.code);
+      this.sessionTimestamps = kept.map((entry) => entry.createdAt!);
     }
-    if (this.suspended && !this.closing) {
+    this.applyStoredUpdate(update);
+    if (this.suspended && !this.closing && !update.deletedRules.length) {
       // Update worker state and release the next queued write immediately,
       // without changing the cached entries that F8 is displaying.
-      this.applyStoredUpdate(update);
       if (this.deferredHistory) this.deferredHistory.updated = true;
-      this.acknowledge(update);
-      return;
+    } else {
+      this.reconcileHistory();
     }
-
-    this.applyStoredUpdate(update);
-    this.reconcileHistory();
     this.acknowledge(update);
   }
 

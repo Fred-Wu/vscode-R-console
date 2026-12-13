@@ -20,7 +20,7 @@ export class BackendFrameSizeError extends Error {
   }
 }
 
-export function assertBackendFrameSize(bytes: number): void {
+function assertBackendFrameSize(bytes: number): void {
   if (bytes > MAX_BACKEND_FRAME_BYTES) {
     throw new BackendFrameSizeError(bytes);
   }

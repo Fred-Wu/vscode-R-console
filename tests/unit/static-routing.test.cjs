@@ -11,7 +11,6 @@ const vscode = {
     Method: 1, Function: 2, Field: 4, Variable: 5, Property: 9, Text: 0, Snippet: 14,
   },
   QuickPickItemKind: { Separator: -1 },
-  SnippetString: class { constructor(value) { this.value = value; } },
 };
 const completion = loadSource("src/Language/completion.ts", { vscode });
 const { getStaticFallbackContext } = loadSource('src/Language/completion/context/syntax.ts');
