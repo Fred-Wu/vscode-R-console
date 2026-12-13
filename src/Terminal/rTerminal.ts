@@ -1174,10 +1174,8 @@ export class RTerminal implements vscode.Pseudoterminal {
       return;
     }
 
-    if (action.type === "ctrl_d") {
-      if (!this.inBracketPaste && !this.pendingProgrammaticInput && this.inputState.text.length === 0) {
-        void this.confirmAndClose();
-      }
+    if (this.mode !== "ready" && action.type === "ctrl_d") {
+      this.closeOnEmptyInput();
       return;
     }
 
@@ -1511,6 +1509,9 @@ export class RTerminal implements vscode.Pseudoterminal {
           this.rHistory.resetIndex();
           this.renderInput();
         }
+        return;
+      case "ctrl_d":
+        this.closeOnEmptyInput();
         return;
       case "ctrl_n":
         if (this.historyBrowsing && this.historyCollapsed) {
@@ -2945,6 +2946,12 @@ export class RTerminal implements vscode.Pseudoterminal {
     if (this.pendingInputFlushTimer) {
       clearTimeout(this.pendingInputFlushTimer);
       this.pendingInputFlushTimer = null;
+    }
+  }
+
+  private closeOnEmptyInput(): void {
+    if (!this.inBracketPaste && !this.pendingProgrammaticInput && this.inputState.text.length === 0) {
+      void this.confirmAndClose();
     }
   }
 
