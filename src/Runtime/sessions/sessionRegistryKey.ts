@@ -69,8 +69,8 @@ export async function readSessionRegistryKey(identity: SessionRegistryIdentity, 
 }
 
 /** Returned ASCII token belongs to one authentication operation; callers must zero it. */
-export async function readSessionCredential(identity: SessionRegistryIdentity): Promise<Buffer> {
-  const secret = await readSessionSecret(identity, true);
+export async function readSessionCredential(identity: SessionRegistryIdentity, signal?: AbortSignal): Promise<Buffer> {
+  const secret = await readSessionSecret(identity, true, signal);
   const token = Buffer.alloc(64);
   const hex = Buffer.from("0123456789abcdef", "ascii");
   try {
@@ -253,11 +253,11 @@ export function isSessionConnectionInfo(value: unknown): value is SessionConnect
 }
 
 /** Discover identity through the same protected broker used for credentials. */
-export async function readSessionConnection(sessionId: string, pid?: number): Promise<SessionConnectionInfo> {
+export async function readSessionConnection(sessionId: string, pid?: number, signal?: AbortSignal): Promise<SessionConnectionInfo> {
   if (!isSessionRegistryIdentity({ sessionId, pid: pid ?? 1 })) throw new BackendAuthenticationError("Invalid session connection identity");
   if (process.platform === "win32") throw new Error("Windows connection information requires a session operation");
   const request = Buffer.alloc(37); request.write("RCI1");
-  const response = await exchangeUnixBroker({ sessionId, pid }, request, false);
+  const response = await exchangeUnixBroker({ sessionId, pid }, request, false, signal);
   try {
     let info: unknown;
     try { info = JSON.parse(response.toString("utf8")); }

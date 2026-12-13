@@ -365,19 +365,29 @@ test("two real R consoles parse and execute independently across busy, reply, de
     }
   };
   const idle = f => f.terminal.mode === "ready" && f.terminal.promptReady && !f.terminal.activeSubmission && !f.terminal.submissionQueue.length;
+  function attachConsole(f, session) {
+    Object.assign(f, createTerminal(), { session });
+    Object.assign(f.terminal, { runtimeBackend: backend, rProcess: session, mode: "starting" });
+    runtime.primeRuntimeAttach(f.terminal.runtimeHostAdapter);
+    runtime.attachRuntimeSession(f.terminal.runtimeHostAdapter, true);
+  }
+  async function reattachConsole(f) {
+    const info = backend.getReconnectInfo(f.session);
+    assert.ok(info);
+    backend.detach(f.session);
+    attachConsole(f, backend.reconnect(info));
+    await waitFor(() => f.terminal.mode !== "starting", `${f.name} restored runtime state`);
+    assert.equal(backend.getPid(f.session), info.pid);
+  }
   for (const name of ["A", "B"]) {
-    const fixture = createTerminal();
-    const { terminal } = fixture;
     const session = backend.start([rPath, ...options.rArgs], {
       cwd, env: { ...options.env, R_PROFILE_USER: path.join(root, "resources/r/console-profile.R") },
     });
-    Object.assign(terminal, { runtimeBackend: backend, rProcess: session,
-      mode: "starting", promptReady: false, sessionHostConnected: false });
-    const f = { ...fixture, session, name };
+    const f = { name };
     fixtures.push(f);
-    runtime.attachRuntimeSession(terminal.runtimeHostAdapter, true);
+    attachConsole(f, session);
     await waitFor(() => idle(f) && backend.hasCapability(session, "parse-status"), `${name} startup`);
-    assert.ok(terminal.lang.libraryPaths?.length, `${name}: library paths reach the console handler`);
+    assert.ok(f.terminal.lang.libraryPaths?.length, `${name}: library paths reach the console handler`);
   }
   const [a, b] = fixtures;
   let value = 8100;
@@ -404,6 +414,8 @@ test("two real R consoles parse and execute independently across busy, reply, de
     await waitFor(() => busy.terminal.mode === "executing" && !busy.terminal.awaitingExecutionStart, "other R executing");
     for (const input of ["Enter", "editor", "paste"]) await execute(working, input);
     assert.equal(busy.terminal.mode, "executing", "submissions must finish before the other console is released");
+    await reattachConsole(busy);
+    assert.equal(busy.terminal.mode, "executing", "Sys.sleep() has no input request");
     busy.terminal.interruptR();
     await waitFor(() => idle(busy), "other R interrupted");
   }
@@ -420,6 +432,16 @@ test("two real R consoles parse and execute independently across busy, reply, de
   runtime.attachRuntimeSession(b.terminal.runtimeHostAdapter);
   await waitFor(() => backend.hasCapability(b.session, "parse-status"), "other R reattached");
   await execute(b, "Enter");
+
+  b.terminal.handleInput('{ answer <- readline("Label: "); print(answer) }\n');
+  await waitFor(() => b.terminal.mode === "reply", "R waiting for a label before detach");
+  await reattachConsole(b);
+  assert.equal(b.terminal.mode, "reply");
+  assert.equal(b.terminal.replyPromptText, "Label: ");
+  assert.equal(b.terminal.lang.runtimeBusy, true);
+  b.terminal.handleInput("orchard\r");
+  await waitFor(() => idle(b) && b.output.join("").includes('[1] "orchard"'), "R received the restored reply");
+
   b.terminal.handleInput('q("no")\n');
   await waitFor(() => b.terminal.mode === "closed", "other R exited");
   a.terminal.inputState.insertText("if");

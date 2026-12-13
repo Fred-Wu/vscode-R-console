@@ -191,6 +191,58 @@ test("cancelling during credential retrieval clears the late copy without openin
   assert.ok(copy.every(byte => byte === 0));
 });
 
+for (const platform of ['win32', 'linux', 'darwin']) {
+  test(`shutdown uses one route per confirmed attempt on ${platform}`, async () => {
+    const { RustSidecarRuntimeBackend } = source('src/Runtime/backend/runtimeBackend.ts', {}, {
+      'process.platform': JSON.stringify(platform),
+    });
+    const backend = new RustSidecarRuntimeBackend('unused');
+    const handle = backend.reconnect({ sessionId: require('node:crypto').randomUUID(), port: 12345, pid: process.pid, protocolVersion: 4 });
+    const state = backend.sessionStates.get(handle);
+    const calls = [];
+    state.socket = { destroyed: false, write() { calls.push('write'); throw Error('write failed'); } };
+    backend.shutdownDetachedSession = async () => { calls.push('detached'); throw Error('broker unavailable'); };
+    await assert.rejects(backend.closeAndWait(handle), /Could not confirm runtime shutdown/);
+    assert.deepEqual(calls, ['write']);
+    assert.ok(backend.isAlive(handle));
+    state.socket.destroyed = true;
+    await assert.rejects(backend.closeAndWait(handle), /broker unavailable/);
+    assert.deepEqual(calls, ['write', 'detached']);
+    assert.ok(backend.isAlive(handle));
+  });
+}
+
+for (const stage of ['metadata', 'credential']) {
+  test(`confirmed close aborts the outstanding Unix ${stage} lookup and uses a separate shutdown request`, async () => {
+    const info = { sessionId: 'restoring', port: 12345, pid: process.pid, protocolVersion: 4 };
+    const started = Promise.withResolvers();
+    const wait = signal => {
+      started.resolve(signal);
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    };
+    const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {
+      '../sessions/sessionRegistryKey': {
+        isSessionRegistryIdentity: () => true,
+        readSessionConnection: async (_id, _pid, signal) => stage === 'metadata' ? wait(signal) : info,
+        readSessionCredential: async (_info, signal) => wait(signal),
+      },
+    });
+    const backend = new RustSidecarRuntimeBackend('unused');
+    const handle = backend.reconnect(info);
+    const state = backend.sessionStates.get(handle);
+    const connecting = backend.connectSocketWithRetry(state, state.attachGeneration);
+    const signal = await started.promise;
+    assert.equal(signal, state.pendingConnect.signal);
+    backend.shutdownDetachedSession = async () => { throw Error('independent shutdown'); };
+    await Promise.all([
+      assert.rejects(connecting, /cancelled/),
+      assert.rejects(backend.closeAndWait(handle), /independent shutdown/),
+    ]);
+    assert.ok(signal.aborted);
+    assert.ok(backend.isAlive(handle));
+  });
+}
+
 test('reattachment retries unavailable credentials and eventually authenticates', async t => {
   let reads = 0;
   const { RustSidecarRuntimeBackend } = loadSource('src/Runtime/backend/runtimeBackend.ts', {

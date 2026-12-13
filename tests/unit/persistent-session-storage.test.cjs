@@ -128,7 +128,7 @@ for (const recovery of ['new console', 'forget']) {
     await registry.cleanup();
     assert.equal(removals, 1, 'contention observes the retry delay');
     blocked = false; now += 5001;
-    if (recovery === 'new console') assert.equal(await registry.cleanup(undefined, true), true);
+    if (recovery === 'new console') assert.equal(await registry.cleanup(true), true);
     else assert.equal(await registry.forgetLegacySession(old[0]), true);
     assert.equal(fs.existsSync(bootstraps[0]), false);
     assert.equal(fs.existsSync(bootstraps[1]), true);
@@ -192,27 +192,24 @@ for (const cleanupError of [undefined, 'EBUSY', 'EACCES']) test(`last incompatib
   t.after(() => registry.dispose());
   assert.deepEqual(await registry.discover(), []);
   assert.equal(registry.legacySessions.length, 1);
-  assert.equal(registry.hasLegacyPersistence, true);
+  assert.equal(fs.existsSync(f.file), true);
   f.events.length = 0;
   await old.stop();
   assert.deepEqual(registry.legacySessions, [], 'manager inspection may prune before the next cleanup');
-  assert.equal(registry.hasLegacyPersistence, true, 'ended legacy runtime still requires cleanup');
-  assert.equal(registry.hasPendingCleanup, true);
-  assert.equal(registry.hasLegacyPersistence, true, 'the next explicit cleanup must still see the work');
+  assert.equal(registry.hasPendingCleanup, true, 'ended legacy runtime still requires cleanup');
+  assert.equal(fs.existsSync(f.file), true, 'manager inspection leaves historical replay for cleanup');
   const historical = registry.historical.find(store => store.filePath === f.file);
   const cleanup = historical.cleanup.bind(historical);
   if (cleanupError) {
     historical.cleanup = async () => { historical.cleanupPending = true; historical.cleanupRetry.fail(Object.assign(new Error('cleanup denied'), { code: cleanupError }), 'cleanup'); return false; };
     assert.equal(await registry.cleanup(), false);
     assert.equal(fs.existsSync(f.file), true);
-    assert.equal(registry.hasLegacyPersistence, true);
     assert.equal(registry.hasPendingCleanup, true);
     historical.cleanup = cleanup;
     registry.retryCleanup();
   }
   assert.equal(await registry.cleanup(), true);
   assert.equal(fs.existsSync(f.file), false);
-  assert.equal(registry.hasLegacyPersistence, false);
   assert.equal(registry.hasPendingCleanup, false);
   assert.deepEqual(f.events, [], 'cleanup neither scans brokers nor retrieves replay keys');
 });
@@ -234,7 +231,7 @@ for (const damagedHistorical of [false, true]) test(`confirmed broker-discovered
   assert.equal(await registry.forgetLegacySession(selected), !damagedHistorical);
   assert.equal(fs.existsSync(f.file), false);
   assert.equal(registry.hasPendingCleanup, false);
-  assert.equal(registry.hasLegacyPersistence, false);
+  assert.deepEqual(registry.legacySessions, []);
   if (damagedHistorical) {
     assert.equal(fs.readFileSync(f.historicalFile, 'utf8'), '{broken');
     assert.ok(registry.failure, 'preserve the affected file failure while cleaning other files');

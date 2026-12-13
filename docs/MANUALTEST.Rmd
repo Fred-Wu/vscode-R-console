@@ -1055,6 +1055,28 @@ Type or paste the same unsubmitted assignment again, then repeat with
 **R Console: Manage Persistent Sessions...** after reload to reattach.
 Unsubmitted input should again be absent and should never execute.
 
+### Reattach while R is waiting for a reply
+
+1. In a workspace with one R Console session, run this block as one command.
+
+   ```{r reattach-readline}
+   {
+     original_pid <- Sys.getpid()
+     answer <- readline("Label: ")
+     print(answer)
+   }
+   ```
+
+2. When R displays `Label:`, leave the question unanswered. Open **R Console:
+   Manage Persistent Sessions...** and choose **Detach All Attached Sessions**.
+3. Once the terminal closes, run **Developer: Reload Window**. Open the
+   manager again and choose **Attach All Detached Sessions**.
+4. Select the reopened terminal. Check that `Label:` is visible, type
+   `orchard` and press Enter. R should print `[1] "orchard"` and return
+   to the main prompt.
+5. Run `stopifnot(Sys.getpid() == original_pid, answer == "orchard")`.
+   It should finish without an error.
+
 ### Authenticated historical session shutdown
 
 With a detached R Console session from v0.5.6 using console connection protocol 2
@@ -1115,6 +1137,55 @@ With vscode-R's public session API available, also check:
    prompt. Check that its objects, completions, and plots still work.
 4. After reload, run `sess::connect()` with no arguments. It should reconnect
    using the current `SESS_ENDPOINT` and keep the same R objects.
+
+### Reattach a busy console while another terminal is active
+
+Use a fresh folder with two R Console terminals in the panel, vscode-R
+installed and `r.sessionWatcher` enabled. Wait for both to connect. Run
+`Sys.getpid()` in each and note which terminal is A and which is B.
+Check that `getwd()` is the same in both and `file.exists("resume-A")`
+is false.
+
+1. In A, run this block as a single command. It waits for B for up to five
+   minutes.
+
+   ```{r wait-for-console-b}
+   {
+     original_pid <- Sys.getpid()
+     deadline <- Sys.time() + 300
+     while (!file.exists("resume-A") && Sys.time() < deadline) Sys.sleep(0.1)
+     result <- 42
+     cat("A finished\n")
+   }
+   ```
+
+2. While A is running, open **R Console: Manage Persistent Sessions...**
+   and choose **Detach All Attached Sessions**. Wait for both terminals to
+   close, then run **Developer: Reload Window**.
+3. Open the manager again and choose **Attach All Detached Sessions**.
+   VS Code reopens both terminals. Wait for B to connect to vscode-R.
+4. Select A in the terminal list, then select B while A is still running.
+   In B, run `file.create("resume-A")`. Leave B active.
+5. Run **Developer: Show Logs...** and select **Window**. With vscode-R
+   3.6.0, look for fresh `[startSessionWatcher] attach session` entries
+   for both PIDs since the reload. A's entry should appear after B releases
+   it, before you select A again. Selecting A early can hide the regression.
+6. Select A. Check for `A finished`, run
+   `stopifnot(Sys.getpid() == original_pid, result == 42)`, then remove
+   the test file with `unlink("resume-A")`.
+
+To check cancellation during reattachment, repeat steps 1–3. While A is
+still running and B is connected, choose **Detach All Attached Sessions**
+in the manager. Once both terminals close, reopen the manager and choose
+**Attach All Detached Sessions**. Check that VS Code opens exactly one
+terminal for each original PID. Wait for B to connect, then finish steps
+4–6 and check that A reconnects while B remains active.
+
+For a group of idle sessions, open six consoles and run
+`original_pid <- Sys.getpid(); print(original_pid)` in each. Repeat the
+detach, reload and attach steps. Leave the terminal that VS Code activates
+selected. Check the Window log for all six PIDs before switching terminals.
+Then run `stopifnot(Sys.getpid() == original_pid)` in each console.
 
 ## Good Final Smoke Check
 

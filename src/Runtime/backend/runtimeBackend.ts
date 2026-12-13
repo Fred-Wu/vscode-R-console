@@ -691,7 +691,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (process.platform === "win32" && startup && deadline && isSessionRegistryIdentity(startup.runtime)) {
       return new WindowsRuntimeSelection(this.sidecarPath, "attach").startup(startup.runtime, deadline, state.pendingConnect?.signal);
     }
-    const info = await readSessionConnection(state.reconnectInfo.sessionId, state.reconnectInfo.pid);
+    const info = await readSessionConnection(state.reconnectInfo.sessionId, state.reconnectInfo.pid, state.pendingConnect?.signal);
     assertBackendProtocolVersion(info.protocolVersion);
     return info;
   }
@@ -701,7 +701,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     try {
       if (!token) {
         if (!isSessionRegistryIdentity(info)) throw new BackendAuthenticationError("Session authentication identity unavailable.");
-        try { token = await readSessionCredential(info); }
+        try { token = await readSessionCredential(info, signal); }
         catch (error) {
           if (error instanceof SessionFailure) throw error;
           if (error instanceof BackendAuthenticationError && !error.retryable) throw error;
@@ -963,9 +963,10 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       if (state.initialCredential && isSessionConnectionInfo(state.reconnectInfo)) {
         startupAccess = { info: state.reconnectInfo, credential: state.initialCredential };
       }
-      const attempted = process.platform === "win32" && state.socket && !state.socket.destroyed;
-      if (!this.writeFrame(state, encodeShutdownFrame(), true)) {
-        if (attempted) throw new Error("Could not confirm runtime shutdown.");
+      if (state.socket && !state.socket.destroyed) {
+        // Delivery may be uncertain. Never send a second shutdown on a new connection.
+        if (!this.writeFrame(state, encodeShutdownFrame(), true)) throw new Error("Could not confirm runtime shutdown.");
+      } else {
         await this.shutdownDetachedSession(state, selection, startupAccess);
       }
       const deadline = Date.now() + 5000;

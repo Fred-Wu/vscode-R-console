@@ -17,9 +17,6 @@ import {
 } from "./Terminal/rTerminal/runtime";
 import { disposeVscodeRIntegrationForRuntimeSession } from "./Runtime/VSCR";
 import {
-  getPlatformRPathConfigEntry,
-} from "./Terminal/rTerminal/options";
-import {
   PersistentSessionStorage,
   getPersistentSessionRegistryPath,
   getPersistedRuntimePid,
@@ -83,9 +80,8 @@ const sessionToRecord = new Map<string, ConsoleRecord>();
 const editorTabToRecord: Map<vscode.Tab, ConsoleRecord> = new Map();
 const persistentSessionRecords: Map<string, PersistedConsoleRecord> = new Map();
 const attachmentFailures = new Map<string, Extract<AttachmentResult, { status: "failed" }>>();
-const activeAttachments = new Map<string, AbortController>();
+const attachmentOperations = new Map<string, { controller: AbortController; promise: Promise<AttachmentResult> }>();
 const permanentClosures = new Map<string, Promise<void>>();
-const attachmentOperations = new Map<string, Promise<AttachmentResult>>();
 type RecoveryReview = { action: "retry" | "close"; sessionIds: string[] };
 const pendingTerminalCleanups = new Set<Promise<void>>();
 const closeConfirmationInProgress = new WeakSet<ConsoleRecord>();
@@ -716,44 +712,48 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
   const windows = process.platform === "win32" && registry && !registry.isDisposed;
   const runtime = windows ? registry.runtimeSelection("attach") : undefined;
   const pipes = windows ? new PipeSecuritySelection() : undefined;
-  const detached = windows ? unique.filter(item => !item.attachedRecord && !attachmentOperations.has(item.sessionId) &&
-    !permanentClosures.has(item.sessionId) && hasLivePersistedRuntime(item.entry)) : [];
-  const options = windows && detached.length ? windowsAttachmentOptions() : undefined;
+  const detached: { session: ManagedPersistentSession; signal: AbortSignal }[] = [];
+  let options: Promise<RTerminalOptions | undefined> | undefined;
   let mismatch: Promise<void> | undefined;
   const handleMismatch = async (current: RTerminalOptions) => {
-    const changed = detached.filter(item => normalizeRExecutablePathForComparison(current.rPath) !==
-      normalizeRExecutablePathForComparison(item.entry.terminal.options.rPath));
+    const currentPath = normalizeRExecutablePathForComparison(current.rPath);
+    const changed = detached.filter(({ session, signal }) => !signal.aborted &&
+      currentPath !== normalizeRExecutablePathForComparison(session.entry.terminal.options.rPath));
     const answer = await vscode.window.showWarningMessage(
       `A new R version was detected. Close the ${changed.length} selected R session(s) with a different R path, or change the R path setting back.`,
       { modal: true }, "Close R Sessions", "Change R Path");
     if (answer === "Close R Sessions" && registry === persistentRegistry && !extensionHostDeactivating) {
-      await closeConfirmedSessions(changed, context);
+      await closeConfirmedSessions(changed.filter(item => !item.signal.aborted).map(item => item.session), context);
     } else if (answer === "Change R Path") {
-      await vscode.commands.executeCommand("workbench.action.openSettings", `r.${getPlatformRPathConfigEntry()}`);
+      await vscode.commands.executeCommand("workbench.action.openSettings", "r.executablePath");
     }
   };
   await Promise.all(unique.map(async session => {
     if (permanentClosures.has(session.sessionId)) return;
-    let operation = attachmentOperations.get(session.sessionId);
-    if (operation) { await operation; return; }
+    const pending = attachmentOperations.get(session.sessionId);
+    if (pending) { await pending.promise; return; }
     attachmentFailures.delete(session.sessionId);
     const controller = new AbortController();
-    activeAttachments.set(session.sessionId, controller);
     const pipe = pipes?.member(controller.signal);
-    const attach = () => attachPersistentSession(session, context, controller.signal, runtime && {
-      selection: runtime, pipe, options, mismatch: current => mismatch ??= handleMismatch(current),
+    const attach = () => attachPersistentSession(session, context, controller.signal, {
+      selection: runtime, pipe,
+      resolveOptions: () => {
+        detached.push({ session, signal: controller.signal });
+        return options ??= windows ? windowsAttachmentOptions() : Promise.resolve().then(resolveRTerminalOptions);
+      },
+      mismatch: current => mismatch ??= handleMismatch(current),
     });
-    operation = (persistentRegistry ? retryNativeHost(persistentRegistry.nativeHelper, attach) : attach()).catch((error): AttachmentResult => ({
+    const promise = (persistentRegistry ? retryNativeHost(persistentRegistry.nativeHelper, attach) : attach()).catch((error): AttachmentResult => ({
       status: "failed", stage: "runtime", message: error instanceof Error ? error.message : String(error),
     }));
+    const operation = { controller, promise };
     attachmentOperations.set(session.sessionId, operation);
     try {
-      const result = await operation;
+      const result = await promise;
       if (controller.signal.aborted) return;
       if (result.status === "failed") attachmentFailures.set(session.sessionId, result);
     } finally {
       pipe?.finish();
-      if (activeAttachments.get(session.sessionId) === controller) activeAttachments.delete(session.sessionId);
       if (attachmentOperations.get(session.sessionId) === operation) attachmentOperations.delete(session.sessionId);
       if (!controller.signal.aborted && session.attachedRecord) session.attachedRecord.rTerminal.attachment.managed = false;
     }
@@ -763,17 +763,17 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
 }
 
 async function attachPersistentSession(session: ManagedPersistentSession, context: vscode.ExtensionContext,
-  signal?: AbortSignal,
-  operation?: {
-    selection: WindowsRuntimeSelection;
+  signal: AbortSignal,
+  operation: {
+    selection?: WindowsRuntimeSelection;
     pipe?: PipeMember;
-    options?: Promise<RTerminalOptions | undefined>;
+    resolveOptions: () => Promise<RTerminalOptions | undefined>;
     mismatch: (options: RTerminalOptions) => Promise<void>;
   }): Promise<AttachmentResult> {
-  const { selection, pipe } = operation ?? {};
+  const { selection, pipe } = operation;
   const registry = persistentRegistry;
   if (!registry) return { status: "cancelled" };
-  const isCurrent = () => !signal?.aborted && !extensionHostDeactivating && persistentRegistry === registry && !registry.isDisposed;
+  const isCurrent = () => !signal.aborted && !extensionHostDeactivating && persistentRegistry === registry && !registry.isDisposed;
   if (!isCurrent()) return { status: "cancelled" };
   if (session.attachedRecord) {
     revealConsoleRecord(session.attachedRecord);
@@ -788,7 +788,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     await persistentRegistry?.removeEndedSession(session.entry);
     return { status: "cancelled" };
   }
-  const currentOptions = operation ? await operation.options : resolveRTerminalOptions();
+  const currentOptions = await operation.resolveOptions();
   if (!currentOptions || !isCurrent()) {
     return { status: "cancelled" };
   }
@@ -797,33 +797,15 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     normalizeRExecutablePathForComparison(currentOptions.rPath) !==
     normalizeRExecutablePathForComparison(persistedOptions.rPath);
   if (rPathChanged) {
-    if (operation) {
-      pipe?.finish();
-      await operation.mismatch(currentOptions);
-      return { status: "cancelled" };
-    }
-    const result = await vscode.window.showWarningMessage(
-      `A new R version was detected. Close the persistent R session before relaunching it, or change the R path setting back to "${persistedOptions.rPath}".`,
-      { modal: true },
-      "Close R Sessions",
-      "Change R Path"
-    );
-    if (result === "Close R Sessions" && isCurrent()) {
-      await closeConfirmedSessions([session], context);
-      return { status: "cancelled" };
-    }
-    if (result === "Change R Path") {
-      await vscode.commands.executeCommand(
-        "workbench.action.openSettings",
-        `r.${getPlatformRPathConfigEntry()}`
-      );
-    }
+    pipe?.finish();
+    await operation.mismatch(currentOptions);
     return { status: "cancelled" };
   }
 
   const options = {
     ...currentOptions,
-    ...(selection ? { env: { ...currentOptions.env }, vscodeR: { ...currentOptions.vscodeR } } : {}),
+    env: { ...currentOptions.env },
+    vscodeR: { ...currentOptions.vscodeR },
     ...persistedOptions,
     rArgs: [...persistedOptions.rArgs],
   };
@@ -865,10 +847,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
       terminalName,
       { folder: context.globalStorageUri.fsPath, state: context.globalState },
       attachment,
-      (runtime, deadline) => {
-        if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-        return persistentRegistry.registerRuntime(runtime, options, deadline);
-      },
+      undefined,
       preparedConnection
     );
     const record = createConsoleRecord(rTerminal, entry.location);
@@ -889,7 +868,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
 async function detachPersistentSessions(sessions: readonly ManagedPersistentSession[]): Promise<void> {
   for (const session of sessions) {
     if (permanentClosures.has(session.sessionId)) continue;
-    activeAttachments.get(session.sessionId)?.abort();
+    attachmentOperations.get(session.sessionId)?.controller.abort();
     const record = sessionToRecord.get(session.sessionId);
     if (record) detachConsoleRecord(record);
   }
@@ -900,14 +879,13 @@ function detachConsoleRecord(record: ConsoleRecord): void {
   const location = record.location;
   const terminalToDispose = record.terminal;
   const terminalName = captureCustomConsoleName(record);
-  const unready = process.platform === "win32" && record.rTerminal.attachment?.runtimeReady === false;
   const persistedTerminal = record.rTerminal.detachPersistentSession();
   if (!persistedTerminal) {
     return;
   }
   trackTerminalCleanup(record.rTerminal.dispose());
 
-  if (!unready) {
+  if (persistedTerminal !== "pending") {
     capturePersistentReplay({ terminal: persistedTerminal, location, terminalName });
   }
 
@@ -971,7 +949,7 @@ async function closeConfirmedSessions(sessions: readonly ManagedSession[], conte
           !!previous.incompatible !== !!session.incompatible ||
           (!session.incompatible && !hasLivePersistedRuntime(session.entry)) ||
           (failedOnly && (session.incompatible || !currentAttachmentFailure(session)))) continue;
-      activeAttachments.get(id)?.abort();
+      attachmentOperations.get(id)?.controller.abort();
       replayLifecycle.cancelSave(id);
       const release = !session.incompatible ? registry.beginClose(session.entry) : undefined;
       const terminal = !session.incompatible ? session.attachedRecord?.rTerminal : undefined;
@@ -1545,7 +1523,7 @@ function findEditorTabByPid(pid: number): vscode.Tab | undefined {
 
 export async function deactivate(): Promise<void> {
   extensionHostDeactivating = true;
-  for (const controller of activeAttachments.values()) controller.abort();
+  for (const { controller } of attachmentOperations.values()) controller.abort();
   const deadline = Date.now() + DEACTIVATION_BUDGET_MS;
   const replay = persistPersistentSessions(deadline);
   for (const record of new Set(rTerminalToRecord.values())) {
@@ -1567,7 +1545,7 @@ export async function deactivate(): Promise<void> {
 }
 
 async function cleanupPersistentSessions(retry = false): Promise<void> {
-  try { await persistentRegistry?.cleanup(undefined, retry); }
+  try { await persistentRegistry?.cleanup(retry); }
   catch (error) {
     void vscode.window.showErrorMessage(sessionFailure(error, "cleanup").message);
   }
@@ -1591,7 +1569,8 @@ function flushPendingReplay(deadline?: number): Promise<void> {
 /** Called only on extension deactivation (restart, reload or shutdown). */
 async function persistPersistentSessions(deadline = Date.now() + DEACTIVATION_BUDGET_MS): Promise<void> {
   for (const record of new Set(rTerminalToRecord.values())) {
-    if (!record.rTerminal.isRunning() || (record.sessionId && permanentClosures.has(record.sessionId))) continue;
+    if (!record.rTerminal.isRunning() || record.rTerminal.attachment?.runtimeReady === false ||
+        (record.sessionId && permanentClosures.has(record.sessionId))) continue;
     if (Date.now() >= deadline) {
       void vscode.window.showErrorMessage("R Console could not capture all optional console replay before shutdown. The R sessions remain available.");
       break;

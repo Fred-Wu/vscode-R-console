@@ -6,6 +6,7 @@ const loadSource = require("../helpers/load-source.cjs");
 function resolver(platform) {
   const files = new Set();
   const settings = {};
+  const errors = [];
   const folder = path.resolve("test workspace");
   const pathFolder =
     platform !== "win32" && process.platform === "win32"
@@ -19,15 +20,33 @@ function resolver(platform) {
         workspaceFolders: [{ uri: { fsPath: folder } }],
         getWorkspaceFolder: () => ({ uri: { fsPath: folder } }),
       },
-      window: { activeTextEditor: { document: { uri: { fsPath: path.join(folder, "file.R") } } } },
+      window: {
+        activeTextEditor: { document: { uri: { fsPath: path.join(folder, "file.R") } } },
+        showErrorMessage: message => errors.push(message),
+      },
     },
     fs: { existsSync: (file) => files.has(file) },
-    child_process: { spawnSync: () => ({ stdout: registry }) },
+    child_process: {
+      spawnSync: () => ({ stdout: registry }),
+      execFile: (_file, _args, _options, callback) => callback(null, registry),
+    },
   }, { "process.platform": JSON.stringify(platform), "process.env.PATH": JSON.stringify(pathFolder) });
-  return { ...api, files, settings, folder, pathFolder, setRegistry: (value) => { registry = value; } };
+  return { ...api, files, settings, errors, folder, pathFolder, setRegistry: (value) => { registry = value; } };
 }
 
-for (const platform of ["linux", "darwin", "win32"]) {
+for (const [platform, legacyKey] of Object.entries({ linux: "rpath.linux", darwin: "rpath.mac", win32: "rpath.windows" })) {
+  test(`missing R directs users to the current executable setting (${platform})`, async () => {
+    const r = resolver(platform);
+    r.settings[legacyKey] = "/missing/R";
+    assert.equal(r.resolveRTerminalOptions(), undefined);
+    if (platform === "win32") assert.equal(await r.windowsAttachmentOptions(), undefined);
+    assert.equal(r.errors.length, platform === "win32" ? 2 : 1);
+    for (const message of r.errors) {
+      assert.match(message, /r\.executablePath/);
+      assert.doesNotMatch(message, /r\.rpath/);
+    }
+  });
+
   test(`R resolution precedence and vscode-R rollback (${platform})`, () => {
     const r = resolver(platform);
     const configured = path.join(r.folder, "configured-R");
@@ -35,7 +54,7 @@ for (const platform of ["linux", "darwin", "win32"]) {
     const onPath = path.join(r.pathFolder, platform === "win32" ? "R.exe" : "R");
     [configured, legacy, onPath].forEach((file) => r.files.add(file));
     r.settings.executablePath = configured;
-    r.settings[r.getPlatformRPathConfigEntry()] = legacy;
+    r.settings[legacyKey] = legacy;
     assert.equal(r.discoverRBinaryPath(), configured);
     delete r.settings.executablePath;
     assert.equal(r.discoverRBinaryPath(), legacy);

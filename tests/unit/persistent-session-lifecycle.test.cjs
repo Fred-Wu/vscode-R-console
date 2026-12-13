@@ -7,7 +7,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
   const registry = startup.registry ?? {
-    runtimeSelection: () => ({}), beginClose: () => () => {}, hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
+    runtimeSelection: () => ({}), beginClose: () => () => {}, legacySessions: [], nativeHelper: "/helper",
     discovery: startup.discovery ?? { complete: true },
     discover: async () => {
       events.push('discover');
@@ -56,6 +56,9 @@ async function fixture(t, initialSessions = [], startup = {}) {
   await new Promise(resolve => setImmediate(resolve));
   const activationEvents = events.splice(0);
   return { ...api, activationEvents, events, information, warnings, errors, context, registry, vscode, heartbeat,
+    attachPersistentSession: (session, context) => api.attachPersistentSession(session, context, new AbortController().signal, {
+      resolveOptions: async () => options, mismatch: () => assert.fail('unexpected R path change'),
+    }),
     setShutdown: action => { shutdown = action; },
     invalidOptions: () => { options = undefined; } };
 }
@@ -66,7 +69,6 @@ for (const layout of ['attached', 'multiple attached', 'mixed', 'detached']) {
     const { session } = require('../helpers/persistent-session.cjs');
     const { createTerminal, nextPrompt } = require('../helpers/submission-terminal.cjs');
     const live = [];
-    f.registry.hasLegacyPersistence = false;
     f.registry.discovery = { complete: true };
     f.registry.failure = { message: 'stale replay check failure' };
     f.registry.discover = async () => { f.events.push('discover'); return []; };
@@ -324,7 +326,6 @@ test('only contributed console commands activate the extension', () => {
 
 for (const openManager of [false, true]) test(`native panel rename is saved at each eligible lifecycle event (openManager=${openManager})`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
   let snapshots = 0, saves = 0, savedName;
   const terminal = { isRunning: () => true, getPersistentSessionMetadata: () => entry.terminal,
     preserveTerminalName() {}, exportPersistentState: () => { snapshots++; return entry.terminal; } };
@@ -362,7 +363,6 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
   terminal.captureTerminalWrite("R> print('old output')\r\nold output\r\n");
   terminal.handleInput('draft <- ');
   terminal.handleInput('\x1b[200~42\x1b[201~');
-  f.registry.hasLegacyPersistence = false;
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
   let saved, saves = 0;
   f.registry.save = async entries => { saves++; saved = structuredClone(entries[0]); return true; };
@@ -377,6 +377,74 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
   await f.persistPersistentSessions();
   assert.equal(saves, 3, 'the next lifecycle event saves cleared replay too');
 });
+
+for (const platform of ['win32', 'linux', 'darwin']) {
+  test(`Change R Path opens the current executable setting once and keeps both sessions on ${platform}`, async t => {
+    const f = await fixture(t, [], { platform });
+    const { session } = require('../helpers/persistent-session.cjs');
+    const commands = [];
+    for (const entry of [session(), session()]) {
+      entry.terminal.options.rPath = '/previous/R';
+      f.persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+    }
+    f.vscode.window.showWarningMessage = async () => 'Change R Path';
+    f.vscode.commands.executeCommand = async (...args) => { commands.push(args); };
+    await f.attachPersistentSessions(f.collectManagedPersistentSessions(), f.context);
+    assert.deepEqual(commands, [['workbench.action.openSettings', 'r.executablePath']]);
+    assert.equal(f.persistentSessionRecords.size, 2);
+    assert.deepEqual(f.events, []);
+    assert.deepEqual(f.errors, []);
+  });
+
+  test(`one R path warning covers only mismatched sessions on ${platform}`, { timeout: 5000 }, async t => {
+    const { session } = require('../helpers/persistent-session.cjs');
+    const first = session(), second = session(), matching = session(), cancelled = session();
+    const entries = [first, second, matching, cancelled];
+    const f = await replayAttachmentFixture(t, entries, platform);
+    for (const entry of entries) {
+      if (entry !== matching) entry.terminal.options.rPath = '/previous/R';
+      f.persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+    }
+    const prompt = Promise.withResolvers(), answer = Promise.withResolvers();
+    f.vscode.window.showWarningMessage = message => {
+      f.warnings.push(message);
+      prompt.resolve();
+      return answer.promise;
+    };
+    f.setShutdown(async () => {});
+    const sessions = f.collectManagedPersistentSessions();
+    const attaching = f.attachPersistentSessions(sessions, f.context);
+    await prompt.promise;
+    const terminal = await f.created.get(matching.terminal.runtime.sessionId).promise;
+    terminal.attachment.runtimeReady = true;
+    terminal.attachment.ready();
+    assert.equal(f.warnings.length, 1);
+    assert.match(f.warnings[0], /3 selected/);
+    await f.detachPersistentSessions(sessions.filter(item => item.sessionId === cancelled.terminal.runtime.sessionId));
+    answer.resolve('Close R Sessions');
+    await attaching;
+    await Promise.all([...f.pendingTerminalCleanups]);
+    assert.deepEqual([...f.persistentSessionRecords.keys()], [matching, cancelled].map(entry => entry.terminal.runtime.sessionId));
+    assert.equal(f.launches.length, platform === 'win32' ? 1 : 0);
+    assert.deepEqual(f.errors, []);
+  });
+
+  test(`detach and deactivation preserve a pending restoration on ${platform}`, async t => {
+    const f = await fixture(t, [], { platform });
+    const entry = require('../helpers/persistent-session.cjs').session();
+    const record = lifecycleRecord(f, entry);
+    const sessions = f.collectManagedPersistentSessions();
+    record.rTerminal.attachment.runtimeReady = false;
+    record.rTerminal.exportPersistentState = () => assert.fail('pending view captured replay');
+    record.rTerminal.detachPersistentSession = () => 'pending';
+    await f.persistPersistentSessions();
+    await f.detachPersistentSessions(sessions);
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(f.events, []);
+    assert.equal(f.rTerminalToRecord.size, 0);
+    assert.ok(f.persistentSessionRecords.has(entry.terminal.runtime.sessionId));
+  });
+}
 
 test('selected Unix attachment requests only its optional replay', async t => {
   const f = await fixture(t, [], { platform: 'linux' }), entry = require('../helpers/persistent-session.cjs').session();
@@ -401,6 +469,7 @@ for (const reason of ['deactivation', 'registry disposal']) {
     let released = false;
     f.registry.prepareReattachment = () => { f.events.push('prepare'); return helper.promise; };
     const attaching = f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context);
+    await Promise.resolve();
     assert.deepEqual(f.events, ['prepare']);
     const cleanup = Promise.withResolvers();
     f.pendingTerminalCleanups.add(cleanup.promise);
@@ -431,7 +500,6 @@ test('pending cleanup stays inside management and retries only on explicit actio
 
 test('pending attachment keeps discovered replay out of the save pipeline', async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
   entry.runtimeOnly = true;
   entry.terminal.ui.replay.lines = [];
   const id = entry.terminal.runtime.sessionId;
@@ -462,7 +530,6 @@ test('pending attachment keeps discovered replay out of the save pipeline', asyn
 
 for (const path of ['manager prune', 'terminal close']) test(`natural exit immediately cleans replay through ${path}`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
   entry.live = false;
   const id = entry.terminal.runtime.sessionId;
   f.persistentSessionRecords.set(id, entry);
@@ -675,7 +742,6 @@ test('startup discovery failure is sanitized and does not block manual discovery
 
 for (const failure of [undefined, { message: 'Broker unavailable.' }]) test(`incomplete startup discovery reports once without blocking launch (failure=${!!failure})`, async t => {
   const f = await fixture(t, [], { discovery: { complete: false, failure } });
-  f.registry.hasLegacyPersistence = false;
   assert.equal(f.errors.length, 1);
   assert.match(f.errors[0], /Could not check all running R Console sessions/);
   assert.match(f.errors[0], /Manage Persistent Sessions.*refresh/i);
@@ -691,7 +757,6 @@ for (const failure of [undefined, { message: 'Broker unavailable.' }]) test(`inc
 test('deactivation suppresses a late startup shutdown offer', async t => {
   let release;
   const f = await fixture(t, [], { discover: () => new Promise(resolve => { release = resolve; }) });
-  f.registry.hasLegacyPersistence = false;
   await f.deactivate();
   release([require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 })]);
   await new Promise(resolve => setImmediate(resolve));
@@ -804,7 +869,8 @@ async function replayAttachmentFixture(t, entries, platform, respond) {
   }
   assert.equal(await registry.save(entries), true);
   class Terminal {
-    constructor(options, _path, state, _name, _history, attachment, _register, prepared) {
+    constructor(options, _path, state, _name, _history, attachment, register, prepared) {
+      assert.equal(register, undefined, 'restoring an existing session needs no startup registration');
       if (platform === 'win32') { assert.equal(prepared.credential.toString(), '01'.repeat(32)); prepared.release(); }
       this.options = options; this.state = state; this.attachment = attachment;
       created.get(state.runtime.sessionId).resolve(this);
