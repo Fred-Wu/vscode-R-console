@@ -511,6 +511,29 @@ test('confirmed Close removes already flushed items before replay helper dispatc
   assert.deepEqual(saved.map(item => item.terminal.runtime.sessionId), [second.terminal.runtime.sessionId]);
 });
 
+test('confirmed Close interrupts replay restoration at the key broker and releases the file for cleanup', async t => {
+  let alive = true;
+  const f = fixture(t, { './persistentSessionRegistry': { isProcessAlive: () => alive } });
+  const first = session(), writer = f.create();
+  await f.register(writer, [first]);
+  await writer.save([first]);
+  const started = Promise.withResolvers();
+  const reader = f.create((_identity, signal) => {
+    started.resolve(signal);
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  await reader.discover();
+  const restoring = assert.rejects(reader.restoreReplay(first), { name: 'AbortError' });
+  const signal = await started.promise;
+  const release = reader.beginClose(first);
+  assert.equal(signal.aborted, true);
+  alive = false;
+  await Promise.all([restoring, reader.removeEndedSession(first)]);
+  assert.equal(fs.existsSync(reader.replay.filePath(first.terminal.runtime)), false);
+  release();
+  assert.deepEqual(f.errors, []);
+});
+
 for (const cancellation of ['Close', 'completed Close', 'attachment abort', 'storage disposal']) {
   test(`replay restoration stops before decryption after ${cancellation} during its yield`, async t => {
     const f = fixture(t), first = session(), peer = session(), writer = f.create();

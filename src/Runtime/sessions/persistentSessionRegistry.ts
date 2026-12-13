@@ -654,7 +654,7 @@ export class PersistentSessionStorage {
     return identity ? this.replay.beginClose(identity) : () => {};
   }
 
-  async removeEndedSession(entry: PersistedConsoleRecord): Promise<void> {
+  async removeEndedSession(entry: { terminal: Pick<PersistedRTerminalState, "runtime"> }): Promise<void> {
     const identity = identityOf(entry);
     if (!identity || this.disposed) return;
     if (await this.replay.removeEndedSession(identity)) {

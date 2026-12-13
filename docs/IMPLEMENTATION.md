@@ -1433,7 +1433,11 @@ until a later explicit action succeeds.
 
 Ctrl+D on empty input, closing a console view, and the session manager share
 the confirmed permanent shutdown path. Confirmation cancels the selected sessions'
-pending attachment, replay captures, reads and writes. A cancelled write preserves
+pending attachment, replay captures, reads and writes. While the close prompt is
+open, R can continue evaluating or waiting for input. Closing during startup releases
+the console-owned attachment proxy and script. If runtime registration has begun,
+cleanup waits for both verified exit and completion of the registration write.
+A cancelled replay write preserves
 untouched replay and clears a partial file before a later read. Other sessions
 can finish saving their replay.
 

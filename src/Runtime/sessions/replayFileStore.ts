@@ -11,7 +11,7 @@ import { sessionFailure, SessionFailure } from "./sessionFailure";
 const FORMAT = "r-console-replay";
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_SESSIONS = 256;
-export type ReplayLoadKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer | undefined>;
+export type ReplayLoadKeyReader = (identity: SessionRegistryIdentity, signal?: AbortSignal) => Promise<Buffer | undefined>;
 export type ReplayCodec = {
   encode(record: unknown): unknown;
   decode(record: unknown, entry: PersistedConsoleRecord): PersistedConsoleRecord;
@@ -158,7 +158,7 @@ export class ReplayFileStore {
         const value = JSON.parse(contents.toString("utf8"));
         if (value?.format !== FORMAT || value.version !== 1 || value.pid !== identity.pid) throw new Error("Invalid replay identity");
         const iv = base64(value.iv, 12), tag = base64(value.tag, 16), ciphertext = base64(value.ciphertext);
-        key = await readKey(identity);
+        key = await readKey(identity, controller.signal);
         check();
         if (!key) return;
         if (key.length !== 32) throw new Error("Replay key unavailable");

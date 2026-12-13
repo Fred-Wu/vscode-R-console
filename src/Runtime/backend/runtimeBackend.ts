@@ -503,6 +503,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (isRuntimeSessionPid(state.reconnectInfo.pid)) {
       return isRuntimeSessionPidAlive(state.reconnectInfo.pid);
     }
+    if (state.startup && process.platform === "win32" && state.child?.exitCode === 0) return true;
     if (state.child) {
       return (
         state.child.exitCode === null &&

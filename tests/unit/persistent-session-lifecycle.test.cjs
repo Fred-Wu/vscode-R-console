@@ -491,6 +491,35 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) test(`en
   assert.deepEqual(f.events, outcome === 'runtime failure' ? [] : ['cleanup']);
 });
 
+test('confirmed close during registration waits for verified exit and removes the startup replay', async t => {
+  const runtime = require('../helpers/persistent-session.cjs').session().terminal.runtime;
+  const registration = Promise.withResolvers(), exit = Promise.withResolvers();
+  class StartingTerminal {
+    attachment = {};
+    constructor(_options, _path, _restore, _name, _history, _attachment, register) { this.register = register; }
+    onDidChangePid() { return { dispose() {} }; }
+    getPid() { return runtime.pid; }
+    isRunning() { return true; }
+    getTerminalName() { return 'R Console'; }
+    setVscodeRSessionTerminal() {}
+    getPersistentSessionMetadata() {}
+    forceClose() { return exit.promise; }
+  }
+  const f = await fixture(t, [], { Terminal: StartingTerminal });
+  f.registry.registerRuntime = () => registration.promise;
+  await f.createRTerminal(f.context);
+  const [terminal] = f.rTerminalToRecord.keys();
+  const registering = terminal.register(runtime);
+  const closing = terminal.requestPermanentClose();
+  assert.deepEqual(f.events, []);
+  exit.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, [], 'wait for any replay file still being created');
+  registration.resolve();
+  await Promise.all([registering, closing]);
+  assert.deepEqual(f.events, ['remove ' + runtime.sessionId]);
+});
+
 test('a new R process that exits before vscode-R is ready cleans up its own replay', async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
   const terminal = { attachment: {}, getPid() {}, onDidChangePid: () => ({ dispose() {} }),

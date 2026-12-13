@@ -45,6 +45,7 @@ type ConsoleRecord = {
   pid?: number;
   pidSubscription: vscode.Disposable;
   sessionId?: string;
+  cleanupStartupRegistration?: () => Promise<void>;
 };
 
 type ManagedPersistentSession = {
@@ -295,8 +296,15 @@ async function createRTerminal(
     folder: context.globalStorageUri.fsPath,
     state: context.globalState,
   }, undefined, (runtime, deadline) => {
-    if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-    return persistentRegistry.registerRuntime(runtime, options, deadline);
+    const registry = persistentRegistry;
+    if (!registry) return Promise.reject(new Error("Session registration storage is unavailable"));
+    const registration = registry.registerRuntime(runtime, options, deadline);
+    // Registration may create the replay file before the first authenticated prompt.
+    record.cleanupStartupRegistration = async () => {
+      await registration.catch(() => {});
+      await registry.removeEndedSession({ terminal: { runtime } });
+    };
+    return registration;
   });
   const record = createConsoleRecord(
     rTerminal,
@@ -1075,7 +1083,7 @@ function createConsoleRecord(
   rTerminal.requestPermanentClose = async () => { await closeConsoleRecordPermanently(record); };
 
   if (newSession) rTerminal.attachment.onRuntimeReady = () => {
-    attachedSession(record);
+    if (attachedSession(record)) record.cleanupStartupRegistration = undefined;
     rTerminal.attachment.onRuntimeReady = undefined;
   };
   const cleanupEndedSessions = (): void => {
@@ -1174,16 +1182,16 @@ async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boo
     await closeConfirmedSessions([session]);
     return !rTerminalToRecord.has(record.rTerminal);
   }
-  return shutDownConsoleRecord(record);
+  const closing = shutDownConsoleRecord(record);
+  trackTerminalCleanup(closing.then(() => {}));
+  return closing;
 }
 
 async function shutDownConsoleRecord(record: ConsoleRecord, selection?: WindowsRuntimeSelection): Promise<boolean> {
   const terminalToDispose = record.terminal;
   const entry = record.sessionId && persistentSessionRecords.get(record.sessionId);
   try {
-    const closing = record.rTerminal.forceClose(selection);
-    trackTerminalCleanup(closing);
-    await closing;
+    await record.rTerminal.forceClose(selection);
   } catch (error) {
     void vscode.window.showErrorMessage(`Could not close R Console: ${String(error)}. Its session record has been kept.`);
     return false;
@@ -1193,7 +1201,8 @@ async function shutDownConsoleRecord(record: ConsoleRecord, selection?: WindowsR
   if (terminalToDispose) {
     terminalToDispose.dispose();
   }
-  if (entry) await persistentRegistry?.removeEndedSession(entry);
+  if (record.cleanupStartupRegistration) await record.cleanupStartupRegistration();
+  else if (entry) await persistentRegistry?.removeEndedSession(entry);
   return true;
 }
 

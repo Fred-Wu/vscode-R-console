@@ -824,9 +824,7 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   close(): void {
-    if (this.mode === "reply") {
-      this.interruptR();
-    }
+    // VS Code closes the view before the extension can ask for confirmation.
   }
 
   setDimensions(dimensions: vscode.TerminalDimensions): void {
@@ -2984,6 +2982,9 @@ export class RTerminal implements vscode.Pseudoterminal {
       return this.extensionResourcesDisposePromise;
     }
     this.attachment?.cancel();
+    if (this.mode === "starting" && !this.rProcess && !this.restoringPersistentSession) {
+      closeRuntimeVscodeRIntegration(this.runtimeHost());
+    }
     this.cancelPendingSubmissions();
     this.rHistory.dispose();
     disposeRuntimeVscodeRIntegrationUi(this.runtimeHost());

@@ -437,3 +437,13 @@ for (const mode of ['ready', 'executing', 'reply']) test(`Ctrl+D while ${mode} r
   await started.promise;
   finish.resolve(); await settle();
 });
+
+test('closing a terminal view preserves the pending readline reply during confirmation', () => {
+  const { terminal, commands } = createTerminal();
+  terminal.mode = 'reply';
+  terminal.inputState.insertText('unfinished answer');
+  terminal.close();
+  assert.deepEqual(commands, []);
+  assert.equal(terminal.mode, 'reply');
+  assert.equal(terminal.inputState.text, 'unfinished answer');
+});
