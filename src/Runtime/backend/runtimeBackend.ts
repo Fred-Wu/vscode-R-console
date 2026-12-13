@@ -242,7 +242,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       state.child.on("exit", (code) => {
         if (process.platform === "win32" && code === 0) return;
         if (
-          !state.explicitClose &&
           isRuntimeSessionPid(state.reconnectInfo.pid) &&
           isRuntimeSessionPidAlive(state.reconnectInfo.pid)
         ) {
@@ -250,6 +249,8 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         }
         // Retire any socket-close check waiting for this process-exit event.
         state.attachGeneration += 1;
+        state.initialCredential?.fill(0);
+        state.initialCredential = undefined;
         if (state.socket && !state.socket.destroyed) {
           state.socket.destroy();
         }
@@ -664,8 +665,10 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       state.preparedConnection?.credential.fill(0);
       state.preparedConnection?.release();
       state.preparedConnection = undefined;
-      state.initialCredential?.fill(0);
-      state.initialCredential = undefined;
+      if (state.attachGeneration === generation) {
+        state.initialCredential?.fill(0);
+        state.initialCredential = undefined;
+      }
     }
   }
 
@@ -939,8 +942,10 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     const state = this.sessionStates.get(session);
     if (!state) throw new Error("Runtime identity unavailable; the session record has been kept.");
     const startup = state.startup;
-    const credential = state.initialCredential;
-    state.initialCredential = undefined;
+    // Shutdown takes over the launch credential from the pending attachment.
+    // Its late registration result must neither disconnect the console nor erase the credential.
+    if (state.initialCredential) state.attachGeneration++;
+    let startupAccess: RuntimeAccess | undefined;
     let pid = state.reconnectInfo.pid;
     state.explicitClose = true;
     state.pendingConnect?.abort();
@@ -951,14 +956,17 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       // A queued launch checks explicitClose before spawning. A spawned Windows
       // launcher publishes the real embedded R PID through the startup pipe.
       if (startup && !state.child) return;
-      const connection = startup && (await startup).runtime;
-      pid ??= connection?.pid;
+      if (startup) state.reconnectInfo = (await startup).runtime;
+      pid = state.reconnectInfo.pid;
       if (!isRuntimeSessionPid(pid)) throw new Error("Runtime identity unavailable; the session record has been kept.");
       if (!isRuntimeSessionPidAlive(pid)) return;
+      if (state.initialCredential && isSessionConnectionInfo(state.reconnectInfo)) {
+        startupAccess = { info: state.reconnectInfo, credential: state.initialCredential };
+      }
       const attempted = process.platform === "win32" && state.socket && !state.socket.destroyed;
       if (!this.writeFrame(state, encodeShutdownFrame(), true)) {
         if (attempted) throw new Error("Could not confirm runtime shutdown.");
-        await this.shutdownDetachedSession(state, selection, connection && credential ? { info: connection, credential } : undefined);
+        await this.shutdownDetachedSession(state, selection, startupAccess);
       }
       const deadline = Date.now() + 5000;
       while (isRuntimeSessionPidAlive(pid)) {
@@ -968,13 +976,20 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     } catch (error) {
       if (!isRuntimeSessionPidAlive(pid)) return;
       state.explicitClose = false;
-      if (!state.socket || state.socket.destroyed) state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
+      if (!startupAccess && (!state.socket || state.socket.destroyed)) {
+        state.handlers?.onError?.(error instanceof Error ? error : new Error(String(error)));
+      }
       throw error;
-    } finally { credential?.fill(0); }
+    } finally {
+      if (!startupAccess || state.explicitClose) {
+        state.initialCredential?.fill(0);
+        state.initialCredential = undefined;
+      }
+    }
   }
 
   private async shutdownDetachedSession(state: BackendSessionState, selection?: WindowsRuntimeSelection,
-    startup?: { info: RuntimeSessionReconnectInfo; credential: Buffer }): Promise<void> {
+    startup?: RuntimeAccess): Promise<void> {
     let prepared: RuntimeAccess | undefined;
     let socket: net.Socket;
     try {
@@ -984,7 +999,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       }
       const info = startup?.info ?? prepared?.info ?? await readSessionConnection(state.reconnectInfo.sessionId, state.reconnectInfo.pid);
       assertBackendProtocolVersion(info.protocolVersion);
-      socket = await this.connectSocket(info, startup?.credential ?? prepared?.credential);
+      socket = await this.connectSocket(info, startup ? Buffer.from(startup.credential) : prepared?.credential);
     } finally { prepared?.credential.fill(0); }
     try {
       await new Promise<void>(resolve => {

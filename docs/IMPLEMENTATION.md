@@ -1435,7 +1435,10 @@ Ctrl+D on empty input, closing a console view, and the session manager share
 the confirmed permanent shutdown path. Confirmation cancels the selected sessions'
 pending attachment, replay captures, reads and writes. While the close prompt is
 open, R can continue evaluating or waiting for input. Closing during startup releases
-the console-owned attachment proxy and script. If runtime registration has begun,
+the console-owned attachment proxy and script. If shutdown fails before the first
+runtime connection completes, the console retains the host PID, endpoint and launch
+credential. A subsequent Close can authenticate directly with that host, then erase
+the credential once it verifies the host has exited. If runtime registration has begun,
 cleanup waits for both verified exit and completion of the registration write.
 A cancelled replay write preserves
 untouched replay and clears a partial file before a later read. Other sessions

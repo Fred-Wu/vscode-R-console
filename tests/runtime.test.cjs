@@ -883,6 +883,68 @@ for (const shutdown of ['quit', 'manager', 'forced']) test(`${shutdown} shutdown
   assert.equal(endpoints.some(endpoint => fs.existsSync(endpoint)), false, 'completed cleanup must unlink the broker');
 });
 
+test('failed startup shutdown keeps the live runtime for an explicit retry', { timeout: 30000 }, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const { createTerminal, deferred, runtime } = require('./helpers/submission-terminal.cjs');
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const registering = deferred(), releaseRegistration = deferred();
+  const handle = backend.start([rPath, '--vanilla', '--quiet'], {
+    cwd: os.tmpdir(), env: { ...process.env, R_HOME: rHome },
+    async registerRuntime(info) {
+      registering.resolve(info);
+      await releaseRegistration.promise;
+      throw new Error('Registration did not complete');
+    },
+  });
+  const { startup, initialCredential } = backend.sessionStates.get(handle);
+  t.after(async () => {
+    releaseRegistration.resolve();
+    backend.detach(handle);
+    const { runtime } = await startup;
+    if (isProcessAlive(runtime.pid)) process.kill(runtime.pid, 'SIGKILL');
+  });
+  const { terminal } = createTerminal();
+  terminal.runtimeBackend = backend;
+  terminal.rProcess = handle;
+  terminal.mode = 'starting';
+  terminal.sessionHostConnected = false;
+  terminal.attachment = new SessionAttachment();
+  let cleanups = 0;
+  terminal.releaseExtensionResources = async () => { cleanups++; };
+  terminal.terminalState = { dispose() {} };
+  const attach = t.mock.method(backend, 'attachSocket');
+  runtime.attachRuntimeSession(terminal.runtimeHostAdapter, true, true);
+  const { pid } = await registering.promise;
+
+  // Route only the first shutdown handshake to a peer that closes immediately.
+  const peer = net.createServer(socket => socket.end());
+  await new Promise(resolve => peer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => peer.close(resolve)));
+  const connect = backend.connectSocket.bind(backend);
+  const attempts = t.mock.method(backend, 'connectSocket');
+  attempts.mock.mockImplementationOnce((info, credential) => connect({ ...info, port: peer.address().port }, credential));
+  await assert.rejects(terminal.forceClose(), /closed before mutual authentication/);
+  releaseRegistration.resolve();
+  await attach.mock.calls[0].result;
+  assert.equal(isProcessAlive(pid), true);
+  assert.equal(terminal.rProcess, handle, 'the failed shutdown must retain the terminal runtime handle');
+  assert.equal(terminal.isRunning(), true);
+  assert.equal(backend.getReconnectInfo(handle), undefined);
+  assert.equal(cleanups, 0);
+
+  await terminal.forceClose({ prepare: () => assert.fail('startup retry must not need the Windows registry') });
+  assert.equal(attempts.mock.callCount(), 2);
+  assert.ok(attempts.mock.calls[1].arguments[1], 'retry must use the launch credential');
+  assert.equal(isProcessAlive(pid), false);
+  assert.ok(initialCredential.every(byte => byte === 0), 'verified shutdown must erase the launch credential');
+  assert.equal(terminal.rProcess, null);
+  assert.equal(cleanups, 1);
+});
+
 for (const scenario of ['nested input', 'detached busy', 'startup']) test(`confirmed shutdown stops R during ${scenario}`, {
   timeout: 30000,
 }, async t => {
