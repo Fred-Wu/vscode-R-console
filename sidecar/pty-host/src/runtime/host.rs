@@ -1,3 +1,102 @@
+use crate::protocol::{DialogResult, PromptKind};
+#[cfg(any(unix, windows))]
+use crate::runtime::console_input::ConsoleInput;
+use crate::runtime::member_inspection::MemberQuery;
+use std::collections::VecDeque;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shutdown {
+    TransportClosed,
+    Confirmed,
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Default)]
+struct SharedState {
+    pending_commands: VecDeque<PendingCommand>,
+    active_submission_lines: VecDeque<Vec<u8>>,
+    pending_fragment: Option<ConsoleInput>,
+    pending_fragment_from_nested: bool,
+    pending_dialog_result: Option<DialogResult>,
+    pending_width: Option<u16>,
+    current_width: Option<u16>,
+    startup_input_pending: bool,
+    busy: bool,
+    interrupt_requested: bool,
+    suppress_idle_event_pump: bool,
+    top_level_recovery_pending: Option<TopLevelRecovery>,
+    top_level_recovery_active: bool,
+    shutdown: Option<Shutdown>,
+    wait_state: Option<StoredWaitState>,
+}
+
+#[derive(Clone, Copy)]
+enum TopLevelRecovery {
+    ParseNull,
+    RecoverFromInterrupt,
+}
+
+#[derive(Clone)]
+enum StoredWaitState {
+    TopLevel(PromptKind),
+    Nested(String),
+}
+
+enum PendingCommand {
+    Submit(VecDeque<Vec<u8>>),
+    Reply(Vec<u8>),
+    ParseStatus { request_id: u32, code: String },
+    MemberNames { request_id: u32, query: MemberQuery, queued_at: Instant },
+}
+
+#[cfg(any(unix, windows))]
+struct HostRuntime {
+    output: crate::protocol::OutputSink,
+    state: std::sync::Mutex<SharedState>,
+    cv: std::sync::Condvar,
+    clean_temp_dir: Option<unsafe extern "C" fn()>,
+}
+
+#[cfg(any(unix, windows))]
+impl HostRuntime {
+    // Return whether busy R needs a platform interrupt in addition to the wakeup.
+    fn begin_shutdown(&self, reason: Shutdown) -> bool {
+        if reason == Shutdown::Confirmed {
+            arm_shutdown_deadline();
+        }
+        let mut state = self.state.lock().expect("host state lock poisoned");
+        if state.shutdown == Some(Shutdown::Confirmed) {
+            return false;
+        }
+        state.shutdown = Some(reason);
+        if reason == Shutdown::Confirmed {
+            // Drop all unread input before waking R, including the remainder
+            // of a multiline submission or a line split across buffer refills.
+            state.pending_commands.clear();
+            state.active_submission_lines.clear();
+            state.pending_fragment = None;
+            state.pending_fragment_from_nested = false;
+            state.pending_dialog_result = None;
+            state.top_level_recovery_pending = None;
+        }
+        self.cv.notify_all();
+        // The nested reader exits in its callback. An interrupt could instead
+        // run an R handler before the callback observes the shutdown.
+        state.busy && !(reason == Shutdown::Confirmed
+            && matches!(state.wait_state, Some(StoredWaitState::Nested(_))))
+    }
+
+    // Called on R's main thread after releasing the host lock. Returning EOF
+    // can resume an expression that masks interrupts or catches the interrupt.
+    unsafe fn exit_during_input(&self) -> ! {
+        if let Some(clean_temp_dir) = self.clean_temp_dir {
+            clean_temp_dir();
+        }
+        std::process::exit(0);
+    }
+}
+
 // User code can mask interrupts or block inside native code. Bound a confirmed close
 // in the host that received it, without signalling a process by its saved PID.
 #[cfg(any(unix, windows))]
@@ -21,6 +120,7 @@ pub(crate) fn run(_args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
 #[cfg(unix)]
 mod unix_host {
+    use super::{HostRuntime, PendingCommand, SharedState, Shutdown, StoredWaitState, TopLevelRecovery};
     use crate::runtime::console_input::ConsoleInput;
     use crate::runtime::library_paths::{self, LibraryPathsApi};
     use crate::runtime::member_inspection::{self, InspectorApi, MemberQuery};
@@ -127,6 +227,7 @@ mod unix_host {
         r_running_as_main_program: Option<*mut c_int>,
         r_interrupts_pending: Option<*mut c_int>,
         r_check_user_interrupt: Option<CheckUserInterruptFn>,
+        r_clean_temp_dir: Option<unsafe extern "C" fn()>,
         r_process_events: Option<ProcessEventsFn>,
         r_run_pending_finalizers: Option<RunPendingFinalizersFn>,
         r_check_activity: CheckActivityFn,
@@ -147,50 +248,6 @@ mod unix_host {
         r_nil_value_ptr: *mut Sexp,
         library_paths_api: LibraryPathsApi,
         inspector_api: Option<InspectorApi>,
-    }
-
-    struct HostRuntime {
-        output: OutputSink,
-        state: Mutex<SharedState>,
-        cv: Condvar,
-    }
-
-    #[derive(Default)]
-    struct SharedState {
-        pending_commands: VecDeque<PendingCommand>,
-        active_submission_lines: VecDeque<Vec<u8>>,
-        pending_fragment: Option<ConsoleInput>,
-        pending_fragment_from_nested: bool,
-        pending_dialog_result: Option<DialogResult>,
-        pending_width: Option<u16>,
-        current_width: Option<u16>,
-        startup_input_pending: bool,
-        busy: bool,
-        interrupt_requested: bool,
-        suppress_idle_event_pump: bool,
-        top_level_recovery_pending: Option<TopLevelRecovery>,
-        top_level_recovery_active: bool,
-        shutdown_requested: bool,
-        wait_state: Option<StoredWaitState>,
-    }
-
-    #[derive(Clone, Copy)]
-    enum TopLevelRecovery {
-        ParseNull,
-        RecoverFromInterrupt,
-    }
-
-    #[derive(Clone)]
-    enum StoredWaitState {
-        TopLevel(PromptKind),
-        Nested(String),
-    }
-
-    enum PendingCommand {
-        Submit(VecDeque<Vec<u8>>),
-        Reply(Vec<u8>),
-        ParseStatus { request_id: u32, code: String },
-        MemberNames { request_id: u32, query: MemberQuery, queued_at: Instant },
     }
 
     enum WaitKind {
@@ -308,6 +365,7 @@ mod unix_host {
                     ..SharedState::default()
                 }),
                 cv: Condvar::new(),
+                clean_temp_dir: api.r_clean_temp_dir,
             })
             .map_err(|_| "host runtime already initialized")?;
         start_command_reader(_registry_key.is_some(), startup_writer);
@@ -366,12 +424,12 @@ mod unix_host {
                 match read_next_command(&mut locked) {
                     Ok(Some(command)) => handle_command(command),
                     Ok(None) => {
-                        request_shutdown();
+                        request_shutdown(Shutdown::TransportClosed);
                         break;
                     }
                     Err(error) => {
                         emit_host_error(&format!("backend command read failed: {error}"));
-                        request_shutdown();
+                        request_shutdown(Shutdown::TransportClosed);
                         break;
                     }
                 }
@@ -391,7 +449,7 @@ mod unix_host {
                 Ok(value) if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) => value,
                 _ => {
                     emit_host_error("backend session authentication token is missing or invalid");
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             };
@@ -399,13 +457,13 @@ mod unix_host {
                 Ok(listener) => listener,
                 Err(error) => {
                     emit_host_error(&format!("backend session server bind failed: {error}"));
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             };
             if let Err(error) = listener.set_nonblocking(true) {
                 emit_host_error(&format!("backend session server setup failed: {error}"));
-                request_shutdown();
+                request_shutdown(Shutdown::TransportClosed);
                 return;
             }
 
@@ -413,7 +471,7 @@ mod unix_host {
                 Ok(addr) => addr.port(),
                 Err(error) => {
                     emit_host_error(&format!("backend session server address failed: {error}"));
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             };
@@ -421,7 +479,7 @@ mod unix_host {
             if let Some(mut writer) = startup_writer {
                 let connection = crate::sessions::registry_key::connection_json(&session_id, port);
                 if writeln!(writer, "{{\"persistent\":{persistent},\"runtime\":{connection}}}").is_err() {
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             }
@@ -459,7 +517,7 @@ mod unix_host {
                             emit_host_error(&format!(
                                 "backend session stream setup failed: {error}"
                             ));
-                            request_shutdown();
+                            request_shutdown(Shutdown::TransportClosed);
                             break;
                         }
                         let writer = match stream.try_clone() {
@@ -468,7 +526,7 @@ mod unix_host {
                                 emit_host_error(&format!(
                                     "backend session stream clone failed: {error}"
                                 ));
-                                request_shutdown();
+                                request_shutdown(Shutdown::TransportClosed);
                                 break;
                             }
                         };
@@ -481,7 +539,7 @@ mod unix_host {
                             emit_host_error(&format!(
                                 "backend session writer setup failed: {error}"
                             ));
-                            request_shutdown();
+                            request_shutdown(Shutdown::TransportClosed);
                             break;
                         }
                         if let Some(runtime) = host_runtime() {
@@ -545,7 +603,7 @@ mod unix_host {
                         if !client_connected.load(Ordering::SeqCst) {
                             if let Some(deadline) = disconnect_deadline {
                                 if Instant::now() >= deadline {
-                                    request_shutdown();
+                                    request_shutdown(Shutdown::TransportClosed);
                                     break;
                                 }
                             }
@@ -554,7 +612,7 @@ mod unix_host {
                     }
                     Err(error) => {
                         emit_host_error(&format!("backend session accept failed: {error}"));
-                        request_shutdown();
+                        request_shutdown(Shutdown::TransportClosed);
                         break;
                     }
                 }
@@ -625,7 +683,7 @@ mod unix_host {
                     .state
                     .lock()
                     .expect("host state lock poisoned")
-                    .shutdown_requested
+                    .shutdown.is_some()
             })
             .unwrap_or(false)
     }
@@ -641,16 +699,14 @@ mod unix_host {
             IncomingCommand::MemberNames { request_id, query } => queue_member_names(request_id, query),
             IncomingCommand::Interrupt => request_interrupt(),
             IncomingCommand::SetWidth { columns } => queue_set_width(columns),
-            IncomingCommand::Shutdown => {
-                super::arm_shutdown_deadline();
-                request_shutdown();
-            }
+            IncomingCommand::Shutdown => request_shutdown(Shutdown::Confirmed),
         }
     }
 
     fn queue_submit(code: String) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             // A submission supersedes pending completion work, not vice versa.
             let cancelled = discard_queued_member_requests(&mut state);
@@ -669,6 +725,7 @@ mod unix_host {
     fn queue_reply(text: String) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             state.pending_commands.push_back(PendingCommand::Reply(
                 normalize_reply_text(&text).into_bytes(),
@@ -680,6 +737,7 @@ mod unix_host {
     fn queue_dialog_result(result: DialogResult) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             state.pending_dialog_result = Some(result);
             runtime.cv.notify_all();
@@ -689,6 +747,7 @@ mod unix_host {
     fn queue_parse_status(request_id: u32, code: String) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             let cancelled = enqueue_parse_status(&mut state, request_id, code);
             runtime.cv.notify_all();
@@ -728,7 +787,7 @@ mod unix_host {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
         let cancelled = discard_queued_member_requests(&mut state);
-        let idle = !state.busy && !state.shutdown_requested &&
+        let idle = !state.busy && state.shutdown.is_none() &&
             !state.startup_input_pending && state.active_submission_lines.is_empty() &&
             state.pending_fragment.is_none() &&
             matches!(state.wait_state.as_ref(), Some(StoredWaitState::TopLevel(PromptKind::Main))) &&
@@ -799,16 +858,8 @@ mod unix_host {
         }
     }
 
-    fn request_shutdown() {
-        let mut should_interrupt = false;
-        if let Some(runtime) = host_runtime() {
-            let mut state = runtime.state.lock().expect("host state lock poisoned");
-            state.shutdown_requested = true;
-            should_interrupt = state.busy;
-            runtime.cv.notify_all();
-        }
-
-        if should_interrupt {
+    fn request_shutdown(reason: Shutdown) {
+        if host_runtime().is_some_and(|runtime| runtime.begin_shutdown(reason)) {
             set_r_interrupts_pending(true);
             signal_r_interrupt();
         }
@@ -819,7 +870,7 @@ mod unix_host {
             return false;
         };
         let state = runtime.state.lock().expect("host state lock poisoned");
-        if !state.interrupt_requested && !state.shutdown_requested {
+        if !state.interrupt_requested && state.shutdown.is_none() {
             return false;
         }
         set_r_interrupts_pending(true);
@@ -950,7 +1001,7 @@ mod unix_host {
                 return Some(result);
             }
 
-            if state.shutdown_requested || state.interrupt_requested {
+            if state.shutdown.is_some() || state.interrupt_requested {
                 return None;
             }
 
@@ -1055,9 +1106,13 @@ mod unix_host {
         let mut state = runtime.state.lock().expect("host state lock poisoned");
 
         loop {
-            if state.shutdown_requested {
+            if let Some(reason) = state.shutdown {
                 state.wait_state = None;
                 if matches!(wait_kind, WaitKind::Nested(_)) {
+                    if reason == Shutdown::Confirmed {
+                        drop(state);
+                        runtime.exit_during_input();
+                    }
                     READ_CONSOLE_INTERRUPTED.store(true, Ordering::Relaxed);
                     let _ = runtime.output.emit_input_end();
                     let _ = runtime.output.emit_output_flush();
@@ -1191,7 +1246,7 @@ mod unix_host {
                 .wait_timeout(state, EVENT_POLL_INTERVAL)
                 .expect("host state lock poisoned");
             state = next_state;
-            if timeout.timed_out() {
+            if timeout.timed_out() && state.shutdown.is_none() {
                 if matches!(wait_kind, WaitKind::TopLevel(_)) && state.suppress_idle_event_pump {
                     continue;
                 }
@@ -1238,7 +1293,7 @@ mod unix_host {
                 state.busy = value != 0;
                 if value != 0 {
                     state.wait_state = None;
-                    should_signal = state.interrupt_requested || state.shutdown_requested;
+                    should_signal = state.interrupt_requested || state.shutdown.is_some();
                 } else {
                     if state.top_level_recovery_active {
                         state.top_level_recovery_active = false;
@@ -1716,6 +1771,7 @@ mod unix_host {
                 ),
                 r_interrupts_pending: load_optional_global(&library, b"R_interrupts_pending\0"),
                 r_check_user_interrupt: load_optional_function(&library, b"R_CheckUserInterrupt\0"),
+                r_clean_temp_dir: load_optional_function(&library, b"R_CleanTempDir\0"),
                 r_process_events: load_optional_function(&library, b"R_ProcessEvents\0"),
                 r_run_pending_finalizers: load_optional_function(
                     &library,
@@ -1952,6 +2008,7 @@ mod unix_host {
 
 #[cfg(windows)]
 mod windows_host {
+    use super::{HostRuntime, PendingCommand, SharedState, Shutdown, StoredWaitState, TopLevelRecovery};
     use crate::runtime::console_input::ConsoleInput;
     use crate::runtime::library_paths::{self, LibraryPathsApi};
     use crate::runtime::member_inspection::{self, InspectorApi, MemberQuery};
@@ -2151,6 +2208,7 @@ mod windows_host {
         locale_cp: Option<*mut c_int>,
         r_interrupts_pending: Option<*mut c_int>,
         r_check_user_interrupt: Option<CheckUserInterruptFn>,
+        r_clean_temp_dir: Option<unsafe extern "C" fn()>,
         r_cstack_limit: Option<*mut usize>,
         character_mode: Option<*mut c_int>,
         ptr_r_choose_file: Option<*mut Option<ChooseFileFn>>,
@@ -2175,50 +2233,6 @@ mod windows_host {
         _r_home_storage: Option<CString>,
         _user_home_storage: Option<CString>,
         _argv_storage: Vec<CString>,
-    }
-
-    struct HostRuntime {
-        output: OutputSink,
-        state: Mutex<SharedState>,
-        cv: Condvar,
-    }
-
-    #[derive(Default)]
-    struct SharedState {
-        pending_commands: VecDeque<PendingCommand>,
-        active_submission_lines: VecDeque<Vec<u8>>,
-        pending_fragment: Option<ConsoleInput>,
-        pending_fragment_from_nested: bool,
-        pending_dialog_result: Option<DialogResult>,
-        pending_width: Option<u16>,
-        current_width: Option<u16>,
-        startup_input_pending: bool,
-        busy: bool,
-        interrupt_requested: bool,
-        suppress_idle_event_pump: bool,
-        top_level_recovery_pending: Option<TopLevelRecovery>,
-        top_level_recovery_active: bool,
-        shutdown_requested: bool,
-        wait_state: Option<StoredWaitState>,
-    }
-
-    #[derive(Clone, Copy)]
-    enum TopLevelRecovery {
-        ParseNull,
-        RecoverFromInterrupt,
-    }
-
-    #[derive(Clone)]
-    enum StoredWaitState {
-        TopLevel(PromptKind),
-        Nested(String),
-    }
-
-    enum PendingCommand {
-        Submit(VecDeque<Vec<u8>>),
-        Reply(Vec<u8>),
-        ParseStatus { request_id: u32, code: String },
-        MemberNames { request_id: u32, query: MemberQuery, queued_at: Instant },
     }
 
     enum WaitKind {
@@ -2339,6 +2353,7 @@ mod windows_host {
                     ..SharedState::default()
                 }),
                 cv: Condvar::new(),
+                clean_temp_dir: api.r_clean_temp_dir,
             })
             .map_err(|_| "host runtime already initialized")?;
         start_command_reader(_registry_key.is_some(), startup_writer);
@@ -2397,12 +2412,12 @@ mod windows_host {
                 match read_next_command(&mut locked) {
                     Ok(Some(command)) => handle_command(command),
                     Ok(None) => {
-                        request_shutdown();
+                        request_shutdown(Shutdown::TransportClosed);
                         break;
                     }
                     Err(error) => {
                         emit_host_error(&format!("backend command read failed: {error}"));
-                        request_shutdown();
+                        request_shutdown(Shutdown::TransportClosed);
                         break;
                     }
                 }
@@ -2422,7 +2437,7 @@ mod windows_host {
                 Ok(value) if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) => value,
                 _ => {
                     emit_host_error("backend session authentication token is missing or invalid");
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             };
@@ -2430,13 +2445,13 @@ mod windows_host {
                 Ok(listener) => listener,
                 Err(error) => {
                     emit_host_error(&format!("backend session server bind failed: {error}"));
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             };
             if let Err(error) = listener.set_nonblocking(true) {
                 emit_host_error(&format!("backend session server setup failed: {error}"));
-                request_shutdown();
+                request_shutdown(Shutdown::TransportClosed);
                 return;
             }
 
@@ -2444,7 +2459,7 @@ mod windows_host {
                 Ok(addr) => addr.port(),
                 Err(error) => {
                     emit_host_error(&format!("backend session server address failed: {error}"));
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             };
@@ -2452,7 +2467,7 @@ mod windows_host {
             if let Some(mut writer) = startup_writer {
                 let connection = crate::sessions::registry_key::connection_json(&session_id, port);
                 if writeln!(writer, "{{\"persistent\":{persistent},\"runtime\":{connection}}}").is_err() {
-                    request_shutdown();
+                    request_shutdown(Shutdown::TransportClosed);
                     return;
                 }
             }
@@ -2490,7 +2505,7 @@ mod windows_host {
                             emit_host_error(&format!(
                                 "backend session stream setup failed: {error}"
                             ));
-                            request_shutdown();
+                            request_shutdown(Shutdown::TransportClosed);
                             break;
                         }
                         let writer = match stream.try_clone() {
@@ -2499,7 +2514,7 @@ mod windows_host {
                                 emit_host_error(&format!(
                                     "backend session stream clone failed: {error}"
                                 ));
-                                request_shutdown();
+                                request_shutdown(Shutdown::TransportClosed);
                                 break;
                             }
                         };
@@ -2512,7 +2527,7 @@ mod windows_host {
                             emit_host_error(&format!(
                                 "backend session writer setup failed: {error}"
                             ));
-                            request_shutdown();
+                            request_shutdown(Shutdown::TransportClosed);
                             break;
                         }
                         if let Some(runtime) = host_runtime() {
@@ -2576,7 +2591,7 @@ mod windows_host {
                         if !client_connected.load(Ordering::SeqCst) {
                             if let Some(deadline) = disconnect_deadline {
                                 if Instant::now() >= deadline {
-                                    request_shutdown();
+                                    request_shutdown(Shutdown::TransportClosed);
                                     break;
                                 }
                             }
@@ -2585,7 +2600,7 @@ mod windows_host {
                     }
                     Err(error) => {
                         emit_host_error(&format!("backend session accept failed: {error}"));
-                        request_shutdown();
+                        request_shutdown(Shutdown::TransportClosed);
                         break;
                     }
                 }
@@ -2656,7 +2671,7 @@ mod windows_host {
                     .state
                     .lock()
                     .expect("host state lock poisoned")
-                    .shutdown_requested
+                    .shutdown.is_some()
             })
             .unwrap_or(false)
     }
@@ -2672,16 +2687,14 @@ mod windows_host {
             IncomingCommand::MemberNames { request_id, query } => queue_member_names(request_id, query),
             IncomingCommand::Interrupt => request_interrupt(),
             IncomingCommand::SetWidth { columns } => queue_set_width(columns),
-            IncomingCommand::Shutdown => {
-                super::arm_shutdown_deadline();
-                request_shutdown();
-            }
+            IncomingCommand::Shutdown => request_shutdown(Shutdown::Confirmed),
         }
     }
 
     fn queue_submit(code: String) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             // A submission supersedes pending completion work, not vice versa.
             let cancelled = discard_queued_member_requests(&mut state);
@@ -2700,6 +2713,7 @@ mod windows_host {
     fn queue_reply(text: String) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             state
                 .pending_commands
@@ -2713,6 +2727,7 @@ mod windows_host {
     fn queue_dialog_result(result: DialogResult) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             state.pending_dialog_result = Some(result);
             runtime.cv.notify_all();
@@ -2722,6 +2737,7 @@ mod windows_host {
     fn queue_parse_status(request_id: u32, code: String) {
         if let Some(runtime) = host_runtime() {
             let mut state = runtime.state.lock().expect("host state lock poisoned");
+            if state.shutdown.is_some() { return; }
             state.suppress_idle_event_pump = false;
             let cancelled = enqueue_parse_status(&mut state, request_id, code);
             runtime.cv.notify_all();
@@ -2761,7 +2777,7 @@ mod windows_host {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
         let cancelled = discard_queued_member_requests(&mut state);
-        let idle = !state.busy && !state.shutdown_requested &&
+        let idle = !state.busy && state.shutdown.is_none() &&
             !state.startup_input_pending && state.active_submission_lines.is_empty() &&
             state.pending_fragment.is_none() &&
             matches!(state.wait_state.as_ref(), Some(StoredWaitState::TopLevel(PromptKind::Main))) &&
@@ -2827,16 +2843,8 @@ mod windows_host {
         set_r_interrupts_pending(true);
     }
 
-    fn request_shutdown() {
-        let mut should_interrupt = false;
-        if let Some(runtime) = host_runtime() {
-            let mut state = runtime.state.lock().expect("host state lock poisoned");
-            state.shutdown_requested = true;
-            should_interrupt = state.busy;
-            runtime.cv.notify_all();
-        }
-
-        if should_interrupt {
+    fn request_shutdown(reason: Shutdown) {
+        if host_runtime().is_some_and(|runtime| runtime.begin_shutdown(reason)) {
             set_r_interrupts_pending(true);
         }
     }
@@ -2846,7 +2854,7 @@ mod windows_host {
             return false;
         };
         let state = runtime.state.lock().expect("host state lock poisoned");
-        if !state.interrupt_requested && !state.shutdown_requested {
+        if !state.interrupt_requested && state.shutdown.is_none() {
             return false;
         }
         set_r_interrupts_pending(true);
@@ -2969,7 +2977,7 @@ mod windows_host {
                 return Some(result);
             }
 
-            if state.shutdown_requested || state.interrupt_requested {
+            if state.shutdown.is_some() || state.interrupt_requested {
                 return None;
             }
 
@@ -3127,9 +3135,13 @@ mod windows_host {
         let mut state = runtime.state.lock().expect("host state lock poisoned");
 
         loop {
-            if state.shutdown_requested {
+            if let Some(reason) = state.shutdown {
                 state.wait_state = None;
                 if matches!(wait_kind, WaitKind::Nested(_)) {
+                    if reason == Shutdown::Confirmed {
+                        drop(state);
+                        runtime.exit_during_input();
+                    }
                     READ_CONSOLE_INTERRUPTED.store(true, Ordering::Relaxed);
                     let _ = runtime.output.emit_input_end();
                     let _ = runtime.output.emit_output_flush();
@@ -3263,7 +3275,7 @@ mod windows_host {
                 .wait_timeout(state, EVENT_POLL_INTERVAL)
                 .expect("host state lock poisoned");
             state = next_state;
-            if timeout.timed_out() {
+            if timeout.timed_out() && state.shutdown.is_none() {
                 if matches!(wait_kind, WaitKind::TopLevel(_)) && state.suppress_idle_event_pump {
                     continue;
                 }
@@ -3336,7 +3348,7 @@ mod windows_host {
                 } else {
                     state.wait_state = None;
                 }
-                should_preserve_interrupt = value != 0 && (state.interrupt_requested || state.shutdown_requested);
+                should_preserve_interrupt = value != 0 && (state.interrupt_requested || state.shutdown.is_some());
             }
             if should_preserve_interrupt {
                 set_r_interrupts_pending(true);
@@ -4205,6 +4217,7 @@ mod windows_host {
                 r_interrupts_pending: load_optional_global(&library, b"UserBreak\0")
                     .or_else(|| load_optional_global(&library, b"R_interrupts_pending\0")),
                 r_check_user_interrupt: load_optional_function(&library, b"R_CheckUserInterrupt\0"),
+                r_clean_temp_dir: load_optional_function(&library, b"R_CleanTempDir\0"),
                 r_cstack_limit: load_optional_global(&library, b"R_CStackLimit\0"),
                 character_mode: load_optional_global(&library, b"CharacterMode\0"),
                 ptr_r_choose_file: load_optional_global(&library, b"ptr_R_ChooseFile\0"),

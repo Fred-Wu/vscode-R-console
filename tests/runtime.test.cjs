@@ -945,7 +945,16 @@ test('failed startup shutdown keeps the live runtime for an explicit retry', { t
   assert.equal(cleanups, 1);
 });
 
-for (const scenario of ['nested input', 'detached busy', 'startup']) test(`confirmed shutdown stops R during ${scenario}`, {
+const maskedRead = 'suspendInterrupts({ answer <- readline("Proceed? "); writeLines(paste0("answer=", answer), "continued") })';
+for (const { scenario, code, detached } of [
+  { scenario: 'nested input', code: '{ readline("waiting> "); file.create("continued") }' },
+  { scenario: 'masked nested input', code: maskedRead },
+  { scenario: 'detached masked nested input', code: maskedRead, detached: true },
+  { scenario: 'nested input with an interrupt handler',
+    code: '{ tryCatch(readline("waiting> "), interrupt = function(e) NULL); file.create("continued") }' },
+  { scenario: 'detached busy', detached: true, code: 'suspendInterrupts({ file.create("running"); repeat Sys.sleep(0.1) })' },
+  { scenario: 'startup' },
+]) test(`confirmed shutdown stops R during ${scenario}`, {
   timeout: 30000,
 }, async t => {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
@@ -979,21 +988,33 @@ for (const scenario of ['nested input', 'detached busy', 'startup']) test(`confi
     }
   };
   let target = handle;
-  if (scenario !== 'startup') {
+  let sessionTemp;
+  if (code) {
     await wait(() => ready && backend.canUseSessionCommands(handle));
-    const code = scenario === 'nested input'
-      ? '{ readline("waiting> "); file.create("continued") }'
-      : 'suspendInterrupts({ file.create("running"); repeat Sys.sleep(0.1) })';
-    assert.ok(backend.sendSessionCommand(handle, { type: 'submit', code }));
+    assert.ok(backend.sendSessionCommand(handle, {
+      type: 'submit', code: `{ writeLines(tempdir(), "session-temp"); ${code} }`,
+    }));
     await wait(() => nested || fs.existsSync(path.join(directory, 'running')));
+    if (nested) {
+      sessionTemp = fs.readFileSync(path.join(directory, 'session-temp'), 'utf8').trim();
+      assert.ok(fs.existsSync(sessionTemp));
+    }
+    // The active R expression and a separate submission are independent sources of work.
     assert.ok(backend.sendSessionCommand(handle, { type: 'submit', code: 'file.create("queued")' }));
-    if (scenario === 'detached busy') {
+    if (detached) {
       target = backend.reconnect(backend.getReconnectInfo(handle));
       backend.detach(handle);
     }
   }
-  await backend.closeAndWait(target);
+  const closing = backend.closeAndWait(target);
+  if (nested && !detached) {
+    assert.equal(backend.sendSessionCommand(target, { type: 'reply-input', text: 'late' }), false);
+    assert.equal(backend.sendSessionCommand(target, { type: 'submit', code: 'file.create("late")' }), false);
+  }
+  await closing;
   assert.equal(isProcessAlive((await startup).runtime.pid), false);
-  assert.equal(fs.existsSync(path.join(directory, 'continued')), false);
-  assert.equal(fs.existsSync(path.join(directory, 'queued')), false);
+  assert.equal(fs.existsSync(path.join(directory, 'continued')), false, 'R resumed the interrupted expression');
+  assert.equal(fs.existsSync(path.join(directory, 'queued')), false, 'R ran a queued submission');
+  assert.equal(fs.existsSync(path.join(directory, 'late')), false, 'R accepted a submission during shutdown');
+  if (sessionTemp) assert.equal(fs.existsSync(sessionTemp), false, 'R left its session directory behind');
 });
