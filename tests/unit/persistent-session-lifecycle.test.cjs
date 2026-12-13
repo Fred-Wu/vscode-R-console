@@ -46,7 +46,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
     './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); }, closeSelectedLegacySession: async (_registry, entry) => { events.push('legacy-close'); registry.legacySessions = registry.legacySessions.filter(item => item !== entry); } },
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': { windowsAttachmentOptions: async () => options },
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSessions', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
+  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSession', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSessions', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'handleTerminalClose', 'pendingTerminalCleanups']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -164,7 +164,7 @@ for (const detached of [false, true]) test(`confirmed ${detached ? 'detached' : 
   const record = { sessionId: 'closing', pidSubscription: { dispose() {} },
     rTerminal: { forceClose: () => stopped, attachment: {}, setVscodeRSessionTerminal() {} } };
   const pending = detached
-    ? f.closeDetachedPersistentSessions([{ sessionId: 'closing', entry }], f.context)
+    ? f.closeDetachedPersistentSession({ sessionId: 'closing', entry }, f.context)
     : f.closeConsoleRecordPermanently(record);
   let completed = false; void pending.then(() => { completed = true; });
   assert.deepEqual(f.events, []);
@@ -280,6 +280,33 @@ test('deactivation captures a busy console immediately and does not resave an un
   await f.detachPersistentSessions(f.collectManagedPersistentSessions().filter(row => row.attachedRecord === record));
   await f.deactivate();
   assert.deepEqual(saved, [[detached.terminal.runtime.sessionId], [active.terminal.runtime.sessionId]]);
+});
+
+for (const platform of ['linux', 'win32']) test(`deactivation during a confirmed Close skips its replay and waits for cleanup on ${platform}`, async t => {
+  const f = await fixture(t, [], { platform });
+  const { session } = require('../helpers/persistent-session.cjs');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const entry = session(), peer = session();
+  const record = lifecycleRecord(f, entry);
+  lifecycleRecord(f, peer);
+  record.rTerminal.attachment = new SessionAttachment();
+  record.rTerminal.exportPersistentState = () => assert.fail('closing view exported replay');
+  const started = Promise.withResolvers(), stopped = Promise.withResolvers(), cleanup = Promise.withResolvers();
+  record.rTerminal.forceClose = () => { started.resolve(); return stopped.promise; };
+  const saved = [];
+  f.registry.save = async rows => { saved.push(...rows.map(row => row.terminal.runtime.sessionId)); return true; };
+  f.registry.removeEndedSession = async () => { await cleanup.promise; };
+  const closing = record.rTerminal.requestPermanentClose();
+  await started.promise;
+  const deactivating = f.deactivate();
+  stopped.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved, [peer.terminal.runtime.sessionId]);
+  assert.equal(f.registry.isDisposed, false);
+  cleanup.resolve();
+  await Promise.all([closing, deactivating]);
+  assert.equal(f.registry.isDisposed, true);
+  assert.deepEqual(f.errors, []);
 });
 
 test('deactivation without console snapshots does not save or discover', async t => {
@@ -462,6 +489,78 @@ for (const outcome of ['ready', 'runtime failure', 'vscode-R failure']) test(`en
   else terminal.attachment.onFailure({ stage: outcome === 'runtime failure' ? 'runtime' : 'vscode-r', message: 'failed' });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(f.events, outcome === 'runtime failure' ? [] : ['cleanup']);
+});
+
+test('confirmed close during registration waits for verified exit and removes the startup replay', async t => {
+  const runtime = require('../helpers/persistent-session.cjs').session().terminal.runtime;
+  const registration = Promise.withResolvers(), exit = Promise.withResolvers();
+  class StartingTerminal {
+    attachment = {};
+    constructor(_options, _path, _restore, _name, _history, _attachment, register) { this.register = register; }
+    onDidChangePid() { return { dispose() {} }; }
+    getPid() { return runtime.pid; }
+    isRunning() { return true; }
+    getTerminalName() { return 'R Console'; }
+    setVscodeRSessionTerminal() {}
+    getPersistentSessionMetadata() {}
+    forceClose() { return exit.promise; }
+  }
+  const f = await fixture(t, [], { Terminal: StartingTerminal });
+  f.registry.registerRuntime = () => registration.promise;
+  await f.createRTerminal(f.context);
+  const [terminal] = f.rTerminalToRecord.keys();
+  const registering = terminal.register(runtime);
+  const closing = terminal.requestPermanentClose();
+  assert.deepEqual(f.events, []);
+  exit.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, [], 'wait for any replay file still being created');
+  registration.resolve();
+  await Promise.all([registering, closing]);
+  assert.deepEqual(f.events, ['remove ' + runtime.sessionId]);
+});
+
+for (const route of ['keyboard', 'view']) test(`closing a startup view during ${route} shutdown preserves an explicit retry`, async t => {
+  const started = Promise.withResolvers(), shutdown = Promise.withResolvers();
+  let attempts = 0, disposals = 0, closing = false, live = true;
+  class StartingTerminal {
+    attachment = {};
+    onDidChangePid() { return { dispose() {} }; }
+    getPid() {}
+    getPersistentSessionMetadata() {}
+    getTerminalName() { return 'R Console'; }
+    preserveTerminalName() {}
+    setVscodeRSessionTerminal() {}
+    reattachToNewTerminal() {}
+    isRunning() { return live && !closing; }
+    requiresCloseConfirmation() { return this.isRunning(); }
+    async dispose() { disposals++; }
+    async forceClose() {
+      closing = true;
+      try {
+        if (++attempts === 1) { started.resolve(); await shutdown.promise; }
+        live = false;
+      } finally { closing = false; }
+    }
+  }
+  const f = await fixture(t, [], { Terminal: StartingTerminal });
+  f.vscode.window.showWarningMessage = async () => 'Close';
+  await f.createRTerminal(f.context);
+  const [record] = f.rTerminalToRecord.values(), terminal = record.rTerminal;
+  const first = route === 'keyboard' ? terminal.requestPermanentClose() : f.handleTerminalClose(record.terminal);
+  await started.promise;
+  const closedView = record.terminal;
+  const viewClose = f.handleTerminalClose(closedView);
+  shutdown.reject(Error('startup connection unavailable'));
+  await Promise.all([first, viewClose]);
+  assert.equal(f.rTerminalToRecord.get(terminal), record, 'failed shutdown must keep the console record');
+  assert.ok(record.terminal && record.terminal !== closedView, 'the live console must regain a view');
+  assert.equal(disposals, 0);
+  assert.equal(f.errors.length, 1);
+  await terminal.requestPermanentClose();
+  assert.equal(attempts, 2);
+  assert.equal(live, false);
+  assert.equal(f.rTerminalToRecord.size, 0);
 });
 
 test('a new R process that exits before vscode-R is ready cleans up its own replay', async t => {

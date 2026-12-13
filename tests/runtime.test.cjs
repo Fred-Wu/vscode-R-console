@@ -882,3 +882,118 @@ for (const shutdown of ['quit', 'manager', 'forced']) test(`${shutdown} shutdown
   }
   assert.equal(endpoints.some(endpoint => fs.existsSync(endpoint)), false, 'completed cleanup must unlink the broker');
 });
+
+test('failed startup shutdown keeps the live runtime for an explicit retry', { timeout: 30000 }, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const { createTerminal, deferred, runtime } = require('./helpers/submission-terminal.cjs');
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const registering = deferred(), releaseRegistration = deferred();
+  const handle = backend.start([rPath, '--vanilla', '--quiet'], {
+    cwd: os.tmpdir(), env: { ...process.env, R_HOME: rHome },
+    async registerRuntime(info) {
+      registering.resolve(info);
+      await releaseRegistration.promise;
+      throw new Error('Registration did not complete');
+    },
+  });
+  const { startup, initialCredential } = backend.sessionStates.get(handle);
+  t.after(async () => {
+    releaseRegistration.resolve();
+    backend.detach(handle);
+    const { runtime } = await startup;
+    if (isProcessAlive(runtime.pid)) process.kill(runtime.pid, 'SIGKILL');
+  });
+  const { terminal } = createTerminal();
+  terminal.runtimeBackend = backend;
+  terminal.rProcess = handle;
+  terminal.mode = 'starting';
+  terminal.sessionHostConnected = false;
+  terminal.attachment = new SessionAttachment();
+  let cleanups = 0;
+  terminal.releaseExtensionResources = async () => { cleanups++; };
+  terminal.terminalState = { dispose() {} };
+  const attach = t.mock.method(backend, 'attachSocket');
+  runtime.attachRuntimeSession(terminal.runtimeHostAdapter, true, true);
+  const { pid } = await registering.promise;
+
+  // Route only the first shutdown handshake to a peer that closes immediately.
+  const peer = net.createServer(socket => socket.end());
+  await new Promise(resolve => peer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => peer.close(resolve)));
+  const connect = backend.connectSocket.bind(backend);
+  const attempts = t.mock.method(backend, 'connectSocket');
+  attempts.mock.mockImplementationOnce((info, credential) => connect({ ...info, port: peer.address().port }, credential));
+  await assert.rejects(terminal.forceClose(), /closed before mutual authentication/);
+  releaseRegistration.resolve();
+  await attach.mock.calls[0].result;
+  assert.equal(isProcessAlive(pid), true);
+  assert.equal(terminal.rProcess, handle, 'the failed shutdown must retain the terminal runtime handle');
+  assert.equal(terminal.isRunning(), true);
+  assert.equal(backend.getReconnectInfo(handle), undefined);
+  assert.equal(cleanups, 0);
+
+  await terminal.forceClose({ prepare: () => assert.fail('startup retry must not need the Windows registry') });
+  assert.equal(attempts.mock.callCount(), 2);
+  assert.ok(attempts.mock.calls[1].arguments[1], 'retry must use the launch credential');
+  assert.equal(isProcessAlive(pid), false);
+  assert.ok(initialCredential.every(byte => byte === 0), 'verified shutdown must erase the launch credential');
+  assert.equal(terminal.rProcess, null);
+  assert.equal(cleanups, 1);
+});
+
+for (const scenario of ['nested input', 'detached busy', 'startup']) test(`confirmed shutdown stops R during ${scenario}`, {
+  timeout: 30000,
+}, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-busy-close-'));
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const handle = backend.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env: { ...process.env, R_HOME: rHome } });
+  const startup = backend.sessionStates.get(handle).startup;
+  t.after(async () => {
+    backend.detach(handle);
+    const { runtime } = await startup;
+    if (isProcessAlive(runtime.pid)) process.kill(runtime.pid, 'SIGKILL');
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  });
+  let ready = false, nested = false, error;
+  backend.attach(handle, {
+    onControl(event) {
+      if (event.type === 'prompt' || (event.type === 'session-state' && event.wait.kind === 'top-level')) ready = true;
+      if (event.type === 'input-request') nested = true;
+    },
+    onError(failure) { error = failure; },
+  });
+  const wait = async predicate => {
+    const deadline = Date.now() + 10000;
+    while (!predicate()) {
+      if (error) throw error;
+      assert.ok(Date.now() < deadline, 'R must reach the requested state before closing');
+      await delay(20, undefined, { signal: t.signal });
+    }
+  };
+  let target = handle;
+  if (scenario !== 'startup') {
+    await wait(() => ready && backend.canUseSessionCommands(handle));
+    const code = scenario === 'nested input'
+      ? '{ readline("waiting> "); file.create("continued") }'
+      : 'suspendInterrupts({ file.create("running"); repeat Sys.sleep(0.1) })';
+    assert.ok(backend.sendSessionCommand(handle, { type: 'submit', code }));
+    await wait(() => nested || fs.existsSync(path.join(directory, 'running')));
+    assert.ok(backend.sendSessionCommand(handle, { type: 'submit', code: 'file.create("queued")' }));
+    if (scenario === 'detached busy') {
+      target = backend.reconnect(backend.getReconnectInfo(handle));
+      backend.detach(handle);
+    }
+  }
+  await backend.closeAndWait(target);
+  assert.equal(isProcessAlive((await startup).runtime.pid), false);
+  assert.equal(fs.existsSync(path.join(directory, 'continued')), false);
+  assert.equal(fs.existsSync(path.join(directory, 'queued')), false);
+});

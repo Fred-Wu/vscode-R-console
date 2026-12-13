@@ -34,6 +34,16 @@ function backendFixture(info, respond) {
   return { ...f, backend, handle, state, credentials };
 }
 
+test('a Windows launcher exit leaves the starting console available for confirmed shutdown', () => {
+  const info = identity(), f = backendFixture(info);
+  f.state.reconnectInfo = { sessionId: info.sessionId };
+  f.state.child = { exitCode: 0, signalCode: null };
+  f.state.startup = Promise.resolve({ persistent: true, runtime: info });
+  assert.equal(f.backend.isAlive(f.handle), true);
+  f.state.child.exitCode = 1;
+  assert.equal(f.backend.isAlive(f.handle), false);
+});
+
 for (const retry of [false, true]) test(`Windows reconnect uses one helper per operation and clears credentials (retry=${retry})`, async () => {
   const info = identity(), f = backendFixture(info);
   let attempts = 0;

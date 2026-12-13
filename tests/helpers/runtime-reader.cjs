@@ -9,7 +9,7 @@ async function read(binary, identity, stage) {
 }
 
 exports.readSessionRegistryKey = process.platform === 'win32'
-  ? (identity, binary) => read(binary, identity, 3) : unix.readSessionRegistryKey;
+  ? (identity, binary) => read(binary, identity, 3) : identity => unix.readSessionRegistryKey(identity);
 exports.readSessionConnection = process.platform === 'win32'
   ? async (sessionId, binary, pid) => JSON.parse((await read(binary, { sessionId, pid }, 1)).toString())
   : (id, _binary, pid) => unix.readSessionConnection(id, pid);

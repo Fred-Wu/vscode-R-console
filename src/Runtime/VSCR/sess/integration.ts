@@ -223,13 +223,14 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     super(host);
     this.reconnectPending = Boolean(host.rProcess);
     this.mainPromptObserved = !this.reconnectPending;
-    if (windows && host.attachment) host.attachment.onClosing = () => {
+    if (host.attachment) host.attachment.onClosing = () => {
       const pendingAttachment = !this.currentReference();
       this.initialBootstrapPending = false;
       this.cancelAttachmentWait();
       this.finishManualAttach(false);
       this.releasePreparation();
       if (pendingAttachment) {
+        this.reconnectPending = false;
         this.reconnectRetryBlocked = true;
         this.clearConnection();
       }
@@ -284,8 +285,11 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     delete env.SESS_TOKEN;
     delete env.SESS_HOST;
 
+    const generation = this.reconnectGeneration;
+    const current = () => !this.disposed && generation === this.reconnectGeneration;
     try {
       const connection = await this.createProxiedConnection();
+      if (!current()) return;
       if (!connection) {
         this.reconnectPending = true;
         this.reconnectRetryBlocked = true;
@@ -295,9 +299,9 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         return;
       }
       const preparation = await connection.prepareAttachment(connection.pipePath);
-      if (!preparation || this.disposed || this.connection !== connection) {
+      if (!preparation || !current() || this.connection !== connection) {
         preparation?.dispose();
-        if (!this.disposed && !preparation) {
+        if (current() && !preparation) {
           this.reconnectPending = true;
           this.reconnectRetryBlocked = true;
           void vscode.window.showWarningMessage("R Console could not prepare its vscode-R session attachment.");
@@ -313,6 +317,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       env.SESS_PLOT_BACKEND = connection.plotBackend;
       env.SESS_RSTUDIOAPI = getRStudioApiEnvValue();
     } catch (error) {
+      if (!current()) return;
       if (error instanceof SessionFailure && error.stage === "launch") throw error;
       this.reconnectPending = true;
       this.reconnectRetryBlocked = true;
@@ -350,8 +355,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override handleRuntimeState(): void {
+    if (this.host.attachment?.closing || (windows && this.host.attachment?.state === "failed")) return;
     if (this.host.attachment?.managed && this.host.attachment.state === "pending") this.managedRequest = true;
-    if (windows && (this.host.attachment?.closing || this.host.attachment?.state === "failed")) return;
     if (this.currentReference()) this.host.attachment?.ready();
     else if (this.reconnectRetryBlocked && this.host.attachment?.state === "pending") {
       this.host.attachment.fail("vscode-r", "vscode-R session preparation was unavailable. The R console remains usable.");
@@ -405,7 +410,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
   override handleMainPrompt(): void {
     this.mainPromptObserved = true;
-    if (windows && this.host.attachment?.closing) {
+    if (this.host.attachment?.closing) {
       this.reconnectCommandRunning = false;
       return;
     }
@@ -451,6 +456,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   override setActive(active: boolean, terminal?: vscode.Terminal): void {
     const becameActive = active && !this.active;
     this.active = active;
+    if (this.host.attachment?.closing) return;
     if (!windows && becameActive && !this.reconnectInFlight && !this.reconnectCommandRunning) {
       this.reconnectRetryBlocked = false;
       this.reconnectAttempts = 0;
@@ -545,7 +551,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private bindProxyListeners(proxy: SessProxy): void {
     proxy.setWorkspaceDataListener((data) => this.handleWorkspaceData(data));
     proxy.setConnectionListener((state) => {
-      if (this.proxy !== proxy || this.disposed) { return; }
+      if (this.proxy !== proxy || this.disposed || this.host.attachment?.closing) { return; }
       if (state === "attached") {
         this.proxyWasAttached = true;
         // The proxy saw an attach request; vscode-R may not have accepted it yet.
@@ -572,7 +578,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.connectionEvents?.dispose();
     this.connectionEvents = this.connection?.onDidChangeSessionConnection((change) => {
       if (this.disposed || this.proxy !== proxy) { return; }
-      if (windows && (this.reconnectRetryBlocked || this.host.attachment?.closing ||
+      if (this.host.attachment?.closing) return;
+      if (windows && (this.reconnectRetryBlocked ||
           (this.reconnectPending && !this.expectedAttachmentId))) return;
       if (change.kind !== "connected" || change.session.sessionId !== proxy.getSessionId()) { return; }
       if (this.expectedAttachmentId && change.session.attachmentId !== this.expectedAttachmentId) { return; }
@@ -839,7 +846,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private flushActivation(): void {
-    if (windows && (this.reconnectRetryBlocked || this.host.attachment?.closing)) return;
+    if (this.host.attachment?.closing || (windows && this.reconnectRetryBlocked)) return;
     if (!this.activationPending || (this.host.attachment && !this.host.attachment.runtimeReady)) { return; }
     if (this.activationInFlight) {
       this.activationTriggeredWhileInFlight = true;
@@ -912,7 +919,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private async reconnectRestoredRuntime(force = false): Promise<void> {
-    if (windows && (this.preparingPipe || this.host.attachment?.closing || this.reconnectRetryBlocked ||
+    if (this.host.attachment?.closing) return;
+    if (windows && (this.preparingPipe || this.reconnectRetryBlocked ||
         (this.host.attachment?.pipe && !this.securityStarted))) return;
     if (this.disposed || !this.reconnectPending || this.reconnectInFlight ||
         this.reconnectCommandRunning || (!force && (this.reconnectRetryBlocked || (!this.active && !this.managedRequest))) ||

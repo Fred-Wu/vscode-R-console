@@ -105,6 +105,7 @@ function consoleSession() {
     attach(_session, callbacks) { handlers = callbacks; },
     detach(session) { detached.push(session); },
     close(session) { closed.push(session); },
+    async closeAndWait(session) { closed.push(session); },
     getPid() {},
   });
   terminal.rHistory.dispose = () => {};
@@ -420,12 +421,13 @@ test('closing a restored console before attachment is ready still verifies the o
   assert.equal(released, false);
 });
 
-test('Ctrl+D routes confirmed closure through the session coordinator', async () => {
+for (const mode of ['ready', 'executing', 'reply']) test(`Ctrl+D while ${mode} routes confirmed closure through the session coordinator`, async () => {
   const { RTerminal } = require('../helpers/load-source.cjs')('src/Terminal/rTerminal.ts', {
     vscode: { EventEmitter: class {}, window: { showWarningMessage: async () => 'Yes' } },
     './rTerminal/lang': {}, './rTerminal/runtime': {},
   });
   const { terminal } = createTerminal();
+  terminal.mode = mode;
   terminal.confirmAndClose = RTerminal.prototype.confirmAndClose;
   const started = deferred(), finish = deferred();
   terminal.requestPermanentClose = async () => { started.resolve(); await finish.promise; };
@@ -434,4 +436,51 @@ test('Ctrl+D routes confirmed closure through the session coordinator', async ()
   terminal.handleInput('\x04');
   await started.promise;
   finish.resolve(); await settle();
+});
+
+test('Ctrl+D offers shutdown when R continues after a reattached console answers readline', () => {
+  const { terminal, commands } = createTerminal();
+  runtime.handleBackendInputRequest(terminal.runtimeHostAdapter, 'Proceed? ');
+  runtime.sendRuntimeReply(terminal.runtimeHostAdapter, 'yes');
+  assert.deepEqual(commands, [{ type: 'reply-input', text: 'yes' }]);
+  assert.equal(terminal.promptReady, false);
+  let confirmations = 0;
+  terminal.confirmAndClose = async () => { confirmations++; };
+  terminal.handleInput('\x04');
+  assert.equal(confirmations, 1);
+});
+
+test('closing a terminal view preserves the pending readline reply during confirmation', () => {
+  const { terminal, commands } = createTerminal();
+  terminal.mode = 'reply';
+  terminal.inputState.insertText('unfinished answer');
+  terminal.close();
+  assert.deepEqual(commands, []);
+  assert.equal(terminal.mode, 'reply');
+  assert.equal(terminal.inputState.text, 'unfinished answer');
+});
+
+for (const mode of ['ready', 'executing']) test(`Ctrl+D with buffered editor text preserves the draft while ${mode}`, () => {
+  const { terminal } = consoleSession();
+  terminal.mode = mode;
+  terminal.confirmAndClose = () => assert.fail('draft input must prevent close confirmation');
+  terminal.handleInput('draft');
+  assert.equal(terminal.pendingProgrammaticInput, 'draft');
+  terminal.handleInput('\x04');
+  assert.equal(terminal.inputState.text || terminal.pendingProgrammaticInput, 'draft');
+  terminal.clearPendingInputFlushTimer();
+});
+
+test('confirmed close releases view subscriptions only after verified exit', async () => {
+  const { terminal } = consoleSession();
+  const exit = Promise.withResolvers();
+  terminal.runtimeBackend.closeAndWait = () => exit.promise;
+  let released = 0;
+  terminal.inlineThemeDisposables.push({ dispose() { released++; } }, { dispose() { released++; } });
+  const closing = terminal.forceClose();
+  assert.equal(released, 0);
+  exit.resolve();
+  await closing;
+  await terminal.forceClose();
+  assert.equal(released, 2);
 });

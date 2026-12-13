@@ -1431,13 +1431,24 @@ shutdown offers. The selected sessions share one helper. Cancelling confirmation
 does not start a helper, and another launch failure keeps background attempts blocked
 until a later explicit action succeeds.
 
+Ctrl+D on empty input, closing a console view, and the session manager share
+the confirmed permanent shutdown path. Confirmation cancels the selected sessions'
+pending attachment, replay captures, reads and writes. While the close prompt is
+open, R can continue evaluating or waiting for input. Closing during startup releases
+the console-owned attachment proxy and script. If shutdown fails before the first
+runtime connection completes, the console retains the host PID, endpoint and launch
+credential. A subsequent Close can authenticate directly with that host, then erase
+the credential once it verifies the host has exited. If runtime registration has begun,
+cleanup waits for both verified exit and completion of the registration write.
+A cancelled replay write preserves
+untouched replay and clears a partial file before a later read. Other sessions
+can finish saving their replay.
+
 An attached console sends the shutdown frame through its authenticated runtime
-connection. On Windows, confirmed closure cancels pending attachment, queued and
-active replay reads, and queued replay saves for those sessions. Replay readers
-check cancellation after asynchronous operations and before decryption and decoding;
-cancelled reads clear their secret buffers and finish without error notifications.
-A write that has already truncated its file settles before cleanup of that file.
-Permanent closure never initiates a save.
+connection. The embedded host interrupts active evaluation and checks shutdown
+before serving queued input. A two-second deadline in the host ends the process
+if R masks interrupts or stays in native code. The extension verifies process
+exit before removing the session record and replay file.
 
 Detached Windows closure uses the shared runtime selection described in section 2.2.
 Each session retrieves live connection information and a credential copy, then sends

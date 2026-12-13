@@ -1,3 +1,16 @@
+// User code can mask interrupts or block inside native code. Bound a confirmed close
+// in the host that received it, without signalling a process by its saved PID.
+#[cfg(any(unix, windows))]
+fn arm_shutdown_deadline() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::process::exit(0);
+        });
+    });
+}
+
 #[cfg(all(not(unix), not(windows)))]
 use std::error::Error;
 
@@ -628,7 +641,10 @@ mod unix_host {
             IncomingCommand::MemberNames { request_id, query } => queue_member_names(request_id, query),
             IncomingCommand::Interrupt => request_interrupt(),
             IncomingCommand::SetWidth { columns } => queue_set_width(columns),
-            IncomingCommand::Shutdown => request_shutdown(),
+            IncomingCommand::Shutdown => {
+                super::arm_shutdown_deadline();
+                request_shutdown();
+            }
         }
     }
 
@@ -794,6 +810,7 @@ mod unix_host {
 
         if should_interrupt {
             set_r_interrupts_pending(true);
+            signal_r_interrupt();
         }
     }
 
@@ -802,7 +819,7 @@ mod unix_host {
             return false;
         };
         let state = runtime.state.lock().expect("host state lock poisoned");
-        if !state.interrupt_requested {
+        if !state.interrupt_requested && !state.shutdown_requested {
             return false;
         }
         set_r_interrupts_pending(true);
@@ -1038,6 +1055,16 @@ mod unix_host {
         let mut state = runtime.state.lock().expect("host state lock poisoned");
 
         loop {
+            if state.shutdown_requested {
+                state.wait_state = None;
+                if matches!(wait_kind, WaitKind::Nested(_)) {
+                    READ_CONSOLE_INTERRUPTED.store(true, Ordering::Relaxed);
+                    let _ = runtime.output.emit_input_end();
+                    let _ = runtime.output.emit_output_flush();
+                }
+                return 0;
+            }
+
             if matches!(wait_kind, WaitKind::TopLevel(_)) {
                 set_r_interrupts_pending(false);
             }
@@ -1143,15 +1170,6 @@ mod unix_host {
                 );
             }
 
-            if state.shutdown_requested {
-                state.wait_state = None;
-                if matches!(wait_kind, WaitKind::Nested(_)) {
-                    let _ = runtime.output.emit_input_end();
-                    let _ = runtime.output.emit_output_flush();
-                }
-                return 0;
-            }
-
             if !wait_event_emitted {
                 match &wait_kind {
                     WaitKind::TopLevel(kind) => {
@@ -1220,7 +1238,7 @@ mod unix_host {
                 state.busy = value != 0;
                 if value != 0 {
                     state.wait_state = None;
-                    should_signal = state.interrupt_requested;
+                    should_signal = state.interrupt_requested || state.shutdown_requested;
                 } else {
                     if state.top_level_recovery_active {
                         state.top_level_recovery_active = false;
@@ -2654,7 +2672,10 @@ mod windows_host {
             IncomingCommand::MemberNames { request_id, query } => queue_member_names(request_id, query),
             IncomingCommand::Interrupt => request_interrupt(),
             IncomingCommand::SetWidth { columns } => queue_set_width(columns),
-            IncomingCommand::Shutdown => request_shutdown(),
+            IncomingCommand::Shutdown => {
+                super::arm_shutdown_deadline();
+                request_shutdown();
+            }
         }
     }
 
@@ -2825,7 +2846,7 @@ mod windows_host {
             return false;
         };
         let state = runtime.state.lock().expect("host state lock poisoned");
-        if !state.interrupt_requested {
+        if !state.interrupt_requested && !state.shutdown_requested {
             return false;
         }
         set_r_interrupts_pending(true);
@@ -3106,6 +3127,16 @@ mod windows_host {
         let mut state = runtime.state.lock().expect("host state lock poisoned");
 
         loop {
+            if state.shutdown_requested {
+                state.wait_state = None;
+                if matches!(wait_kind, WaitKind::Nested(_)) {
+                    READ_CONSOLE_INTERRUPTED.store(true, Ordering::Relaxed);
+                    let _ = runtime.output.emit_input_end();
+                    let _ = runtime.output.emit_output_flush();
+                }
+                return 0;
+            }
+
             if matches!(wait_kind, WaitKind::TopLevel(_)) {
                 set_r_interrupts_pending(false);
             }
@@ -3211,15 +3242,6 @@ mod windows_host {
                 );
             }
 
-            if state.shutdown_requested {
-                state.wait_state = None;
-                if matches!(wait_kind, WaitKind::Nested(_)) {
-                    let _ = runtime.output.emit_input_end();
-                    let _ = runtime.output.emit_output_flush();
-                }
-                return 0;
-            }
-
             if !wait_event_emitted {
                 match &wait_kind {
                     WaitKind::TopLevel(kind) => {
@@ -3314,7 +3336,7 @@ mod windows_host {
                 } else {
                     state.wait_state = None;
                 }
-                should_preserve_interrupt = value != 0 && state.interrupt_requested;
+                should_preserve_interrupt = value != 0 && (state.interrupt_requested || state.shutdown_requested);
             }
             if should_preserve_interrupt {
                 set_r_interrupts_pending(true);
