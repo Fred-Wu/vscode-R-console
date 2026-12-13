@@ -31,6 +31,13 @@ struct SharedState {
     wait_state: Option<StoredWaitState>,
 }
 
+#[cfg(any(unix, windows))]
+impl SharedState {
+    fn needs_interrupt(&self) -> bool {
+        self.interrupt_requested || self.shutdown == Some(Shutdown::TransportClosed)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TopLevelRecovery {
     ParseNull,
@@ -71,8 +78,15 @@ impl HostRuntime {
         }
         state.shutdown = Some(reason);
         if reason == Shutdown::Confirmed {
+            // With no input callback to wake, an interrupt could run user
+            // handlers. Stop here without calling R from the command thread.
+            if state.wait_state.is_none() {
+                drop(state);
+                std::process::exit(0);
+            }
             // Drop all unread input before waking R, including the remainder
             // of a multiline submission or a line split across buffer refills.
+            state.interrupt_requested = false;
             state.pending_commands.clear();
             state.active_submission_lines.clear();
             state.pending_fragment = None;
@@ -81,14 +95,12 @@ impl HostRuntime {
             state.top_level_recovery_pending = None;
         }
         self.cv.notify_all();
-        // The nested reader exits in its callback. An interrupt could instead
-        // run an R handler before the callback observes the shutdown.
-        state.busy && !(reason == Shutdown::Confirmed
-            && matches!(state.wait_state, Some(StoredWaitState::Nested(_))))
+        state.busy && reason == Shutdown::TransportClosed
     }
 
-    // Called on R's main thread after releasing the host lock. Returning EOF
-    // can resume an expression that masks interrupts or catches the interrupt.
+    // Called on R's main thread after releasing the host lock. EOF at the
+    // main prompt starts normal R shutdown, including .Last(). During nested
+    // input it can resume the waiting expression.
     unsafe fn exit_during_input(&self) -> ! {
         if let Some(clean_temp_dir) = self.clean_temp_dir {
             clean_temp_dir();
@@ -97,8 +109,7 @@ impl HostRuntime {
     }
 }
 
-// User code can mask interrupts or block inside native code. Bound a confirmed close
-// in the host that received it, without signalling a process by its saved PID.
+// Bound a confirmed close even when native code blocks an input callback or cleanup.
 #[cfg(any(unix, windows))]
 fn arm_shutdown_deadline() {
     static START: std::sync::Once = std::sync::Once::new();
@@ -870,7 +881,7 @@ mod unix_host {
             return false;
         };
         let state = runtime.state.lock().expect("host state lock poisoned");
-        if !state.interrupt_requested && state.shutdown.is_none() {
+        if !state.needs_interrupt() {
             return false;
         }
         set_r_interrupts_pending(true);
@@ -1108,11 +1119,11 @@ mod unix_host {
         loop {
             if let Some(reason) = state.shutdown {
                 state.wait_state = None;
+                if reason == Shutdown::Confirmed {
+                    drop(state);
+                    runtime.exit_during_input();
+                }
                 if matches!(wait_kind, WaitKind::Nested(_)) {
-                    if reason == Shutdown::Confirmed {
-                        drop(state);
-                        runtime.exit_during_input();
-                    }
                     READ_CONSOLE_INTERRUPTED.store(true, Ordering::Relaxed);
                     let _ = runtime.output.emit_input_end();
                     let _ = runtime.output.emit_output_flush();
@@ -1293,7 +1304,7 @@ mod unix_host {
                 state.busy = value != 0;
                 if value != 0 {
                     state.wait_state = None;
-                    should_signal = state.interrupt_requested || state.shutdown.is_some();
+                    should_signal = state.needs_interrupt();
                 } else {
                     if state.top_level_recovery_active {
                         state.top_level_recovery_active = false;
@@ -2854,7 +2865,7 @@ mod windows_host {
             return false;
         };
         let state = runtime.state.lock().expect("host state lock poisoned");
-        if !state.interrupt_requested && state.shutdown.is_none() {
+        if !state.needs_interrupt() {
             return false;
         }
         set_r_interrupts_pending(true);
@@ -3137,11 +3148,11 @@ mod windows_host {
         loop {
             if let Some(reason) = state.shutdown {
                 state.wait_state = None;
+                if reason == Shutdown::Confirmed {
+                    drop(state);
+                    runtime.exit_during_input();
+                }
                 if matches!(wait_kind, WaitKind::Nested(_)) {
-                    if reason == Shutdown::Confirmed {
-                        drop(state);
-                        runtime.exit_during_input();
-                    }
                     READ_CONSOLE_INTERRUPTED.store(true, Ordering::Relaxed);
                     let _ = runtime.output.emit_input_end();
                     let _ = runtime.output.emit_output_flush();
@@ -3348,7 +3359,7 @@ mod windows_host {
                 } else {
                     state.wait_state = None;
                 }
-                should_preserve_interrupt = value != 0 && (state.interrupt_requested || state.shutdown.is_some());
+                should_preserve_interrupt = value != 0 && state.needs_interrupt();
             }
             if should_preserve_interrupt {
                 set_r_interrupts_pending(true);

@@ -945,25 +945,17 @@ test('failed startup shutdown keeps the live runtime for an explicit retry', { t
   assert.equal(cleanups, 1);
 });
 
-const maskedRead = 'suspendInterrupts({ answer <- readline("Proceed? "); writeLines(paste0("answer=", answer), "continued") })';
-for (const { scenario, code, detached } of [
-  { scenario: 'nested input', code: '{ readline("waiting> "); file.create("continued") }' },
-  { scenario: 'masked nested input', code: maskedRead },
-  { scenario: 'detached masked nested input', code: maskedRead, detached: true },
-  { scenario: 'nested input with an interrupt handler',
-    code: '{ tryCatch(readline("waiting> "), interrupt = function(e) NULL); file.create("continued") }' },
-  { scenario: 'detached busy', detached: true, code: 'suspendInterrupts({ file.create("running"); repeat Sys.sleep(0.1) })' },
-  { scenario: 'startup' },
-]) test(`confirmed shutdown stops R during ${scenario}`, {
-  timeout: 30000,
-}, async t => {
+function startShutdownSession(t) {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const { isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-busy-close-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-shutdown-'));
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
   const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
   const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
-  const handle = backend.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env: { ...process.env, R_HOME: rHome } });
+  // Keep temporary files from a forced exit inside the test directory.
+  const env = { ...process.env, R_HOME: rHome, TMPDIR: directory };
+  if (process.platform === 'linux') env.LD_LIBRARY_PATH = [path.join(rHome, 'lib'), env.LD_LIBRARY_PATH].filter(Boolean).join(':');
+  const handle = backend.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env });
   const startup = backend.sessionStates.get(handle).startup;
   t.after(async () => {
     backend.detach(handle);
@@ -971,31 +963,83 @@ for (const { scenario, code, detached } of [
     if (isProcessAlive(runtime.pid)) process.kill(runtime.pid, 'SIGKILL');
     await fs.promises.rm(directory, { recursive: true, force: true });
   });
-  let ready = false, nested = false, error;
+  const observed = { ready: false, mainPrompts: 0, nested: false };
+  let error;
   backend.attach(handle, {
     onControl(event) {
-      if (event.type === 'prompt' || (event.type === 'session-state' && event.wait.kind === 'top-level')) ready = true;
-      if (event.type === 'input-request') nested = true;
+      if (event.type === 'prompt' && event.kind === 'main') observed.mainPrompts++;
+      if (event.type === 'prompt' || (event.type === 'session-state' && event.wait.kind === 'top-level')) observed.ready = true;
+      if (event.type === 'input-request') observed.nested = true;
     },
     onError(failure) { error = failure; },
   });
-  const wait = async predicate => {
+  const wait = async (predicate, message) => {
     const deadline = Date.now() + 10000;
     while (!predicate()) {
       if (error) throw error;
-      assert.ok(Date.now() < deadline, 'R must reach the requested state before closing');
+      assert.ok(Date.now() < deadline, message);
       await delay(20, undefined, { signal: t.signal });
     }
   };
+  const waitForReady = () => wait(() => observed.ready && backend.canUseSessionCommands(handle), 'R must be ready');
+  return { backend, handle, directory, observed, wait, waitForReady, startup, isProcessAlive };
+}
+
+for (const action of ['attached Close', 'detached Close', 'q()']) test(
+  `idle ${action} ${action === 'q()' ? 'runs' : 'skips'} .Last`, { timeout: 30000 }, async t => {
+    const { backend, handle, directory, observed, wait, waitForReady, isProcessAlive } = startShutdownSession(t);
+    await waitForReady();
+    const runtime = backend.getReconnectInfo(handle);
+    const before = observed.mainPrompts;
+    assert.ok(backend.sendSessionCommand(handle, {
+      type: 'submit', code: '{ x <- 42; .Last <- function() saveRDS(x, "out.rds"); writeLines(tempdir(), "session-temp") }',
+    }));
+    await wait(() => observed.mainPrompts > before && fs.existsSync(path.join(directory, 'session-temp')),
+      'R must return to the main prompt after defining .Last');
+    const sessionTemp = fs.readFileSync(path.join(directory, 'session-temp'), 'utf8').trim();
+    const output = path.join(directory, 'out.rds');
+    assert.ok(fs.existsSync(sessionTemp));
+    assert.equal(fs.existsSync(output), false);
+    if (action === 'q()') {
+      assert.ok(backend.sendSessionCommand(handle, { type: 'submit', code: 'q()' }));
+      await wait(() => !isProcessAlive(runtime.pid), 'q() must exit R');
+    } else if (action === 'detached Close') {
+      backend.detach(handle);
+      assert.ok(isProcessAlive(runtime.pid));
+      await backend.closeAndWait(backend.reconnect(runtime));
+    } else {
+      await backend.closeAndWait(handle);
+    }
+    assert.equal(isProcessAlive(runtime.pid), false);
+    assert.equal(fs.existsSync(output), action === 'q()', 'only normal R shutdown should run .Last');
+    assert.equal(fs.existsSync(sessionTemp), false, 'R left its session directory behind');
+  }
+);
+
+const maskedRead = 'suspendInterrupts({ answer <- readline("Proceed? "); writeLines(paste0("answer=", answer), "continued") })';
+for (const { scenario, code, detached } of [
+  { scenario: 'nested input', code: '{ readline("waiting> "); file.create("continued") }' },
+  { scenario: 'masked nested input', code: maskedRead },
+  { scenario: 'detached masked nested input', code: maskedRead, detached: true },
+  { scenario: 'nested input with an interrupt handler',
+    code: '{ tryCatch(readline("waiting> "), interrupt = function(e) NULL); file.create("continued") }' },
+  { scenario: 'busy evaluation with an interrupt handler',
+    code: 'tryCatch({ file.create("running"); Sys.sleep(30) }, interrupt = function(e) file.create("continued"))' },
+  { scenario: 'detached busy', detached: true, code: 'suspendInterrupts({ file.create("running"); repeat Sys.sleep(0.1) })' },
+  { scenario: 'startup' },
+]) test(`confirmed shutdown stops R during ${scenario}`, {
+  timeout: 30000,
+}, async t => {
+  const { backend, handle, directory, observed, wait, waitForReady, startup, isProcessAlive } = startShutdownSession(t);
   let target = handle;
   let sessionTemp;
   if (code) {
-    await wait(() => ready && backend.canUseSessionCommands(handle));
+    await waitForReady();
     assert.ok(backend.sendSessionCommand(handle, {
       type: 'submit', code: `{ writeLines(tempdir(), "session-temp"); ${code} }`,
     }));
-    await wait(() => nested || fs.existsSync(path.join(directory, 'running')));
-    if (nested) {
+    await wait(() => observed.nested || fs.existsSync(path.join(directory, 'running')), 'R must start the expression');
+    if (observed.nested) {
       sessionTemp = fs.readFileSync(path.join(directory, 'session-temp'), 'utf8').trim();
       assert.ok(fs.existsSync(sessionTemp));
     }
@@ -1007,7 +1051,7 @@ for (const { scenario, code, detached } of [
     }
   }
   const closing = backend.closeAndWait(target);
-  if (nested && !detached) {
+  if (observed.nested && !detached) {
     assert.equal(backend.sendSessionCommand(target, { type: 'reply-input', text: 'late' }), false);
     assert.equal(backend.sendSessionCommand(target, { type: 'submit', code: 'file.create("late")' }), false);
   }
