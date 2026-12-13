@@ -1152,6 +1152,13 @@ is false.
    `stopifnot(Sys.getpid() == original_pid, result == 42)`, then remove
    the test file with `unlink("resume-A")`.
 
+To check cancellation during reattachment, repeat steps 1–3. While A is
+still running and B is connected, choose **Detach All Attached Sessions**
+in the manager. Once both terminals close, reopen the manager and choose
+**Attach All Detached Sessions**. Check that VS Code opens exactly one
+terminal for each original PID. Wait for B to connect, then finish steps
+4–6 and check that A reconnects while B remains active.
+
 For a group of idle sessions, open six consoles and run
 `original_pid <- Sys.getpid(); print(original_pid)` in each. Repeat the
 detach, reload and attach steps. Leave the terminal that VS Code activates

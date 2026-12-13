@@ -80,9 +80,8 @@ const sessionToRecord = new Map<string, ConsoleRecord>();
 const editorTabToRecord: Map<vscode.Tab, ConsoleRecord> = new Map();
 const persistentSessionRecords: Map<string, PersistedConsoleRecord> = new Map();
 const attachmentFailures = new Map<string, Extract<AttachmentResult, { status: "failed" }>>();
-const activeAttachments = new Map<string, AbortController>();
+const attachmentOperations = new Map<string, { controller: AbortController; promise: Promise<AttachmentResult> }>();
 const permanentClosures = new Map<string, Promise<void>>();
-const attachmentOperations = new Map<string, Promise<AttachmentResult>>();
 type RecoveryReview = { action: "retry" | "close"; sessionIds: string[] };
 const pendingTerminalCleanups = new Set<Promise<void>>();
 const closeConfirmationInProgress = new WeakSet<ConsoleRecord>();
@@ -731,11 +730,10 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
   };
   await Promise.all(unique.map(async session => {
     if (permanentClosures.has(session.sessionId)) return;
-    let operation = attachmentOperations.get(session.sessionId);
-    if (operation) { await operation; return; }
+    const pending = attachmentOperations.get(session.sessionId);
+    if (pending) { await pending.promise; return; }
     attachmentFailures.delete(session.sessionId);
     const controller = new AbortController();
-    activeAttachments.set(session.sessionId, controller);
     const pipe = pipes?.member(controller.signal);
     const attach = () => attachPersistentSession(session, context, controller.signal, {
       selection: runtime, pipe,
@@ -745,17 +743,17 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
       },
       mismatch: current => mismatch ??= handleMismatch(current),
     });
-    operation = (persistentRegistry ? retryNativeHost(persistentRegistry.nativeHelper, attach) : attach()).catch((error): AttachmentResult => ({
+    const promise = (persistentRegistry ? retryNativeHost(persistentRegistry.nativeHelper, attach) : attach()).catch((error): AttachmentResult => ({
       status: "failed", stage: "runtime", message: error instanceof Error ? error.message : String(error),
     }));
+    const operation = { controller, promise };
     attachmentOperations.set(session.sessionId, operation);
     try {
-      const result = await operation;
+      const result = await promise;
       if (controller.signal.aborted) return;
       if (result.status === "failed") attachmentFailures.set(session.sessionId, result);
     } finally {
       pipe?.finish();
-      if (activeAttachments.get(session.sessionId) === controller) activeAttachments.delete(session.sessionId);
       if (attachmentOperations.get(session.sessionId) === operation) attachmentOperations.delete(session.sessionId);
       if (!controller.signal.aborted && session.attachedRecord) session.attachedRecord.rTerminal.attachment.managed = false;
     }
@@ -870,7 +868,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
 async function detachPersistentSessions(sessions: readonly ManagedPersistentSession[]): Promise<void> {
   for (const session of sessions) {
     if (permanentClosures.has(session.sessionId)) continue;
-    activeAttachments.get(session.sessionId)?.abort();
+    attachmentOperations.get(session.sessionId)?.controller.abort();
     const record = sessionToRecord.get(session.sessionId);
     if (record) detachConsoleRecord(record);
   }
@@ -951,7 +949,7 @@ async function closeConfirmedSessions(sessions: readonly ManagedSession[], conte
           !!previous.incompatible !== !!session.incompatible ||
           (!session.incompatible && !hasLivePersistedRuntime(session.entry)) ||
           (failedOnly && (session.incompatible || !currentAttachmentFailure(session)))) continue;
-      activeAttachments.get(id)?.abort();
+      attachmentOperations.get(id)?.controller.abort();
       replayLifecycle.cancelSave(id);
       const release = !session.incompatible ? registry.beginClose(session.entry) : undefined;
       const terminal = !session.incompatible ? session.attachedRecord?.rTerminal : undefined;
@@ -1525,7 +1523,7 @@ function findEditorTabByPid(pid: number): vscode.Tab | undefined {
 
 export async function deactivate(): Promise<void> {
   extensionHostDeactivating = true;
-  for (const controller of activeAttachments.values()) controller.abort();
+  for (const { controller } of attachmentOperations.values()) controller.abort();
   const deadline = Date.now() + DEACTIVATION_BUDGET_MS;
   const replay = persistPersistentSessions(deadline);
   for (const record of new Set(rTerminalToRecord.values())) {
