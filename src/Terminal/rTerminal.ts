@@ -886,10 +886,6 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   handleInput(data: string): void {
     if (this.attachment?.closing) return;
-    if (data === "\x04" && this.mode !== "closed" && !this.inBracketPaste && this.inputState.text.length === 0) {
-      void this.confirmAndClose();
-      return;
-    }
     if (this.consumeBufferedProgrammaticInput(data)) {
       return;
     }
@@ -905,13 +901,8 @@ export class RTerminal implements vscode.Pseudoterminal {
       this.sendNestedReplyInput(`${this.inputState.text}${data}`);
       return;
     }
-    if (this.mode === "executing" && this.isSessionProtocolActive()) {
-      const hasCtrlC =
-        data.includes("\x03") ||
-        this.keyProcessor.parseInputChunk(data).some((action) => action.type === "ctrl_c");
-      if (hasCtrlC) {
-        this.interruptR();
-      }
+    if (this.mode === "executing" && this.isSessionProtocolActive() && data.includes("\x03")) {
+      this.interruptR();
       return;
     }
     const actions = this.keyProcessor.parseInputChunk(data);
@@ -1180,6 +1171,13 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   private applyKeyAction(action: KeyAction): void {
     if (this.mode === "closed") {
+      return;
+    }
+
+    if (action.type === "ctrl_d") {
+      if (!this.inBracketPaste && !this.pendingProgrammaticInput && this.inputState.text.length === 0) {
+        void this.confirmAndClose();
+      }
       return;
     }
 
@@ -1512,11 +1510,6 @@ export class RTerminal implements vscode.Pseudoterminal {
           this.historyCollapsed = true;
           this.rHistory.resetIndex();
           this.renderInput();
-        }
-        return;
-      case "ctrl_d":
-        if (this.inputState.text.length === 0) {
-          void this.confirmAndClose();
         }
         return;
       case "ctrl_n":
@@ -2986,6 +2979,9 @@ export class RTerminal implements vscode.Pseudoterminal {
       closeRuntimeVscodeRIntegration(this.runtimeHost());
     }
     this.cancelPendingSubmissions();
+    for (const subscription of this.inlineThemeDisposables.splice(0)) subscription.dispose();
+    clearTimeout(this.inlineCompletionTimer);
+    this.inlineCompletionTimer = undefined;
     this.rHistory.dispose();
     disposeRuntimeVscodeRIntegrationUi(this.runtimeHost());
     this.syntax.dispose();
@@ -3181,7 +3177,6 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   private disposeView(): Promise<void> {
-    for (const subscription of this.inlineThemeDisposables) subscription.dispose();
     const cleanup = this.releaseExtensionResources();
     this.writeEmitter.dispose();
     this.closeEmitter.dispose();

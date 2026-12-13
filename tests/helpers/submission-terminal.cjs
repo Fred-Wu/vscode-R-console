@@ -24,7 +24,7 @@ function createTerminal() {
   const history = [];
   const output = [];
   const terminal = Object.assign(Object.create(RTerminal.prototype), {
-    options: { vscodeR: { kind: "disabled" } },
+    options: { vscodeR: { kind: "disabled" } }, inlineThemeDisposables: [],
     mode: "ready", promptReady: true, promptKind: "main", promptVisible: false,
     autoMatch: false, tabSize: 2,
     submissionGeneration: 0, submissionQueue: [], activeSubmission: null,

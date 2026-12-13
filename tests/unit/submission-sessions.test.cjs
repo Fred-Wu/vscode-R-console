@@ -447,3 +447,28 @@ test('closing a terminal view preserves the pending readline reply during confir
   assert.equal(terminal.mode, 'reply');
   assert.equal(terminal.inputState.text, 'unfinished answer');
 });
+
+for (const mode of ['ready', 'executing']) test(`Ctrl+D with buffered editor text preserves the draft while ${mode}`, () => {
+  const { terminal } = consoleSession();
+  terminal.mode = mode;
+  terminal.confirmAndClose = () => assert.fail('draft input must prevent close confirmation');
+  terminal.handleInput('draft');
+  assert.equal(terminal.pendingProgrammaticInput, 'draft');
+  terminal.handleInput('\x04');
+  assert.equal(terminal.inputState.text || terminal.pendingProgrammaticInput, 'draft');
+  terminal.clearPendingInputFlushTimer();
+});
+
+test('confirmed close releases view subscriptions only after verified exit', async () => {
+  const { terminal } = consoleSession();
+  const exit = Promise.withResolvers();
+  terminal.runtimeBackend.closeAndWait = () => exit.promise;
+  let released = 0;
+  terminal.inlineThemeDisposables.push({ dispose() { released++; } }, { dispose() { released++; } });
+  const closing = terminal.forceClose();
+  assert.equal(released, 0);
+  exit.resolve();
+  await closing;
+  await terminal.forceClose();
+  assert.equal(released, 2);
+});
