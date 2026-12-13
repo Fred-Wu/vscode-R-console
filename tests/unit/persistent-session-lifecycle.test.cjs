@@ -7,7 +7,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
   const events = [], information = [], warnings = [], errors = [];
   let options = { rPath: '/R', rArgs: [] }, heartbeat, shutdown, discovered = false;
   const registry = startup.registry ?? {
-    runtimeSelection: () => ({}), beginClose: () => () => {}, hasLegacyPersistence: true, legacySessions: [], nativeHelper: "/helper",
+    runtimeSelection: () => ({}), beginClose: () => () => {}, legacySessions: [], nativeHelper: "/helper",
     discovery: startup.discovery ?? { complete: true },
     discover: async () => {
       events.push('discover');
@@ -69,7 +69,6 @@ for (const layout of ['attached', 'multiple attached', 'mixed', 'detached']) {
     const { session } = require('../helpers/persistent-session.cjs');
     const { createTerminal, nextPrompt } = require('../helpers/submission-terminal.cjs');
     const live = [];
-    f.registry.hasLegacyPersistence = false;
     f.registry.discovery = { complete: true };
     f.registry.failure = { message: 'stale replay check failure' };
     f.registry.discover = async () => { f.events.push('discover'); return []; };
@@ -327,7 +326,6 @@ test('only contributed console commands activate the extension', () => {
 
 for (const openManager of [false, true]) test(`native panel rename is saved at each eligible lifecycle event (openManager=${openManager})`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
   let snapshots = 0, saves = 0, savedName;
   const terminal = { isRunning: () => true, getPersistentSessionMetadata: () => entry.terminal,
     preserveTerminalName() {}, exportPersistentState: () => { snapshots++; return entry.terminal; } };
@@ -365,7 +363,6 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
   terminal.captureTerminalWrite("R> print('old output')\r\nold output\r\n");
   terminal.handleInput('draft <- ');
   terminal.handleInput('\x1b[200~42\x1b[201~');
-  f.registry.hasLegacyPersistence = false;
   f.rTerminalToRecord.set(terminal, { rTerminal: terminal, location: entry.location });
   let saved, saves = 0;
   f.registry.save = async entries => { saves++; saved = structuredClone(entries[0]); return true; };
@@ -503,7 +500,6 @@ test('pending cleanup stays inside management and retries only on explicit actio
 
 test('pending attachment keeps discovered replay out of the save pipeline', async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
   entry.runtimeOnly = true;
   entry.terminal.ui.replay.lines = [];
   const id = entry.terminal.runtime.sessionId;
@@ -534,7 +530,6 @@ test('pending attachment keeps discovered replay out of the save pipeline', asyn
 
 for (const path of ['manager prune', 'terminal close']) test(`natural exit immediately cleans replay through ${path}`, async t => {
   const f = await fixture(t), entry = require('../helpers/persistent-session.cjs').session();
-  f.registry.hasLegacyPersistence = false;
   entry.live = false;
   const id = entry.terminal.runtime.sessionId;
   f.persistentSessionRecords.set(id, entry);
@@ -747,7 +742,6 @@ test('startup discovery failure is sanitized and does not block manual discovery
 
 for (const failure of [undefined, { message: 'Broker unavailable.' }]) test(`incomplete startup discovery reports once without blocking launch (failure=${!!failure})`, async t => {
   const f = await fixture(t, [], { discovery: { complete: false, failure } });
-  f.registry.hasLegacyPersistence = false;
   assert.equal(f.errors.length, 1);
   assert.match(f.errors[0], /Could not check all running R Console sessions/);
   assert.match(f.errors[0], /Manage Persistent Sessions.*refresh/i);
@@ -763,7 +757,6 @@ for (const failure of [undefined, { message: 'Broker unavailable.' }]) test(`inc
 test('deactivation suppresses a late startup shutdown offer', async t => {
   let release;
   const f = await fixture(t, [], { discover: () => new Promise(resolve => { release = resolve; }) });
-  f.registry.hasLegacyPersistence = false;
   await f.deactivate();
   release([require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 })]);
   await new Promise(resolve => setImmediate(resolve));
@@ -876,7 +869,8 @@ async function replayAttachmentFixture(t, entries, platform, respond) {
   }
   assert.equal(await registry.save(entries), true);
   class Terminal {
-    constructor(options, _path, state, _name, _history, attachment, _register, prepared) {
+    constructor(options, _path, state, _name, _history, attachment, register, prepared) {
+      assert.equal(register, undefined, 'restoring an existing session needs no startup registration');
       if (platform === 'win32') { assert.equal(prepared.credential.toString(), '01'.repeat(32)); prepared.release(); }
       this.options = options; this.state = state; this.attachment = attachment;
       created.get(state.runtime.sessionId).resolve(this);

@@ -849,10 +849,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
       terminalName,
       { folder: context.globalStorageUri.fsPath, state: context.globalState },
       attachment,
-      (runtime, deadline) => {
-        if (!persistentRegistry) return Promise.reject(new Error("Session registration storage is unavailable"));
-        return persistentRegistry.registerRuntime(runtime, options, deadline);
-      },
+      undefined,
       preparedConnection
     );
     const record = createConsoleRecord(rTerminal, entry.location);
@@ -1550,7 +1547,7 @@ export async function deactivate(): Promise<void> {
 }
 
 async function cleanupPersistentSessions(retry = false): Promise<void> {
-  try { await persistentRegistry?.cleanup(undefined, retry); }
+  try { await persistentRegistry?.cleanup(retry); }
   catch (error) {
     void vscode.window.showErrorMessage(sessionFailure(error, "cleanup").message);
   }

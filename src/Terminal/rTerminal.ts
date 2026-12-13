@@ -3048,13 +3048,15 @@ export class RTerminal implements vscode.Pseudoterminal {
     // A pending restoration already has a saved identity and replay. It can
     // detach even before the new socket supplies live reconnect metadata.
     const pending = this.attachment?.runtimeReady === false;
-    if (!(pending && this.restoringPersistentSession) && !runtimeBackend.getReconnectInfo(runtimeSession)) return undefined;
+    const pendingRestore = pending && this.restoringPersistentSession;
+    const metadata = pendingRestore ? undefined : this.getPersistentSessionMetadata();
+    if (!pendingRestore && !metadata) return undefined;
     this.cancelPendingSubmissions();
     this.inputState.reset();
     this.pasteBuffer = "";
     this.inBracketPaste = false;
     this.savedHistoryInput = undefined;
-    const state = pending ? "pending" : this.exportPersistentState();
+    const state = pending ? "pending" : this.exportPersistentState(metadata);
     if (!state) {
       return undefined;
     }
@@ -3141,8 +3143,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     };
   }
 
-  exportPersistentState(): PersistedRTerminalState | undefined {
-    const metadata = this.getPersistentSessionMetadata();
+  exportPersistentState(metadata = this.getPersistentSessionMetadata()): PersistedRTerminalState | undefined {
     if (!metadata) return undefined;
     return {
       ...metadata,

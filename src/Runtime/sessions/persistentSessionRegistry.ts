@@ -19,13 +19,8 @@ const REGISTRY_FORMAT = "r-console-session-records";
 const MAX_REGISTRY_BYTES = 64 * 1024 * 1024;
 const MAX_REGISTRY_SESSIONS = 256;
 class RegistryLimitError extends Error {}
-class PersistenceDeferred extends Error {}
-type PersistenceCheck = ReplaySaveCheck;
-function checkPersistence(canContinue?: PersistenceCheck): void {
-  if (canContinue && !canContinue()) throw new PersistenceDeferred();
-}
 
-async function readRegistryFile(file: string, canContinue?: PersistenceCheck): Promise<string | undefined> {
+async function readRegistryFile(file: string): Promise<string | undefined> {
   let handle: fs.promises.FileHandle;
   try { handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
@@ -41,7 +36,6 @@ async function readRegistryFile(file: string, canContinue?: PersistenceCheck): P
       if (size > MAX_REGISTRY_BYTES) throw new RegistryLimitError();
       chunks.push(chunk);
     }
-    checkPersistence(canContinue);
     return Buffer.concat(chunks, size).toString("utf8");
   } finally { await handle.close(); }
 }
@@ -187,7 +181,6 @@ export class PersistentSessionRegistry {
   get legacySessions(): LegacyConsoleRecord[] {
     return this.legacyRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
   }
-  get hasLegacyPersistence(): boolean { return this.originalDigest !== undefined; }
   get hasPendingCleanup(): boolean { return this.cleanupPending; }
   get cleanupRetryable(): boolean { return !!this.readFailure || (this.cleanupPending && this.cleanupRetry.retryable); }
   get failure(): SessionFailure | undefined { return this.cleanupRetry.failure ?? this.readFailure; }
@@ -198,8 +191,8 @@ export class PersistentSessionRegistry {
     this.readFailure = undefined;
   }
 
-  prepare(canContinue?: PersistenceCheck): Promise<void> {
-    const pending = this.queue.then(() => this.loadInternal(canContinue));
+  prepare(): Promise<void> {
+    const pending = this.queue.then(() => this.loadInternal());
     this.queue = pending.catch(() => {});
     return pending;
   }
@@ -229,11 +222,11 @@ export class PersistentSessionRegistry {
     this.legacyRecords = shutdownMetadataRows(rows);
   }
 
-  private async loadInternal(canContinue?: PersistenceCheck): Promise<void> {
+  private async loadInternal(): Promise<void> {
     if (this.disposed || this.initialized) return;
     this.initialized = true;
     try {
-      const original = await readRegistryFile(this.filePath, canContinue);
+      const original = await readRegistryFile(this.filePath);
       if (original === undefined) { this.originalDigest = undefined; this.identities = []; this.legacyRecords = []; return; }
       const parsed: unknown = JSON.parse(original);
       if (!isObjectRecord(parsed) || !Array.isArray(parsed.sessions) || parsed.sessions.length > MAX_REGISTRY_SESSIONS) {
@@ -256,18 +249,16 @@ export class PersistentSessionRegistry {
       this.originalDigest = digest(original);
       this.readFailure = undefined;
     } catch (error) {
-      if (error instanceof PersistenceDeferred) { this.initialized = false; throw error; }
       this.readFailure = sessionFailure(error, "read", "invalid");
       this.readFailure.report(this.onError);
     }
   }
 
-  cleanup(canContinue?: PersistenceCheck): Promise<boolean> {
+  cleanup(): Promise<boolean> {
     const pending = this.queue.then(async () => {
-      await this.loadInternal(canContinue);
+      await this.loadInternal();
       if (this.disposed || this.readFailure || !this.cleanupRetry.allowed) return false;
       try {
-        checkPersistence(canContinue);
         for (const entry of this.legacyRecords) {
           if (entry.terminal.runtime.protocolVersion !== 2 || isProcessAlive(entry.terminal.runtime.pid)) continue;
           const bootstrap = path.join(os.tmpdir(), "r-console-session-" + entry.terminal.runtime.sessionId + ".json");
@@ -276,10 +267,9 @@ export class PersistentSessionRegistry {
         }
         const allEnded = () => this.identities.every(identity => identity !== undefined && !isProcessAlive(identity.pid));
         if (this.originalDigest !== undefined && allEnded()) {
-          const current = await readRegistryFile(this.filePath, canContinue);
+          const current = await readRegistryFile(this.filePath);
           if (current !== undefined) {
             if (digest(current) !== this.originalDigest) throw new SessionFailure("cleanup", "changed");
-            checkPersistence(canContinue);
             if (!allEnded()) return true;
             try { await fs.promises.unlink(this.filePath); }
             catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -292,7 +282,6 @@ export class PersistentSessionRegistry {
         this.cleanupPending = false;
         return true;
       } catch (error) {
-        if (error instanceof PersistenceDeferred) return false;
         this.cleanupPending = true;
         const failure = this.cleanupRetry.fail(error, "cleanup");
         failure.report(this.onError, this.cleanupRetry.retryable);
@@ -413,11 +402,6 @@ export class PersistentSessionStorage {
     return [...new Map(entries.map(entry => [identityKey(entry.terminal.runtime), entry])).values()];
   }
 
-  get hasLegacyPersistence(): boolean {
-    this.pruneLegacySessions();
-    return this.pendingLegacyCleanup.size > 0 || this.historical.some(store => store.hasLegacyPersistence) || this.legacyFileRecords.length > 0 || this.legacyRuntimeRecords.size > 0 || this.legacyCatalog.size > 0;
-  }
-
   get hasPendingCleanup(): boolean { return this.pendingLegacyCleanup.size > 0 || this.replay.hasPendingCleanup || this.historical.some(store => store.hasPendingCleanup); }
   get cleanupRetryable(): boolean { return this.replay.hasPendingCleanup || this.historical.some(store => store.cleanupRetryable) || (!!this.catalogRetry.failure && this.catalogRetry.retryable); }
   get failure(): SessionFailure | undefined {
@@ -455,16 +439,16 @@ export class PersistentSessionStorage {
   }
 
   /** Confirmed-exit cleanup preserves survivors' ciphertext without saving snapshots. */
-  cleanup(canContinue?: PersistenceCheck, retry = false): Promise<boolean> {
+  cleanup(retry = false): Promise<boolean> {
     const pending = this.queue.then(async () => {
       if (this.disposed) return false;
       if (retry) this.retryCleanup();
       const complete = await this.replay.cleanup();
-      const historicalComplete = await this.cleanupHistorical(canContinue);
+      const historicalComplete = await this.cleanupHistorical();
       await this.saveLegacyCatalog();
       this.legacyFileRecords = this.legacyFileRecords.filter(entry => isProcessAlive(entry.terminal.runtime.pid));
       return complete && historicalComplete;
-    }).catch(error => { if (error instanceof PersistenceDeferred) return false; throw error; });
+    });
     this.queue = pending.catch(() => false);
     return pending;
   }
@@ -551,14 +535,12 @@ export class PersistentSessionStorage {
     }
   }
 
-  private async cleanupHistorical(canContinue?: PersistenceCheck): Promise<boolean> {
+  private async cleanupHistorical(): Promise<boolean> {
     this.pruneLegacySessions();
     const pending = [...this.pendingLegacyCleanup];
     let complete = true;
     for (const store of this.historical) {
-      await store.prepare(canContinue);
-      if (!await store.cleanup(canContinue) && store.failure) complete = false;
-      checkPersistence(canContinue);
+      if (!await store.cleanup() && store.failure) complete = false;
     }
     if (complete) for (const id of pending) this.pendingLegacyCleanup.delete(id);
     return complete;
@@ -671,7 +653,7 @@ export class PersistentSessionStorage {
     }
   }
 
-  async save(sessions: PersistedConsoleRecord[], canContinue?: PersistenceCheck): Promise<boolean> {
+  async save(sessions: PersistedConsoleRecord[], canContinue?: ReplaySaveCheck): Promise<boolean> {
     if (this.disposed || (canContinue && !canContinue())) return false;
     sessions = sessions.filter(entry => !entry.runtimeOnly);
     if (sessions.length > MAX_REGISTRY_SESSIONS) {

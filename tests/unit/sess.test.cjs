@@ -470,7 +470,7 @@ test('permanent closure prevents delayed reattachment preparation from submittin
   assert.equal(terminal.attachment.closing, true);
   let disposed = false;
   preparation.resolve({ attachmentId: 'delayed', command: 'source("late.R")', dispose() { disposed = true; } });
-  await waitFor(() => !integration.reconnectInFlight);
+  await waitFor(() => !integration.reconnectOperation);
   integration.handleMainPrompt();
   assert.equal(disposed, true);
   assert.deepEqual(commands, []);
@@ -969,7 +969,7 @@ for (const timing of ['return while R runs', 'prompt before return', 'waiting fo
       fixture.host.mode = 'ready'; integration.handleMainPrompt();
       t.mock.timers.tick(1500);
     }
-    await waitFor(() => attachment.state === 'failed' && !integration.reconnectInFlight);
+    await waitFor(() => attachment.state === 'failed' && !integration.reconnectOperation);
     const beforeManual = fixture.commands.length;
     let onCancel;
     const hook = fixture.terminalIntegrations.get(terminal);
@@ -1575,7 +1575,7 @@ test('third vscode-R attachment succeeds and ignores acceptance for an earlier a
   assert.equal(integration.reconnectPending, true);
   reference = { sessionId: attachV2.params.session_id, connectionId: 'current', attachmentId: fixture.preparations[2].attachmentId };
   fixture.emitConnection({ kind: 'connected', session: reference });
-  await waitFor(() => !integration.reconnectInFlight);
+  await waitFor(() => !integration.reconnectOperation);
   fixture.host.mode = 'ready'; integration.handleMainPrompt();
   t.mock.timers.tick(10000);
   await delay(10);
@@ -1617,7 +1617,7 @@ test('user input defers remaining attempts without resetting the attempt count',
     fixture.host.mode = 'ready'; integration.handleMainPrompt();
     fixture.host.inputState.text = 'unfinished';
     t.mock.timers.tick(1500);
-    await waitFor(() => !integration.reconnectInFlight);
+    await waitFor(() => !integration.reconnectOperation);
     assert.equal(fixture.commands.length, attempt);
     assert.equal(fixture.host.inputState.text, 'unfinished');
     fixture.host.inputState.text = '';
@@ -1648,7 +1648,7 @@ for (const stop of ['UI detach', 'runtime exit']) {
     else integration.handleRuntimeExit();
     assert.equal(await result, false);
     t.mock.timers.tick(10000);
-    await waitFor(() => !integration.reconnectInFlight);
+    await waitFor(() => !integration.reconnectOperation);
     assert.equal(fixture.commands.length, 1);
     assert.deepEqual(fixture.warnings, []);
   });

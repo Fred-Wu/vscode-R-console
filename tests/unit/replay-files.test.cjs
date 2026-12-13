@@ -324,7 +324,7 @@ test('clearing errors are reported without removing runtime connection informati
   assert.equal((await store.discover()).length, 1);
   assert.equal(store.hasPendingCleanup, true);
   blocked = false;
-  assert.equal(await store.cleanup(undefined, true), true);
+  assert.equal(await store.cleanup(true), true);
   assert.equal(fs.statSync(store.replay.filePath(entry.terminal.runtime)).size, 0);
   assert.equal(store.hasPendingCleanup, false);
 });

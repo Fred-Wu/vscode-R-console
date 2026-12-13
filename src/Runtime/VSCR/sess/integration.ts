@@ -177,7 +177,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private connectionRefresh: Promise<VscodeRSessionConnection | undefined> | undefined;
   private connectionGeneration = 0;
   private proxy: SessProxy | undefined;
-  private reconnectInFlight = false;
   private manualPipe?: PipeMember;
   private securityStarted = false;
   private preparingPipe = false;
@@ -457,7 +456,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     const becameActive = active && !this.active;
     this.active = active;
     if (this.host.attachment?.closing) return;
-    if (!windows && becameActive && !this.reconnectInFlight && !this.reconnectCommandRunning) {
+    if (!windows && becameActive && !this.reconnectOperation && !this.reconnectCommandRunning) {
       this.reconnectRetryBlocked = false;
       this.reconnectAttempts = 0;
     }
@@ -814,7 +813,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         terminal, connectionId: reference.connectionId, select: false,
       });
     }
-    if (this.manualWaiter || this.preparingPipe || this.reconnectInFlight || !this.canSubmitHiddenCommand()) { return false; }
+    if (this.manualWaiter || this.preparingPipe || this.reconnectOperation || !this.canSubmitHiddenCommand()) { return false; }
     if (windows) {
       // Explicit recovery supersedes a bootstrap still awaiting acceptance.
       if (this.attachmentWaiter) {
@@ -835,7 +834,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       if (token.isCancellationRequested) { this.finishManualAttach(false, true); return; }
       void this.reconnectRestoredRuntime(true).then(() => {
         if (this.manualWaiter !== waiter) return;
-        if (!this.reconnectInFlight && !this.reconnectCommandRunning &&
+        if (!this.reconnectOperation && !this.reconnectCommandRunning &&
             !this.currentReference() && !this.proxy?.getSessionId()) {
           this.finishManualAttach(false);
         } else {
@@ -898,7 +897,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.retryLaunch = action => action();
     this.reconnectGeneration++;
     this.reconnectOperation = undefined;
-    this.reconnectInFlight = false;
     this.connectionGeneration++;
     this.connectionRefresh = undefined;
     if (windows) {
@@ -922,7 +920,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     if (this.host.attachment?.closing) return;
     if (windows && (this.preparingPipe || this.reconnectRetryBlocked ||
         (this.host.attachment?.pipe && !this.securityStarted))) return;
-    if (this.disposed || !this.reconnectPending || this.reconnectInFlight ||
+    if (this.disposed || !this.reconnectPending || this.reconnectOperation ||
         this.reconnectCommandRunning || (!force && (this.reconnectRetryBlocked || (!this.active && !this.managedRequest))) ||
         !this.mainPromptObserved || !this.canSubmitHiddenCommand()) return;
 
@@ -936,7 +934,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       (managed ? this.managedRequest : force ? manual !== undefined && this.manualWaiter === manual && this.registeredTerminal === manual.terminal : this.active);
     const operation = {};
     this.reconnectOperation = operation;
-    this.reconnectInFlight = true;
     this.reconnectNoiseUntil = Date.now() + 10000;
     try {
       while (this.reconnectAttempts < MAX_ATTACHMENT_ATTEMPTS) {
@@ -1016,7 +1013,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     } finally {
       if (this.reconnectOperation === operation) {
         this.reconnectOperation = undefined;
-        this.reconnectInFlight = false;
       }
     }
   }

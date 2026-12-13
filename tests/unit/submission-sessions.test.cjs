@@ -93,6 +93,7 @@ test('terminal startup forwards its workspace runtime registration to the backen
 function consoleSession() {
   const fixture = createTerminal();
   const { terminal } = fixture;
+  terminal.options.rArgs = [];
   const checked = [], closed = [], detached = [];
   let handlers;
   Object.assign(terminal.runtimeBackend, {
@@ -155,14 +156,16 @@ for (const action of ['detach', 'dispose']) test(`${action} cancels restoration 
 for (const mode of ["ready", "executing"]) test(`detach discards drafts before capture while R is ${mode}`, async () => {
   const { terminal, commands, closed, detached } = consoleSession();
   const handle = terminal.rProcess;
-  terminal.runtimeBackend.getReconnectInfo = () => ({ sessionId: "test" });
+  const reconnectInfo = { sessionId: "test" };
+  terminal.runtimeBackend.getReconnectInfo = () => reconnectInfo;
   terminal.mode = mode;
   terminal.inputState.insertText("unfinished <- 42");
   terminal.inputState.cursorPosition = 4;
   terminal.inBracketPaste = true;
   terminal.pasteBuffer = "also_unfinished()";
   terminal.savedHistoryInput = "previous_draft()";
-  terminal.exportPersistentState = () => {
+  terminal.exportPersistentState = metadata => {
+    assert.equal(metadata.runtime, reconnectInfo);
     assert.equal(terminal.inputState.text, "");
     assert.equal(terminal.inputState.cursorPosition, 0);
     assert.equal(terminal.pasteBuffer, "");
