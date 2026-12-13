@@ -129,20 +129,6 @@ test("a single old session needs only the protocol-change popup with Close and C
   assert.deepEqual(f.calls.filter(([kind]) => kind === "close" || kind === "forget"), [["close", f.old[0]], ["forget", f.old[0]]]);
 });
 
-test("a runtime change reuses Close and Cancel without claiming the protocol changed", async () => {
-  let confirmed = false;
-  const f = fixture({ answer: () => confirmed ? "Close Old Session" : "Cancel" });
-  const old = session();
-  await f.manageLegacySessions(f.registry, [old]);
-  assert.equal(f.calls.length, 1);
-  assert.match(f.calls[0][1], /runtime has changed/);
-  assert.doesNotMatch(f.calls[0][1], /protocol/);
-  assert.deepEqual(f.calls[0].slice(2), ["Close Old Session", "Cancel"]);
-  confirmed = true;
-  await f.manageLegacySessions(f.registry, [old]);
-  assert.deepEqual(f.calls.slice(2), [["close", old], ["forget", old]]);
-});
-
 test("an authenticated older session gets the same management popup and close action", async () => {
   const f = fixture({ answer: () => "Close Old Session" });
   const old = session({ protocolVersion: 2 });

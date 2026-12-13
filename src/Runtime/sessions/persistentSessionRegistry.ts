@@ -67,6 +67,8 @@ export type PersistedConsoleRecord = {
   terminalName?: string;
   /** Runtime and view metadata with empty replay. */
   runtimeOnly?: true;
+  /** Advisory only. The connection protocol still supports reattachment. */
+  runtimeChanged?: true;
 };
 
 export async function getPersistentSessionRegistryPath(
@@ -86,12 +88,7 @@ export async function getPersistentSessionRegistryPath(
   return path.join(context.globalStorageUri.fsPath, "folderless", windowId, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
 }
 
-// Only a live broker can identify a different binary using the current protocol.
-// Historical JSON and workspace state cannot supply this marker.
-const runtimeChanged = Symbol("runtimeChanged");
-
 export type LegacyConsoleRecord = {
-  [runtimeChanged]?: true;
   terminalName?: string;
   terminal: {
     options?: { cwd?: string };
@@ -100,7 +97,6 @@ export type LegacyConsoleRecord = {
   };
 };
 type ShutdownRecord = {
-  [runtimeChanged]?: true;
   terminalName?: string;
   terminal: {
     options?: { cwd?: string };
@@ -125,9 +121,7 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
   if (!isObjectRecord(runtime)) return;
   const version = runtime.protocolVersion;
   // Protocol 3 was an unreleased intermediate backend connection version.
-  if (!isPositiveInteger(version) || version < 2 || version === 3 || version > BACKEND_PROTOCOL_VERSION) return;
-  const sameProtocol = version === BACKEND_PROTOCOL_VERSION;
-  if (sameProtocol && (!(runtimeChanged in value) || runtime.authToken !== undefined)) return;
+  if (!isPositiveInteger(version) || version < 2 || version === 3 || version >= BACKEND_PROTOCOL_VERSION) return;
   const credentialsValid = runtime.authToken === undefined ||
     (typeof runtime.authToken === "string" && /^[0-9a-f]{64}$/.test(runtime.authToken));
   const identity = { sessionId: runtime.sessionId, pid: runtime.pid ?? ui?.backendChildPid };
@@ -135,8 +129,7 @@ function shutdownRecord(value: unknown, credentials = true): ShutdownRecord | un
       !isPositiveInteger(runtime.port) || runtime.port > 65535) return;
   const cwd = isObjectRecord(value.terminal.options) && typeof value.terminal.options.cwd === "string"
     ? value.terminal.options.cwd : undefined;
-  return { ...(sameProtocol ? { [runtimeChanged]: true as const } : {}),
-    ...(typeof value.terminalName === "string" ? { terminalName: value.terminalName } : {}),
+  return { ...(typeof value.terminalName === "string" ? { terminalName: value.terminalName } : {}),
     terminal: { ...(cwd !== undefined ? { options: { cwd } } : {}),
       runtime: { ...identity, port: runtime.port, protocolVersion: version,
         ...(credentials && runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}) } } };
@@ -585,18 +578,18 @@ export class PersistentSessionStorage {
       if (this.disposed) return [];
       this.discovery = { complete: discovered.complete, failure: discovered.failure };
       for (const value of discovered.records) {
-        // v0.6.1 reports protocol 4 but predates runtimeVersion.
-        if (!isObjectRecord(value)) continue;
-        const changed = value.terminal?.runtime?.runtimeVersion !== this.reconnectStore.runtimeVersion;
-        const legacy = shutdownRecord(changed ? { ...value, [runtimeChanged]: true } : value);
-        if (legacy) {
-          if (!isProcessAlive(legacy.terminal.runtime.pid) || this.legacyRuntimeRecords.size >= MAX_REGISTRY_SESSIONS) continue;
+        const legacy = shutdownRecord(value);
+        if (legacy && isProcessAlive(legacy.terminal.runtime.pid) && this.legacyRuntimeRecords.size < MAX_REGISTRY_SESSIONS) {
           delete legacy.terminal.runtime.authToken;
           this.legacyRuntimeRecords.set(identityKey(legacy.terminal.runtime), legacy);
           continue;
         }
         const entry = runtimeOnlyRecord(value);
         if (!entry || !hasLivePersistedRuntime(entry) || records.size >= MAX_REGISTRY_SESSIONS) continue;
+        // v0.6.1 hosts predate runtimeVersion but still speak protocol 4.
+        if (isObjectRecord(value) && value.terminal.runtime.runtimeVersion !== this.reconnectStore.runtimeVersion) {
+          entry.runtimeChanged = true;
+        }
         const id = identityKey(identityOf(entry)!);
         records.set(id, entry);
         this.registered.add(id);

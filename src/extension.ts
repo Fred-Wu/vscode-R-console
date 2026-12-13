@@ -177,25 +177,51 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   syncTerminalRecordsFromWindow();
   setRConsoleActiveContext(vscode.window.activeTerminal);
-  void offerLegacySessionsAtStartup(persistentRegistry);
+  void checkSessionsAtStartup(persistentRegistry, context);
 }
 
-async function offerLegacySessionsAtStartup(registry: PersistentSessionStorage): Promise<void> {
+async function checkSessionsAtStartup(registry: PersistentSessionStorage, context: vscode.ExtensionContext): Promise<void> {
   try {
-    await discoverManagedPersistentSessions();
+    const sessions = await discoverManagedPersistentSessions();
     if (extensionHostDeactivating || persistentRegistry !== registry) return;
     if (!registry.discovery.complete) {
       const detail = registry.discovery.failure ? ` ${registry.discovery.failure.message}` : "";
       void vscode.window.showErrorMessage(`Could not check all running R Console sessions.${detail} Open Manage Persistent Sessions and select Refresh to retry.`);
     }
     const entries = registry.legacySessions;
-    if (!entries.length) return;
-    await manageLegacySessions(registry, entries);
+    const changed = sessions.filter(isCompatibleSession).filter(session => session.entry.runtimeChanged);
+    await Promise.all([
+      entries.length ? manageLegacySessions(registry, entries) : undefined,
+      changed.length ? offerRuntimeUpdate(changed, registry, context) : undefined,
+    ]);
   } catch (error) {
     if (extensionHostDeactivating || persistentRegistry !== registry) return;
     const failure = sessionFailure(error, "read", error instanceof SyntaxError ? "invalid" : "file");
     void vscode.window.showErrorMessage(`Could not check older R Console sessions. ${failure.message} Open Manage Persistent Sessions to retry.`);
   }
+}
+
+async function offerRuntimeUpdate(sessions: ManagedPersistentSession[], registry: PersistentSessionStorage,
+  context: vscode.ExtensionContext): Promise<void> {
+  const single = sessions.length === 1;
+  const close = single ? "Close Session" : "Close Sessions…";
+  const action = await vscode.window.showInformationMessage(
+    "The R Console runtime has been updated. We recommend closing " +
+    (single ? `R Console (${sessions[0].pid}) and starting a new session`
+      : `the ${sessions.length} sessions using the previous runtime and starting new ones`) +
+    " to get bug fixes and new features. You can still reattach and keep working.",
+    "Keep Running", close);
+  if (action !== close || extensionHostDeactivating || persistentRegistry !== registry) return;
+  // Either the notice or the picker can remain open while the user reattaches.
+  const stillDetached = ({ sessionId, pid }: ManagedPersistentSession) => {
+    const current = selectedSession(sessionId);
+    return current && current.pid === pid && current.entry.runtimeChanged && !current.attached && !attachmentOperations.has(sessionId);
+  };
+  const selected = single ? sessions : await pickPersistentSessions(
+    sessions.filter(stillDetached), "Select R Console sessions to close permanently", true);
+  if (extensionHostDeactivating || persistentRegistry !== registry) return;
+  const confirmed = selected.filter(stillDetached);
+  if (confirmed.length) await closeConfirmedSessions(confirmed, context);
 }
 
 function normalizeRExecutablePathForComparison(rPath: string): string {

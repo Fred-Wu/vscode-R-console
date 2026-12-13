@@ -1,6 +1,5 @@
 import { WindowsRuntimeSelection } from "../../Runtime/sessions/windowsRuntimeSelection";
 import * as vscode from "vscode";
-import { BACKEND_PROTOCOL_VERSION } from "../../Runtime/backend/backendProtocol";
 import { closeLegacySession } from "../../Runtime/sessions/legacySession";
 import { retryNativeHost } from "../../Runtime/sessions/sessionFailure";
 import { getPersistedRuntimePid, isProcessAlive, type LegacyConsoleRecord, type LegacyShutdownBatch, type PersistentSessionStorage } from "../../Runtime/sessions/persistentSessionRegistry";
@@ -12,10 +11,6 @@ type LegacySessionRegistry = Pick<PersistentSessionStorage, "legacySessions" | "
 
 const CLOSE = "Close Old Session";
 const MESSAGE = "The R Console connection protocol has changed. Older sessions cannot reconnect. Close old sessions now, or leave them running and start a new R Console.";
-
-function changedRuntime(entry: LegacyConsoleRecord): boolean {
-  return entry.terminal.runtime.protocolVersion === BACKEND_PROTOCOL_VERSION;
-}
 
 function label(entry: LegacyConsoleRecord): string {
   return `R Console (${getPersistedRuntimePid(entry.terminal) ?? "unknown PID"})`;
@@ -31,13 +26,7 @@ export async function manageLegacySessions(
   entries: LegacyConsoleRecord[] = registry.legacySessions
 ): Promise<void> {
   if (!entries.length) return;
-  let message = MESSAGE;
-  if (entries.some(changedRuntime)) {
-    const reason = entries.every(changedRuntime) ? "The R Console runtime has changed."
-      : "Older sessions use an incompatible runtime or connection protocol.";
-    message = `${reason} These sessions cannot reconnect. Closing may run R shutdown hooks. Close them now or leave them running and start a new R Console.`;
-  }
-  const action = await vscode.window.showWarningMessage(message, CLOSE, "Cancel");
+  const action = await vscode.window.showWarningMessage(MESSAGE, CLOSE, "Cancel");
   if (action !== CLOSE) return;
   const selected = entries.length === 1 ? entries : (await vscode.window.showQuickPick(
     entries.map((entry) => ({
@@ -99,7 +88,7 @@ export async function closeLegacyConsoleView(registry: LegacySessionRegistry, pi
   confirming.add(id);
   try {
     const action = await vscode.window.showWarningMessage(
-      `Close old ${label(entry)} permanently? This session cannot be reattached with the installed R Console.`,
+      `Close old ${label(entry)} permanently? This session cannot be reattached under the current protocol.`,
       { modal: true }, CLOSE);
     if (action === CLOSE) await closeSelectedLegacySession(registry, entry);
   } finally { confirming.delete(id); }
