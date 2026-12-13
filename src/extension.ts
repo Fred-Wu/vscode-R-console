@@ -45,6 +45,7 @@ type ConsoleRecord = {
   pid?: number;
   pidSubscription: vscode.Disposable;
   sessionId?: string;
+  pendingClose?: Promise<boolean>;
   cleanupStartupRegistration?: () => Promise<void>;
 };
 
@@ -1172,6 +1173,7 @@ function disposeConsoleRecord(record: ConsoleRecord): void {
 }
 
 async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boolean> {
+  if (record.pendingClose) return record.pendingClose;
   const pending = record.sessionId && permanentClosures.get(record.sessionId);
   if (pending) {
     await pending;
@@ -1182,7 +1184,8 @@ async function closeConsoleRecordPermanently(record: ConsoleRecord): Promise<boo
     await closeConfirmedSessions([session]);
     return !rTerminalToRecord.has(record.rTerminal);
   }
-  const closing = shutDownConsoleRecord(record);
+  const closing = shutDownConsoleRecord(record).finally(() => { record.pendingClose = undefined; });
+  record.pendingClose = closing;
   trackTerminalCleanup(closing.then(() => {}));
   return closing;
 }
@@ -1229,16 +1232,8 @@ async function handleRunningConsoleClose(record: ConsoleRecord): Promise<void> {
     return;
   }
 
-  const closing = record.sessionId && permanentClosures.get(record.sessionId);
-  if (closing) {
-    await closing;
-    if (!extensionHostDeactivating && !record.terminal && rTerminalToRecord.has(record.rTerminal) && record.rTerminal.isRunning()) {
-      reattachRunningTerminal(record);
-    }
-    return;
-  }
-
-  if (!record.rTerminal.requiresCloseConfirmation()) {
+  const closing = record.pendingClose ?? (record.sessionId && permanentClosures.get(record.sessionId));
+  if (!closing && !record.rTerminal.requiresCloseConfirmation()) {
     const id = getPersistentSessionIdForRecord(record);
     const saved = id && persistentSessionRecords.get(id);
     // A broken connection is not a confirmed process exit.
@@ -1253,6 +1248,10 @@ async function handleRunningConsoleClose(record: ConsoleRecord): Promise<void> {
 
   closeConfirmationInProgress.add(record);
   try {
+    if (closing) {
+      await closing;
+      return;
+    }
     reattachRunningTerminal(record);
 
     const result = await vscode.window.showWarningMessage(
@@ -1267,6 +1266,9 @@ async function handleRunningConsoleClose(record: ConsoleRecord): Promise<void> {
     }
   } finally {
     closeConfirmationInProgress.delete(record);
+    if (!extensionHostDeactivating && !record.terminal && rTerminalToRecord.has(record.rTerminal) && record.rTerminal.isRunning()) {
+      reattachRunningTerminal(record);
+    }
   }
 }
 
