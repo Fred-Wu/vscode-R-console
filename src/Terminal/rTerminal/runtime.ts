@@ -490,7 +490,8 @@ function applyRuntimeSessionState(
   vscodeRIntegration(host).handleRuntimeState();
   host.lang.updateRuntimeBusy(event.busy || event.wait.kind !== "top-level" || event.wait.prompt !== "main");
 
-  if (event.busy || event.wait.kind === "none") {
+  // R stays busy while a nested prompt such as readline() waits for input.
+  if (event.wait.kind === "none" || (event.busy && event.wait.kind !== "nested")) {
     host.clearPromptRenderTimer();
     host.clearReplyPromptRenderTimer();
     if (host.promptVisible) {

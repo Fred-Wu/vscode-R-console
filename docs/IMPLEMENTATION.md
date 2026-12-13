@@ -515,6 +515,11 @@ When a client attaches, the backend:
 5. emits `session-state`
 6. emits `output-flush`
 
+R can remain busy while waiting for a reply to a nested prompt such as
+`readline()`. A nested wait in `session-state` restores the reply prompt
+and accepts keyboard input. Background work that requires the main prompt
+stays paused until R returns to it.
+
 ### 2.6 Shutdown Transport
 
 Attached sessions close by writing a `shutdown` frame over the active socket.

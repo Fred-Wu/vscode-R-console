@@ -1055,6 +1055,28 @@ Type or paste the same unsubmitted assignment again, then repeat with
 **R Console: Manage Persistent Sessions...** after reload to reattach.
 Unsubmitted input should again be absent and should never execute.
 
+### Reattach while R is waiting for a reply
+
+1. In a workspace with one R Console session, run this block as one command.
+
+   ```{r reattach-readline}
+   {
+     original_pid <- Sys.getpid()
+     answer <- readline("Label: ")
+     print(answer)
+   }
+   ```
+
+2. When R displays `Label:`, leave the question unanswered. Open **R Console:
+   Manage Persistent Sessions...** and choose **Detach All Attached Sessions**.
+3. Once the terminal closes, run **Developer: Reload Window**. Open the
+   manager again and choose **Attach All Detached Sessions**.
+4. Select the reopened terminal. Check that `Label:` is visible, type
+   `orchard` and press Enter. R should print `[1] "orchard"` and return
+   to the main prompt.
+5. Run `stopifnot(Sys.getpid() == original_pid, answer == "orchard")`.
+   It should finish without an error.
+
 ### Authenticated historical session shutdown
 
 With a detached R Console session from v0.5.6 using console connection protocol 2
