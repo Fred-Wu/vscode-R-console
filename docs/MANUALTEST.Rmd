@@ -1116,6 +1116,48 @@ With vscode-R's public session API available, also check:
 4. After reload, run `sess::connect()` with no arguments. It should reconnect
    using the current `SESS_ENDPOINT` and keep the same R objects.
 
+### Reattach a busy console while another terminal is active
+
+Use a fresh folder with two R Console terminals in the panel, vscode-R
+installed and `r.sessionWatcher` enabled. Wait for both to connect. Run
+`Sys.getpid()` in each and note which terminal is A and which is B.
+Check that `getwd()` is the same in both and `file.exists("resume-A")`
+is false.
+
+1. In A, run this block as a single command. It waits for B for up to five
+   minutes.
+
+   ```{r wait-for-console-b}
+   {
+     original_pid <- Sys.getpid()
+     deadline <- Sys.time() + 300
+     while (!file.exists("resume-A") && Sys.time() < deadline) Sys.sleep(0.1)
+     result <- 42
+     cat("A finished\n")
+   }
+   ```
+
+2. While A is running, open **R Console: Manage Persistent Sessions...**
+   and choose **Detach All Attached Sessions**. Wait for both terminals to
+   close, then run **Developer: Reload Window**.
+3. Open the manager again and choose **Attach All Detached Sessions**.
+   VS Code reopens both terminals. Wait for B to connect to vscode-R.
+4. Select A in the terminal list, then select B while A is still running.
+   In B, run `file.create("resume-A")`. Leave B active.
+5. Run **Developer: Show Logs...** and select **Window**. With vscode-R
+   3.6.0, look for fresh `[startSessionWatcher] attach session` entries
+   for both PIDs since the reload. A's entry should appear after B releases
+   it, before you select A again. Selecting A early can hide the regression.
+6. Select A. Check for `A finished`, run
+   `stopifnot(Sys.getpid() == original_pid, result == 42)`, then remove
+   the test file with `unlink("resume-A")`.
+
+For a group of idle sessions, open six consoles and run
+`original_pid <- Sys.getpid(); print(original_pid)` in each. Repeat the
+detach, reload and attach steps. Leave the terminal that VS Code activates
+selected. Check the Window log for all six PIDs before switching terminals.
+Then run `stopifnot(Sys.getpid() == original_pid)` in each console.
+
 ## Good Final Smoke Check
 
 After running several of the tests above, the console should still handle:

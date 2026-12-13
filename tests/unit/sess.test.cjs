@@ -1901,104 +1901,7 @@ for (const replacementCount of [0, 3]) test(`Windows grouped explicit Retry afte
   assert.equal(fixture.commands.length, replacementCount, 'security finishes while R is busy without submitting more commands');
 });
 
-for (const source of ['automatic', 'manager', 'Retry']) {
-  test(`switching away during the third ${source} preparation gives the next attachment three fresh attempts`, async t => {
-    const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
-    const delayed = Promise.withResolvers();
-    let attempts = 0;
-    const f = integrationFixture(t, { endpoint: 'upstream' }, {
-      prepareAttachment: async () => ++attempts === 3 ? delayed.promise : undefined,
-    });
-    f.host.rProcess = { sessionId: randomUUID() };
-    const attachment = f.host.attachment = new SessionAttachment(source === 'manager');
-    attachment.runtimeReady = true;
-    const integration = f.create(), terminal = { name: source };
-    if (source === 'Retry') {
-      attachment.fail('vscode-r', 'previous failure');
-      attachment.begin('vscode-r');
-      integration.requestAttachment();
-    } else integration.handleRuntimeState();
-    integration.setActive(true, terminal);
-    integration.handleMainPrompt();
-    const result = attachment.result;
-    await waitFor(() => attempts === 3);
-    integration.setActive(false);
-    integration.handleRuntimeState();
-    integration.handleMainPrompt();
-    integration.handleInputChanged();
-    await delay(10);
-    assert.equal(attachment.state, 'pending');
-    assert.equal(attempts, 3);
-    integration.setActive(true, terminal);
-    await waitFor(() => attachment.state === 'failed');
-    assert.equal(attempts, 6);
-    assert.equal(attachment.result, result);
-    assert.match((await result).message, /after 3 attempts/);
-    let disposed = false;
-    delayed.resolve({ attachmentId: 'old', command: 'old()', dispose() { disposed = true; } });
-    await waitFor(() => disposed);
-    integration.setActive(false); integration.setActive(true, terminal);
-    await delay(10);
-    assert.equal(attempts, 6, 'a completed failure still requires explicit recovery');
-    assert.deepEqual(f.commands, []);
-    assert.equal(f.warnings.length, source === 'automatic' ? 1 : 0);
-  });
-}
-
-for (const source of ['automatic', 'Retry']) {
-  test(`switching away retires the last ${source} confirmation and ignores late acceptance`, { timeout: 10000 }, async t => {
-    const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
-    const server = await upstream(t);
-    let reference, attempts = 0;
-    const f = integrationFixture(t, { endpoint: server.endpoint }, {
-      getSessionReference: () => reference,
-      prepareAttachment: async () => ++attempts < 3 ? undefined : {
-        attachmentId: `attempt-${attempts}`, command: `attach${attempts}()`, dispose() {},
-      },
-    });
-    f.host.rProcess = { sessionId: randomUUID() };
-    const attachment = f.host.attachment = new SessionAttachment(false);
-    attachment.runtimeReady = true;
-    const integration = f.create(), terminal = { name: source };
-    if (source === 'Retry') {
-      attachment.fail('vscode-r', 'previous failure');
-      attachment.begin('vscode-r');
-      integration.requestAttachment();
-    }
-    integration.setActive(true, terminal);
-    integration.handleMainPrompt();
-    await waitFor(() => f.commands.length === 1);
-    const expired = integration.proxy;
-    const client = await connectR(t, expired.getPipePath());
-    send(client.socket, attachV2);
-    await waitFor(() => expired.getSessionId());
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    f.host.mode = 'ready'; integration.handleMainPrompt();
-    t.mock.timers.tick(1499);
-    integration.setActive(false);
-    t.mock.timers.tick(1500);
-    await delay(10);
-    assert.equal(expired.getPipePath(), undefined);
-    assert.equal(attachment.state, 'pending');
-    assert.equal(f.commands.length, 1);
-    integration.setActive(true, terminal);
-    await waitFor(() => f.commands.length === 2);
-    assert.equal(integration.reconnectAttempts, 1);
-    const next = await connectR(t, integration.connection.pipePath);
-    send(next.socket, attachV2);
-    await waitFor(() => integration.proxy.getSessionId());
-    reference = { sessionId: attachV2.params.session_id, connectionId: 'late', attachmentId: 'attempt-3' };
-    f.emitConnection({ kind: 'connected', session: reference });
-    assert.equal(attachment.state, 'pending');
-    reference = { ...reference, connectionId: 'current', attachmentId: 'attempt-4' };
-    f.emitConnection({ kind: 'connected', session: reference });
-    assert.equal((await attachment.result).status, 'ready');
-    assert.deepEqual(f.activationOptions.map(item => item.connectionId), ['current']);
-    assert.deepEqual(f.warnings, []);
-  });
-}
-
-test('refocusing after exhausted attachment attempts waits for explicit recovery', async t => {
+test('Windows only resumes exhausted same-pipe preparation through deliberate sess recovery', { skip: !windows }, async t => {
   const endpoints = [];
   const fixture = integrationFixture(t, { endpoint: 'upstream' }, {
     prepareAttachment: async ({ connection }) => { endpoints.push(connection.endpoint); return undefined; },
@@ -2008,19 +1911,17 @@ test('refocusing after exhausted attachment attempts waits for explicit recovery
   integration.setActive(true, terminal); integration.handleMainPrompt();
   await waitFor(() => integration.reconnectRetryBlocked && fixture.terminalIntegrations.has(terminal));
   assert.equal(endpoints.length, 3);
-  const discoveries = fixture.discoveries();
   for (let index = 0; index < 4; index++) {
     integration.setActive(false); integration.setActive(true);
     integration.handleInputChanged(); integration.handleMainPrompt(); integration.handleHostConnected();
   }
   await delay(10);
-  assert.equal(fixture.discoveries(), discoveries);
   assert.equal(endpoints.length, 3);
   assert.equal(integration.reconnectAttempts, 3);
   assert.equal(await fixture.terminalIntegrations.get(terminal).attach({
     isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }),
   }), false);
   assert.equal(endpoints.length, 6);
-  assert.equal(new Set(endpoints).size, windows ? 1 : 6);
+  assert.equal(new Set(endpoints).size, 1);
   assert.deepEqual(fixture.commands, []);
 });

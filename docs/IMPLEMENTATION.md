@@ -686,25 +686,22 @@ confirmation period starts when the command returns to the main prompt.
 A Windows integration attachment allows up to three attempts. An automatic retry
 requires a usable secured proxy and a preparation failure before command submission.
 A lost proxy, uncertain delivery or a confirmation timeout retires the endpoint.
-Creating a replacement after a failure requires explicit **Retry**, a new manager attachment or a
-manual **Attach R Session** request through vscode-R, regardless of the remaining
-automatic attempt count. Sessions selected together share one security operation,
-which launches a helper only when a fresh pipe needs security. Windows can reuse a
-secured endpoint after interruption if the previous attempt submitted no command.
-On Unix, failed and interrupted attempts retire their proxies.
+After a failure, **Retry**, a new manager attachment or a click on vscode-R's
+`R: (not attached)` status bar item can request a replacement. Sessions selected
+together share one security operation, which launches a helper only when a
+fresh pipe needs security.
 
-The manager requests vscode-R attachment for each selected console. Once R is
-ready, a console can attach in the background. Focusing a connected console
-selects its session. When VS Code activates a terminal that the manager reveals
-during a grouped attachment or retry, the other selected consoles keep attaching.
+Each manager attachment continues independently of terminal focus. A busy
+console attaches in the background when R returns to an empty main prompt.
+Focusing a connected console selects its session. For a manual request from
+the status bar, vscode-R signals cancellation when the user switches terminals.
+The console can resume on refocus. Windows can reuse the secured endpoint if
+the earlier attempt submitted no command.
 
-When the user switches away during vscode-R attachment, including **Retry** or
-**Attach R Session**, the console discards the in-progress attempts and ignores
-late results. Returning focus starts a fresh attachment with up to three attempts.
-If a command is still running, the next attempt waits for R's main prompt.
-A completed failure requires explicit **Retry** or **Attach R Session**.
-Console input and output remain available during preparation and recovery.
-UI disposal, permanent closure and runtime exit stop further attempts.
+On Unix, a failed attempt retires its proxy before the next attempt. Refocusing
+the console can start another recovery cycle. On all platforms, UI disposal,
+permanent closure and runtime exit stop further attempts. Console input and
+output remain available during integration preparation and recovery.
 
 The backend launch environment includes:
 
@@ -1398,7 +1395,7 @@ Input changes schedule one deferred readiness check after the complete edit.
 Clearing input typed during attachment resumes it when live prompt state and
 the existing submission guards permit it. Buffered paste, queued input, running
 commands, and nested prompts defer attachment. The check preserves the current
-attempt count. Only explicit recovery restarts an exhausted attachment.
+attempt count. On Windows, only explicit recovery restarts a failed attachment.
 
 A runtime IPC failure leaves the surviving R process available for later recovery
 and stops the dependent vscode-R stage. A vscode-R attachment failure leaves the

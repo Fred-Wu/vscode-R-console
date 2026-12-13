@@ -15,7 +15,7 @@ export interface VscodeRSessionIntegration {
   handleMainPrompt(): void;
   handleInputChanged(): void;
   handleRuntimeExit(): void;
-  setActive(active: boolean, terminal?: vscode.Terminal, keepAttaching?: boolean): void;
+  setActive(active: boolean, terminal?: vscode.Terminal): void;
   setTerminal(terminal: vscode.Terminal | undefined): void;
 
   getCachedWorkspaceData(): WorkspaceData | undefined;
@@ -38,7 +38,7 @@ export abstract class BaseVscodeRSessionIntegration
   handleMainPrompt(): void {}
   handleInputChanged(): void {}
   handleRuntimeExit(): void {}
-  setActive(_active: boolean, _terminal?: vscode.Terminal, _keepAttaching?: boolean): void {}
+  setActive(_active: boolean, _terminal?: vscode.Terminal): void {}
   setTerminal(_terminal: vscode.Terminal | undefined): void {}
 
   getCachedWorkspaceData(): WorkspaceData | undefined {

@@ -34,14 +34,8 @@ import { ReplayLifecycle, DEACTIVATION_BUDGET_MS, beforeDeadline } from "./Runti
 import { getBundledRustSidecarPath } from "./Runtime/backend/runtimeBackend";
 import { retryNativeHost, sessionFailure } from "./Runtime/sessions/sessionFailure";
 
-type AttachmentGroup = {
-  attaching: WeakSet<SessionAttachment>;
-  reveals: Set<string>;
-};
-
 type ConsoleRecord = {
   rTerminal: RTerminal;
-  pendingReveal?: AttachmentGroup;
   location: TerminalContext;
   terminal?: vscode.Terminal;
   terminalName?: string;
@@ -699,8 +693,6 @@ async function reportAttachmentFailures(sessions: readonly ManagedPersistentSess
 
 async function attachPersistentSessions(sessions: readonly ManagedPersistentSession[], context: vscode.ExtensionContext): Promise<void> {
   const unique = selectedSessions(sessions.map(session => session.sessionId));
-  const group: AttachmentGroup | undefined = unique.length > 1
-    ? { attaching: new WeakSet(), reveals: new Set() } : undefined;
   let completed: ManagedPersistentSession[] = [];
   const reports: Promise<void>[] = [];
   const reportCompleted = (session: ManagedPersistentSession): void => {
@@ -746,7 +738,7 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
     activeAttachments.set(session.sessionId, controller);
     const pipe = pipes?.member(controller.signal);
     const attach = () => attachPersistentSession(session, context, controller.signal, {
-      selection: runtime, pipe, group,
+      selection: runtime, pipe,
       resolveOptions: () => {
         detached.push({ session, signal: controller.signal });
         return options ??= windows ? windowsAttachmentOptions() : Promise.resolve().then(resolveRTerminalOptions);
@@ -763,7 +755,6 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
       if (result.status === "failed") attachmentFailures.set(session.sessionId, result);
     } finally {
       pipe?.finish();
-      if (session.attachedRecord) group?.attaching.delete(session.attachedRecord.rTerminal.attachment);
       if (activeAttachments.get(session.sessionId) === controller) activeAttachments.delete(session.sessionId);
       if (attachmentOperations.get(session.sessionId) === operation) attachmentOperations.delete(session.sessionId);
       if (!controller.signal.aborted && session.attachedRecord) session.attachedRecord.rTerminal.attachment.managed = false;
@@ -778,17 +769,15 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
   operation: {
     selection?: WindowsRuntimeSelection;
     pipe?: PipeMember;
-    group?: AttachmentGroup;
     resolveOptions: () => Promise<RTerminalOptions | undefined>;
     mismatch: (options: RTerminalOptions) => Promise<void>;
   }): Promise<AttachmentResult> {
-  const { selection, pipe, group } = operation;
+  const { selection, pipe } = operation;
   const registry = persistentRegistry;
   if (!registry) return { status: "cancelled" };
   const isCurrent = () => !signal.aborted && !extensionHostDeactivating && persistentRegistry === registry && !registry.isDisposed;
   if (!isCurrent()) return { status: "cancelled" };
   if (session.attachedRecord) {
-    trackManagerReveal(session.attachedRecord, session.sessionId, group);
     revealConsoleRecord(session.attachedRecord);
     const terminal = session.attachedRecord.rTerminal;
     if (terminal.attachment.state === "pending") return terminal.attachment.result;
@@ -867,7 +856,6 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
       preparedConnection
     );
     const record = createConsoleRecord(rTerminal, entry.location);
-    trackManagerReveal(record, session.sessionId, group);
     session.attachedRecord = record;
     session.attached = true;
     record.terminalName = terminalName;
@@ -914,12 +902,6 @@ function detachConsoleRecord(record: ConsoleRecord): void {
   if (terminalToDispose) {
     terminalToDispose.dispose();
   }
-}
-
-function trackManagerReveal(record: ConsoleRecord, sessionId: string, group?: AttachmentGroup): void {
-  record.pendingReveal = group;
-  group?.attaching.add(record.rTerminal.attachment);
-  group?.reveals.add(sessionId);
 }
 
 function revealConsoleRecord(record: ConsoleRecord): void {
@@ -1331,20 +1313,9 @@ async function handleActiveTerminalChange(
   }
 
   const activeRecord = terminal ? resolveRecordFromTerminal(terminal) : undefined;
-  // VS Code can coalesce consecutive show() calls or skip the already active
-  // terminal. Retire earlier requests too, so a later user switch is distinct.
-  const group = activeRecord?.sessionId && activeRecord.pendingReveal?.reveals.has(activeRecord.sessionId)
-    ? activeRecord.pendingReveal : undefined;
-  if (group) {
-    for (const id of group.reveals) {
-      group.reveals.delete(id);
-      if (id === activeRecord?.sessionId) break;
-    }
-  }
   for (const record of rTerminalToRecord.values()) {
     const active = record === activeRecord;
-    const keepAttaching = !active && group?.attaching.has(record.rTerminal.attachment);
-    record.rTerminal.setVscodeRSessionActive(active, active ? terminal : undefined, keepAttaching);
+    record.rTerminal.setVscodeRSessionActive(active, active ? terminal : undefined);
   }
 }
 
