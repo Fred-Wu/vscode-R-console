@@ -1174,7 +1174,8 @@ export class RTerminal implements vscode.Pseudoterminal {
       return;
     }
 
-    if (this.mode !== "ready" && action.type === "ctrl_d") {
+    const readyForInput = this.mode === "ready" && this.promptReady;
+    if (!readyForInput && action.type === "ctrl_d") {
       this.closeOnEmptyInput();
       return;
     }
@@ -1192,7 +1193,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       return;
     }
 
-    if (this.mode !== "ready" || !this.promptReady) {
+    if (!readyForInput) {
       return;
     }
 

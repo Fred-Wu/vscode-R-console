@@ -438,6 +438,18 @@ for (const mode of ['ready', 'executing', 'reply']) test(`Ctrl+D while ${mode} r
   finish.resolve(); await settle();
 });
 
+test('Ctrl+D offers shutdown when R continues after a reattached console answers readline', () => {
+  const { terminal, commands } = createTerminal();
+  runtime.handleBackendInputRequest(terminal.runtimeHostAdapter, 'Proceed? ');
+  runtime.sendRuntimeReply(terminal.runtimeHostAdapter, 'yes');
+  assert.deepEqual(commands, [{ type: 'reply-input', text: 'yes' }]);
+  assert.equal(terminal.promptReady, false);
+  let confirmations = 0;
+  terminal.confirmAndClose = async () => { confirmations++; };
+  terminal.handleInput('\x04');
+  assert.equal(confirmations, 1);
+});
+
 test('closing a terminal view preserves the pending readline reply during confirmation', () => {
   const { terminal, commands } = createTerminal();
   terminal.mode = 'reply';
