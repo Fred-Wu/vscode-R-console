@@ -685,19 +685,19 @@ A lost proxy, uncertain delivery or a confirmation timeout retires the endpoint.
 Creating a replacement after a failure requires explicit **Retry**, a new manager attachment or a
 manual **Attach R Session** request through vscode-R, regardless of the remaining
 automatic attempt count. Sessions selected together share one security operation,
-which launches a helper only when a fresh pipe needs security. Focus selects connected
-sessions and can advance pending work. Switching terminals cancels the current manual
-attach request and keeps its console eligible for attachment when focus returns.
-The next attempt waits for R's main prompt and reuses the secured endpoint only when
-the previous attempt did not submit a command. Cancelled operations cannot delay or
-modify later attempts. Failed attachments require explicit recovery.
-Console input and output remain available during integration preparation and recovery.
+which launches a helper only when a fresh pipe needs security. Windows can reuse a
+secured endpoint after interruption if the previous attempt submitted no command.
+On Unix, failed and interrupted attempts retire their proxies.
 
-On Unix, a failed attempt retires its proxy before the next attempt. On all
-platforms, focusing a console selects its connected session or resumes pending
-attachment within the remaining attempt budget. After exhaustion, the user
-can choose **Retry** or invoke **Attach R Session**. UI disposal, permanent
-closure and runtime exit stop further attempts.
+Focusing a connected console selects its session. When a console loses focus
+during vscode-R attachment, including **Retry** or **Attach R Session**, the
+console discards the in-progress attempts and ignores late results. Returning
+focus starts a fresh attachment with up to three attempts. If a command is
+still running, the next attempt waits for R's main prompt. Other selected
+consoles can continue attaching in the background. A completed failure requires
+explicit **Retry** or **Attach R Session**. Console input and output remain
+available during preparation and recovery. UI disposal, permanent closure and
+runtime exit stop further attempts.
 
 The backend launch environment includes:
 

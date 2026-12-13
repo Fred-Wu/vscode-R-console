@@ -212,6 +212,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   private initialBootstrapPending = false;
   private reconnectCommandRunning = false;
   private reconnectRetryBlocked = false;
+  private waitingForFocus = false;
   private needsProxyReplacement = false;
   private proxyWasAttached = false;
   private activationInFlight = false;
@@ -227,7 +228,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       const pendingAttachment = !this.currentReference();
       this.initialBootstrapPending = false;
       this.cancelAttachmentWait();
-      this.finishManualAttach(false);
+      this.cancelManualAttach();
       this.releasePreparation();
       if (pendingAttachment) {
         this.reconnectPending = false;
@@ -248,12 +249,13 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
 
   override resetForStart(): void {
     this.disposed = false;
+    this.waitingForFocus = false;
     this.securityStarted = false;
     this.preparingPipe = false;
     this.submitted = false;
     this.managedRequest = false;
     this.cancelAttachmentWait();
-    this.finishManualAttach(false);
+    this.cancelManualAttach();
     this.clearConnection();
     this.releasePreparation();
     this.reconnectPending = false;
@@ -355,7 +357,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override handleRuntimeState(): void {
-    if (this.host.attachment?.closing || (windows && this.host.attachment?.state === "failed")) return;
+    if (this.waitingForFocus || this.host.attachment?.closing || (windows && this.host.attachment?.state === "failed")) return;
     if (this.host.attachment?.managed && this.host.attachment.state === "pending") this.managedRequest = true;
     if (this.currentReference()) this.host.attachment?.ready();
     else if (this.reconnectRetryBlocked && this.host.attachment?.state === "pending") {
@@ -392,11 +394,12 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     if (!this.host.attachment?.managed && !this.host.attachment?.onFailure) {
       void vscode.window.showWarningMessage(`${message} Retry through Manage Persistent Sessions later.`);
     }
-    this.finishManualAttach(false);
+    this.cancelManualAttach();
   }
 
   override requestAttachment(): void {
     this.retryLaunch = captureNativeHostRetry();
+    this.waitingForFocus = false;
     this.managedRequest = true;
     this.reconnectPending = true;
     this.reconnectRetryBlocked = false;
@@ -456,8 +459,15 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override setActive(active: boolean, terminal?: vscode.Terminal): void {
+    const lostFocus = this.active && !active;
     this.active = active;
     if (this.host.attachment?.closing) return;
+    // A manager selection can include consoles that have never had focus.
+    // Interrupt only the console being left, once runtime IPC is ready.
+    if (lostFocus && this.reconnectPending && !this.reconnectRetryBlocked && !this.waitingForFocus &&
+        this.host.attachment?.runtimeReady !== false && !this.currentReference()) {
+      this.interruptAttachment();
+    }
     if (active && terminal) {
       this.setTerminal(terminal);
     }
@@ -465,6 +475,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     if (!active || this.reconnectRetryBlocked) {
       return;
     }
+    this.waitingForFocus = false;
     if (this.reconnectPending) {
       if (!this.mainPromptObserved || !this.canSubmitHiddenCommand()) {
         if (!windows) void this.resolveCurrentConnection();
@@ -492,7 +503,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.disposed = true;
     this.managedRequest = false;
     this.cancelAttachmentWait();
-    this.finishManualAttach(false);
+    this.cancelManualAttach();
     this.clearConnection();
     this.releasePreparation();
     this.reconnectPending = false;
@@ -508,8 +519,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   override disposeUi(): void {
     this.managedRequest = false;
     this.cancelAttachmentWait();
-    if (windows) this.finishManualAttach(false);
-    this.setActive(false);
+    if (windows) this.cancelManualAttach();
+    this.active = false;
     this.setTerminal(undefined);
     this.connectionEvents?.dispose();
     this.connectionEvents = undefined;
@@ -675,7 +686,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         }
         failure.reported = true;
         this.managedRequest = false;
-        this.finishManualAttach(false);
+        this.cancelManualAttach();
         return undefined;
       }).finally(() => {
         if (this.connectionRefresh === refresh) this.connectionRefresh = undefined;
@@ -737,7 +748,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.registeredTerminal = terminal;
     this.activationPending = true;
     if (!terminal) {
-      this.finishManualAttach(false);
+      this.cancelManualAttach();
       return;
     }
     void Promise.resolve(this.connection ?? getSessionConnection()).then((connection) => {
@@ -772,30 +783,46 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     return reference;
   }
 
-  private finishManualAttach(result: boolean, resumeOnFocus = false): void {
+  private interruptAttachment(): void {
+    this.waitingForFocus = true;
+    this.cancelAttachmentWait();
+    // A submitted command can still return to R's prompt. Keep that guard
+    // until the prompt arrives, but retire its endpoint and confirmation.
+    if (!windows || this.submitted) this.clearConnection();
+    this.securityStarted = !!this.connection;
+    this.reconnectAttempts = 0;
+    this.resolveManualAttach(false);
+  }
+
+  private resolveManualAttach(result: boolean): void {
     const waiter = this.manualWaiter;
     this.manualWaiter = undefined;
     if (!waiter) { return; }
-    if (!result && !(resumeOnFocus && this.currentReference())) {
-      this.cancelAttachmentWait();
-      if (this.reconnectPending && (!windows || this.submitted)) this.clearConnection();
-      const attachment = this.host.attachment;
-      const resume = resumeOnFocus && !this.disposed && !attachment?.closing &&
-        !!this.host.rProcess && this.registeredTerminal === waiter.terminal;
-      this.reconnectPending = resume;
-      this.reconnectRetryBlocked = !resume;
-      if (resume) {
-        this.managedRequest = false;
-        this.reconnectAttempts = 0;
-        this.securityStarted = !!this.connection;
-      } else if (!this.disposed && attachment?.runtimeReady && attachment.state === "pending") {
-        attachment.fail("vscode-r", "vscode-R session attachment was cancelled.");
-      }
-    }
     this.manualPipe?.finish();
     this.manualPipe = undefined;
     waiter.cancellation.dispose();
     waiter.resolve(result);
+  }
+
+  private cancelManualAttach(resumeOnFocus = false): void {
+    const waiter = this.manualWaiter;
+    if (!waiter) return;
+    if (!(resumeOnFocus && this.currentReference())) {
+      const attachment = this.host.attachment;
+      if (resumeOnFocus && !this.disposed && !attachment?.closing &&
+          this.host.rProcess && this.registeredTerminal === waiter.terminal) {
+        this.interruptAttachment();
+        return;
+      }
+      this.cancelAttachmentWait();
+      if (this.reconnectPending && (!windows || this.submitted)) this.clearConnection();
+      this.reconnectPending = false;
+      this.reconnectRetryBlocked = true;
+      if (!this.disposed && attachment?.runtimeReady && attachment.state === "pending") {
+        attachment.fail("vscode-r", "vscode-R session attachment was cancelled.");
+      }
+    }
+    this.resolveManualAttach(false);
   }
 
   private async attachManually(
@@ -823,20 +850,23 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.reconnectAttempts = 0;
     this.reconnectPending = true;
     this.reconnectRetryBlocked = false;
+    this.waitingForFocus = false;
     this.activationPending = true;
     return new Promise<boolean>((resolve) => {
-      const cancellation = token.onCancellationRequested(() => this.finishManualAttach(false, true));
+      const cancellation = token.onCancellationRequested(() => {
+        if (this.manualWaiter?.resolve === resolve) this.cancelManualAttach(true);
+      });
       const waiter = this.manualWaiter = { terminal, resolve, cancellation };
-      if (token.isCancellationRequested) { this.finishManualAttach(false, true); return; }
+      if (token.isCancellationRequested) { this.cancelManualAttach(true); return; }
       void this.reconnectRestoredRuntime(true).then(() => {
         if (this.manualWaiter !== waiter) return;
         if (!this.reconnectInFlight && !this.reconnectCommandRunning &&
             !this.currentReference() && !this.proxy?.getSessionId()) {
-          this.finishManualAttach(false);
+          this.cancelManualAttach();
         } else {
           this.flushActivation();
         }
-      }, () => { if (this.manualWaiter === waiter) this.finishManualAttach(false); });
+      }, () => { if (this.manualWaiter === waiter) this.cancelManualAttach(); });
     });
   }
 
@@ -866,7 +896,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         this.completeAttachmentWait(true);
         this.host.attachment?.ready();
         this.managedRequest = false;
-        if (this.manualWaiter?.terminal === terminal) { this.finishManualAttach(true); }
+        if (this.manualWaiter?.terminal === terminal) { this.resolveManualAttach(true); }
       } else {
         this.activationPending = true;
       }
@@ -890,7 +920,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private cancelAttachmentWait(): void {
-    this.retryLaunch = action => action();
+    if (!this.waitingForFocus) this.retryLaunch = action => action();
     this.reconnectGeneration++;
     this.reconnectOperation = undefined;
     this.reconnectInFlight = false;
@@ -914,7 +944,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private async reconnectRestoredRuntime(force = false): Promise<void> {
-    if (this.host.attachment?.closing) return;
+    if (this.waitingForFocus || this.host.attachment?.closing) return;
     if (windows && (this.preparingPipe || this.reconnectRetryBlocked ||
         (this.host.attachment?.pipe && !this.securityStarted))) return;
     if (this.disposed || !this.reconnectPending || this.reconnectInFlight ||
