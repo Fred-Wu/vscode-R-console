@@ -71,7 +71,7 @@ export type PersistedConsoleRecord = {
   terminal: PersistedRTerminalState;
   location: TerminalContext;
   terminalName?: string;
-  /** Discovery supplies connection metadata, never a visual snapshot. */
+  /** Runtime and view metadata with empty replay. */
   runtimeOnly?: true;
 };
 
@@ -314,7 +314,8 @@ export class PersistentSessionRegistry {
 
 /** The independent record contains only non-secret session identity and the options
  * needed to reopen the original runtime. A fresh view waits for live prompt state. */
-function runtimeOnlyRecord(value: unknown): PersistedConsoleRecord | undefined {
+function runtimeOnlyRecord(value: unknown,
+  view?: Pick<PersistedConsoleRecord, "location" | "terminalName">): PersistedConsoleRecord | undefined {
   if (!isObjectRecord(value) || !isObjectRecord(value.terminal)) return;
   const identity = identityOf(value);
   const { runtime, options } = value.terminal;
@@ -325,17 +326,18 @@ function runtimeOnlyRecord(value: unknown): PersistedConsoleRecord | undefined {
       options: { rPath: options.rPath, rArgs: [...options.rArgs], bracketedPaste: options.bracketedPaste,
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}) },
     }),
-    location: { kind: "panel" },
+    location: view?.location ?? { kind: "panel" },
+    ...(view?.terminalName !== undefined ? { terminalName: view.terminalName } : {}),
     runtimeOnly: true,
   };
 }
 
 export function runtimeOnlyTerminal(metadata: Pick<PersistedRTerminalState, "runtime" | "options">): PersistedRTerminalState {
-  return { ...metadata, ui: {
+  return { runtime: metadata.runtime, options: metadata.options, ui: {
     replay: { lines: [], finalRow: 0, cursorRow: 0, cursorCol: 0 },
     replayColumns: 80, replayRows: 24, mode: "starting", promptReady: false, promptKind: "main",
     promptVisible: false, replyPromptText: "", pendingPromptToken: false, pendingInitialPromptGap: false,
-    lastWriteEndedWithNewline: true, hasReceivedOutput: false, backendChildPid: metadata.runtime.pid,
+    lastWriteEndedWithNewline: true, hasReceivedOutput: false, backendChildPid: getPersistedRuntimePid(metadata),
   } };
 }
 
@@ -616,7 +618,7 @@ export class PersistentSessionStorage {
   /** Optional output is retrieved only for the selected discovered runtime. */
   async restoreReplay(entry: PersistedConsoleRecord, readKey?: ReplayLoadKeyReader, signal?: AbortSignal): Promise<PersistedConsoleRecord> {
     if (this.disposed) return entry;
-    entry = runtimeOnlyRecord(entry) ?? entry;
+    entry = runtimeOnlyRecord(entry, entry) ?? entry;
     const identity = identityOf(entry);
     if (!identity || !this.registered.has(identityKey(identity))) return entry;
     return await this.replay.load(identity, entry, readKey, signal) ?? entry;
@@ -632,17 +634,19 @@ export class PersistentSessionStorage {
     const current = () => !this.disposed && !signal?.aborted && isCurrent?.() !== false;
     if (!current()) throw new DOMException("Session reattachment cancelled", "AbortError");
     const identity = identityOf(entry);
-    if (!identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
+    const metadata = runtimeOnlyRecord(entry, entry);
+    if (!metadata || !identity || !this.registered.has(identityKey(identity))) throw new Error("Runtime discovery required for reattachment");
+    let restored: PersistedConsoleRecord | undefined;
     const connection = await selection.prepare(identity, signal, async (read, replaySignal) => {
-      const restored = await this.restoreReplay(entry, () => current() ? read() : Promise.resolve(undefined), replaySignal);
-      if (current() && !replaySignal?.aborted) entry = restored;
+      const snapshot = await this.replay.load(identity, metadata, () => current() ? read() : Promise.resolve(undefined), replaySignal);
+      if (current() && !replaySignal.aborted) restored = snapshot;
     });
     if (!current()) {
       connection.credential.fill(0);
       connection.release();
       throw new DOMException("Session reattachment cancelled", "AbortError");
     }
-    return { entry, connection };
+    return { entry: restored ?? metadata, connection };
   }
 
   beginClose(entry: PersistedConsoleRecord): () => void {

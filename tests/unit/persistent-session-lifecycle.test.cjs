@@ -235,13 +235,17 @@ function lifecycleRecord(f, entry) {
 
 test('detach saves only the selected replay and awaits the bounded save', async t => {
   const f = await fixture(t), { session } = require('../helpers/persistent-session.cjs');
-  const entry = session(), selected = lifecycleRecord(f, entry);
+  const entry = session();
+  entry.location = { kind: 'editor', viewColumn: 2 };
+  const selected = lifecycleRecord(f, entry);
+  selected.terminalName = entry.terminalName;
   lifecycleRecord(f, session());
   let release, started;
   const gate = new Promise(resolve => { release = resolve; });
   const began = new Promise(resolve => { started = resolve; });
   f.registry.save = async entries => {
     assert.deepEqual(entries.map(row => row.terminal.runtime.sessionId), [entry.terminal.runtime.sessionId]);
+    assert.deepEqual(entries[0].terminal.ui.replay.lines, ['R> x <- 42']);
     f.events.push('save'); started(); await gate; return true;
   };
   const pending = f.detachPersistentSessions(f.collectManagedPersistentSessions().filter(row => row.attachedRecord === selected));
@@ -250,6 +254,14 @@ test('detach saves only the selected replay and awaits the bounded save', async 
   release(); await pending;
   assert.deepEqual(f.events, ['save']);
   assert.equal(f.rTerminalToRecord.size, 1);
+  const id = entry.terminal.runtime.sessionId;
+  const metadata = { terminal: runtimeOnlyTerminal(entry.terminal), location: entry.location,
+    terminalName: entry.terminalName, runtimeOnly: true };
+  assert.deepEqual(f.persistentSessionRecords.get(id), metadata);
+  f.registry.discover = async () => [{ terminal: metadata.terminal, location: { kind: 'panel' }, runtimeOnly: true }];
+  f.vscode.window.showQuickPick = async () => undefined;
+  await f.managePersistentSessions(f.context);
+  assert.deepEqual(f.persistentSessionRecords.get(id), metadata);
 });
 
 test('deactivation captures a busy console immediately and does not resave an unchanged detach', async t => {
@@ -403,11 +415,21 @@ test('pending attachment keeps discovered replay out of the save pipeline', asyn
   assert.equal(managed.entry.runtimeOnly, true);
   await f.persistPersistentSessions();
   assert.deepEqual(f.events, []);
-  terminal.exportPersistentState = () => entry.terminal;
+  const captured = structuredClone(entry.terminal);
+  captured.ui.replay.lines = ['R> x <- 24'];
+  delete captured.runtime.pid; // Older state can carry the PID in the UI snapshot.
+  terminal.exportPersistentState = () => captured;
+  f.registry.save = async entries => {
+    assert.deepEqual(entries[0].terminal.ui.replay.lines, ['R> x <- 24']);
+    f.events.push('save');
+    return true;
+  };
   f.collectManagedPersistentSessions();
   assert.equal(f.persistentSessionRecords.get(id).runtimeOnly, true);
   await f.persistPersistentSessions();
-  assert.equal(f.persistentSessionRecords.get(id).runtimeOnly, undefined);
+  assert.equal(f.persistentSessionRecords.get(id).runtimeOnly, true);
+  assert.deepEqual(f.persistentSessionRecords.get(id).terminal.ui.replay.lines, []);
+  assert.equal(f.persistentSessionRecords.get(id).terminal.ui.backendChildPid, entry.terminal.runtime.pid);
   assert.deepEqual(f.events, ['save']);
 });
 

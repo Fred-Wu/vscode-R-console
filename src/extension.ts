@@ -457,10 +457,12 @@ async function discoverManagedPersistentSessions(): Promise<ManagedSession[]> {
       if (extensionHostDeactivating || persistentRegistry !== registry) return;
       for (const entry of entries) {
         const id = entry.terminal.runtime.sessionId;
-        // Locally captured output and names take precedence over discovery metadata.
-        if (!persistentSessionRecords.has(id) || persistentSessionRecords.get(id)?.runtimeOnly) {
-          persistentSessionRecords.set(id, entry);
-        }
+        const previous = persistentSessionRecords.get(id);
+        // Discovery refreshes the runtime metadata. This window owns the view name and location.
+        const sameRuntime = previous && getPersistedRuntimePid(previous.terminal) === getPersistedRuntimePid(entry.terminal);
+        persistentSessionRecords.set(id, sameRuntime
+          ? { ...entry, location: previous.location, terminalName: previous.terminalName }
+          : entry);
       }
     });
   }
@@ -494,13 +496,11 @@ function attachedSession(record: ConsoleRecord): ManagedPersistentSession | unde
   const metadata = record.rTerminal.getPersistentSessionMetadata();
   const sessionId = metadata?.runtime.sessionId ?? record.sessionId;
   if (!sessionId) return;
-  let retained = persistentSessionRecords.get(sessionId);
-  if (metadata && retained && getPersistedRuntimePid(retained.terminal) !== metadata.runtime.pid) retained = undefined;
-  const terminal = retained ? { ...retained.terminal, ...metadata } : metadata && runtimeOnlyTerminal(metadata);
+  const terminal = metadata ? runtimeOnlyTerminal(metadata) : persistentSessionRecords.get(sessionId)?.terminal;
   if (!terminal) return;
   const entry: PersistedConsoleRecord = {
     terminal, location: record.location, terminalName: customConsoleName(consoleViewName(record)),
-    ...(!retained || retained.runtimeOnly ? { runtimeOnly: true as const } : {}),
+    runtimeOnly: true,
   };
   record.sessionId = sessionId;
   sessionToRecord.set(sessionId, record);
@@ -836,11 +836,10 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
   let handedOff = false;
   try {
     if (!isCurrent()) return { status: "cancelled" };
-    session.entry = entry;
     const terminalName =
-      session.entry.terminalName &&
-      !isDefaultRuntimeTerminalName(session.entry.terminalName)
-        ? session.entry.terminalName
+      entry.terminalName &&
+      !isDefaultRuntimeTerminalName(entry.terminalName)
+        ? entry.terminalName
         : undefined;
     const attachment = new SessionAttachment(true);
     attachment.pipe = pipe;
@@ -853,7 +852,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     const rTerminal = new RTerminal(
       options,
       context.extensionPath,
-      session.entry.terminal,
+      entry.terminal,
       terminalName,
       { folder: context.globalStorageUri.fsPath, state: context.globalState },
       attachment,
@@ -863,7 +862,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
       },
       preparedConnection
     );
-    const record = createConsoleRecord(rTerminal, session.entry.location);
+    const record = createConsoleRecord(rTerminal, entry.location);
     session.attachedRecord = record;
     session.attached = true;
     record.terminalName = terminalName;
@@ -899,10 +898,8 @@ function detachConsoleRecord(record: ConsoleRecord): void {
   }
   trackTerminalCleanup(record.rTerminal.dispose());
 
-  const entry = { terminal: persistedTerminal, location, terminalName };
   if (!unready) {
-    persistentSessionRecords.set(persistedTerminal.runtime.sessionId, entry);
-    replayLifecycle.capture(entry);
+    capturePersistentReplay({ terminal: persistedTerminal, location, terminalName });
   }
 
   if (terminalToDispose) {
@@ -1573,6 +1570,14 @@ async function cleanupPersistentSessions(retry = false): Promise<void> {
   }
 }
 
+/** Keep scrollback in the pending save. The session manager only needs runtime and view metadata. */
+function capturePersistentReplay(entry: PersistedConsoleRecord): void {
+  persistentSessionRecords.set(entry.terminal.runtime.sessionId, {
+    ...entry, terminal: runtimeOnlyTerminal(entry.terminal), runtimeOnly: true,
+  });
+  replayLifecycle.capture(entry);
+}
+
 /** Only detach and graceful deactivation flush captured replay. */
 function flushPendingReplay(deadline?: number): Promise<void> {
   const registry = persistentRegistry;
@@ -1592,9 +1597,7 @@ async function persistPersistentSessions(deadline = Date.now() + DEACTIVATION_BU
       const terminalName = captureCustomConsoleName(record);
       const terminal = record.rTerminal.exportPersistentState();
       if (!terminal) continue;
-      const entry = { terminal, location: record.location, terminalName };
-      persistentSessionRecords.set(terminal.runtime.sessionId, entry);
-      replayLifecycle.capture(entry);
+      capturePersistentReplay({ terminal, location: record.location, terminalName });
     } catch {
       void vscode.window.showErrorMessage("R Console could not capture optional console replay. The R session remains available.");
     }
