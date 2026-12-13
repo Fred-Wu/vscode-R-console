@@ -320,6 +320,21 @@ for (const scenario of ['valid', 'wrong session', 'wrong pid', 'invalid port']) 
 }
 
 for (const method of ['readSessionCredential', 'readSessionConnection']) {
+  test(`cancelling ${method} closes a stalled Unix broker socket`, { skip: process.platform === 'win32', timeout: 5000 }, async t => {
+    const api = loadSource('src/Runtime/sessions/sessionRegistryKey.ts');
+    const controller = new AbortController();
+    const closed = Promise.withResolvers();
+    const { identity } = await broker(t, socket => {
+      socket.once('close', closed.resolve);
+      controller.abort();
+    });
+    const reading = method === 'readSessionConnection'
+      ? api.readSessionConnection(identity.sessionId, identity.pid, controller.signal)
+      : api.readSessionCredential(identity, controller.signal);
+    await assert.rejects(reading, { name: 'AbortError' });
+    await closed.promise;
+  });
+
   for (const reason of ['session key pipe belongs to a different user', 'session key pipe belongs to a different process', 'invalid session broker response', 'session key transfer timed out', 'All pipe instances are busy. (os error 231)', 'The system cannot find the file specified. (os error 2)', 'The pipe has been ended. (os error 109)']) {
     test(`Windows ${method} classifies ${reason} without retaining helper output`, async () => {
       const { fixture, frame } = require('../helpers/broker-helper.cjs');

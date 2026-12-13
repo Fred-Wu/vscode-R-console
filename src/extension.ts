@@ -716,18 +716,18 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
   const windows = process.platform === "win32" && registry && !registry.isDisposed;
   const runtime = windows ? registry.runtimeSelection("attach") : undefined;
   const pipes = windows ? new PipeSecuritySelection() : undefined;
-  const detached = windows ? unique.filter(item => !item.attachedRecord && !attachmentOperations.has(item.sessionId) &&
-    !permanentClosures.has(item.sessionId) && hasLivePersistedRuntime(item.entry)) : [];
-  const options = windows && detached.length ? windowsAttachmentOptions() : undefined;
+  const detached: { session: ManagedPersistentSession; signal: AbortSignal }[] = [];
+  let options: Promise<RTerminalOptions | undefined> | undefined;
   let mismatch: Promise<void> | undefined;
   const handleMismatch = async (current: RTerminalOptions) => {
-    const changed = detached.filter(item => normalizeRExecutablePathForComparison(current.rPath) !==
-      normalizeRExecutablePathForComparison(item.entry.terminal.options.rPath));
+    const currentPath = normalizeRExecutablePathForComparison(current.rPath);
+    const changed = detached.filter(({ session, signal }) => !signal.aborted &&
+      currentPath !== normalizeRExecutablePathForComparison(session.entry.terminal.options.rPath));
     const answer = await vscode.window.showWarningMessage(
       `A new R version was detected. Close the ${changed.length} selected R session(s) with a different R path, or change the R path setting back.`,
       { modal: true }, "Close R Sessions", "Change R Path");
     if (answer === "Close R Sessions" && registry === persistentRegistry && !extensionHostDeactivating) {
-      await closeConfirmedSessions(changed, context);
+      await closeConfirmedSessions(changed.filter(item => !item.signal.aborted).map(item => item.session), context);
     } else if (answer === "Change R Path") {
       await vscode.commands.executeCommand("workbench.action.openSettings", `r.${getPlatformRPathConfigEntry()}`);
     }
@@ -740,8 +740,13 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
     const controller = new AbortController();
     activeAttachments.set(session.sessionId, controller);
     const pipe = pipes?.member(controller.signal);
-    const attach = () => attachPersistentSession(session, context, controller.signal, runtime && {
-      selection: runtime, pipe, options, mismatch: current => mismatch ??= handleMismatch(current),
+    const attach = () => attachPersistentSession(session, context, controller.signal, {
+      selection: runtime, pipe,
+      resolveOptions: () => {
+        detached.push({ session, signal: controller.signal });
+        return options ??= windows ? windowsAttachmentOptions() : Promise.resolve().then(resolveRTerminalOptions);
+      },
+      mismatch: current => mismatch ??= handleMismatch(current),
     });
     operation = (persistentRegistry ? retryNativeHost(persistentRegistry.nativeHelper, attach) : attach()).catch((error): AttachmentResult => ({
       status: "failed", stage: "runtime", message: error instanceof Error ? error.message : String(error),
@@ -763,17 +768,17 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
 }
 
 async function attachPersistentSession(session: ManagedPersistentSession, context: vscode.ExtensionContext,
-  signal?: AbortSignal,
-  operation?: {
-    selection: WindowsRuntimeSelection;
+  signal: AbortSignal,
+  operation: {
+    selection?: WindowsRuntimeSelection;
     pipe?: PipeMember;
-    options?: Promise<RTerminalOptions | undefined>;
+    resolveOptions: () => Promise<RTerminalOptions | undefined>;
     mismatch: (options: RTerminalOptions) => Promise<void>;
   }): Promise<AttachmentResult> {
-  const { selection, pipe } = operation ?? {};
+  const { selection, pipe } = operation;
   const registry = persistentRegistry;
   if (!registry) return { status: "cancelled" };
-  const isCurrent = () => !signal?.aborted && !extensionHostDeactivating && persistentRegistry === registry && !registry.isDisposed;
+  const isCurrent = () => !signal.aborted && !extensionHostDeactivating && persistentRegistry === registry && !registry.isDisposed;
   if (!isCurrent()) return { status: "cancelled" };
   if (session.attachedRecord) {
     revealConsoleRecord(session.attachedRecord);
@@ -788,7 +793,7 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     await persistentRegistry?.removeEndedSession(session.entry);
     return { status: "cancelled" };
   }
-  const currentOptions = operation ? await operation.options : resolveRTerminalOptions();
+  const currentOptions = await operation.resolveOptions();
   if (!currentOptions || !isCurrent()) {
     return { status: "cancelled" };
   }
@@ -797,33 +802,15 @@ async function attachPersistentSession(session: ManagedPersistentSession, contex
     normalizeRExecutablePathForComparison(currentOptions.rPath) !==
     normalizeRExecutablePathForComparison(persistedOptions.rPath);
   if (rPathChanged) {
-    if (operation) {
-      pipe?.finish();
-      await operation.mismatch(currentOptions);
-      return { status: "cancelled" };
-    }
-    const result = await vscode.window.showWarningMessage(
-      `A new R version was detected. Close the persistent R session before relaunching it, or change the R path setting back to "${persistedOptions.rPath}".`,
-      { modal: true },
-      "Close R Sessions",
-      "Change R Path"
-    );
-    if (result === "Close R Sessions" && isCurrent()) {
-      await closeConfirmedSessions([session], context);
-      return { status: "cancelled" };
-    }
-    if (result === "Change R Path") {
-      await vscode.commands.executeCommand(
-        "workbench.action.openSettings",
-        `r.${getPlatformRPathConfigEntry()}`
-      );
-    }
+    pipe?.finish();
+    await operation.mismatch(currentOptions);
     return { status: "cancelled" };
   }
 
   const options = {
     ...currentOptions,
-    ...(selection ? { env: { ...currentOptions.env }, vscodeR: { ...currentOptions.vscodeR } } : {}),
+    env: { ...currentOptions.env },
+    vscodeR: { ...currentOptions.vscodeR },
     ...persistedOptions,
     rArgs: [...persistedOptions.rArgs],
   };
@@ -900,14 +887,13 @@ function detachConsoleRecord(record: ConsoleRecord): void {
   const location = record.location;
   const terminalToDispose = record.terminal;
   const terminalName = captureCustomConsoleName(record);
-  const unready = process.platform === "win32" && record.rTerminal.attachment?.runtimeReady === false;
   const persistedTerminal = record.rTerminal.detachPersistentSession();
   if (!persistedTerminal) {
     return;
   }
   trackTerminalCleanup(record.rTerminal.dispose());
 
-  if (!unready) {
+  if (persistedTerminal !== "pending") {
     capturePersistentReplay({ terminal: persistedTerminal, location, terminalName });
   }
 
@@ -1591,7 +1577,8 @@ function flushPendingReplay(deadline?: number): Promise<void> {
 /** Called only on extension deactivation (restart, reload or shutdown). */
 async function persistPersistentSessions(deadline = Date.now() + DEACTIVATION_BUDGET_MS): Promise<void> {
   for (const record of new Set(rTerminalToRecord.values())) {
-    if (!record.rTerminal.isRunning() || (record.sessionId && permanentClosures.has(record.sessionId))) continue;
+    if (!record.rTerminal.isRunning() || record.rTerminal.attachment?.runtimeReady === false ||
+        (record.sessionId && permanentClosures.has(record.sessionId))) continue;
     if (Date.now() >= deadline) {
       void vscode.window.showErrorMessage("R Console could not capture all optional console replay before shutdown. The R sessions remain available.");
       break;

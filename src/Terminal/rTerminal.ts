@@ -3038,20 +3038,23 @@ export class RTerminal implements vscode.Pseudoterminal {
     return cleanup;
   }
 
-  detachPersistentSession(): PersistedRTerminalState | undefined {
+  detachPersistentSession(): PersistedRTerminalState | "pending" | undefined {
     const runtimeBackend = this.runtimeBackend;
     const runtimeSession = this.rProcess;
     if (!runtimeBackend || !runtimeSession) {
       return undefined;
     }
 
-    if (!runtimeBackend.getReconnectInfo(runtimeSession)) return undefined;
+    // A pending restoration already has a saved identity and replay. It can
+    // detach even before the new socket supplies live reconnect metadata.
+    const pending = this.attachment?.runtimeReady === false;
+    if (!(pending && this.restoringPersistentSession) && !runtimeBackend.getReconnectInfo(runtimeSession)) return undefined;
     this.cancelPendingSubmissions();
     this.inputState.reset();
     this.pasteBuffer = "";
     this.inBracketPaste = false;
     this.savedHistoryInput = undefined;
-    const state = this.exportPersistentState();
+    const state = pending ? "pending" : this.exportPersistentState();
     if (!state) {
       return undefined;
     }
@@ -3178,6 +3181,9 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   dispose(): Promise<void> {
+    if (this.restoringPersistentSession && this.rProcess && !this.attachment.runtimeReady && !this.attachment.closing) {
+      this.detachPersistentSession();
+    }
     if (this.runtimeBackend?.hasCapability(this.rProcess, "ephemeral-session")) {
       return this.forceClose().finally(() => this.disposeView());
     }

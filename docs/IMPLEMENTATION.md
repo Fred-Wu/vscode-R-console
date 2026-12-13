@@ -417,8 +417,9 @@ checks have their own timeouts.
 
 Unix broker requests, TCP authentication and live-state confirmation
 each have a three-second timeout. A failed socket is closed before the next
-attempt. Detach invalidates the operation generation so a late broker
-response or authenticated socket cannot reconnect a discarded console view.
+attempt. Detach and confirmed closure cancel in-flight Unix connection metadata
+and credential requests. Detach invalidates the operation generation so a late
+broker response or authenticated socket cannot reconnect a discarded console view.
 
 After a confirmed connection, runtime identity remains available when its socket
 is lost. A one-shot 100 ms check allows process-exit notification to arrive; if
@@ -692,9 +693,11 @@ the previous attempt did not submit a command. Cancelled operations cannot delay
 modify later attempts. Failed attachments require explicit recovery.
 Console input and output remain available during integration preparation and recovery.
 
-On Unix, a failed attempt retires its proxy before the next attempt. Refocusing
-the console can start another recovery cycle. On all platforms, UI disposal,
-permanent closure and runtime exit stop further attempts.
+On Unix, a failed attempt retires its proxy before the next attempt. On all
+platforms, focusing a console selects its connected session or resumes pending
+attachment within the remaining attempt budget. After exhaustion, the user
+can choose **Retry** or invoke **Attach R Session**. UI disposal, permanent
+closure and runtime exit stop further attempts.
 
 The backend launch environment includes:
 
@@ -1151,6 +1154,8 @@ the UUID is not stored in the filename. The existing runtime broker supplies
 connection information and authenticates key retrieval independently of replay.
 
 Detach and graceful deactivation write encrypted output directly into that file.
+If a restored console is still waiting for live runtime state, either action
+cancels the pending connection and preserves the existing replay.
 The save operation owns the captured replay until it finishes. The session manager
 retains only runtime and view metadata. Reattachment reads scrollback from the
 encrypted replay file and starts with an empty view if the read fails or times out.
@@ -1368,9 +1373,11 @@ continuation boundaries, including literal newlines and cursor positions.
 Attaching a detached console follows this implementation path:
 
 1. The persistent-session manager uses the selected in-memory session record and
-   combines current settings with its retained launch options. Windows resolves
-   the R executable and home directory once per selection using asynchronous
-   process queries. Each terminal keeps its own launch options and environment.
+   combines current settings with its retained launch options. The manager
+   resolves the current R options once per selection, using asynchronous process
+   queries on Windows. One confirmation covers all selected sessions with a
+   changed R executable path. Matching sessions proceed independently. Each
+   terminal keeps its own launch options and environment.
 2. `RTerminal` rebuilds the frontend and terminal replay, then starts runtime IPC
    reattachment with up to three attempts. The terminal retains its restoration
    mode throughout its lifetime, so opening its view can only use the original runtime.
@@ -1384,7 +1391,7 @@ Input changes schedule one deferred readiness check after the complete edit.
 Clearing input typed during attachment resumes it when live prompt state and
 the existing submission guards permit it. Buffered paste, queued input, running
 commands, and nested prompts defer attachment. The check preserves the current
-attempt count. On Windows, only explicit recovery restarts a failed attachment.
+attempt count. Only explicit recovery restarts an exhausted attachment.
 
 A runtime IPC failure leaves the surviving R process available for later recovery
 and stops the dependent vscode-R stage. A vscode-R attachment failure leaves the
@@ -1445,7 +1452,10 @@ untouched replay and clears a partial file before a later read. Other sessions
 can finish saving their replay.
 
 An attached console sends the shutdown frame through its authenticated runtime
-connection. The embedded host interrupts active evaluation and checks shutdown
+connection. If the write fails and the process remains alive, the session stays
+available for explicit retry. A confirmed close opens a separate authenticated
+connection only when the original socket is absent or destroyed.
+The embedded host interrupts active evaluation and checks shutdown
 before serving queued input. A two-second deadline in the host ends the process
 if R masks interrupts or stays in native code. The extension verifies process
 exit before removing the session record and replay file.

@@ -134,6 +134,24 @@ function submit(terminal, input, code) {
   return terminal.programmaticSubmissionQueue;
 }
 
+for (const action of ['detach', 'dispose']) test(`${action} cancels restoration before live metadata without exporting replay`, async () => {
+  const { terminal, detached, closed } = consoleSession();
+  const { SessionAttachment } = require('../helpers/load-source.cjs')('src/Runtime/sessions/sessionAttachment.ts');
+  const handle = terminal.rProcess;
+  terminal.restoringPersistentSession = true;
+  terminal.attachment = new SessionAttachment(true);
+  terminal.runtimeBackend.getReconnectInfo = () => undefined;
+  terminal.runtimeBackend.hasCapability = () => false;
+  terminal.exportPersistentState = () => assert.fail('pending restoration must preserve saved replay');
+  terminal.disposeView = async () => {};
+  if (action === 'detach') assert.equal(terminal.detachPersistentSession(), 'pending');
+  await terminal.dispose();
+  assert.deepEqual(detached, [handle]);
+  assert.deepEqual(closed, []);
+  assert.equal(terminal.rProcess, null);
+  assert.equal(terminal.attachment.state, 'cancelled');
+});
+
 for (const mode of ["ready", "executing"]) test(`detach discards drafts before capture while R is ${mode}`, async () => {
   const { terminal, commands, closed, detached } = consoleSession();
   const handle = terminal.rProcess;

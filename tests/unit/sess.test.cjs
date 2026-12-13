@@ -1901,7 +1901,7 @@ for (const replacementCount of [0, 3]) test(`Windows grouped explicit Retry afte
   assert.equal(fixture.commands.length, replacementCount, 'security finishes while R is busy without submitting more commands');
 });
 
-test('Windows only resumes exhausted same-pipe preparation through deliberate sess recovery', { skip: !windows }, async t => {
+test('refocusing after exhausted attachment attempts waits for explicit recovery', async t => {
   const endpoints = [];
   const fixture = integrationFixture(t, { endpoint: 'upstream' }, {
     prepareAttachment: async ({ connection }) => { endpoints.push(connection.endpoint); return undefined; },
@@ -1911,17 +1911,19 @@ test('Windows only resumes exhausted same-pipe preparation through deliberate se
   integration.setActive(true, terminal); integration.handleMainPrompt();
   await waitFor(() => integration.reconnectRetryBlocked && fixture.terminalIntegrations.has(terminal));
   assert.equal(endpoints.length, 3);
+  const discoveries = fixture.discoveries();
   for (let index = 0; index < 4; index++) {
     integration.setActive(false); integration.setActive(true);
     integration.handleInputChanged(); integration.handleMainPrompt(); integration.handleHostConnected();
   }
   await delay(10);
+  assert.equal(fixture.discoveries(), discoveries);
   assert.equal(endpoints.length, 3);
   assert.equal(integration.reconnectAttempts, 3);
   assert.equal(await fixture.terminalIntegrations.get(terminal).attach({
     isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }),
   }), false);
   assert.equal(endpoints.length, 6);
-  assert.equal(new Set(endpoints).size, 1);
+  assert.equal(new Set(endpoints).size, windows ? 1 : 6);
   assert.deepEqual(fixture.commands, []);
 });

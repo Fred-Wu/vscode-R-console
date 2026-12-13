@@ -56,6 +56,9 @@ async function fixture(t, initialSessions = [], startup = {}) {
   await new Promise(resolve => setImmediate(resolve));
   const activationEvents = events.splice(0);
   return { ...api, activationEvents, events, information, warnings, errors, context, registry, vscode, heartbeat,
+    attachPersistentSession: (session, context) => api.attachPersistentSession(session, context, new AbortController().signal, {
+      resolveOptions: async () => options, mismatch: () => assert.fail('unexpected R path change'),
+    }),
     setShutdown: action => { shutdown = action; },
     invalidOptions: () => { options = undefined; } };
 }
@@ -378,6 +381,57 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
   assert.equal(saves, 3, 'the next lifecycle event saves cleared replay too');
 });
 
+for (const platform of ['win32', 'linux', 'darwin']) {
+  test(`one R path warning covers only mismatched sessions on ${platform}`, { timeout: 5000 }, async t => {
+    const { session } = require('../helpers/persistent-session.cjs');
+    const first = session(), second = session(), matching = session(), cancelled = session();
+    const entries = [first, second, matching, cancelled];
+    const f = await replayAttachmentFixture(t, entries, platform);
+    for (const entry of entries) {
+      if (entry !== matching) entry.terminal.options.rPath = '/previous/R';
+      f.persistentSessionRecords.set(entry.terminal.runtime.sessionId, entry);
+    }
+    const prompt = Promise.withResolvers(), answer = Promise.withResolvers();
+    f.vscode.window.showWarningMessage = message => {
+      f.warnings.push(message);
+      prompt.resolve();
+      return answer.promise;
+    };
+    f.setShutdown(async () => {});
+    const sessions = f.collectManagedPersistentSessions();
+    const attaching = f.attachPersistentSessions(sessions, f.context);
+    await prompt.promise;
+    const terminal = await f.created.get(matching.terminal.runtime.sessionId).promise;
+    terminal.attachment.runtimeReady = true;
+    terminal.attachment.ready();
+    assert.equal(f.warnings.length, 1);
+    assert.match(f.warnings[0], /3 selected/);
+    await f.detachPersistentSessions(sessions.filter(item => item.sessionId === cancelled.terminal.runtime.sessionId));
+    answer.resolve('Close R Sessions');
+    await attaching;
+    await Promise.all([...f.pendingTerminalCleanups]);
+    assert.deepEqual([...f.persistentSessionRecords.keys()], [matching, cancelled].map(entry => entry.terminal.runtime.sessionId));
+    assert.equal(f.launches.length, platform === 'win32' ? 1 : 0);
+    assert.deepEqual(f.errors, []);
+  });
+
+  test(`detach and deactivation preserve a pending restoration on ${platform}`, async t => {
+    const f = await fixture(t, [], { platform });
+    const entry = require('../helpers/persistent-session.cjs').session();
+    const record = lifecycleRecord(f, entry);
+    const sessions = f.collectManagedPersistentSessions();
+    record.rTerminal.attachment.runtimeReady = false;
+    record.rTerminal.exportPersistentState = () => assert.fail('pending view captured replay');
+    record.rTerminal.detachPersistentSession = () => 'pending';
+    await f.persistPersistentSessions();
+    await f.detachPersistentSessions(sessions);
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(f.events, []);
+    assert.equal(f.rTerminalToRecord.size, 0);
+    assert.ok(f.persistentSessionRecords.has(entry.terminal.runtime.sessionId));
+  });
+}
+
 test('selected Unix attachment requests only its optional replay', async t => {
   const f = await fixture(t, [], { platform: 'linux' }), entry = require('../helpers/persistent-session.cjs').session();
   entry.terminal.options.rPath = '/R';
@@ -401,6 +455,7 @@ for (const reason of ['deactivation', 'registry disposal']) {
     let released = false;
     f.registry.prepareReattachment = () => { f.events.push('prepare'); return helper.promise; };
     const attaching = f.attachPersistentSession({ sessionId: entry.terminal.runtime.sessionId, entry }, f.context);
+    await Promise.resolve();
     assert.deepEqual(f.events, ['prepare']);
     const cleanup = Promise.withResolvers();
     f.pendingTerminalCleanups.add(cleanup.promise);

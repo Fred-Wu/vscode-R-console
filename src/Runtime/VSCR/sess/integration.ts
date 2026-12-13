@@ -349,7 +349,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override handleHostConnected(): void {
-    if (!windows && this.reconnectPending && this.active) {
+    if (!windows && this.reconnectPending && !this.reconnectRetryBlocked && this.active) {
       void this.resolveCurrentConnection();
     }
   }
@@ -373,7 +373,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       if (generation !== this.reconnectGeneration || this.disposed) return;
       this.preparingPipe = false;
       if (this.reconnectRetryBlocked) return;
-      if (!connection) { this.failWindowsAttachment("vscode-R session preparation was unavailable."); return; }
+      if (!connection) { this.failAttachment("vscode-R session preparation was unavailable."); return; }
       if (this.currentReference()) {
         this.reconnectPending = false;
         this.host.attachment?.ready();
@@ -383,13 +383,15 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     });
   }
 
-  private failWindowsAttachment(reason: string): void {
+  private failAttachment(reason: string): void {
     this.reconnectRetryBlocked = true;
     this.reconnectPending = false;
     this.managedRequest = false;
     const message = reason + " The R console remains usable without vscode-R session features.";
     this.host.attachment?.fail("vscode-r", message);
-    if (!this.host.attachment?.managed && !this.host.attachment?.onFailure) void vscode.window.showWarningMessage(message);
+    if (!this.host.attachment?.managed && !this.host.attachment?.onFailure) {
+      void vscode.window.showWarningMessage(`${message} Retry through Manage Persistent Sessions later.`);
+    }
     this.finishManualAttach(false);
   }
 
@@ -404,7 +406,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override handleInputChanged(): void {
-    if (windows && (!this.reconnectPending || this.reconnectRetryBlocked)) return;
+    if (!this.reconnectPending || this.reconnectRetryBlocked) return;
     void this.reconnectRestoredRuntime();
   }
 
@@ -423,7 +425,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         this.attachmentWaiter = { resolve: accepted => {
           if (accepted || this.disposed || generation !== this.reconnectGeneration) return;
           this.clearConnection();
-          this.failWindowsAttachment("vscode-R session attachment was not accepted.");
+          this.failAttachment("vscode-R session attachment was not accepted.");
         } };
         this.startAttachmentTimeout();
       } else if (!windows && !this.proxy?.getSessionId()) {
@@ -454,23 +456,16 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override setActive(active: boolean, terminal?: vscode.Terminal): void {
-    const becameActive = active && !this.active;
     this.active = active;
     if (this.host.attachment?.closing) return;
-    if (!windows && becameActive && !this.reconnectInFlight && !this.reconnectCommandRunning) {
-      this.reconnectRetryBlocked = false;
-      this.reconnectAttempts = 0;
-    }
     if (active && terminal) {
       this.setTerminal(terminal);
     }
     if (active) { this.activationPending = true; }
-    if (!active) {
+    if (!active || this.reconnectRetryBlocked) {
       return;
     }
-    if (windows && this.reconnectRetryBlocked) return;
     if (this.reconnectPending) {
-      if (this.reconnectRetryBlocked) { return; }
       if (!this.mainPromptObserved || !this.canSubmitHiddenCommand()) {
         if (!windows) void this.resolveCurrentConnection();
       } else {
@@ -563,7 +558,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
           this.cancelAttachmentWait();
           this.clearConnection();
           this.releasePreparation();
-          this.failWindowsAttachment("The vscode-R session disconnected.");
+          this.failAttachment("The vscode-R session disconnected.");
           return;
         }
         this.needsProxyReplacement = true;
@@ -1002,16 +997,7 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
         this.clearConnection();
       }
       if (current() && this.reconnectPending) {
-        this.reconnectRetryBlocked = true;
-        if (windows) {
-          this.failWindowsAttachment(`Could not attach to vscode-R after ${this.reconnectAttempts} attempt${this.reconnectAttempts === 1 ? "" : "s"}.`);
-          return;
-        }
-        const message = "Could not attach to vscode-R after 3 attempts. The R console remains usable without vscode-R session features.";
-        this.host.attachment?.fail("vscode-r", message);
-        this.managedRequest = false;
-        if (!this.host.attachment?.managed && !this.host.attachment?.onFailure) void vscode.window.showWarningMessage(`${message} Retry through Manage Persistent Sessions later.`);
-        this.finishManualAttach(false);
+        this.failAttachment(`Could not attach to vscode-R after ${this.reconnectAttempts} attempt${this.reconnectAttempts === 1 ? "" : "s"}.`);
       }
     } finally {
       if (this.reconnectOperation === operation) {
