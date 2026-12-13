@@ -3,7 +3,6 @@ import type { PipeMember } from "../Runtime/sessions/windowsHelper";
 import { SessionAttachment, type AttachmentResult } from "../Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
 import { Terminal as HeadlessTerminal, type IBufferCell, type IBufferLine } from "@xterm/headless";
-import { spawnSync } from "child_process";
 import { CompletionPickItem, getCompletionContext, getStaticCompletionContext, parseRuntimeMemberQuery, type RuntimeFunctionSourceTarget } from "../Language/completion";
 import { logConsoleCompletionDecision, noteConsoleCompletionContext } from "../Language/completion/diagnostics/outputChannel";
 import { completionDecisionContext } from "../Language/completion/diagnostics/diagnostics";
@@ -768,6 +767,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     // Clipboard paste must stay distinguishable from Enter and editor sends.
     this.writeEmitter.fire("\x1b[?2004h");
 
+    if (this.attachment?.closing || this.permanentClose) return;
     const runtimeWasRunning = this.isRunning();
     if (!runtimeWasRunning && this.restoringPersistentSession) {
       if (this.attachment.state === "pending") {
@@ -887,6 +887,11 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   handleInput(data: string): void {
+    if (this.attachment?.closing) return;
+    if (data === "\x04" && this.mode !== "closed" && !this.inBracketPaste && this.inputState.text.length === 0) {
+      void this.confirmAndClose();
+      return;
+    }
     if (this.consumeBufferedProgrammaticInput(data)) {
       return;
     }
@@ -2952,86 +2957,6 @@ export class RTerminal implements vscode.Pseudoterminal {
     }
   }
 
-  private killProcessTree(pid: number | undefined): void {
-    if (!pid) {
-      return;
-    }
-
-    if (process.platform === "win32") {
-      let killed = false;
-      try {
-        const result = spawnSync("taskkill", ["/pid", pid.toString(), "/T", "/F"], {
-          stdio: "ignore",
-          windowsHide: true,
-          shell: false,
-        });
-        killed = (result.status ?? 1) === 0;
-      } catch {
-      }
-      if (!killed) {
-        try {
-          const result = spawnSync("taskkill", ["/pid", pid.toString(), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-            shell: true,
-          });
-          killed = (result.status ?? 1) === 0;
-        } catch {
-        }
-      }
-      if (!killed) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-        }
-      }
-      return;
-    }
-
-    // On Unix, process-group kill is unreliable when the child is not a group leader.
-    // Walk descendants explicitly to avoid leaving orphaned PTY children.
-    const descendants: number[] = [];
-    const queue: number[] = [pid];
-    const seen = new Set<number>([pid]);
-
-    while (queue.length > 0) {
-      const current = queue.shift();
-      if (!current) {
-        continue;
-      }
-      try {
-        const result = spawnSync("pgrep", ["-P", current.toString()], {
-          stdio: ["ignore", "pipe", "ignore"],
-          encoding: "utf8",
-          shell: false,
-        });
-        if ((result.status ?? 1) !== 0 || !result.stdout) {
-          continue;
-        }
-        const children = result.stdout
-          .split(/\s+/)
-          .map((value) => Number.parseInt(value, 10))
-          .filter((value) => Number.isFinite(value) && value > 0);
-        for (const child of children) {
-          if (seen.has(child)) {
-            continue;
-          }
-          seen.add(child);
-          descendants.push(child);
-          queue.push(child);
-        }
-      } catch {
-      }
-    }
-
-    for (const target of [...descendants.reverse(), pid]) {
-      try {
-        process.kill(target, "SIGKILL");
-      } catch {
-      }
-    }
-  }
-
   private async confirmAndClose(): Promise<void> {
     const result = await vscode.window.showWarningMessage(
       "Are you sure you want to close the R console?",
@@ -3090,31 +3015,14 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   private async forceCloseInternal(selection?: WindowsRuntimeSelection): Promise<void> {
-    if (this.rProcess && this.runtimeBackend &&
-        (this.restoringPersistentSession || this.runtimeBackend.getReconnectInfo(this.rProcess))) {
-      await this.closePersistentRuntime(selection);
-    }
-    const cleanup = this.releaseExtensionResources();
-
+    this.cancelPendingSubmissions();
     if (this.rProcess) {
-      const processToClose = this.rProcess;
-      const pid = this.runtimeBackend?.getPid(processToClose);
+      if (!this.runtimeBackend) throw new Error("Runtime connection unavailable.");
+      await this.runtimeBackend.closeAndWait(this.rProcess, selection);
       closeRuntimeVscodeRIntegration(this.runtimeHost());
-      if (this.runtimeBackend) {
-        this.runtimeBackend.close(processToClose);
-        // Give sidecar a short grace window to terminate its PTY child cleanly.
-        if (pid) {
-          setTimeout(() => {
-            if (this.runtimeBackend?.isAlive(processToClose)) {
-              this.killProcessTree(pid);
-            }
-          }, 1200);
-        }
-      } else {
-        this.killProcessTree(pid);
-      }
       this.rProcess = null;
     }
+    const cleanup = this.releaseExtensionResources();
 
     this.backendChildPid = undefined;
     this.sessionHostConnected = false;
@@ -3173,14 +3081,6 @@ export class RTerminal implements vscode.Pseudoterminal {
     const result = this.attachment.begin("vscode-r");
     requestRuntimeSessionAttachment(this.runtimeHost());
     return result;
-  }
-
-  async closePersistentRuntime(selection?: WindowsRuntimeSelection): Promise<void> {
-    if (!this.rProcess || !this.runtimeBackend) throw new Error("Runtime connection unavailable.");
-    await this.runtimeBackend.closeAndWait(this.rProcess, selection);
-    this.attachment.cancel();
-    closeRuntimeVscodeRIntegration(this.runtimeHost());
-    this.rProcess = null;
   }
 
   isRunning(): boolean {
@@ -3274,8 +3174,12 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   dispose(): Promise<void> {
     if (this.runtimeBackend?.hasCapability(this.rProcess, "ephemeral-session")) {
-      void this.forceClose();
+      return this.forceClose().finally(() => this.disposeView());
     }
+    return this.disposeView();
+  }
+
+  private disposeView(): Promise<void> {
     for (const subscription of this.inlineThemeDisposables) subscription.dispose();
     const cleanup = this.releaseExtensionResources();
     this.writeEmitter.dispose();

@@ -426,6 +426,43 @@ test('cancelling a write in progress clears partial content before reattachment 
   assert.equal((await f.restore(store, entry.terminal.runtime.sessionId)).runtimeOnly, true);
 });
 
+for (const replacement of [false, true]) test(`confirmed Close aborts an active replay write without a save error (queued replacement=${replacement})`, async t => {
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const first = session(), peer = session();
+  let closingFile, writes = 0;
+  const f = fixture(t, { fs: { ...fs, promises: { ...fs.promises, open: async (file, ...args) => {
+    const handle = await fs.promises.open(file, ...args);
+    if (file === closingFile) {
+      const write = handle.writeFile.bind(handle);
+      handle.writeFile = async (bytes, options) => {
+        writes++;
+        await write('partial');
+        started.resolve(options.signal);
+        await resume.promise;
+        return write(bytes, options);
+      };
+    }
+    return handle;
+  } } } });
+  const store = f.create();
+  await f.register(store, [first, peer]);
+  closingFile = store.replay.filePath(first.terminal.runtime);
+  const active = store.save([first, peer]);
+  const signal = await started.promise;
+  const queued = replacement ? store.save([first]) : Promise.resolve(true);
+  const release = store.beginClose(first);
+  assert.ok(signal.aborted);
+  assert.ok(await store.save([first]));
+  // Even when shutdown fails before file I/O unwinds, retired saves stay cancelled.
+  release();
+  resume.resolve();
+  assert.deepEqual(await Promise.all([active, queued]), [true, true]);
+  assert.equal(writes, 1);
+  assert.equal(fs.statSync(closingFile).size, 0);
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual((await f.restore(store, peer.terminal.runtime.sessionId)).terminal.ui.replay, peer.terminal.ui.replay);
+});
+
 test('failed runtime registration creates no replay file', async t => {
   const f = fixture(t), store = f.create(), entry = session();
   store.reconnectStore.save = async () => { throw Error('registration failed'); };

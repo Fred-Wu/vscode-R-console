@@ -70,3 +70,21 @@ test('one absolute deadline covers capture and saving without phase reserves', a
   await life.flush(async () => { throw new Error('expired capture must not start saving'); }, Date.now() - 1);
   assert.deepEqual(errors, ['expired']);
 });
+
+test('a confirmed close suppresses timeout and late rejection for a cancelled replay', async () => {
+  const errors = [], write = Promise.withResolvers(), started = Promise.withResolvers();
+  const life = new ReplayLifecycle(() => true, () => errors.push('error'), 80);
+  life.capture(entry('closing'));
+  life.capture(entry('peer'));
+  const flushing = life.flush((_entries, check) => {
+    check.settled('peer');
+    started.resolve();
+    return write.promise;
+  });
+  await started.promise;
+  life.cancelSave('closing');
+  await flushing;
+  write.reject(Error('cancelled write'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, []);
+});

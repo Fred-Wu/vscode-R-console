@@ -1,6 +1,6 @@
 import type { PersistedConsoleRecord } from "./persistentSessionRegistry";
 
-export type ReplaySaveCheck = (() => boolean) & { readonly deadline?: number };
+export type ReplaySaveCheck = (() => boolean) & { readonly deadline?: number; settled?(sessionId: string): void };
 type Save = (entries: PersistedConsoleRecord[], canContinue: ReplaySaveCheck) => Promise<boolean>;
 // One deadline for all graceful shutdown work, below the extension host's five-second limit.
 export const DEACTIVATION_BUDGET_MS = 4500;
@@ -19,7 +19,7 @@ export class ReplayLifecycle {
   private readonly flushing = new Set<Set<string>>();
   cancelSave(id: string): void {
     this.forget(id);
-    for (const excluded of this.flushing) excluded.add(id);
+    for (const active of this.flushing) active.delete(id);
   }
 
   constructor(private readonly isLive: (entry: PersistedConsoleRecord) => boolean,
@@ -39,17 +39,19 @@ export class ReplayLifecycle {
     if (!entries.length) return;
     if (Date.now() >= deadline) { this.onError(); return; }
     let finished = false, cancelled = false;
-    const canContinue: ReplaySaveCheck = Object.assign(() => !cancelled && Date.now() < deadline, { deadline });
-    const excluded = new Set<string>();
-    this.flushing.add(excluded);
+    const active = new Set(entries.map(entry => entry.terminal.runtime.sessionId));
+    this.flushing.add(active);
+    const canContinue: ReplaySaveCheck = Object.assign(() => !cancelled && Date.now() < deadline, {
+      deadline, settled: (id: string) => active.delete(id),
+    });
     const work = Promise.resolve().then(() => {
-      this.flushing.delete(excluded);
-      const eligible = entries.filter(entry => !excluded.has(entry.terminal.runtime.sessionId));
+      const eligible = entries.filter(entry => active.has(entry.terminal.runtime.sessionId));
       return !eligible.length || save(eligible, canContinue);
-    }).catch(() => this.onError())
+    }).catch(() => { if (!cancelled && active.size) this.onError(); })
       .finally(() => { finished = true; });
     await beforeDeadline(work, deadline);
     cancelled = true;
-    if (!finished) this.onError();
+    this.flushing.delete(active);
+    if (!finished && active.size) this.onError();
   }
 }

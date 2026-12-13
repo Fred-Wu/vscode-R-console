@@ -882,3 +882,56 @@ for (const shutdown of ['quit', 'manager', 'forced']) test(`${shutdown} shutdown
   }
   assert.equal(endpoints.some(endpoint => fs.existsSync(endpoint)), false, 'completed cleanup must unlink the broker');
 });
+
+for (const scenario of ['nested input', 'detached busy', 'startup']) test(`confirmed shutdown stops R during ${scenario}`, {
+  timeout: 30000,
+}, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const { isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-busy-close-'));
+  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const rPath = path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R');
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const handle = backend.start([rPath, '--vanilla', '--quiet'], { cwd: directory, env: { ...process.env, R_HOME: rHome } });
+  const startup = backend.sessionStates.get(handle).startup;
+  t.after(async () => {
+    backend.detach(handle);
+    const { runtime } = await startup;
+    if (isProcessAlive(runtime.pid)) process.kill(runtime.pid, 'SIGKILL');
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  });
+  let ready = false, nested = false, error;
+  backend.attach(handle, {
+    onControl(event) {
+      if (event.type === 'prompt' || (event.type === 'session-state' && event.wait.kind === 'top-level')) ready = true;
+      if (event.type === 'input-request') nested = true;
+    },
+    onError(failure) { error = failure; },
+  });
+  const wait = async predicate => {
+    const deadline = Date.now() + 10000;
+    while (!predicate()) {
+      if (error) throw error;
+      assert.ok(Date.now() < deadline, 'R must reach the requested state before closing');
+      await delay(20, undefined, { signal: t.signal });
+    }
+  };
+  let target = handle;
+  if (scenario !== 'startup') {
+    await wait(() => ready && backend.canUseSessionCommands(handle));
+    const code = scenario === 'nested input'
+      ? '{ readline("waiting> "); file.create("continued") }'
+      : 'suspendInterrupts({ file.create("running"); repeat Sys.sleep(0.1) })';
+    assert.ok(backend.sendSessionCommand(handle, { type: 'submit', code }));
+    await wait(() => nested || fs.existsSync(path.join(directory, 'running')));
+    assert.ok(backend.sendSessionCommand(handle, { type: 'submit', code: 'file.create("queued")' }));
+    if (scenario === 'detached busy') {
+      target = backend.reconnect(backend.getReconnectInfo(handle));
+      backend.detach(handle);
+    }
+  }
+  await backend.closeAndWait(target);
+  assert.equal(isProcessAlive((await startup).runtime.pid), false);
+  assert.equal(fs.existsSync(path.join(directory, 'continued')), false);
+  assert.equal(fs.existsSync(path.join(directory, 'queued')), false);
+});

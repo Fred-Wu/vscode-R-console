@@ -7,7 +7,7 @@ import { execFileSync } from "child_process";
 import { SessionFailure, sessionFailure, type SessionOperation } from "./sessionFailure";
 
 export type SessionRegistryIdentity = { sessionId: string; pid: number };
-export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity) => Promise<Buffer>;
+export type SessionRegistryKeyReader = (identity: SessionRegistryIdentity, signal?: AbortSignal) => Promise<Buffer>;
 export class SessionScopeUnavailableError extends Error {}
 export class SessionForeignUserError extends BackendAuthenticationError {}
 
@@ -64,8 +64,8 @@ export function sessionRegistryKeyEndpoints(identity: SessionRegistryIdentity): 
 /** The broker uses a private Unix directory/socket or a local-only named pipe
  * with a user-only DACL. Its key is created and retained by the Rust runtime.
  * Endpoints are derived locally; a saved record cannot choose a network path. */
-export async function readSessionRegistryKey(identity: SessionRegistryIdentity): Promise<Buffer> {
-  return readSessionSecret(identity, false);
+export async function readSessionRegistryKey(identity: SessionRegistryIdentity, signal?: AbortSignal): Promise<Buffer> {
+  return readSessionSecret(identity, false, signal);
 }
 
 /** Returned ASCII token belongs to one authentication operation; callers must zero it. */
@@ -79,14 +79,14 @@ export async function readSessionCredential(identity: SessionRegistryIdentity): 
   } finally { secret.fill(0); }
 }
 
-async function readSessionSecret(identity: SessionRegistryIdentity, credential: boolean): Promise<Buffer> {
+async function readSessionSecret(identity: SessionRegistryIdentity, credential: boolean, signal?: AbortSignal): Promise<Buffer> {
   if (!isSessionRegistryIdentity(identity)) throw new BackendAuthenticationError("Invalid session key identity");
   if (process.platform === "win32") {
     throw new Error("Windows secrets require a session operation");
   }
   const request = Buffer.alloc(37);
   request.write(credential ? "RCA1" : "RCK1", "ascii");
-  return exchangeUnixBroker(identity, request);
+  return exchangeUnixBroker(identity, request, true, signal);
 }
 
 /** A refused discovery connection can leave a pathname after an unclean process exit. */
@@ -105,7 +105,7 @@ function removeStaleUnixBroker(endpoint: string, directory: fs.Stats, socket: fs
   } catch { /* Cleanup is best effort; discovery still reports the original connection result. */ }
 }
 
-async function exchangeUnixBroker(identity: { sessionId: string; pid?: number }, request: Buffer, retryUnavailable = true): Promise<Buffer> {
+async function exchangeUnixBroker(identity: { sessionId: string; pid?: number }, request: Buffer, retryUnavailable = true, signal?: AbortSignal): Promise<Buffer> {
   const command = request.subarray(0, 4).toString("ascii");
   const operation: SessionOperation = command === "RCP3" ? "registration" : ["RCI1", "RCG3"].includes(command) ? "discovery" : "key";
   const endpoints = sessionRegistryKeyEndpoints({ ...identity, pid: identity.pid ?? 1 });
@@ -114,6 +114,7 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
     let failure: unknown;
     let retryable = true;
     for (const endpoint of endpoints) {
+      signal?.throwIfAborted();
       try {
         const directory = fs.lstatSync(path.dirname(endpoint));
         const socket = fs.lstatSync(endpoint);
@@ -139,7 +140,7 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
             connectPath = `/proc/self/fd/${directoryFd}/${path.basename(endpoint)}`;
           }
           try {
-            return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()), operation);
+            return await receiveBrokerResponse(connectPath, identity.pid, request, Math.max(1, deadline - Date.now()), operation, signal);
           } catch (error) {
             if (command === "RCI1" && (error as NodeJS.ErrnoException).code === "ECONNREFUSED") {
               removeStaleUnixBroker(endpoint, directory, socket);
@@ -158,6 +159,7 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
         retryable &&= ["ENOENT", "ECONNREFUSED", "EBUSY", "EPIPE"].includes(code ?? "");
       }
     }
+    signal?.throwIfAborted();
     if (!retryUnavailable || !retryable || Date.now() >= deadline) {
       if (failure instanceof BackendAuthenticationError || failure instanceof SessionScopeUnavailableError) throw failure;
       throw sessionFailure(failure, operation, "transport");
@@ -166,9 +168,9 @@ async function exchangeUnixBroker(identity: { sessionId: string; pid?: number },
   }
 }
 
-function receiveBrokerResponse(endpoint: string, pid: number | undefined, request: Buffer, timeout: number, operation: SessionOperation): Promise<Buffer> {
+function receiveBrokerResponse(endpoint: string, pid: number | undefined, request: Buffer, timeout: number, operation: SessionOperation, signal?: AbortSignal): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ path: endpoint });
+    const socket = net.createConnection({ path: endpoint, signal });
     let bytes = Buffer.alloc(0);
     let settled = false;
     const timer = setTimeout(() => finish(new SessionFailure(operation, "timeout")), timeout);

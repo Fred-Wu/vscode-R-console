@@ -26,18 +26,16 @@ function base64(value: unknown, size?: number): Buffer {
 
 export class ReplayFileStore {
   private readonly operations = new Map<string, Promise<unknown>>();
-  private readonly saves = new Map<string, AbortController>();
+  private readonly saves = new Map<string, Set<AbortController>>();
   private readonly loads = new Map<string, Set<AbortController>>();
   private readonly closing = new Set<string>();
   private readonly cancelled = new WeakSet<AbortController>();
-  private readonly writing = new WeakSet<AbortController>();
 
   beginClose(identity: SessionRegistryIdentity): () => void {
     const file = this.filePath(identity);
     this.closing.add(file);
     for (const load of this.loads.get(file) ?? []) load.abort();
-    const save = this.saves.get(file);
-    if (save && !this.writing.has(save)) {
+    for (const save of this.saves.get(file) ?? []) {
       this.cancelled.add(save);
       save.abort();
     }
@@ -106,7 +104,7 @@ export class ReplayFileStore {
   async clear(identity: SessionRegistryIdentity): Promise<void> {
     const file = this.filePath(identity);
     if (this.closing.has(file)) return;
-    this.saves.get(file)?.abort();
+    for (const save of this.saves.get(file) ?? []) save.abort();
     await this.queue(file, () => this.clearFile(file));
   }
 
@@ -132,7 +130,7 @@ export class ReplayFileStore {
     const loads = this.loads.get(file) ?? new Set<AbortController>();
     loads.add(controller);
     this.loads.set(file, loads);
-    this.saves.get(file)?.abort();
+    for (const save of this.saves.get(file) ?? []) save.abort();
     return this.queue(file, async () => {
       let key: Buffer | undefined, partial: Buffer | undefined, plaintext: Buffer | undefined;
       try {
@@ -199,71 +197,75 @@ export class ReplayFileStore {
     const deadline = canContinue?.deadline ?? Date.now() + DEACTIVATION_BUDGET_MS;
     const helper = this.helper ? new ReplaySaveHelper(this.helper, deadline) : undefined;
     const keys = helper?.readKeys(identities);
-    let totalBytes = 0;
-    try {
-      const results = await Promise.all(records.map((record, index) => {
-        const identity = identities[index], file = this.filePath(identity), controller = new AbortController();
-        this.saves.get(file)?.abort();
-        this.saves.set(file, controller);
-        const check = () => {
-          if (this.disposed || controller.signal.aborted || Date.now() >= deadline || (canContinue && !canContinue())) throw new SessionFailure("save", "timeout");
-        };
-        const key = this.keyBeforeDeadline(() => keys?.[index] ?? this.readKey(identity), deadline, controller.signal);
-        void key.catch(() => {});
-        return this.queue(file, async () => {
-          let secret: Buffer | undefined, plaintext: Buffer | undefined, handle: fs.promises.FileHandle | undefined;
-          try {
-            secret = await key;
+    let totalBytes = 0, pendingKeys = records.length;
+    const keyFinished = () => { if (--pendingKeys === 0) helper?.dispose(); };
+    const results = await Promise.all(records.map((record, index) => {
+      const identity = identities[index], file = this.filePath(identity), controller = new AbortController();
+      const saves = this.saves.get(file) ?? new Set<AbortController>();
+      for (const save of saves) save.abort();
+      saves.add(controller);
+      this.saves.set(file, saves);
+      const check = () => {
+        if (this.disposed || controller.signal.aborted || Date.now() >= deadline || (canContinue && !canContinue())) throw new SessionFailure("save", "timeout");
+      };
+      const key = this.keyBeforeDeadline(() => keys?.[index] ?? this.readKey(identity, controller.signal), deadline, controller.signal);
+      void key.then(keyFinished, keyFinished);
+      return this.queue(file, async () => {
+        let secret: Buffer | undefined, plaintext: Buffer | undefined, handle: fs.promises.FileHandle | undefined;
+        let writing = false;
+        try {
+          secret = await key;
+          check();
+          if (!isProcessAlive(identity.pid)) throw new Error("Runtime ended before saving");
+          if (secret.length !== 32) throw new Error("Invalid replay key");
+          plaintext = Buffer.from(JSON.stringify(this.codec.encode(record)));
+          if (plaintext.length > MAX_BYTES) throw new Error("Replay is too large");
+          const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", secret, iv);
+          cipher.setAAD(this.associatedData(identity));
+          const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+          const encoded = Buffer.from(JSON.stringify({ format: FORMAT, version: 1, pid: identity.pid,
+            iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") }));
+          check();
+          if (totalBytes + encoded.length > MAX_BYTES) throw new Error("Replay is too large");
+          totalBytes += encoded.length;
+          try { handle = await this.open(file); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
             check();
-            if (!isProcessAlive(identity.pid)) throw new Error("Runtime ended before saving");
-            if (secret.length !== 32) throw new Error("Invalid replay key");
-            plaintext = Buffer.from(JSON.stringify(this.codec.encode(record)));
-            if (plaintext.length > MAX_BYTES) throw new Error("Replay is too large");
-            const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", secret, iv);
-            cipher.setAAD(this.associatedData(identity));
-            const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-            const encoded = Buffer.from(JSON.stringify({ format: FORMAT, version: 1, pid: identity.pid,
-              iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") }));
+            await fs.promises.mkdir(this.directory, { recursive: true });
             check();
-            if (totalBytes + encoded.length > MAX_BYTES) throw new Error("Replay is too large");
-            totalBytes += encoded.length;
-            try { handle = await this.open(file); }
-            catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-              check();
-              await fs.promises.mkdir(this.directory, { recursive: true });
-              check();
-              handle = await fs.promises.open(file, "wx", 0o600);
-            }
-            check();
-            this.writing.add(controller);
-            await handle.truncate(0);
-            check();
-            await handle.writeFile(encoded, { signal: controller.signal });
-            check();
-            this.pendingClears.delete(file);
-            return true;
-          } catch (error) {
-            // Permanent close cancels only work that has not touched the previous file.
-            if (this.cancelled.has(controller) || (this.closing.has(file) && !this.writing.has(controller))) return true;
-            this.failed(error, "save");
-            if (handle) {
-              try { await handle.truncate(0); this.pendingClears.delete(file); }
-              catch (failure) { this.pendingClears.add(file); this.failed(failure, "cleanup"); }
-            }
-            else await this.clearFile(file);
-            return false;
-          } finally {
-            secret?.fill(0); plaintext?.fill(0);
-            await handle?.close().catch(error => this.failed(error, "save"));
-            if (this.saves.get(file) === controller) this.saves.delete(file);
+            handle = await fs.promises.open(file, "wx", 0o600);
           }
-        });
-      }));
-      const complete = results.every(Boolean);
-      if (complete) this.failure = undefined;
-      return complete;
-    } finally { helper?.dispose(); }
+          check();
+          writing = true;
+          await handle.truncate(0);
+          check();
+          await handle.writeFile(encoded, { signal: controller.signal });
+          check();
+          this.pendingClears.delete(file);
+          return true;
+        } catch (error) {
+          const cancelled = this.cancelled.has(controller);
+          if (cancelled && !writing) return true;
+          if (!cancelled) this.failed(error, "save");
+          if (handle) {
+            try { await handle.truncate(0); this.pendingClears.delete(file); }
+            catch (failure) { this.pendingClears.add(file); this.failed(failure, "cleanup"); }
+          }
+          else await this.clearFile(file);
+          return cancelled;
+        } finally {
+          secret?.fill(0); plaintext?.fill(0);
+          await handle?.close().catch(error => this.failed(error, this.cancelled.has(controller) ? "cleanup" : "save"));
+          saves.delete(controller);
+          if (!saves.size) this.saves.delete(file);
+          canContinue?.settled?.(identity.sessionId);
+        }
+      });
+    }));
+    const complete = results.every(Boolean);
+    if (complete && this.failure?.operation !== "cleanup") this.failure = undefined;
+    return complete;
   }
 
   private keyBeforeDeadline(read: () => Promise<Buffer>, deadline: number, signal: AbortSignal): Promise<Buffer> {
@@ -284,7 +286,7 @@ export class ReplayFileStore {
 
   private removeEndedFile(file: string, pid: number): Promise<boolean> {
     if (this.disposed || isProcessAlive(pid)) return Promise.resolve(false);
-    this.saves.get(file)?.abort();
+    for (const save of this.saves.get(file) ?? []) save.abort();
     return this.queue(file, async () => {
       if (this.disposed || isProcessAlive(pid)) return false;
       try { await fs.promises.unlink(file); }
@@ -324,7 +326,7 @@ export class ReplayFileStore {
 
   dispose(): void {
     this.disposed = true;
-    for (const controller of this.saves.values()) controller.abort();
+    for (const saves of this.saves.values()) for (const controller of saves) controller.abort();
     for (const loads of this.loads.values()) for (const controller of loads) controller.abort();
   }
 }

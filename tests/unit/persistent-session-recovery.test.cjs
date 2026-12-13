@@ -308,8 +308,7 @@ test('ordinary close retains identity and replay while shutdown is pending', asy
 });
 
 for (const route of ['panel', 'editor', 'keyboard']) for (const fails of [false, true]) {
-  test(`${route} closure coordinates a new console with pending vscode-R attachment (shutdown fails=${fails})`,
-    { skip: process.platform !== 'win32' }, async () => {
+  test(`${route} closure coordinates a new console with pending vscode-R attachment (shutdown fails=${fails})`, async () => {
       const f = await fixture(), id = 'new-session';
       const { entry } = f.add(id, 'pending');
       f.persistentSessionRecords.delete(id);

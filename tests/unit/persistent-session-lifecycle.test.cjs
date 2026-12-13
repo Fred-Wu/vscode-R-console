@@ -46,7 +46,7 @@ async function fixture(t, initialSessions = [], startup = {}) {
     './Terminal/rTerminal/legacySessionNotice': { manageLegacySessions: async (_registry, entries) => { events.push('legacy-offer'); await startup.offer?.(entries); }, closeSelectedLegacySession: async (_registry, entry) => { events.push('legacy-close'); registry.legacySessions = registry.legacySessions.filter(item => item !== entry); } },
     './Language/consoleLspClient': { disposeConsoleLspOutputChannel() {} }, './Terminal/history': { disposeHistoryWorker() {} }, './Terminal/rTerminal/options': { windowsAttachmentOptions: async () => options },
     './Runtime/sessions/sessionRegistryKey': {}, './Runtime/VSCR': { disposeVscodeRIntegrationForRuntimeSession() {} },
-  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSessions', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSessions', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
+  }, startup.platform ? { 'process.platform': JSON.stringify(startup.platform) } : {}, ['createConsoleRecord', 'createRTerminal', 'managePersistentSessions', 'closeConsoleRecordPermanently', 'closeDetachedPersistentSession', 'persistentSessionRecords', 'rTerminalToRecord', 'attachPersistentSessions', 'attachPersistentSession', 'collectManagedPersistentSessions', 'persistPersistentSessions', 'prunePersistentSessionRegistry', 'forgetPersistentSessionForRecord', 'detachPersistentSessions', 'handleRunningConsoleClose', 'pendingTerminalCleanups']);
   const context = { extensionPath: '/extension', extensionUri: { fsPath: '/extension' }, globalStorageUri: { fsPath: '/storage' }, subscriptions: [] };
   const interval = global.setInterval;
   global.setInterval = fn => { heartbeat = fn; return undefined; };
@@ -164,7 +164,7 @@ for (const detached of [false, true]) test(`confirmed ${detached ? 'detached' : 
   const record = { sessionId: 'closing', pidSubscription: { dispose() {} },
     rTerminal: { forceClose: () => stopped, attachment: {}, setVscodeRSessionTerminal() {} } };
   const pending = detached
-    ? f.closeDetachedPersistentSessions([{ sessionId: 'closing', entry }], f.context)
+    ? f.closeDetachedPersistentSession({ sessionId: 'closing', entry }, f.context)
     : f.closeConsoleRecordPermanently(record);
   let completed = false; void pending.then(() => { completed = true; });
   assert.deepEqual(f.events, []);
@@ -280,6 +280,33 @@ test('deactivation captures a busy console immediately and does not resave an un
   await f.detachPersistentSessions(f.collectManagedPersistentSessions().filter(row => row.attachedRecord === record));
   await f.deactivate();
   assert.deepEqual(saved, [[detached.terminal.runtime.sessionId], [active.terminal.runtime.sessionId]]);
+});
+
+for (const platform of ['linux', 'win32']) test(`deactivation during a confirmed Close skips its replay and waits for cleanup on ${platform}`, async t => {
+  const f = await fixture(t, [], { platform });
+  const { session } = require('../helpers/persistent-session.cjs');
+  const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
+  const entry = session(), peer = session();
+  const record = lifecycleRecord(f, entry);
+  lifecycleRecord(f, peer);
+  record.rTerminal.attachment = new SessionAttachment();
+  record.rTerminal.exportPersistentState = () => assert.fail('closing view exported replay');
+  const started = Promise.withResolvers(), stopped = Promise.withResolvers(), cleanup = Promise.withResolvers();
+  record.rTerminal.forceClose = () => { started.resolve(); return stopped.promise; };
+  const saved = [];
+  f.registry.save = async rows => { saved.push(...rows.map(row => row.terminal.runtime.sessionId)); return true; };
+  f.registry.removeEndedSession = async () => { await cleanup.promise; };
+  const closing = record.rTerminal.requestPermanentClose();
+  await started.promise;
+  const deactivating = f.deactivate();
+  stopped.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved, [peer.terminal.runtime.sessionId]);
+  assert.equal(f.registry.isDisposed, false);
+  cleanup.resolve();
+  await Promise.all([closing, deactivating]);
+  assert.equal(f.registry.isDisposed, true);
+  assert.deepEqual(f.errors, []);
 });
 
 test('deactivation without console snapshots does not save or discover', async t => {

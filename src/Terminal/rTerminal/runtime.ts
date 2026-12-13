@@ -281,6 +281,7 @@ async function startRuntimeInternal(host: RuntimeHost): Promise<void> {
     const args = [host.options.rPath, ...host.options.rArgs];
     const runtimeEnv: NodeJS.ProcessEnv = { ...host.options.env };
     await integration.prepareStart(runtimeEnv);
+    if (host.attachment?.state === "cancelled" || host.attachment?.closing) return;
     if (host.extensionPath) {
       runtimeEnv.VSC_R_EXT = host.extensionPath;
       runtimeEnv.VSC_R_COLS = String(Math.max(20, host.dimensions.columns || 80));

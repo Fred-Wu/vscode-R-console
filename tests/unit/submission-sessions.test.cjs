@@ -105,6 +105,7 @@ function consoleSession() {
     attach(_session, callbacks) { handlers = callbacks; },
     detach(session) { detached.push(session); },
     close(session) { closed.push(session); },
+    async closeAndWait(session) { closed.push(session); },
     getPid() {},
   });
   terminal.rHistory.dispose = () => {};
@@ -420,12 +421,13 @@ test('closing a restored console before attachment is ready still verifies the o
   assert.equal(released, false);
 });
 
-test('Ctrl+D routes confirmed closure through the session coordinator', async () => {
+for (const mode of ['ready', 'executing', 'reply']) test(`Ctrl+D while ${mode} routes confirmed closure through the session coordinator`, async () => {
   const { RTerminal } = require('../helpers/load-source.cjs')('src/Terminal/rTerminal.ts', {
     vscode: { EventEmitter: class {}, window: { showWarningMessage: async () => 'Yes' } },
     './rTerminal/lang': {}, './rTerminal/runtime': {},
   });
   const { terminal } = createTerminal();
+  terminal.mode = mode;
   terminal.confirmAndClose = RTerminal.prototype.confirmAndClose;
   const started = deferred(), finish = deferred();
   terminal.requestPermanentClose = async () => { started.resolve(); await finish.promise; };
