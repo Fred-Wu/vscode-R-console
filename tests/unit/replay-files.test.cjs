@@ -83,7 +83,7 @@ for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid'
           const key = await f.keys.readKey(identity);
           secrets.push(key);
           return key;
-        });
+        }, new AbortController().signal);
         return { info: entry.terminal.runtime, credential, release() {} };
       }
     } } });
@@ -115,6 +115,33 @@ for (const replay of ['valid', 'missing', 'empty', 'empty ciphertext', 'invalid'
     assert.ok(secrets.every(secret => secret.every(byte => byte === 0)));
   });
 }
+
+test('a Windows replay key timeout reattaches with an empty view even if the caller supplied scrollback', async t => {
+  const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
+  const f = fixture(t), store = f.create(), entry = session();
+  entry.location = { kind: 'editor', viewColumn: 2 };
+  await f.register(store, [entry]);
+  assert.equal(await store.save([entry]), true);
+
+  const keyRequested = Promise.withResolvers();
+  const helper = brokerFixture(({ stage, reply }) => {
+    if (stage === 1) reply(entry.terminal.runtime);
+    else if (stage === 2) reply(Buffer.alloc(32, 1));
+    else if (stage === 3) keyRequested.resolve(); // No replay key arrives.
+  });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const attaching = store.prepareReattachment(entry, undefined, helper.selection());
+  await keyRequested.promise;
+  t.mock.timers.tick(15000);
+  const { entry: restored, connection } = await attaching;
+  try {
+    assert.deepEqual(connection.info, entry.terminal.runtime);
+    assert.equal(restored.runtimeOnly, true);
+    assert.deepEqual(restored.terminal.ui.replay.lines, []);
+    assert.equal(restored.terminalName, entry.terminalName);
+    assert.deepEqual(restored.location, entry.location);
+  } finally { connection.credential.fill(0); connection.release(); }
+});
 
 for (const timing of ['before helper launch', 'while helper is running']) {
   test(`disposing Windows reattachment storage ${timing} prevents use of the connection`, async t => {

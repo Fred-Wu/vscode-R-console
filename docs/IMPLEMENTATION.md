@@ -1151,6 +1151,9 @@ the UUID is not stored in the filename. The existing runtime broker supplies
 connection information and authenticates key retrieval independently of replay.
 
 Detach and graceful deactivation write encrypted output directly into that file.
+The save operation owns the captured replay until it finishes. The session manager
+retains only runtime and view metadata. Reattachment reads scrollback from the
+encrypted replay file and starts with an empty view if the read fails or times out.
 Ordinary R execution and idle prompts perform no replay file operations. Successful
 runtime reattachment clears the file without deleting it. Failed or cancelled saves
 clear incomplete contents where possible and discard their captured snapshot;
@@ -1197,7 +1200,7 @@ activation discovery pass; later openings and Refresh start a new pass.
 Opening **Manage Persistent Sessions** or choosing **Refresh** enumerates broker
 endpoints through `src/Runtime/sessions/sessionReconnectStore.ts`. Concurrent
 requests share one bounded discovery pass. The manager merges discovered identities
-with live views and retained detach snapshots. It also reads bounded historical
+with live views and the names and locations of detached consoles. It also reads bounded historical
 plaintext registry metadata to identify incompatible sessions. This read performs no
 replay decryption or bootstrap access. Incomplete discovery appears in the
 picker, where Refresh can retry; available sessions remain actionable.
