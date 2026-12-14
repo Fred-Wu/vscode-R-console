@@ -46,13 +46,12 @@ This produces a target-specific VSIX for the current host platform, for example 
 
 Each target-specific VSIX contains exactly one platform-matching `R_CONSOLE_HOST` binary in `bundled/bin/`.
 
-The release workflow reuses the exact unsigned executable when the runtime inputs
-are unchanged. Before staging it, the workflow checks its SHA-256 against
-`sidecar/pty-host/runtime-checksums.json` for the target and runtime version.
-The initial digests match the executables published in both the v0.5.5 GitHub
-release and Open VSX. After a new runtime build, record the digest from each
-trusted build artifact in a reviewed commit before reusing it in another release.
-Changes to the Windows manifest, build script, or icon require a Windows runtime version bump.
+When a target's runtime version and build inputs are unchanged, the release
+workflow can reuse the executable from the previous stable release. It verifies
+GitHub attestations for both the VSIX and the extracted executable. Keep
+`sidecar/pty-host/runtime-versions.json`, `Cargo.toml` and `Cargo.lock` in sync.
+Changes to the build scripts or Windows resources require a runtime version
+bump for the affected targets. See [Packaging and Artifact Provenance](docs/IMPLEMENTATION.md#5-packaging-and-artifact-provenance).
 
 The [release workflow](.github/workflows/release.yml) publishes the platform VSIX
 packages to the VS Code Marketplace and Open VSX using trusted publishing

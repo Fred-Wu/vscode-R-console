@@ -346,7 +346,7 @@ The Rust host binds a TCP listener on `127.0.0.1:0` and publishes its connection
 information in the protected runtime broker. The `RCI1` request returns:
 
 ```json
-{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","port":12345,"pid":67890,"protocolVersion":4}
+{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","pid":67890,"port":12345,"protocolVersion":4,"runtimeVersion":"0.2.14"}
 ```
 
 A bounded anonymous pipe reports startup identity and whether persistence is
@@ -362,8 +362,10 @@ authentication implementation is in
 
 The backend uses protocol version 4 for authenticated session control,
 library-path notifications, native inspection and persistent reconnection. The
-extension also checks the live `backend-ready` version. This version is independent
-of vscode-R's `sess` integration protocol.
+extension also checks the live `backend-ready` version. The connection protocol
+is independent of both vscode-R's `sess` protocol and the native binary's
+`runtimeVersion`. The broker reports the latter from Cargo's `CARGO_PKG_VERSION`.
+Older brokers can omit it. Section 4.3 describes the update notice.
 
 ### 2.2 Reconnect Transport
 
@@ -471,6 +473,8 @@ Backend events sent to TypeScript include:
 - `dialog-request`
 - `output-flush`
 - `parse-status-result`
+- `member-names-result`
+- `library-paths`
 - `host-error`
 
 Commands sent to Rust include:
@@ -479,6 +483,8 @@ Commands sent to Rust include:
 - `reply-input`
 - `interrupt`
 - `set-width`
+- `parse-status-request`
+- `member-names-request`
 - `dialog-result`
 - `shutdown`
 
@@ -491,6 +497,10 @@ Host capabilities are advertised through `backend-ready`:
 - `nested-input`
 - `parse-status`
 - `set-width`
+
+Available R APIs determine which member inspection, function argument and
+source capabilities the host also advertises. If the session broker fails
+to start, the host adds `ephemeral-session`.
 
 ### 2.5 Output Channel
 
@@ -1014,7 +1024,7 @@ state, and persistent session records.
 `runtimeBackend.ts` exposes:
 
 - `start(args, options)`
-- `reconnect(info)`
+- `reconnect(info, prepared?)`
 - `attach(session, handlers)`
 - `detach(session)`
 - `hasCapability(session, capability)`
@@ -1023,7 +1033,7 @@ state, and persistent session records.
 - `requestParseStatus(session, code)`
 - `inspectMemberNames(session, query)`
 - `close(session)`
-- `closeAndWait(session)`
+- `closeAndWait(session, selection?)`
 - `isAlive(session)`
 - `getPid(session)`
 - `getReconnectInfo(session)`
@@ -1156,13 +1166,17 @@ No key or credential is retained in the extension's session records or replay ca
 Writable transport buffers are cleared; JavaScript garbage collection prevents a
 guarantee of immediate erasure of every internal copy.
 
-Each newly registered runtime creates an empty private replay file in the existing
-VS Code workspace storage folder. Folderless windows retain their separate storage
-folders. Its name is `<PID>-<SHA256(workspaceScope + ":" + runtimeUUID)>.replay`;
-the UUID is not stored in the filename. The existing runtime broker supplies
-connection information and authenticates key retrieval independently of replay.
+Once the broker acknowledges registration, the extension starts creating a
+private replay file in the background. Its name is
+`<PID>-<SHA256(workspaceScope + ":" + runtimeUUID)>.replay`. Authentication and
+vscode-R setup proceed without waiting for the file. The startup attempt runs
+outside the replay queue and uses exclusive creation so a late open cannot
+overwrite a completed save.
 
 Detach and graceful deactivation write encrypted output directly into that file.
+If it is missing, the save retries creation within the same 4.5-second budget.
+If storage remains unavailable, the live R session can still reconnect with an
+empty view. The startup attempt is silent. A failed save reports the error.
 If a restored console is still waiting for live runtime state, either action
 cancels the pending connection and preserves the existing replay.
 The save operation owns the captured replay until it finishes. The session manager
@@ -1170,10 +1184,9 @@ retains only runtime and view metadata. Reattachment reads scrollback from the
 encrypted replay file and starts with an empty view if the read fails or times out.
 Ordinary R execution and idle prompts perform no replay file operations. Successful
 runtime reattachment clears the file without deleting it. Failed or cancelled saves
-clear incomplete contents where possible and discard their captured snapshot;
-there is no save retry queue. Missing, empty or invalid replay permits an empty
-console view without preventing reconnection. Confirmed runtime termination deletes
-the file; a new console launch also cleans files left by ended runtimes.
+clear incomplete contents where possible and discard their captured snapshot.
+Confirmed runtime termination deletes the file. A new console launch also cleans
+up files left by ended runtimes.
 
 Each selected session reads and decodes its own replay. Reads, writes and clears
 for the same file run in order, so a slow broker does not delay another session's
@@ -1248,11 +1261,18 @@ Historical shared files remain intact while any recorded runtime is alive or can
 be identified; once all have ended, cleanup deletes the whole file after checking
 that its contents have not changed.
 
-Broker-backed sessions retain discovery metadata in runtime memory. Activation
-compares discovered protocols with the current protocol and offers shutdown of
-supported incompatible runtimes, including sessions surviving a protocol upgrade. Both
-compatible and incompatible broker metadata stay in extension-host memory while
-the extension is active.
+For sessions with a compatible protocol, startup discovery compares the live
+`runtimeVersion` with the bundled version for the current platform in
+`sidecar/pty-host/runtime-versions.json`. A different or missing version
+(including v0.6.1 sessions) triggers a recommendation to start fresh sessions
+for fixes and new features. The notice allows reattachment and normal use.
+Dismissal and **Keep Running** leave all sessions running.
+
+For one affected session, **Close Session** confirms shutdown directly. For
+several, **Close Sessions…** opens the session picker with the affected sessions
+preselected. Only confirmed selections close. The extension rechecks session
+identity and skips sessions that have reattached or started attaching while
+the notice or picker was open.
 
 Historical shutdown supports released backend connection protocol 2 and always
 requires mutual authentication. Protocol-1 records and records without a protocol
@@ -1278,7 +1298,7 @@ scripts. New consoles use their individual
 replay files without modifying historical files. Historical replay is not restored
 or migrated; runtime discovery remains available independently of it.
 
-The startup notification retains its existing Close Old Session and Cancel actions.
+The separate protocol incompatibility warning offers **Close Old Session** and **Cancel**.
 After dismissal, Manage Persistent Sessions includes supported incompatible runtimes under
 Close Session and Close All Sessions, with incompatible counts in the action menu.
 Their first-line description is “Incompatible — cannot attach; shutdown recommended.”
@@ -1331,7 +1351,9 @@ Creating a console follows this implementation path:
 4. `RTerminal` calls the runtime backend to start a session
 5. `runtimeBackend.ts` starts `R_CONSOLE_HOST`
 6. the backend publishes connection details in memory and reports startup through its anonymous pipe
-7. TypeScript registers workspace-scoped reconnection information, creates an empty replay file and connects to the loopback server
+7. the extension registers persistent launch options with the broker and starts
+   replay file creation in the background while the client connects to the
+   loopback server
 8. backend events update terminal state
 9. a successful runtime launch triggers cleanup of files left by ended sessions
 
@@ -1422,23 +1444,20 @@ The ordinary Attach Session action includes consoles awaiting vscode-R attachmen
 
 ### 4.6 Detaching Or Closing A Managed Console
 
-Attached console detach persists the latest reconnect/UI state, disconnects the
-frontend socket, disposes the VS Code terminal UI, and leaves the backend session
-running for the next session-manager attach.
+Detaching a console disconnects the frontend socket, disposes the VS Code
+terminal UI and leaves R running. Section 4.7 describes when output is saved.
 
-Close uses the manager's existing modal confirmation. Recovery-triggered Close
-rechecks failures after that confirmation to exclude sessions that recovered
-while the window was open.
+The session manager asks for confirmation before permanent closure. For a
+recovery request, it then excludes sessions that recovered while the dialog
+was open. The runtime update notice uses the confirmation rules in section 4.3.
 
-Permanent closure of an attached persistent console uses the same verified shutdown
-procedure for manager actions, terminal and editor-tab closure, and keyboard closure.
-Concurrent close requests share one operation. Runtime shutdown completes before
-frontend resources and saved replay are removed. Failed operations remain retryable.
-The extension resolves the runtime identity before selecting the shutdown path,
-including for newly started consoles whose initial vscode-R attachment is pending.
-Ctrl+D enters the same coordinator. Closure retires pending attachment preparation
-and confirmation, and late main prompts cannot restart them. If shutdown fails,
-explicit Retry can restart the cancelled attachment; an already accepted vscode-R
+Closing a terminal or editor tab and pressing Ctrl+D on empty input use the same
+shutdown procedure as the manager. Concurrent requests share one operation.
+The extension resolves the runtime identity even when the initial vscode-R
+attachment is pending and verifies runtime exit before removing saved replay.
+Confirmation cancels pending attachment and replay work for the selected
+sessions. Late main prompts cannot restart attachment. If shutdown fails,
+**Retry** can restart a cancelled attachment. An established vscode-R
 connection remains available until runtime shutdown succeeds.
 
 On Windows, each confirmed Close may start a new helper after a previous helper
@@ -1447,18 +1466,15 @@ shutdown offers. The selected sessions share one helper. Cancelling confirmation
 does not start a helper, and another launch failure keeps background attempts blocked
 until a later explicit action succeeds.
 
-Ctrl+D on empty input, closing a console view, and the session manager share
-the confirmed permanent shutdown path. Confirmation cancels the selected sessions'
-pending attachment, replay captures, reads and writes. While the close prompt is
-open, R can continue evaluating or waiting for input. Closing during startup releases
-the console-owned attachment proxy and script. If shutdown fails before the first
+While the close prompt is open, R can continue evaluating or waiting for
+input. Closing during startup releases the console-owned attachment proxy
+and script. If shutdown fails before the first
 runtime connection completes, the console retains the host PID, endpoint and launch
 credential. A subsequent Close can authenticate directly with that host, then erase
 the credential once it verifies the host has exited. If runtime registration has begun,
 cleanup waits for both verified exit and completion of the registration write.
-A cancelled replay write preserves
-untouched replay and clears a partial file before a later read. Other sessions
-can finish saving their replay.
+Cancelling a replay write preserves an untouched file and clears a partial
+write before a later read. Other sessions can finish saving their replay.
 
 An attached console sends the shutdown frame through its authenticated runtime
 connection. If the write fails and the process remains alive, the session stays
@@ -1490,19 +1506,19 @@ cleaning up the console's sess proxy. Shutdown failure keeps the record and
 reports the failure. Process-exit verification runs programmatically within the
 existing confirmed action.
 
-### 4.7 Persistence Updates
+### 4.7 Saving Console Output
 
-The extension persists console records:
+The runtime broker retains reconnection information from registration onward.
+Only explicit detach and graceful extension deactivation capture console output.
+Detach captures the selected sessions. Deactivation captures eligible attached
+consoles, including busy ones, on extension restart, window reload or shutdown.
+It skips sessions awaiting live runtime state or undergoing permanent closure.
 
-- after console creation
-- after attach/detach state changes
-- after terminal title/pid updates
-- on a debounce timer
-- on a heartbeat timer
-- during extension shutdown
-
-`RTerminal.exportPersistentState()` supplies the runtime and UI state. Persistence
-requires valid reconnect information from the runtime backend.
+`RTerminal.exportPersistentState()` supplies the snapshot. `ReplayLifecycle`
+holds it until the save finishes or expires. The manager keeps the runtime and
+view metadata without the scrollback. Reattachment cancels unfinished saves for
+that session before reading its file. There are no periodic saves or queued
+retries. **Retry Cleanup** only retries failed cleanup.
 
 ### 4.8 Command History
 
@@ -1603,18 +1619,25 @@ may replay a delayed submission with its original timestamp.
 
 `.github/workflows/release.yml` packages x64 and ARM64 VSIX files for Windows,
 macOS and Linux. `sidecar/pty-host/runtime-versions.json` records runtime release
-versions independently of the connection protocol. Sidecar reuse selects stable
-releases and requires matching runtime versions and build inputs. The extracted
-binary must match its entry in `sidecar/pty-host/runtime-checksums.json` and pass
-`gh attestation verify` for this repository, its release workflow and
-GitHub-hosted runners. Verification failures stop packaging.
+versions independently of the connection protocol. The workflow can reuse a
+sidecar from the previous stable release when its target version and build inputs
+match. A change to the runtime version, Rust sources, Cargo manifest or lockfile
+triggers a fresh build. Changes to the checked build scripts or Windows resources
+require a version bump for the affected targets.
+
+Before extraction, `gh attestation verify` checks the previous VSIX against
+its release tag and commit. The workflow checks the target platform in the VSIX
+manifest and verifies the extracted executable's own attestation, which may
+come from an earlier build. Both checks require this repository's release
+workflow and GitHub-hosted runners. A release that predates attestations
+triggers a fresh build. Failed verification stops packaging.
 
 For publications from `main` and `v*` tags, the packaging job generates GitHub
 attestations recording the build origin of each sidecar it compiles and each
-final VSIX. Reused sidecars retain their original attestations. Publishing jobs
-distribute the same VSIX files to GitHub Releases, Marketplace and Open VSX.
-Attestation verification belongs to packaging; console startup and reconnection
-do not depend on GitHub. Ordinary validation workflows run without attestation.
+final VSIX. Reused sidecars retain their original attestations. Builds from
+`main` update the GitHub development prerelease. Version tags publish the same
+VSIX files to GitHub Releases, Marketplace and Open VSX. Attestation verification
+runs during packaging. Console startup and reconnection work offline.
 
 The packaging job holds `id-token: write` and `attestations: write` permissions.
 Registry publishing jobs use the `marketplace` and `open-vsx` environments,
