@@ -5,7 +5,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { session } = require('../helpers/persistent-session.cjs');
+const { session, trackReplayCreation } = require('../helpers/persistent-session.cjs');
 const { registryKeys } = require('../helpers/registry-keys.cjs');
 
 function fixture(t, mocks = {}) {
@@ -24,7 +24,9 @@ function fixture(t, mocks = {}) {
     return store;
   };
   const register = async (store, entries) => {
+    const created = trackReplayCreation(t, store);
     for (const entry of entries) await store.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+    await created();
   };
   const restore = async (store, id) => store.restoreReplay((await store.discover()).find(row => row.terminal.runtime.sessionId === id));
   return { directory, file, create, register, restore, keys, copies, memory, errors };
@@ -168,13 +170,120 @@ for (const timing of ['before helper launch', 'while helper is running']) {
   });
 }
 
+for (const race of ['save first', 'startup first', 'exit first']) {
+  test(`a stalled replay open cannot block registration, saving or exit (${race})`, { timeout: 5000 }, async t => {
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    let alive = true, created, attempts = 0;
+    const f = fixture(t, {
+      './persistentSessionRegistry': { isProcessAlive: () => alive },
+      fs: { ...fs, promises: { ...fs.promises, open: async (file, flags, mode) => {
+        if (flags === 'ax' && ++attempts === 1) {
+          started.resolve();
+          await release.promise;
+        } else if (flags === 'ax' && race === 'startup first') {
+          // The empty file appears between the save's ENOENT and exclusive creation.
+          release.resolve();
+          await created();
+        }
+        return fs.promises.open(file, flags, mode);
+      } } },
+    });
+    const store = f.create(), entry = session(), file = store.replay.filePath(entry.terminal.runtime);
+    created = trackReplayCreation(t, store);
+    const registration = store.registerRuntime(entry.terminal.runtime, entry.terminal.options);
+    try {
+      await started.promise;
+      await registration;
+      assert.equal(fs.existsSync(file), false);
+      if (race === 'exit first') {
+        alive = false;
+        await store.removeEndedSession(entry);
+      } else {
+        assert.equal(await store.save([entry]), true);
+      }
+    } finally {
+      release.resolve();
+      await created();
+    }
+    if (alive) {
+      const restored = await f.restore(f.create(), entry.terminal.runtime.sessionId);
+      assert.deepEqual(restored.terminal.ui.replay, entry.terminal.ui.replay);
+    } else assert.equal(fs.existsSync(file), false, 'late creation cannot leave an orphan after Close');
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test('a stalled retry leaves reattachment and the next save usable after the detach deadline', { timeout: 3000 }, async t => {
+  const stalled = Promise.withResolvers(), release = Promise.withResolvers(), finished = Promise.withResolvers();
+  let attempts = 0;
+  const f = fixture(t, { fs: { ...fs, promises: { ...fs.promises, open: async (file, flags, mode) => {
+    if (flags === 'ax') {
+      if (++attempts === 1) throw Object.assign(Error('denied'), { code: 'EACCES' });
+      if (attempts === 2) {
+        stalled.resolve();
+        await release.promise;
+        try { return await fs.promises.open(file, flags, mode); }
+        finally { finished.resolve(); }
+      }
+    }
+    return fs.promises.open(file, flags, mode);
+  } } } });
+  const store = f.create(), entry = session(), id = entry.terminal.runtime.sessionId;
+  await f.register(store, [entry]);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const { ReplayLifecycle, DEACTIVATION_BUDGET_MS } = loadSource('src/Runtime/sessions/replayLifecycle.ts');
+  const lifecycle = new ReplayLifecycle(() => true, () => f.errors.push('lifecycle timeout'));
+  lifecycle.capture(entry);
+  const flushing = lifecycle.flush((records, check) => store.save(records, check));
+  await stalled.promise;
+  t.mock.timers.tick(DEACTIVATION_BUDGET_MS);
+  try {
+    await flushing;
+    const restored = await f.restore(store, id);
+    assert.deepEqual(f.errors, ['lifecycle timeout']);
+    assert.equal(restored.runtimeOnly, true);
+    assert.deepEqual(restored.terminal.ui.replay.lines, []);
+    entry.terminal.ui.replay.lines = ['later output'];
+    assert.equal(await store.save([entry]), true);
+  } finally { release.resolve(); await finished.promise; }
+  assert.deepEqual((await f.restore(store, id)).terminal.ui.replay.lines, ['later output']);
+});
+
+for (const stillBlocked of [false, true]) {
+  test(`the next lifecycle save retries failed startup creation (still blocked=${stillBlocked})`, async t => {
+    let attempts = 0;
+    const f = fixture(t, { fs: { ...fs, promises: { ...fs.promises, open: async (file, flags, mode) => {
+      if (flags === 'ax' && (++attempts === 1 || stillBlocked)) {
+        throw Object.assign(Error('private path'), { code: 'EACCES' });
+      }
+      return fs.promises.open(file, flags, mode);
+    } } } });
+    const store = f.create(), entry = session();
+    await f.register(store, [entry]);
+    assert.deepEqual(f.errors, []);
+    assert.equal(await store.save([entry]), !stillBlocked);
+    assert.equal(attempts, 2);
+    const restored = await f.restore(f.create(), entry.terminal.runtime.sessionId);
+    assert.deepEqual(restored.terminal.runtime, entry.terminal.runtime);
+    assert.deepEqual(restored.terminal.ui.replay.lines, stillBlocked ? [] : entry.terminal.ui.replay.lines);
+    if (stillBlocked) {
+      assert.equal(restored.runtimeOnly, true);
+      assert.equal(restored.terminal.ui.promptReady, false);
+      assert.match(f.errors.join(' '), /EACCES/);
+      assert.doesNotMatch(f.errors.join(' '), /private path/);
+    } else assert.deepEqual(f.errors, []);
+  });
+}
+
 test('successful registration creates replay storage even when connection lookup fails', async t => {
   const f = fixture(t), store = f.create(), entry = session();
+  const created = trackReplayCreation(t, store);
   let saves = 0;
   store.reconnectStore.save = async (_identity, _scope, _record, registered) => {
     saves++; registered(); throw new Error('connection lookup failed');
   };
   await assert.rejects(store.registerRuntime(entry.terminal.runtime, entry.terminal.options));
+  await created();
   assert.equal(fs.statSync(store.replay.filePath(entry.terminal.runtime)).size, 0);
   await store.registerRuntime(entry.terminal.runtime, entry.terminal.options);
   assert.equal(saves, 1, 'a later attempt must not register again');

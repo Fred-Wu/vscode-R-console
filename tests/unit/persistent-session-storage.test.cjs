@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 const legacyRegistry = (mocks = {}, define = {}) => loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', mocks, define);
 const { registryKeys } = require('../helpers/registry-keys.cjs');
-const { session } = require('../helpers/persistent-session.cjs');
+const { session, trackReplayCreation } = require('../helpers/persistent-session.cjs');
 const { PersistentSessionStorage } = legacyRegistry();
 
 function fixture(t) {
@@ -519,7 +519,9 @@ for (const source of ['missing', 'malformed', 'non-file', 'retained']) test(`dis
 for (const replay of ['valid', 'missing', 'malformed', 'non-file']) test(`verified historical exit cleans its persistence independently of ${replay} current replay`, async t => {
   const f = fixture(t), runtime = await runtimeProcess(t), old = session({ protocolVersion: 2, pid: runtime.pid });
   const currentEntry = session(), writer = f.create();
+  const created = trackReplayCreation(t, writer);
   await writer.registerRuntime(currentEntry.terminal.runtime, currentEntry.terminal.options);
+  await created();
   const replayFile = writer.replay.filePath(currentEntry.terminal.runtime);
   if (replay === 'valid') await writer.save([currentEntry]);
   if (replay === 'missing' || replay === 'non-file') fs.unlinkSync(replayFile);

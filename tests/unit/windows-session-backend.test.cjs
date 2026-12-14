@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const loadSource = require('../helpers/load-source.cjs');
+const { trackReplayCreation } = require('../helpers/persistent-session.cjs');
 const { fixture, frame, close } = require('../helpers/broker-helper.cjs');
 const keys = loadSource('src/Runtime/sessions/sessionRegistryKey.ts');
 const { BackendAuthenticationError } = loadSource('src/Runtime/backend/backendAuthentication.ts');
@@ -75,7 +76,7 @@ for (const operation of ['registration', 'registered runtime lookup', 'unprepare
       send(frame(0, stage, 'session key transfer timed out', info.pid, true));
       close(child);
     });
-    let replayFile;
+    let replayFile, created;
     if (operation !== 'unprepared reconnect') {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-registration-'));
       t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -85,6 +86,7 @@ for (const operation of ['registration', 'registered runtime lookup', 'unprepare
       const storage = new PersistentSessionStorage(path.join(directory, 'registry.json'), undefined, undefined, '/helper');
       t.after(() => storage.dispose());
       replayFile = storage.replay.filePath(info);
+      created = trackReplayCreation(t, storage);
       f.state.startup = Promise.resolve({ persistent: true, runtime: info });
       f.state.registerRuntime = (runtime, deadline) => storage.registerRuntime(runtime, {
         rPath: '/R', rArgs: [], bracketedPaste: true,
@@ -92,7 +94,10 @@ for (const operation of ['registration', 'registered runtime lookup', 'unprepare
     }
     await assert.rejects(f.backend.connectSocketWithRetry(f.state, 1), { stage: 'timeout' });
     assert.deepEqual(deadlines, [start + 15000]);
-    if (replayFile) assert.equal(fs.existsSync(replayFile), operation === 'registered runtime lookup');
+    if (replayFile) {
+      await created();
+      assert.equal(fs.existsSync(replayFile), operation === 'registered runtime lookup');
+    }
   });
 }
 

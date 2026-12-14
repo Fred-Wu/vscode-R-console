@@ -703,12 +703,12 @@ export class PersistentSessionStorage {
     if (this.registered.has(id)) return;
     const previous = this.registrationFailures.get(id);
     if (previous && !previous.runtimeRetryable) throw previous;
-    let replayCreation: Promise<void> | undefined;
     const registered = () => {
       if (this.disposed || this.registered.has(id)) return;
       this.registrationFailures.delete(id);
       this.registered.add(id);
-      replayCreation = this.replay.create(identity);
+      // The first authenticated connection has a deadline. Only the broker is required.
+      void this.replay.create(identity);
     };
     try {
       const connection = await this.reconnectStore.save(identity, this.scope, { terminal: {
@@ -721,7 +721,7 @@ export class PersistentSessionStorage {
       const failure = sessionFailure(error, "registration");
       if (!this.registered.has(id)) this.registrationFailures.set(id, failure);
       throw failure;
-    } finally { await replayCreation; }
+    }
   }
 
   private report(message: string): void {
