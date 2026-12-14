@@ -17,7 +17,7 @@ In v0.6.0, session credentials and encryption keys moved into the running R sess
 #### Persistent session management
 
 - Prioritised reconnection to running R sessions over saved console output restoration.
-- Added a notification recommending that users close and restart sessions using an older runtime to receive bug fixes and new features. Existing compatible sessions can still be reattached and used.
+- Added a runtime update notice recommending a restart for fixes and new features. You can still reattach to compatible sessions.
 - Renamed **Retry Saving and Cleanup** to **Retry Cleanup**.
 - Removed obsolete, unauthenticated protocol-1 shutdown support and its PowerShell process-verification path. Authenticated legacy sessions remain available for shutdown.
 - Updated the bundled runtime from 0.2.12 to 0.2.14.
