@@ -421,6 +421,25 @@ test('declined protocol 2 session survives new-console saves and reload independ
   assert.equal(fs.existsSync(bootstrap), true, 'extension disposal leaves a living session intact');
 });
 
+test('a missing or different runtime version keeps compatible sessions and replay available', async t => {
+  const f = fixture(t), registry = f.create();
+  const unversioned = session(), different = session({ runtimeVersion: '0.2.12' });
+  const current = session({ runtimeVersion: '0.2.13' }), incompatible = session({ protocolVersion: 2 });
+  f.store.runtimeVersion = '0.2.13';
+  f.store.load = async () => ({ complete: true, records: [unversioned, different, current, incompatible] });
+  const discovered = await registry.discover();
+  assert.deepEqual(discovered.map(entry => entry.terminal.runtime.sessionId),
+    [unversioned, different, current].map(entry => entry.terminal.runtime.sessionId));
+  assert.deepEqual(discovered.map(entry => entry.runtimeChanged), [true, true, undefined]);
+  assert.deepEqual(registry.legacySessions.map(entry => entry.terminal.runtime.sessionId), [incompatible.terminal.runtime.sessionId]);
+  assert.deepEqual(f.events, [], 'discovery needs no replay keys');
+  assert.equal(await registry.save([unversioned, different]), true);
+  for (const entry of discovered.slice(0, 2)) {
+    const restored = await registry.restoreReplay(entry);
+    assert.deepEqual(restored.terminal.ui.replay, unversioned.terminal.ui.replay);
+  }
+});
+
 for (const historical of ['missing', 'malformed', 'non-file']) test(`first activation after a protocol upgrade identifies registered runtimes with ${historical} historical data`, async t => {
   const f = fixture(t), current = session();
   const writer = f.create();

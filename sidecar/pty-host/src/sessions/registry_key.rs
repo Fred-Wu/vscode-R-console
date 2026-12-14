@@ -10,8 +10,8 @@ static CONNECTION_PORT: AtomicU16 = AtomicU16::new(0);
 pub(crate) fn publish_connection(port: u16) { CONNECTION_PORT.store(port, Ordering::Release); }
 
 pub(crate) fn connection_json(id: &str, port: u16) -> String {
-    format!("{{\"sessionId\":\"{id}\",\"pid\":{},\"port\":{port},\"protocolVersion\":{}}}",
-        std::process::id(), crate::protocol::PROTOCOL_VERSION)
+    format!("{{\"sessionId\":\"{id}\",\"pid\":{},\"port\":{port},\"protocolVersion\":{},\"runtimeVersion\":\"{}\"}}",
+        std::process::id(), crate::protocol::PROTOCOL_VERSION, env!("CARGO_PKG_VERSION"))
 }
 
 fn connection_reply(id: &str) -> Vec<u8> {

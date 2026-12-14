@@ -388,6 +388,7 @@ test("real R evaluates, handles nested input and interrupts, reconnects, and shu
   const sessionData = await readSessionConnection(session.sessionId, binary, pid);
   assert.equal(sessionData.authToken, undefined);
   assert.equal(sessionData.protocolVersion, BACKEND_PROTOCOL_VERSION);
+  assert.equal(sessionData.runtimeVersion, require("../sidecar/pty-host/runtime-versions.json")[`${process.platform}-${process.arch}`]);
 
   // Wrong and missing credentials must not replace the authenticated console.
   for (const content of [Buffer.alloc(0), Buffer.from("unauthenticated"), Buffer.concat([

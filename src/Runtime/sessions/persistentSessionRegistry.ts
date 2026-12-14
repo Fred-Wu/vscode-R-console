@@ -67,6 +67,8 @@ export type PersistedConsoleRecord = {
   terminalName?: string;
   /** Runtime and view metadata with empty replay. */
   runtimeOnly?: true;
+  /** Advisory only. The connection protocol still supports reattachment. */
+  runtimeChanged?: true;
 };
 
 export async function getPersistentSessionRegistryPath(
@@ -584,6 +586,10 @@ export class PersistentSessionStorage {
         }
         const entry = runtimeOnlyRecord(value);
         if (!entry || !hasLivePersistedRuntime(entry) || records.size >= MAX_REGISTRY_SESSIONS) continue;
+        // v0.6.1 hosts predate runtimeVersion but still speak protocol 4.
+        if (isObjectRecord(value) && value.terminal.runtime.runtimeVersion !== this.reconnectStore.runtimeVersion) {
+          entry.runtimeChanged = true;
+        }
         const id = identityKey(identityOf(entry)!);
         records.set(id, entry);
         this.registered.add(id);

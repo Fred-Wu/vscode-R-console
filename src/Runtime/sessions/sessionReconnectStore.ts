@@ -8,12 +8,14 @@ import type { SessionConnectionInfo } from "./sessionRegistryKey";
 export type SessionDiscovery = { records: unknown[]; complete: boolean; failure?: SessionFailure };
 
 export interface SessionReconnectStore {
+  readonly runtimeVersion: string;
   load(scope: string): Promise<SessionDiscovery>;
   save(identity: SessionRegistryIdentity, scope: string, record: unknown, registered?: () => void, deadline?: number): Promise<SessionConnectionInfo | void>;
 }
 
 /** OS endpoint names locate brokers; every connection record comes from runtime memory. */
 export class RuntimeSessionReconnectStore implements SessionReconnectStore {
+  readonly runtimeVersion: string = require("../../../sidecar/pty-host/runtime-versions.json")[`${process.platform}-${process.arch}`];
   private nextCandidate = 0;
   constructor(private readonly nativeHelper?: string) {}
 

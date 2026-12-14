@@ -33,7 +33,8 @@ async function fixture(t, initialSessions = [], startup = {}) {
       onDidOpenTerminal: disposable, onDidChangeActiveTerminal: disposable, onDidCloseTerminal: disposable,
       onDidChangeActiveColorTheme: disposable, showErrorMessage(message) { errors.push(message); },
       createTerminal(options) { return { name: options.name, show() {}, dispose() {} }; },
-      showWarningMessage(message) { warnings.push(message); }, showInformationMessage(message) { information.push(message); },
+      showWarningMessage(message) { warnings.push(message); },
+      showInformationMessage(message, ...actions) { information.push(message); return startup.information?.(message, ...actions); },
     },
     commands: { registerCommand: disposable, executeCommand() {} },
   };
@@ -655,6 +656,62 @@ test('reattaching an existing console does not schedule startup cleanup', async 
 });
 
 
+for (const answer of ['Keep Running', undefined]) test(`runtime update notice preserves the session on ${answer ?? 'dismissal'}`, async t => {
+  const entry = { ...require('../helpers/persistent-session.cjs').session(), runtimeChanged: true };
+  const f = await fixture(t, [entry], { information: () => answer });
+  assert.equal(f.information.length, 1);
+  assert.ok(f.information[0].includes(`R Console (${entry.terminal.runtime.pid})`));
+  assert.deepEqual(f.activationEvents, ['discover']);
+  assert.deepEqual(f.warnings, []);
+  assert.equal(f.collectManagedPersistentSessions()[0].sessionId, entry.terminal.runtime.sessionId);
+});
+
+test('Close Session confirms a single runtime update shutdown without a picker or second prompt', async t => {
+  const entry = { ...require('../helpers/persistent-session.cjs').session(), runtimeChanged: true };
+  const choice = Promise.withResolvers();
+  const f = await fixture(t, [entry], { information: () => choice.promise });
+  f.setShutdown(() => f.events.push('shutdown'));
+  choice.resolve('Close Session');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, ['shutdown', 'remove ' + entry.terminal.runtime.sessionId]);
+  assert.deepEqual(f.warnings, []);
+  assert.deepEqual(f.errors, []);
+});
+
+for (const selection of ['cancel', 'none', 'one']) test(`multiple runtime updates preselect only affected sessions and wait for selection (${selection})`, async t => {
+  const { session } = require('../helpers/persistent-session.cjs');
+  const a = { ...session(), runtimeChanged: true }, b = { ...session(), runtimeChanged: true };
+  const same = session(), legacy = session({ protocolVersion: 2 }), choice = Promise.withResolvers();
+  const f = await fixture(t, [a, b, same], {
+    discover: () => [legacy], information: () => choice.promise,
+  });
+  assert.deepEqual(f.activationEvents, ['discover', 'legacy-offer']);
+  assert.match(f.information[0], /recommend closing.*bug fixes and new features.*reattach/i);
+  assert.doesNotMatch(f.information[0], /incompatible|protocol|cannot/i);
+  const picker = Promise.withResolvers();
+  let opened = false;
+  f.vscode.window.showQuickPick = async (items, options) => {
+    opened = true;
+    assert.equal(options.canPickMany, true);
+    assert.ok(items.every(item => item.picked));
+    assert.deepEqual(new Set(items.map(i => i.session.sessionId)), new Set([a, b].map(i => i.terminal.runtime.sessionId)));
+    await picker.promise;
+    if (selection === 'cancel') return undefined;
+    if (selection === 'none') return [];
+    return items.filter(i => i.session.sessionId === b.terminal.runtime.sessionId);
+  };
+  f.setShutdown(() => f.events.push('shutdown'));
+  choice.resolve('Close Sessions…');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened, true);
+  assert.deepEqual(f.events, [], 'nothing closes while the picker is open');
+  picker.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, selection === 'one' ? ['shutdown', 'remove ' + b.terminal.runtime.sessionId] : []);
+  assert.deepEqual(f.warnings, []);
+  assert.deepEqual(f.errors, []);
+});
+
 test('first activation offers supported historical protocol 2 shutdown without opening the manager', async t => {
   const old = require('../helpers/persistent-session.cjs').session({ protocolVersion: 2 });
   let offered;
@@ -837,7 +894,7 @@ test('mixed attached and incompatible sessions retain compatible-only detach act
   await f.managePersistentSessions(f.context);
 });
 
-async function replayAttachmentFixture(t, entries, platform, respond) {
+async function replayAttachmentFixture(t, entries, platform, respond, startup = {}) {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
   const { fixture: brokerFixture } = require('../helpers/broker-helper.cjs');
   const deadlines = [];
@@ -857,6 +914,7 @@ async function replayAttachmentFixture(t, entries, platform, respond) {
   const registered = [];
   const registry = new PersistentSessionStorage(path.join(directory, 'persistent-sessions-v4.json'),
     async () => Buffer.alloc(32, 7), message => assert.fail(message), undefined, {
+      runtimeVersion: startup.runtimeVersion,
       save: async (_identity, _scope, record) => { registered.push(record); },
       load: async () => ({ complete: true, records: registered }),
     });
@@ -882,7 +940,7 @@ async function replayAttachmentFixture(t, entries, platform, respond) {
     getTerminalName() { return 'Saved console'; }
     setVscodeRSessionTerminal() {}
   }
-  const f = await fixture(t, [], { registry, Terminal, platform });
+  const f = await fixture(t, [], { ...startup, registry, Terminal, platform });
   function attach(entry) {
     const sessionId = entry.terminal.runtime.sessionId;
     const result = f.attachPersistentSession({ sessionId, entry }, f.context);
@@ -891,6 +949,29 @@ async function replayAttachmentFixture(t, entries, platform, respond) {
   }
   return { ...f, deadlines, attach, created, launches: helper.launches };
 }
+
+test('a runtime update notice never blocks attachment and a late Close leaves the attached console running', { timeout: 5000 }, async t => {
+  const entry = require('../helpers/persistent-session.cjs').session(), id = entry.terminal.runtime.sessionId;
+  const choice = Promise.withResolvers(), notified = Promise.withResolvers();
+  const f = await replayAttachmentFixture(t, [entry], process.platform, undefined, {
+    runtimeVersion: '0.2.13',
+    information: (_message, ...actions) => { notified.resolve(actions); return choice.promise; },
+  });
+  assert.deepEqual(await notified.promise, ['Keep Running', 'Close Session']);
+  f.vscode.window.showQuickPick = async items => items.find(item => item.action === 'attachAll');
+  const attaching = f.managePersistentSessions(f.context);
+  const terminal = await f.created.get(id).promise;
+  terminal.attachment.runtimeReady = true;
+  terminal.attachment.ready();
+  await attaching;
+  assert.deepEqual(terminal.state.ui.replay, entry.terminal.ui.replay);
+  choice.resolve('Close Session');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.warnings, []);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.information.length, 1);
+  assert.equal(f.collectManagedPersistentSessions()[0].attached, true);
+});
 
 test('one Windows manager selection shares a runtime helper across groups with and without replay', { timeout: 10000 }, async t => {
   const { session } = require('../helpers/persistent-session.cjs');
