@@ -2,26 +2,37 @@
 
 All notable changes to R Console will be documented in this file.
 
-## [0.6.2] - 2026-12-11
+## [0.6.3] - 2026-12-14
 
-### Fixed
-
-- Removed obsolete backend protocol-1 shutdown support and its PowerShell process-verification path. Authenticated legacy sessions remain available for shutdown.
+### Changed
 
 #### Fewer launches of the `R_CONSOLE_HOST.exe` helper on Windows
 
-In v0.6.0, session credentials and encryption keys moved into the running R session's memory. On Windows, retrieving this information required a helper process. Separate requests and periodic output saving caused repeated helper launches and repeated connections to the same runtime.
+In v0.6.0, session credentials and encryption keys moved into the running R session's memory. On Windows, retrieving this information required a helper process. Separate requests and periodic console output saving caused repeated helper launches and connections to the same runtime.
 
-This update addresses these issues with the following changes.
+- Reduced helper launches when starting consoles, discovering persistent sessions, reattaching consoles and permanently closing detached sessions.
+- Shared helpers across multiple selected sessions and reused runtime connections where possible.
+- Limited console output saving to detachment, extension restart, VS Code reload or closure.
 
-- Limited console output saving to once per detachment, extension restart, VS Code reload or closure.
-- Reduced helper launches when starting consoles, discovering persistent sessions, reattaching persistent R consoles and permanently closing detached sessions.
-- Prioritised persistent console reconnection over saved output restoration.
-- Fixed duplicate error notifications when reconnecting to a Windows R console with saved output.
-- Fixed missing notifications when the session manager finds no persistent consoles after a helper launch failure.
+#### Persistent session management
+
+- Prioritised reconnection to running R sessions over saved console output restoration.
+- Added a notification recommending that users close and restart sessions using an older runtime to receive bug fixes and new features. Existing compatible sessions can still be reattached and used.
 - Renamed **Retry Saving and Cleanup** to **Retry Cleanup**.
+- Removed obsolete, unauthenticated protocol-1 shutdown support and its PowerShell process-verification path. Authenticated legacy sessions remain available for shutdown.
+- Updated the bundled runtime from 0.2.12 to 0.2.14.
 
-Previously saved replay files are not restored after upgrading. On the first reconnection, the console may show the R prompt without any previous output.
+### Fixed
+
+- Fixed potential R startup failures caused by delays in creating console output files. The next save retries file creation.
+- Fixed potential loss of saved console output when detaching or reloading during reconnection.
+- Improved recovery when reattaching multiple persistent sessions so that delayed or failed connections do not prevent other sessions from reconnecting.
+- Fixed duplicate reconnection error notifications and missing session discovery notifications on Windows.
+- Fixed permanent console closure when R is busy or waiting for input. Confirmed closure now discards pending input and stops R without executing remaining commands, interrupt handlers or `.Last()`.
+
+**Upgrade note**
+
+Previously saved console output is not restored after upgrading from v0.6.1. On the first reconnection, the console may show only the R prompt. The running R session and its workspace remain available.
 
 ## [0.6.1] - 2026-12-06
 
