@@ -18,4 +18,10 @@ function session({ pid = process.pid, cwd = "/original/project", protocolVersion
     },
   };
 }
-module.exports = { session };
+// Tests inspecting the empty file must wait for the optional background attempt.
+function trackReplayCreation(t, storage) {
+  const { mock } = t.mock.method(storage.replay, "create");
+  return () => Promise.all(mock.calls.map(call => call.result));
+}
+
+module.exports = { session, trackReplayCreation };

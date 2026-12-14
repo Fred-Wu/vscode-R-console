@@ -7,6 +7,7 @@ const net = require("node:net");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
+const { trackReplayCreation } = require("./helpers/persistent-session.cjs");
 const { BACKEND_PROTOCOL_VERSION } = loadSource("src/Runtime/backend/backendProtocol.ts");
 
 // Each caller awaits runtime registration before checking first-open discovery.
@@ -95,13 +96,23 @@ test('library-path R errors discard partial snapshots and recover in the same se
   assert.equal(snapshots.length, restored, 'unchanged paths remain quiet after recovery');
 });
 
-test('runtime initialization registers discovery before authentication and any replay save', { timeout: 30000 }, async t => {
+test('runtime initialization registers discovery before authentication without waiting for replay storage', { timeout: 30000 }, async t => {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
-  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');
+  const opening = Promise.withResolvers(), release = Promise.withResolvers();
+  const { PersistentSessionStorage, isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts', {
+    fs: { ...fs, promises: { ...fs.promises, open: async (target, flags, mode) => {
+      if (flags === 'ax' && target.endsWith('.replay')) {
+        opening.resolve();
+        await release.promise;
+      }
+      return fs.promises.open(target, flags, mode);
+    } } },
+  });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-initial-registration-'));
   const file = path.join(directory, `persistent-sessions-v${BACKEND_PROTOCOL_VERSION}.json`);
   const binary = getBundledRustSidecarPath(path.resolve(__dirname, '..'));
   const storage = new PersistentSessionStorage(file, undefined, undefined, binary);
+  const created = trackReplayCreation(t, storage);
   const reader = new PersistentSessionStorage(file, undefined, undefined, binary);
   const backend = new RustSidecarRuntimeBackend(binary);
   const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
@@ -122,6 +133,8 @@ test('runtime initialization registers discovery before authentication and any r
     },
   });
   t.after(async () => {
+    release.resolve();
+    await created();
     pid ??= backend.getPid(handle);
     backend.close(handle); backend.detach(handle);
     if (pid && isProcessAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
@@ -136,14 +149,19 @@ test('runtime initialization registers discovery before authentication and any r
     await delay(20, undefined, { signal: t.signal });
   }
   // Losing the client without ever saving replay must leave a discoverable runtime.
+  await opening.promise;
+  assert.equal(backend.canUseSessionCommands(handle), true);
   backend.detach(handle);
   assert.equal(fs.existsSync(file), false);
-  assert.equal(fs.statSync(storage.replay.filePath(connection)).size, 0, 'registration creates an empty individual replay file');
+  assert.equal(fs.existsSync(storage.replay.filePath(connection)), false);
   const recovered = await reader.discover();
   assert.equal(recovered.length, 1, "first discovery after detach must find the runtime without Refresh");
   assert.deepEqual(recovered[0].terminal.runtime, connection);
   assert.deepEqual(recovered[0].terminal.options, options);
   assert.deepEqual(recovered[0].terminal.ui.replay.lines, []);
+  release.resolve();
+  await created();
+  assert.equal(fs.statSync(storage.replay.filePath(connection)).size, 0, 'background creation can finish later');
 });
 
 test("a denied key broker leaves R usable, disables persistence, and exits on disconnect", {

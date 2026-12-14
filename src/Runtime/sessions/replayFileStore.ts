@@ -5,7 +5,7 @@ import type { PersistedConsoleRecord } from "./persistentSessionRegistry";
 import { isProcessAlive } from "./persistentSessionRegistry";
 import { isSessionRegistryIdentity, type SessionRegistryIdentity, type SessionRegistryKeyReader } from "./sessionRegistryKey";
 import { ReplaySaveHelper } from "./replaySaveHelper";
-import { DEACTIVATION_BUDGET_MS, type ReplaySaveCheck } from "./replayLifecycle";
+import { beforeDeadline, DEACTIVATION_BUDGET_MS, type ReplaySaveCheck } from "./replayLifecycle";
 import { sessionFailure, SessionFailure } from "./sessionFailure";
 
 const FORMAT = "r-console-replay";
@@ -75,16 +75,28 @@ export class ReplayFileStore {
     return work;
   }
 
+  // This can finish after a save or its deadline. Never truncate an existing file.
+  private async createEmpty(file: string, pid: number): Promise<void> {
+    await fs.promises.mkdir(this.directory, { recursive: true });
+    if (this.disposed || !isProcessAlive(pid)) return;
+    try {
+      const handle = await fs.promises.open(file, "ax", 0o600);
+      await handle.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+
+  // Keep the optional startup attempt off the queue used for saves and reattachment.
   async create(identity: SessionRegistryIdentity): Promise<void> {
     const file = this.filePath(identity);
-    await this.queue(file, async () => {
-      if (this.disposed) return;
-      try {
-        await fs.promises.mkdir(this.directory, { recursive: true });
-        const handle = await fs.promises.open(file, "ax", 0o600);
-        await handle.close();
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") this.failed(error, "save"); }
-    });
+    try { await this.createEmpty(file, identity.pid); }
+    catch {
+      // The next lifecycle save creates a missing file and reports any persistent failure.
+      return;
+    }
+    // Close may have already removed the session while the open was in progress.
+    if (!isProcessAlive(identity.pid)) await this.removeEndedFile(file, identity.pid);
   }
 
   private async clearFile(file: string): Promise<void> {
@@ -232,9 +244,12 @@ export class ReplayFileStore {
           catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
             check();
-            await fs.promises.mkdir(this.directory, { recursive: true });
+            // A second stalled creation must also release the queue for reattachment.
+            await beforeDeadline(this.createEmpty(file, identity.pid), deadline);
+            // The lifecycle reports its own timeout. There was no old replay to clear.
+            if (canContinue && !canContinue()) return false;
             check();
-            handle = await fs.promises.open(file, "wx", 0o600);
+            handle = await this.open(file);
           }
           check();
           writing = true;
