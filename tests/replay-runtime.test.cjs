@@ -6,7 +6,7 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const loadSource = require('./helpers/load-source.cjs');
-const { session } = require('./helpers/persistent-session.cjs');
+const { session, trackReplayCreation } = require('./helpers/persistent-session.cjs');
 
 test('Windows saves four real runtimes through one batch helper and restores every replay', {
   skip: process.platform !== 'win32', timeout: 60000,
@@ -32,6 +32,7 @@ test('Windows saves four real runtimes through one batch helper and restores eve
   const messages = [];
   const readKey = identity => readSessionRegistryKey(identity, binary);
   const storage = new PersistentSessionStorage(file, readKey, message => messages.push(message), binary, undefined, undefined, true);
+  const created = trackReplayCreation(t, storage);
   const reader = new PersistentSessionStorage(file, readKey, message => messages.push(message), binary);
   const backend = new RustSidecarRuntimeBackend(binary), runtimes = [];
   t.after(async () => {
@@ -79,6 +80,7 @@ test('Windows saves four real runtimes through one batch helper and restores eve
   });
   assert.equal(new Set(records.map(record => record.terminal.runtime.pid)).size, 4);
   const files = records.map(record => storage.replay.filePath(record.terminal.runtime));
+  await created();
   const initial = files.map(file => fs.statSync(file));
   assert.ok(initial.every(stat => stat.size === 0));
   const beforeSave = launches.length;

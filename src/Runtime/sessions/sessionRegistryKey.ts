@@ -239,17 +239,18 @@ export async function exchangeSessionRecord(identity: SessionRegistryIdentity, s
   } finally { request.fill(0); response?.fill(0); }
 }
 
-export type SessionConnectionInfo = SessionRegistryIdentity & { port: number; protocolVersion: number };
+export type SessionConnectionInfo = SessionRegistryIdentity & { port: number; protocolVersion: number; runtimeVersion?: string };
 
 /** Only these non-secret values may outlive the broker response. */
-export function connectionMetadata({ sessionId, pid, port, protocolVersion }: SessionConnectionInfo): SessionConnectionInfo {
-  return { sessionId, pid, port, protocolVersion };
+export function connectionMetadata({ sessionId, pid, port, protocolVersion, runtimeVersion }: SessionConnectionInfo): SessionConnectionInfo {
+  return { sessionId, pid, port, protocolVersion, ...(runtimeVersion !== undefined ? { runtimeVersion } : {}) };
 }
 
 export function isSessionConnectionInfo(value: unknown): value is SessionConnectionInfo {
   const item = value as SessionConnectionInfo;
   return isSessionRegistryIdentity(item) && Number.isInteger(item.port) && item.port > 0 && item.port <= 65535 &&
-    Number.isInteger(item.protocolVersion) && item.protocolVersion > 0;
+    Number.isInteger(item.protocolVersion) && item.protocolVersion > 0 &&
+    (item.runtimeVersion === undefined || typeof item.runtimeVersion === "string");
 }
 
 /** Discover identity through the same protected broker used for credentials. */

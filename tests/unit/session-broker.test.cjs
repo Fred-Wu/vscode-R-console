@@ -427,16 +427,19 @@ for (const cancelled of [false, true]) for (const lateReply of ['success', 'fail
 
 test('discovery batches ten runtimes in one helper without requesting secrets', async () => {
   const infos = Array.from({ length: 10 }, identity);
+  infos[0].runtimeVersion = '0.2.13';
   const f = fixture(({ args, input, send, child }) => {
     assert.deepEqual(args, ['--discover-sessions']);
     assert.equal(input.readUInt32LE(32), 10); assert.equal(input.length, 396);
     assert.equal(input.subarray(0, 32).toString('hex'), scope);
-    infos.forEach((info, index) => { send(frame(index, 1, info)); send(frame(index, 4, { terminal: { runtime: { ...info, port: 1 } } })); });
+    infos.forEach((info, index) => { send(frame(index, 1, info)); send(frame(index, 4, { terminal: { runtime: { ...info, port: 1, runtimeVersion: 'stale' } } })); });
     close(child);
   });
   const result = await f.broker.discoverSessions('/helper', infos.map(info => info.sessionId), scope);
   assert.equal(result.complete, true); assert.equal(result.records.length, 10);
   assert.ok(result.records.every(row => row.terminal.runtime.port === 12345));
+  assert.equal(result.records[0].terminal.runtime.runtimeVersion, '0.2.13');
+  assert.equal(result.records[1].terminal.runtime.runtimeVersion, undefined, 'old hosts cannot inherit a stored version');
   assert.equal(f.launches.length, 1);
 });
 

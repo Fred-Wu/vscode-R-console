@@ -67,6 +67,8 @@ export type PersistedConsoleRecord = {
   terminalName?: string;
   /** Runtime and view metadata with empty replay. */
   runtimeOnly?: true;
+  /** Advisory only. The connection protocol still supports reattachment. */
+  runtimeChanged?: true;
 };
 
 export async function getPersistentSessionRegistryPath(
@@ -584,6 +586,10 @@ export class PersistentSessionStorage {
         }
         const entry = runtimeOnlyRecord(value);
         if (!entry || !hasLivePersistedRuntime(entry) || records.size >= MAX_REGISTRY_SESSIONS) continue;
+        // v0.6.1 hosts predate runtimeVersion but still speak protocol 4.
+        if (isObjectRecord(value) && value.terminal.runtime.runtimeVersion !== this.reconnectStore.runtimeVersion) {
+          entry.runtimeChanged = true;
+        }
         const id = identityKey(identityOf(entry)!);
         records.set(id, entry);
         this.registered.add(id);
@@ -697,12 +703,12 @@ export class PersistentSessionStorage {
     if (this.registered.has(id)) return;
     const previous = this.registrationFailures.get(id);
     if (previous && !previous.runtimeRetryable) throw previous;
-    let replayCreation: Promise<void> | undefined;
     const registered = () => {
       if (this.disposed || this.registered.has(id)) return;
       this.registrationFailures.delete(id);
       this.registered.add(id);
-      replayCreation = this.replay.create(identity);
+      // The first authenticated connection has a deadline. Only the broker is required.
+      void this.replay.create(identity);
     };
     try {
       const connection = await this.reconnectStore.save(identity, this.scope, { terminal: {
@@ -715,7 +721,7 @@ export class PersistentSessionStorage {
       const failure = sessionFailure(error, "registration");
       if (!this.registered.has(id)) this.registrationFailures.set(id, failure);
       throw failure;
-    } finally { await replayCreation; }
+    }
   }
 
   private report(message: string): void {
