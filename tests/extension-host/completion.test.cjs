@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const loadSource = require("../helpers/load-source.cjs");
-const { packageCompletionEdit } = require("../helpers/console-lsp.cjs");
+const { packageCompletionEdit, waitFor } = require("../helpers/console-lsp.cjs");
 const { nativeStaticEvidence } = require("../helpers/native-static-evidence.cjs");
 
 // Observe real Quick Picks alongside inline entries without invoking a
@@ -38,18 +38,25 @@ function completionHarness(options) {
       getWorkspaceData: () => undefined, applyCompletion() {},
       onInlineEntries: mode === "inline" ? result => { items = result; } : undefined });
     try {
-      const deadline = Date.now() + 10000;
+      const waitMs = 10000;
       if (search !== undefined) {
-        while (!picker && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+        const openDeadline = Date.now() + waitMs;
+        while (!picker && Date.now() < openDeadline) await new Promise(resolve => setTimeout(resolve, 20));
         assert.ok(picker, "Quick Pick did not open");
         picker.value = search;
       }
       const results = () => mode === "inline" ? items : picker?.items ?? [];
-      while (!results().some(item => item.insertText === expected) && Date.now() < deadline) {
+      const hasExpected = () => results().some(item => item.insertText === expected);
+      // Observe local results immediately while R starts. Give the server
+      // its reply window only once startup finishes.
+      await waitFor(() => hasExpected() || !lang.consoleLsp?.startPromise, "R language server startup timed out");
+      const replyDeadline = Date.now() + waitMs;
+      while (!hasExpected() && Date.now() < replyDeadline) {
         await new Promise(resolve => setTimeout(resolve, 20));
       }
-      assert.ok(results().some(item => item.insertText === expected),
-        `${mode} ${marked} missing ${expected}, received ${JSON.stringify(results().map(item => item.insertText ?? item.label))}`);
+      assert.ok(hasExpected(),
+        `${mode} ${marked} (search ${JSON.stringify(search)}, static ${options.getStaticAnalysisEnabled()}) ` +
+        `missing ${expected}, received ${JSON.stringify(results().map(item => item.insertText ?? item.label))}`);
       return results().filter(item => "insertText" in item);
     } finally {
       picker?.hide();
