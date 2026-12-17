@@ -137,8 +137,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       void createRTerminal(context);
     }),
     vscode.commands.registerCommand("r-console.createTerminalSide", () => {
-      void createRTerminal(context, true);
+      void createRTerminal(context, { inSideEditor: true });
     }),
+    vscode.commands.registerCommand("r-console.createTerminalWithExternalMath", () =>
+      createRTerminal(context, { externalMath: true })
+    ),
     vscode.commands.registerCommand("r-console.managePersistentSessions", (review?: RecoveryReview) => {
       return managePersistentSessions(context, review);
     }),
@@ -292,7 +295,7 @@ async function handleTerminalClose(closedTerminal: vscode.Terminal): Promise<voi
 
 async function createRTerminal(
   context: vscode.ExtensionContext,
-  inSideEditor: boolean = false
+  { inSideEditor, externalMath }: { inSideEditor?: boolean; externalMath?: boolean } = {}
 ): Promise<void> {
   if (!vscode.workspace.isTrusted) {
     void vscode.window.showErrorMessage(
@@ -310,7 +313,7 @@ async function createRTerminal(
 
   warnIfBracketedPasteDisabled(true);
 
-  const options = resolveRTerminalOptions();
+  const options = resolveRTerminalOptions(externalMath);
   if (!options) {
     return;
   }
@@ -765,7 +768,7 @@ async function attachPersistentSessions(sessions: readonly ManagedPersistentSess
       selection: runtime, pipe,
       resolveOptions: () => {
         detached.push({ session, signal: controller.signal });
-        return options ??= windows ? windowsAttachmentOptions() : Promise.resolve().then(resolveRTerminalOptions);
+        return options ??= windows ? windowsAttachmentOptions() : Promise.resolve().then(() => resolveRTerminalOptions());
       },
       mismatch: current => mismatch ??= handleMismatch(current),
     });

@@ -67,6 +67,12 @@
         "category": "R Console"
       },
       {
+        "command": "r-console.createTerminalWithExternalMath",
+        "title": "Create R Console with an External Math Library",
+        "category": "R Console",
+        "enablement": "isWindows"
+      },
+      {
         "command": "r-console.managePersistentSessions",
         "title": "Manage Persistent Sessions...",
         "category": "R Console"
@@ -114,6 +120,10 @@
       ],
       "commandPalette": [
         {
+          "command": "r-console.createTerminalWithExternalMath",
+          "when": "isWindows"
+        },
+        {
           "command": "r-console.triggerCompletion",
           "when": "false"
         },
@@ -149,6 +159,13 @@
     "configuration": {
       "title": "R Console",
       "properties": {
+        "r.console.externalMathLibraryFolder": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "tags": ["experimental"],
+          "markdownDescription": "**Experimental, Windows only.** Enter the absolute path to a trusted local folder for **Create R Console with an External Math Library**.\n\nSet this path in **User** settings or, for a remote Windows host, in **Remote** settings. Workspace and folder settings, including `.vscode/settings.json`, cannot override it. Settings Sync excludes this machine-specific path.\n\nPlace two copies of your math library DLL in the folder, named `Rblas.dll` and `Rlapack.dll`. Include any required dependencies. The library must match R's architecture and export the functions R expects from both files. Only use DLLs you trust because they run under your account."
+        },
         "r.console.completion.staticAnalysis": {
           "type": "boolean",
           "default": false,

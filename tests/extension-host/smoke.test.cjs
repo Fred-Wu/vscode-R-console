@@ -19,6 +19,7 @@ suite("Extension Host Smoke Test", () => {
     await vscode.commands.executeCommand("r-console.insertPipeOperator");
     assert.equal(extension.isActive, true);
     const settings = vscode.workspace.getConfiguration("r.console");
+    assert.equal(settings.inspect("externalMathLibraryFolder")?.defaultValue, "");
     assert.equal(settings.inspect("inlineCompletion.minCharacters")?.defaultValue, 3);
     assert.equal(settings.inspect("inlineCompletion.acceptOnEnter")?.defaultValue, true);
 
@@ -26,6 +27,7 @@ suite("Extension Host Smoke Test", () => {
     for (const command of [
       "r-console.createTerminal",
       "r-console.createTerminalSide",
+      "r-console.createTerminalWithExternalMath",
       "r-console.managePersistentSessions",
       "r-console.insertPipeOperator",
       "r-console.triggerCompletion",

@@ -34,6 +34,7 @@ import {
 export type RegisterRuntime = (runtime: RuntimeSessionReconnectInfo, deadline?: number) => Promise<RuntimeSessionReconnectInfo | void>;
 type RuntimeStartup = { persistent: boolean; runtime: RuntimeSessionReconnectInfo };
 type RuntimeBackendStartOptions = Pick<SpawnOptions, "cwd" | "env"> & {
+  externalMathLibraryFolder?: string;
   registerRuntime?: RegisterRuntime;
 };
 
@@ -173,7 +174,11 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     this.sessionStates.set(handle, state);
     state.startup = withNativeHostLaunch(this.sidecarPath, () => {
       if (state.explicitClose) throw new Error("Runtime startup was cancelled");
-      const child = spawnNativeHost(this.sidecarPath, args, spawnOptions, "runtime");
+      // Host flags precede the R executable. R arguments cannot select native libraries.
+      const hostArgs = options.externalMathLibraryFolder
+        ? ["--external-math-dir", options.externalMathLibraryFolder, ...args]
+        : args;
+      const child = spawnNativeHost(this.sidecarPath, hostArgs, spawnOptions, "runtime");
       child.unref();
       state.child = child;
       this.attachChildListeners(state);
@@ -1065,6 +1070,13 @@ function readStartupConnection(child: ChildProcess, sessionId: string, executabl
       if (!bytes.includes("\n")) return;
       try {
         const value = JSON.parse(bytes.trim());
+        if (value.error === "external-math-conflict") {
+          return finish(new Error("Choose a dedicated r.console.externalMathLibraryFolder without R.dll, Rgraphapp.dll or Riconv.dll."));
+        }
+        if (value.error === "external-math") {
+          return finish(new Error("Could not load the external math library. Check that Rblas.dll and Rlapack.dll " +
+            "are compatible with R and that all required dependencies are in the configured folder."));
+        }
         if (typeof value.persistent !== "boolean" || !isSessionConnectionInfo(value.runtime) || value.runtime.sessionId !== sessionId) throw new Error();
         finish(undefined, value);
       } catch { finish(new Error("Invalid runtime startup response")); }

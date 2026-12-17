@@ -12,6 +12,7 @@ import {
 export type RTerminalOptions = {
   rPath: string;
   rArgs: string[];
+  externalMathLibraryFolder?: string;
   env: NodeJS.ProcessEnv;
   vscodeR: VscodeRIntegrationOptions;
   bracketedPaste: boolean;
@@ -578,9 +579,42 @@ export async function windowsAttachmentOptions(): Promise<RTerminalOptions | und
   return terminalOptions(rPath, home && fs.existsSync(home) ? home : guessRHomeFromExecutable(rPath));
 }
 
-export function resolveRTerminalOptions(): RTerminalOptions | undefined {
+function resolveExternalMathLibraryFolder(): string | undefined {
+  if (process.platform !== "win32") {
+    void vscode.window.showErrorMessage("Loading an external math library requires a Windows R Console host.");
+    return;
+  }
+
+  // Only the account's machine setting may select native code. Never expand workspace variables.
+  const key = "console.externalMathLibraryFolder";
+  const configured = getRConfig().inspect<string>(key)?.globalValue;
+  const folder = typeof configured === "string" ? configured.trim() : "";
+  if (/^[a-z]:[\\/]/i.test(folder) && !folder.includes("${")) {
+    try {
+      if (["Rblas.dll", "Rlapack.dll"].every(name => fs.statSync(path.win32.join(folder, name)).isFile())) {
+        return path.win32.normalize(folder);
+      }
+    } catch {
+      // A missing or inaccessible DLL prevents this launch.
+    }
+  }
+  void vscode.window.showErrorMessage(
+    `Set r.${key} in User settings to the absolute path of a trusted folder containing two copies of your math library DLL named Rblas.dll and Rlapack.dll.`,
+    "Open Settings"
+  ).then(choice => {
+    if (choice) void vscode.commands.executeCommand("workbench.action.openSettings", `r.${key}`);
+  });
+  return;
+}
+
+export function resolveRTerminalOptions(externalMath = false): RTerminalOptions | undefined {
+  const folder = externalMath ? resolveExternalMathLibraryFolder() : undefined;
+  if (externalMath && !folder) return;
   const rPath = resolveRBinaryPath();
-  return rPath ? terminalOptions(rPath, resolveRHome(rPath)) : undefined;
+  const options = rPath && terminalOptions(rPath, resolveRHome(rPath));
+  if (!options) return;
+  if (folder) options.externalMathLibraryFolder = folder;
+  return options;
 }
 
 function terminalOptions(rPath: string, rHome: string | undefined): RTerminalOptions | undefined {
