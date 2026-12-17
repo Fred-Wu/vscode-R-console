@@ -1,3 +1,4 @@
+const assert = require("node:assert/strict");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
@@ -160,4 +161,24 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
   return { client, instances, logs, complete };
 }
 
-module.exports = { createConsoleLsp };
+async function waitFor(predicate, label) {
+  const deadline = Date.now() + 20000;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, label);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
+async function waitForVerifiedInventory(client, predicate = () => true, label = "verified inventory reconciled") {
+  // initialized also covers partial discovery. Absence is meaningful only
+  // after all configured libraries have been verified and published to R.
+  await waitFor(() => {
+    const inventory = client.packageInventory;
+    return inventory.initialized && inventory.libraries.length === inventory.paths.length &&
+      inventory.libraries.every((row, index) => row.path === inventory.paths[index] &&
+        !row.initializing && !row.unavailable && !row.suspended) &&
+      !inventory.pending && !client.packageRefreshPromise && predicate(inventory);
+  }, label);
+}
+
+module.exports = { createConsoleLsp, waitFor, waitForVerifiedInventory };

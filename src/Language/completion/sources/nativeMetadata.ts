@@ -10,7 +10,7 @@ export function adaptNativeCompletionResult(result: CompletionResult, context?: 
     const type = data?.type;
     const role = item.role ?? (type === "subscript_special" ? "scope"
       : type === "member_value" || type?.endsWith("argument_value") || item.detail?.startsWith("value for ") ||
-        (type === "package" && context?.argumentValue?.quote && item.range) ? "value"
+        (type === "package" && context?.argumentValue?.quote) ? "value"
       : data?.parameter !== undefined || type?.endsWith("parameter") || item.detail === "parameter" ? "argument"
       : type === "member" || type === "scope" ? type : "symbol");
     const packageName = data?.package && /^[A-Za-z][A-Za-z0-9.]*$/.test(data.package) ? data.package

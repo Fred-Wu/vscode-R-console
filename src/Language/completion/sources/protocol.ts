@@ -52,6 +52,7 @@ export function createCompletionParams(
     } : {}),
     ...((call?.argumentTags || call?.argumentValue)
       ? { rConsoleCall: call.name } : {}),
+    ...(call?.packageLoader ? { rConsolePackageLoader: call.argumentValue?.quote ? "quoted" : "bare" } : {}),
     ...(call?.argumentTags
       ? { rConsoleArgumentTags: call.argumentTags } : {}),
     ...(call?.argumentValue ? {

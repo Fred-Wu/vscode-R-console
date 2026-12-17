@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { createConsoleLsp } = require("./helpers/console-lsp.cjs");
+const { createConsoleLsp, waitFor, waitForVerifiedInventory } = require("./helpers/console-lsp.cjs");
 const loadSource = require("./helpers/load-source.cjs");
 const { staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 
@@ -51,26 +51,6 @@ function temporaryLibraries(t) {
     return result;
   };
   return { session, configured, createClient };
-}
-
-async function waitFor(predicate, label) {
-  const deadline = Date.now() + 20000;
-  while (!predicate()) {
-    assert.ok(Date.now() < deadline, label);
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-}
-
-async function waitForVerifiedInventory(client, predicate = () => true, label = "verified inventory reconciled") {
-  // initialized also covers partial discovery. Absence is meaningful only
-  // after all configured libraries have been verified and published to R.
-  await waitFor(() => {
-    const inventory = client.packageInventory;
-    return inventory.initialized && inventory.libraries.length === inventory.paths.length &&
-      inventory.libraries.every((row, index) => row.path === inventory.paths[index] &&
-        !row.initializing && !row.unavailable && !row.suspended) &&
-      !inventory.pending && !client.packageRefreshPromise && predicate(inventory);
-  }, label);
 }
 
 function holdLibraryWorker(t) {

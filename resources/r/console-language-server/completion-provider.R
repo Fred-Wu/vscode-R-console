@@ -173,6 +173,9 @@ console_supplement_completion <- function(reply, self, params) {
     if (!is.null(runtime)) {
         source <- runtime
         reply$result$rConsoleWorkspaceFunction <- TRUE
+    } else if (is.null(source) && !is.null(params$rConsoleRuntimeSignature)) {
+        # A truncated workspace signature still identifies a live binding.
+        source <- list(unknown = TRUE)
     }
     # Cached workspace signatures override package inference; unsubmitted source
     # definitions have precedence only in the opt-in static analysis mode.
@@ -189,19 +192,8 @@ console_supplement_completion <- function(reply, self, params) {
         # Member completions carry their signature in data. Keep the same
         # parameter presentation as console and package functions.
         if (member_arguments) {
-            reply$result$items <- lapply(reply$result$items, function(item) {
-                if (identical(item$data$type, "member") && !is.null(item$data$parameter))
-                    item$detail <- "parameter"
-                item
-            })
-            # Native method lists can omit forwarded dots. Offer them only
-            # when the provider's complete signature explicitly includes them.
-            if (!is.null(params$rConsoleArgumentTags) &&
-                !any(vapply(reply$result$items, function(item) identical(item$label, "..."), logical(1)))) {
-                dots <- Filter(function(item) identical(item$label, "..."), signature)
-                if (length(dots) && languageserver:::match_with("...", document$detect_token(point, forward = FALSE)$token))
-                    reply$result$items <- c(reply$result$items, dots)
-            }
+            reply$result$items <- console_member_parameters(reply$result$items, signature,
+                params$rConsoleArgumentTags, document$detect_token(point, forward = FALSE)$token)
         }
     }
     if (!is.null(call) && !member_call && !native_arguments && is.null(source)) {
@@ -247,12 +239,29 @@ console_supplement_completion <- function(reply, self, params) {
                 name <- console_value_argument(vapply(signature, console_argument_name, character(1)),
                     params$rConsoleArgument, params$rConsoleValueTags)
                 arguments <- Filter(function(item) nzchar(name) && identical(item$detail, paste0("value for ", name)), arguments)
+                # 0.3.22 supplies package names without quoted-string edits.
+                # Use its own inventory only for a matched loader parameter.
+                if (is.null(source) && identical(params$rConsolePackageLoader, "quoted") &&
+                    !exists("completion_quoted_packages", asNamespace("languageserver"), inherits = FALSE) &&
+                    (name == "package" || (call$token == "library" && name == "help") ||
+                        (call$token == "p_load" && name == "char")) && grepl("^[[:alnum:].]*$", token))
+                    arguments <- c(arguments, languageserver:::package_completion(token))
             }
-            other <- Filter(function(item) !console_is_argument_item(item), reply$result$items)
-            items <- c(arguments, other)
-            nmax <- languageserver:::lsp_settings$get("max_completions")
-            reply$result$items <- head(items, nmax)
-            reply$result$isIncomplete <- isTRUE(reply$result$isIncomplete) || length(items) > nmax
+            # A local or live function named like a loader owns its choices.
+            # Preserve ordinary namespace suggestions in expression positions.
+            shadowed_loader <- !is.null(source) && !is.null(params$rConsolePackageLoader)
+            other <- Filter(function(item) !console_is_argument_item(item) &&
+                !(shadowed_loader && identical(item$data$type, "package") && !endsWith(item$label, "::")),
+                reply$result$items)
+            reply$result$items <- c(arguments, other)
+        }
+    }
+    # Bound per-candidate argument matching even for a large restored signature.
+    if (!is.null(call)) {
+        nmax <- languageserver:::lsp_settings$get("max_completions")
+        if (length(reply$result$items) > nmax) {
+            reply$result$items <- head(reply$result$items, nmax)
+            reply$result$isIncomplete <- TRUE
         }
     }
     # Validate each proposed name using R's matching rules. Positional values,

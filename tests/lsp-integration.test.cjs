@@ -81,6 +81,14 @@ test("console supplements reuse native members, constructor signatures and packa
     stopifnot(isTRUE(reply$result$rConsoleArgumentsResolved), isTRUE(reply$result$rConsoleNativeArguments))
     names <- vapply(console_native_signature(list(constructor), uri), console_argument_name, character(1))
     stopifnot(identical(names, c("cols", "a b", "...")))
+    limit <- languageserver:::lsp_settings$get("max_completions")
+    invisible(languageserver:::lsp_settings$set("max_completions", 2L))
+    limited <- console_supplement_completion(list(result = list(items = list(constructor))), self,
+        list(textDocument = list(uri = uri), position = list(line = 0L, character = nchar(text)),
+            rConsoleStaticAnalysis = TRUE, rConsoleCall = "pkg::Factory$new", rConsoleArgumentTags = list("...", NULL)))
+    invisible(languageserver:::lsp_settings$set("max_completions", limit))
+    stopifnot(isTRUE(limited$result$isIncomplete), length(limited$result$items) == 2L,
+        identical(limited$result$items[[2]]$insertText, "\x60a b\x60 = "))
 
     # S3 arguments alone do not establish the identity of a member receiver.
     # They must never replace an explicit refusal from the runtime inspector.
@@ -305,7 +313,8 @@ test("typing and accepting package functions opens real argument suggestions wit
   for (const [typed, inserted] of [
     ...(languageserver023 ? [["stat", "stats::"]] : []),
     ["library(package = stat", "stats"],
-    ...(languageserver023 ? [['library(package = "stat', "stats"]] : []),
+    ['library(package = "stat', "stats"],
+    ['library("stat', "stats"],
   ]) {
     client.updateInput("");
     const { terminal } = createTerminal(t);
@@ -806,7 +815,8 @@ test("accepting a console-defined function opens its live arguments and values",
 });
 
 test("cached workspace signatures replace and remove native definitions and survive restart", { timeout: 90000 }, async t => {
-  const { client, instances } = require('./helpers/console-lsp.cjs').createConsoleLsp(t, { staticAnalysis: false });
+  const { createConsoleLsp, waitForVerifiedInventory } = require("./helpers/console-lsp.cjs");
+  const { client, instances } = createConsoleLsp(t, { staticAnalysis: false });
   const complete = () => client.provideCompletionItems({ getText: () => 'workspace_test_fn(' }, { line: 0, character: 18 });
   for (const [functions, expected] of [
     [{ workspace_test_fn: 'function(first)' }, ['first']],
@@ -822,9 +832,49 @@ test("cached workspace signatures replace and remove native definitions and surv
   }
   const state = { attachedPackages: [], functions: { workspace_test_fn: 'function(restored)' } };
   client.setRuntimeSignatures(state.functions);
+  // Let startup publish its package refresh before deliberately stopping the transport.
+  await waitForVerifiedInventory(client);
   await instances.at(-1).stop();
   const result = await complete();
   assert.deepEqual(result.items.filter(item => item.detail === 'parameter').map(item => item.label), ['restored']);
+});
+
+test("quoted package suggestions respect argument matching and live loader bindings", { timeout: 90000 }, async t => {
+  let status = "missing";
+  const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
+    requestRuntimeFunctionArguments: async () => ({ status }),
+  });
+  for (const mode of [false, true]) {
+    client.setStaticAnalysis(mode);
+    const complete = async marked => {
+      const text = marked.replace("│", ""), position = { line: 0, character: marked.indexOf("│") };
+      const doc = { getText: () => text };
+      const result = mode ? await completeStatic(client, doc, position) : await client.provideCompletionItems(doc, position);
+      return result.items.filter(item => item.data?.type === "package" || item.detail?.startsWith("value for "))
+        .map(item => item.label);
+    };
+    for (const marked of ['library("sta│")', "require('sta│')", 'loadNamespace("sta│")',
+      'requireNamespace("sta│")', 'library(help = "sta│")', 'library("base", "sta│")']) {
+      assert.ok((await complete(marked)).includes("stats"), marked);
+    }
+    for (const marked of ['library(lib.loc = "sta│")', 'require("sta│", package = "base")',
+      'loadNamespace("base", "sta│")']) {
+      assert.deepEqual(await complete(marked), [], marked);
+    }
+    client.setRuntimeSignatures({ library: 'function(package = c("starter", "status"))' });
+    for (const marked of ['library(package = "sta│")', 'library("sta│")']) {
+      assert.deepEqual(await complete(marked), ["starter", "status"], marked);
+    }
+    assert.ok(!(await complete("library(sta│)")).includes("stats"));
+    assert.ok((await complete('base::library("sta│")')).includes("stats"));
+    client.setRuntimeSignatures({ library: 'function(package = c("starter",' });
+    assert.deepEqual(await complete('library("sta│")'), []);
+    assert.ok(!(await complete("library(sta│)")).includes("stats"));
+    client.setRuntimeSignatures({});
+    status = "opaque";
+    assert.deepEqual(await complete('library("sta│")'), []);
+    status = "missing";
+  }
 });
 
 test("qualified namespace arguments use the real LSP despite a same-name local function", { timeout: 90000 }, async t => {
@@ -1456,6 +1506,25 @@ test("source bindings do not escape quoted, lazy or locally evaluated arguments"
     assert.deepEqual(result.items.filter(item => item.detail === 'parameter').map(item => item.label),
       nativeMayDecline && nativeStaticEvidence(marked).signature === null ? [] : expected, tail);
     if (result.rConsoleArgumentsResolved === false) assert.equal(result.rConsoleStaticUnavailableReason, 'receiver-unresolved');
+  }
+});
+
+test("method completion keeps formal order and treats forwarded dots as unknown arguments", { timeout: 90000 }, async t => {
+  const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t);
+  for (const [formals, args, expected] of [
+    ["first, second, ...", "..., │", ["first", "second", "..."]],
+    ["first, second, ...", "..., fi│", ["first"]],
+    ["first, ..., second", "│", ["first", "...", "second"]],
+    ["first, ..., second", "1, │", ["...", "second"]],
+    ["first, ..., second", "first = 1, ..., │", ["...", "second"]],
+    ["first, ..., second", "..., │, second = 2", ["first", "..."]],
+  ]) {
+    const call = `wrap <- function(...) obj$fn(${args})`;
+    const text = `obj <- list(fn = function(${formals}) NULL)\n${call.replace("│", "")}`;
+    const result = await completeStatic(client, { getText: () => text }, { line: 1, character: call.indexOf("│") });
+    const parameters = result.items.filter(item => item.detail === "parameter");
+    assert.deepEqual(parameters.map(item => item.label), expected, call);
+    assert.deepEqual(parameters.map(item => item.insertText), expected.map(name => name === "..." ? name : name + " = "), call);
   }
 });
 

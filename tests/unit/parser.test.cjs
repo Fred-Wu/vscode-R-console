@@ -69,6 +69,24 @@ test("call context tracks only arguments of the enclosing call on both sides of 
   }
 });
 
+test("only a direct package loader accepts a positional string as a completion value", () => {
+  for (const marked of ['library("sta│old")', "base :: require('sta│old')", '`base`::`loadNamespace`("sta│old")',
+    'requireNamespace("sta│old", quietly = TRUE)', 'pacman::p_load("sta│old")']) {
+    const cursor = marked.indexOf("│");
+    const call = parser.getEnclosingCall(marked.replace("│", ""), cursor);
+    assert.equal(call.packageLoader, true, marked);
+    assert.equal(call.argumentValue.name, "", marked);
+    assert.equal(call.argumentValue.prefix, "sta", marked);
+    assert.equal(call.argumentValue.replaceStart, cursor - 3, marked);
+    assert.equal(call.argumentValue.replaceEnd, cursor + 3, marked);
+  }
+  for (const marked of ['f("sta│")', 'obj$library("sta│")', 'pkg::library("sta│")',
+    'library(r"(sta│)")', 'library("sta│" + x)', 'library(package = "sta│" + x)',
+    'library(# "sta│"\n)', 'library(paste("sta│"))']) {
+    assert.equal(parser.getEnclosingCall(marked.replace("│", ""), marked.indexOf("│"))?.argumentValue, undefined, marked);
+  }
+});
+
 test("call context suppresses argument names in values, literals, comments and existing arguments", () => {
   for (const marked of [
     "obj$fun(first = fir|)", "obj$fun(1 + fir|)", "obj$fun(!fir|)",

@@ -100,14 +100,40 @@ console_native_signature <- function(items, uri) {
     NULL
 }
 
+# Keep native edits and extra constructor slots. The native provider can omit
+# dots and count forwarded dots as a positional argument. Restore the matching
+# formals in declaration order before applying the console's full-call checks.
+console_member_parameters <- function(items, signature, tags, token) {
+    parameter <- vapply(items, function(item)
+        identical(item$data$type, "member") && !is.null(item$data$parameter), logical(1))
+    parameters <- lapply(items[parameter], function(item) {
+        item$detail <- "parameter"
+        item
+    })
+    if (!is.null(tags) && length(signature)) {
+        formals <- vapply(signature, console_argument_name, character(1))
+        labels <- vapply(parameters, console_argument_name, character(1))
+        index <- match(formals, labels)
+        present <- !is.na(index)
+        signature[present] <- parameters[index[present]]
+        forwarded <- "..." %in% unlist(tags, use.names = FALSE)
+        restore <- (formals == "..." | forwarded) & languageserver:::match_with(formals, token)
+        parameters <- c(signature[present | restore], parameters[!labels %in% formals])
+    }
+    c(parameters, items[!parameter])
+}
+
 # Use the whole call's tags so exact matches can disambiguate a partial tag.
 # TRUE marks the cursor's argument; all other values are inert NULL syntax.
 console_value_argument <- function(formal_names, tag, tags) {
-    parsed <- tryCatch(parse(text = tag)[[1L]], error = function(e) NULL)
-    name <- if (is.symbol(parsed) || is.character(parsed)) as.character(parsed) else ""
-    if (is.null(tags)) return(if (name %in% formal_names) name else "")
+    if (is.null(tags)) {
+        parsed <- tryCatch(parse(text = tag)[[1L]], error = function(e) NULL)
+        name <- if (is.symbol(parsed) || is.character(parsed)) as.character(parsed) else ""
+        return(if (name %in% formal_names) name else "")
+    }
     supplied <- vapply(tags, function(value) {
-        if (is.null(value)) paste0(tag, " = TRUE") else if (nzchar(value)) paste0(value, " = NULL") else "NULL"
+        if (is.null(value)) return(if (nzchar(tag)) paste0(tag, " = TRUE") else "TRUE")
+        if (nzchar(value)) paste0(value, " = NULL") else "NULL"
     }, character(1))
     definition <- function() NULL
     formals(definition) <- as.pairlist(setNames(rep(list(NULL), length(formal_names)), formal_names))
