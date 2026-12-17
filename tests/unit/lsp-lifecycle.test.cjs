@@ -316,13 +316,17 @@ test("guarded source overlay preserves console replacement offsets and uses one 
   assert.equal(client.syncedDocuments.size, 1, "overlay never starts a second language server");
 });
 
-test("native member signatures never wait for runtime inspection", async t => {
-  const { client } = createClient(t, {
-    staticAnalysis: true,
-    completion: () => ({ items: [], rConsoleLocalFunction: true }),
-  });
-  const result = await client.provideCompletionItems({ getText: () => "obj$fun(" }, new Position(0, 8));
-  assert.equal(result.rConsoleLocalFunction, true);
+test("completion requests reuse the current inventory and server", async t => {
+  const { client, instances } = createClient(t);
+  await client.start();
+  const server = instances[0], before = server.requests.length;
+  let scans = 0;
+  client.packageInventory.setLibraryPaths = () => { scans++; };
+  for (let i = 0; i < 2; i++) {
+    assertRuntimeCompletion(await client.provideCompletionItems({ getText: () => "foo::bar" }, new Position(0, 8)));
+  }
+  assert.equal(scans, 0);
+  assert.deepEqual(server.requests.slice(before).map(request => request.method), ["completion", "completion"]);
 });
 
 test("attached packages prepare native metadata once, track detach and survive server replacement", async t => {

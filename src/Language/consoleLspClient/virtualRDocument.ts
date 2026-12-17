@@ -26,10 +26,6 @@ export class VirtualRDocument {
     this.text = initialText;
   }
 
-  get lineCount(): number {
-    return this.getLineOffsets().length;
-  }
-
   update(nextText: string): void {
     if (nextText === this.text) {
       return;
@@ -125,13 +121,8 @@ export class VirtualRDocument {
     });
   }
 
-  getText(range?: vscode.Range): string {
-    if (!range) {
-      return this.text;
-    }
-    const start = this.offsetAt(range.start);
-    const end = this.offsetAt(range.end);
-    return this.text.slice(start, end);
+  getText(): string {
+    return this.text;
   }
 
   positionAt(offset: number): vscode.Position {

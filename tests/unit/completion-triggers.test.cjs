@@ -15,9 +15,10 @@ function contextAt(marked) {
     before, text.slice(cursor));
 }
 
+const keywords = ["in", "if", "else", "for", "while", "repeat", "next", "break", "function",
+  "TRUE", "FALSE", "NULL", "NA", "NA_integer_", "NA_real_", "NA_complex_", "NA_character_", "Inf", "NaN"];
+
 test("R keyword prefixes stay in member and namespace completion while typing", () => {
-  const keywords = ["in", "if", "else", "for", "while", "repeat", "next", "break", "function",
-    "TRUE", "FALSE", "NA", "NA_integer_", "NA_real_", "NA_complex_", "NA_character_", "Inf", "NaN"];
   for (const operator of ["$", "@", "::", ":::"]) {
     for (const keyword of keywords) {
       const input = `custom_obj${operator}${keyword}│`;
@@ -37,8 +38,6 @@ test("R keyword prefixes stay in member and namespace completion while typing", 
 });
 
 test("bracket keyword prefixes retain guarded receivers and quoted insertion throughout typing", async () => {
-  const keywords = ['in', 'if', 'else', 'for', 'while', 'repeat', 'next', 'break', 'function',
-    'TRUE', 'FALSE', 'NULL', 'NA', 'NA_integer_', 'NA_real_', 'NA_complex_', 'NA_character_', 'Inf', 'NaN'];
   for (const receiver of ['obj', 'box$inner', 'box[[1]]']) {
     for (const operator of ['[', '[[']) {
       for (const keyword of keywords) {
@@ -78,22 +77,41 @@ test("bracket keyword prefixes retain guarded receivers and quoted insertion thr
   assert.deepEqual(rejected, []);
 });
 
-test("unsupported executable receivers with keyword prefixes cannot fall back to global completion", async () => {
-  const keywords = ["in", "if", "else", "for", "while", "repeat", "next", "break", "function",
-    "TRUE", "FALSE", "NA", "NA_integer_", "NA_real_", "NA_complex_", "NA_character_", "Inf", "NaN"];
-  for (const operator of ["$", "@"]) {
-    for (const keyword of keywords) {
-      const input = "make_object()" + operator + keyword;
-      const context = completion.getCompletionContext(input, input.length);
-      assert.equal(context?.kind, "member", input);
-      assert.equal(context.rejectionReason, "executable-receiver", input);
-      const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-        { globalenv: { make_object: { type: "closure" }, secret: { type: "double" } } },
-        [], [], { provideCompletionItems: () => assert.fail("must not query LSP") },
-        () => assert.fail("must not inspect R"));
-      assert.deepEqual(entries, [], input);
-    }
+async function assertRejectedReceiver(marked) {
+  const context = contextAt(marked);
+  assert.equal(context?.rejectionReason, "executable-receiver", marked);
+  assert.notEqual(context.kind, "default", marked);
+  const before = marked.split("│")[0].split("\n");
+  const calls = [];
+  const entries = await completion.collectCompletionEntries(context,
+    { getText: () => marked.replace("│", "") },
+    { line: before.length - 1, character: before.at(-1).length },
+    { globalenv: {
+      make_object: { type: "closure" }, secret: { type: "double" },
+      alpha: { type: "double" }, algorithm: { type: "double" },
+      obj: { type: "list", names: ["unsafe", "fieldOnParent"] },
+      objects: { slots: ["slotOnContainer"] },
+    } }, [], [], { provideCompletionItems: async () => { calls.push("LSP"); } },
+    async () => { calls.push("runtime"); });
+  assert.deepEqual(calls, [], marked);
+  assert.deepEqual(entries, [], marked);
+  return context;
+}
+
+test("executable member receivers cannot query LSP, inspect R or fall back to global names", async () => {
+  for (const input of [
+    "make_object()$", "make_object()$sec", "make_object()@", "obj[[side_effect()]]$item",
+    "obj[[get_index()]]$", "items[[f()]]$", "objects[[choose_index()]]@sl",
+    "obj[[stop('must not execute')]]$fi",
+    ...keywords.flatMap(keyword => ["make_object()$" + keyword, "make_object()@" + keyword]),
+  ]) {
+    const context = await assertRejectedReceiver(input + "│");
+    assert.equal(context.kind, "member", input);
+    if (input.includes("[[")) assert.equal(context.objectName, input.slice(0, input.lastIndexOf("]]") + 2), input);
   }
+  const valid = contextAt("obj$inner$│");
+  assert.equal(valid?.kind, "member");
+  assert.equal(valid.suppressAutomatic, undefined);
 });
 
 test("constant prefixes keep live members throughout typing and preserve the replacement span", async () => {
@@ -126,16 +144,7 @@ test("unsupported bracket receivers reject unrelated global fallback without ins
     "print(make_object()[al│", "x <- obj[[choose_index()]][[al│",
     "x <-\n  make_object()[al│",
   ]) {
-    const context = contextAt(marked);
-    assert.equal(context?.rejectionReason, "executable-receiver", marked);
-    assert.notEqual(context.kind, "default", marked);
-    const entries = await completion.collectCompletionEntries(context,
-      { getText: () => marked.replace("│", "") },
-      { line: 0, character: marked.indexOf("│") },
-      { globalenv: { alpha: { type: "double" }, algorithm: { type: "double" } } },
-      [], [], { provideCompletionItems: () => assert.fail("no LSP fallback for rejected receiver") },
-      () => assert.fail("no R inspection for rejected receiver"));
-    assert.deepEqual(entries, [], marked);
+    await assertRejectedReceiver(marked);
   }
   for (const marked of [
     "obj[[1]][[│", "obj[[1]][[al│", "obj[[i]][[al│",

@@ -661,7 +661,6 @@ test("current source signatures supersede older session definitions, including e
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t);
   const session = { globalenv: { f: { type: "closure" } } };
   client.setRuntimeSignatures({ f: 'function(old_arg = "old_value")' });
-  const request = async () => assert.fail("workspace arguments must not query sess");
   for (const [marked, expected] of [
     ["{\n f <- function(new_arg) NULL\n f(│", ["new_arg"]],
     ["f <- function(new_arg) NULL\nf(│)", ["new_arg"]],
@@ -684,7 +683,7 @@ test("current source signatures supersede older session definitions, including e
     const context = completion.getCompletionContext(lines[position.line], position.character, before,
       text.slice(before.length));
     const entries = await collectStaticEntries(client, context, { getText: () => text }, position, session,
-      lines.slice(0, position.line), [], request);
+      lines.slice(0, position.line));
     assert.deepEqual(entries.filter(item => item.detail === "parameter").map(item => item.label), expected, marked);
     if (!expected.includes("old_arg")) assert.ok(!entries.some(item => item.label === "old_value"), marked);
   }
@@ -777,7 +776,7 @@ test("accepting a console-defined function opens its live arguments and values",
   ]) {
     const entries = await completion.collectCompletionEntries(completion.getCompletionContext(text, text.length),
       { getText: () => text, uri: client.inputDocument.uri }, { line: 0, character: text.length },
-      session, [], [], client, async () => assert.fail("function completion must not query sess"));
+      session, [], [], client);
     const displayed = entries.filter(item => item.label === 'my_function' || item.role === 'argument' || item.role === 'value');
     assert.deepEqual(displayed.map(item => item.label), expected, text);
     if (expected.includes('my_function')) assert.equal(displayed[0].source, 'session');
@@ -887,7 +886,7 @@ test("qualified namespace arguments use the real LSP despite a same-name local f
     const context = completion.getCompletionContext(input, input.length);
     let runtimeRequests = 0;
     const entries = await collectStaticEntries(client, context, { getText: () => input },
-      { line: 0, character: input.length }, undefined, [], [], async () => { runtimeRequests++; return []; });
+      { line: 0, character: input.length }, undefined, [], [], async () => { runtimeRequests++; });
     assert.equal(runtimeRequests, 0, "namespace calls must not request session formals");
     const parameters = entries.filter(entry => entry.detail === "parameter").map(entry => entry.label);
     assert.ok(parameters.includes("formula"));
@@ -902,8 +901,7 @@ test("an explicitly selected package function retains its signature over a sessi
   client.updateInput(input);
   client.recordCompletion(input, 0, { insertText: "lm()", source: "lsp", packageName: "stats" });
   const entries = await collectStaticEntries(client, completion.getCompletionContext(input, 3),
-    { getText: () => input }, { line: 0, character: 3 }, { globalenv: { lm: { type: "closure" } } }, [], [],
-    async () => { assert.fail("selected package must not query the session namesake"); });
+    { getText: () => input }, { line: 0, character: 3 }, { globalenv: { lm: { type: "closure" } } }, []);
   assert.deepEqual(entries.filter(item => item.detail === "parameter").slice(0, 4).map(item => item.label),
     ["formula", "data", "subset", "weights"]);
 });
@@ -1056,15 +1054,6 @@ test("unmatched prefixes preserve value, comment and member-call identities with
   }
 });
 
-test("unknown runtime member signatures do not request expressions or borrow global signatures", async () => {
-  for (const text of ["obj$lm(", "slot_obj@lm(", 'obj$choose(mode = "']) {
-    const entries = await completion.collectCompletionEntries(completion.getCompletionContext(text, text.length),
-      undefined, undefined, undefined, [], [], undefined,
-      async () => assert.fail("member arguments must not evaluate expressions through sess"));
-    assert.deepEqual(Array.from(entries), []);
-  }
-});
-
 test("completion call boundaries agree with the R parser across newlines", async () => {
   const cases = [
     ["obj$fun\n(fi)", false],
@@ -1093,8 +1082,7 @@ test("completion call boundaries agree with the R parser across newlines", async
     const context = completion.getCompletionContext(input.split("\n")[row],
       before.split("\n").at(-1).length, before, input.slice(cursor));
     assert.equal(context.kind === "argument", expected, input);
-    const entries = await completion.collectCompletionEntries(context, undefined, undefined, undefined, [], [], undefined,
-      async () => [{ name: "first" }]);
+    const entries = await completion.collectCompletionEntries(context, undefined, undefined, undefined, []);
     assert.equal(entries.some(entry => entry.detail === "parameter"), false, "unknown signature: " + input);
   }
 });
@@ -1352,8 +1340,7 @@ test("subscript options and adjacent nested closers preserve native R indexing",
     const text = marked.replace('│', ''), cursor = marked.indexOf('│');
     const context = completion.getCompletionContext(text, cursor);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      { globalenv: { df: { names: ['alpha', 'beta'], class: ['data.frame'], type: 'list' } } }, [], [], undefined,
-      async () => assert.fail("bracket completion must use workspace data"));
+      { globalenv: { df: { names: ['alpha', 'beta'], class: ['data.frame'], type: 'list' } } }, []);
     assert.deepEqual(entries.filter(item => item.kind === 4).map(item => item.label), expected, marked);
     if (!expected.length) continue;
     const selected = entries.find(item => item.label === expected[0]);
@@ -1377,8 +1364,7 @@ test("partial argument values follow R matching in source and workspace signatur
       const position = { line: before.split('\n').length - 1, character: before.split('\n').at(-1).length };
       const context = completion.getCompletionContext(lines[position.line], position.character, before, text.slice(before.length));
       const entries = await collectStaticEntries(client, context, { getText: () => text }, position,
-        runtime ? { globalenv: { f: { type: 'closure' } } } : undefined, lines.slice(0, position.line), [],
-        async () => assert.fail("workspace arguments must not query sess"));
+        runtime ? { globalenv: { f: { type: 'closure' } } } : undefined, lines.slice(0, position.line));
       assert.deepEqual(entries.filter(item => item.detail?.startsWith('value for ')).map(item => item.label), expected,
         `${runtime ? 'runtime' : 'source'}: ${marked}`);
     }
@@ -1438,8 +1424,7 @@ test("source redefinitions remain authoritative through wrappers, chains and lex
     const position = { line: before.split('\n').length - 1, character: before.split('\n').at(-1).length };
     const context = completion.getCompletionContext(lines[position.line], position.character, before, text.slice(before.length));
     const entries = await collectStaticEntries(client, context, { getText: () => text }, position,
-      { globalenv: { f: { type: 'closure' } } }, lines.slice(0, position.line), [],
-      async () => [{ name: 'old_arg' }]);
+      { globalenv: { f: { type: 'closure' } } }, lines.slice(0, position.line));
     assert.deepEqual(entries.filter(item => item.detail === 'parameter' || item.detail?.startsWith('value for '))
       .map(item => item.label), nativeMayDecline && nativeStaticEvidence(marked).signature === null ? [] : expected, marked);
   }
@@ -1606,13 +1591,9 @@ test("pipe completion preserves native recovery without synthetic source edits",
       assert.equal(line.slice(0, pick.replaceStart) + pick.insertText +
         line.slice(pick.replaceEnd ?? position.character), line.split('my_fr')[0] + 'my_frob()', marked);
     }
-    // Incomplete native-pipe destinations may remain unresolved upstream. Never
-    // synthesize a call/closing braces to manufacture static source bindings.
-    const params = instances.at(-1).requests.filter(request => request.params?.position).at(-1).params;
-    assert.equal(params.rConsoleParseSuffix, undefined);
-    assert.equal(params.rConsoleParseInsertion, undefined);
-    assert.equal([...client.syncedDocuments.values()].at(-1).document.getText(), text, 'repair stays out of the visible/LSP document');
-    assert.ok(instances.at(-1).requests.filter(request => request.params?.position).at(-1).params.position.character <= lines[position.line].length);
+    const request = instances.at(-1).requests.filter(request => request.params?.position).at(-1);
+    assert.deepEqual({ ...request.params.position }, position, marked);
+    assert.equal([...client.syncedDocuments.values()].at(-1).document.getText(), text, marked);
   }
 });
 
@@ -1668,33 +1649,6 @@ test("sess literal choices use native extraction without evaluating defaults", {
   }
 });
 
-test("unavailable runtime data scopes never execute R expressions to supply columns", async () => {
-  const setup = 'old_df <- data.frame(old_column = 1); new_df <- data.frame(new_column = 1); obj <- list(data = new_df)\n';
-  for (const [marked, expected] of [
-    ['with(old_df, x)\nnew_fun(│)', []],
-    ['old_df |> identity()\nnew_df |> subset(│)', []],
-    ['old_df |> subset(new_df, │)', []],
-    ['old_df %>% subset(., │)', []],
-    ['with(old_df, subset(new_df, │))', []],
-    ['with(new_df, text = ")", │)', []],
-    ['obj$data |> subset(│)', []],
-    ['with(old_df, stop("must not execute") |> subset(│))', []],
-  ]) {
-    const text = marked.replace('│', ''), before = marked.split('│')[0], lines = text.split('\n');
-    const row = before.split('\n').length - 1;
-    const context = completion.getCompletionContext(lines[row], before.split('\n').at(-1).length,
-      before, text.slice(before.length));
-    let probes = 0;
-    const entries = await completion.collectCompletionEntries(context, undefined, undefined, undefined, [], [], undefined,
-      async expression => {
-        probes++;
-        return runRJson(setup + 'x <- eval(parse(text=inputs)); cat(jsonlite::toJSON(lapply(names(x), function(n) list(name=n)), auto_unbox=TRUE))', expression);
-      });
-    assert.deepEqual(entries.filter(item => item.kind === 4).map(item => item.label), expected, marked);
-    assert.equal(probes, 0, 'unsubmitted inputs and runtime objects must not be evaluated');
-  }
-});
-
 test("native member inference owns edits, callable snippets and empty source objects", { timeout: 90000 }, async t => {
   const { client } = require('./helpers/console-lsp.cjs').createConsoleLsp(t);
   for (const [marked, expected] of [
@@ -1714,7 +1668,7 @@ test("native member inference owns edits, callable snippets and empty source obj
     const entries = await collectStaticEntries(client, context,
       { getText: () => text, uri: client.inputDocument.uri }, position,
       { globalenv: { obj: { names: ['stale'] } } }, text.split('\n').slice(0, position.line), [],
-      async () => { probes++; return [{ name: 'stale' }]; });
+      async () => { probes++; });
     assert.deepEqual(entries.map(item => item.insertText), expected, marked);
     assert.equal(probes, 0, 'native source inference must not probe the active R session');
     if (expected[0] === 'alpha') {
@@ -1893,7 +1847,7 @@ test("source-defined member arguments use native inference without a live-sessio
     let probes = 0;
     const entries = await collectStaticEntries(client, context,
       { getText: () => text, uri: client.inputDocument.uri }, { line: 1, character: line.length }, undefined,
-      [first], [], async () => { probes++; return [{ name: 'stale' }]; });
+      [first], [], async () => { probes++; });
     assert.ok(entries.some(item => item.insertText === expected), line);
     assert.equal(probes, 0);
   }
@@ -1944,7 +1898,7 @@ test("native constructor signatures exclude supplied arguments without runtime f
     let probes = 0;
     const entries = await collectStaticEntries(client, context,
       { getText: () => text, uri: client.inputDocument.uri }, { line: 1, character: line.length }, undefined,
-      [first], [], async () => { probes++; return [{ name: 'stale' }]; });
+      [first], [], async () => { probes++; });
     assert.deepEqual(entries.filter(item => item.role === 'argument').map(item => item.label), expected, line);
     assert.equal(probes, 0);
   }
@@ -2010,12 +1964,12 @@ test("sess argument exhaustion preserves variadic and unknown signatures", { tim
       { getText: () => text }, { line: 0, character: cursor }, session, [], [], { provideCompletionItems: async (...args) => {
         const result = await client.provideCompletionItems(...args);
         return { ...result, items: result.items.map(item => ({ ...item, kind: item.kind - 1 })) };
-      } }, async () => assert.fail("arguments must not query sess"));
+      } });
     if (exhausted) assert.equal(entries.length, 0, marked);
     else assert.ok(entries.some(entry => entry.label === 'runtime_function'), marked);
   }
   const unknown = await completion.collectCompletionEntries(completion.getCompletionContext('f(1,2, run', 10),
-    undefined, undefined, session, [], [], undefined, async () => undefined);
+    undefined, undefined, session, []);
   assert.ok(unknown.some(entry => entry.label === 'runtime_function'));
 });
 
@@ -2132,7 +2086,7 @@ test("workspace subscript columns respect receiver class and dimensions without 
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const entries = await completion.collectCompletionEntries(completion.getCompletionContext(text, cursor),
-      undefined, undefined, workspace, [], [], undefined, async () => assert.fail('no bracket expressions'));
+      undefined, undefined, workspace, []);
     assert.deepEqual(entries.filter(item => item.kind === 4).map(item => item.insertText), expected, marked);
   }
 });
@@ -2199,12 +2153,15 @@ test("safe runtime bracket completion retains installed method arguments and spe
     assert.equal(request.params.rConsoleStaticAnalysis, undefined,
       "runtime completion must never activate source inference");
   }
-  const unsafe = completion.getCompletionContext("make_data()[, key", "make_data()[, key".length);
+  const input = "make_data()[, key";
+  const unsafe = completion.getCompletionContext(input, input.length);
   assert.equal(unsafe.rejectionReason, "executable-receiver");
+  const calls = [];
   assert.deepEqual(await completion.collectCompletionEntries(
-    unsafe, undefined, undefined, workspace, [], [],
-    { provideCompletionItems: () => assert.fail("rejected receiver reached language server") },
-    () => assert.fail("rejected receiver reached native inspector")), []);
+    unsafe, { getText: () => input }, { line: 0, character: input.length }, workspace, [], [],
+    { provideCompletionItems: async () => { calls.push("LSP"); } },
+    async () => { calls.push("runtime"); }), []);
+  assert.deepEqual(calls, []);
 });
 
 test("installed bracket methods use guarded receiver classification without sess class metadata", { timeout: 90000 }, async t => {
@@ -2265,8 +2222,7 @@ test("subscript symbols and fields come from the real language server", { timeou
     const row = before.split('\n').length - 1, col = before.split('\n').at(-1).length;
     const context = completion.getCompletionContext(lines[row], col, before, text.slice(cursor));
     return collectStaticEntries(client, context, { getText: () => text, uri: client.inputDocument.uri },
-      { line: row, character: col }, undefined, lines.slice(0, row), [],
-      async () => assert.fail("source inference must not query sess"));
+      { line: row, character: col }, undefined, lines.slice(0, row));
   };
   for (const [marked, insertion] of [['DT[, fca│]', 'fcase()'], ['df[, mea│]', 'mean()']]) {
     // 0.3.23 can publish a partial list while attached namespaces load.

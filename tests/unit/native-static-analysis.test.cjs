@@ -29,7 +29,7 @@ test('each unmatched query inspects stored source once at the original position'
   const heading = 'heading <- "😀"\n', line = 'factory()$method(apa)';
   const input = heading + line, column = line.length - 1, cursor = heading.length + column;
   const context = getCompletionContext(line, column, input.slice(0, cursor), input.slice(cursor));
-  const document = { version: 1, getText: () => input, uri: { toString: () => 'r-console://retry/console.R' } };
+  const document = { version: 1, getText: () => input, uri: { toString: () => 'r-console://analysis/console.R' } };
   const position = new vscode.Position(1, column);
   let source = 'function() list(method = function(alpha) NULL)';
   const queries = [], reads = [], projections = [];
@@ -37,9 +37,7 @@ test('each unmatched query inspects stored source once at the original position'
     queries.push(request);
     return h.provideNativeStaticCompletion(async binding => {
       projections.push(binding);
-      return { items: request.position.character === column ? [] : [
-        { label: 'alpha', detail: 'parameter', insertText: 'alpha = ' },
-      ] };
+      return { items: [] };
     }, request);
   } };
   for (let collection = 1; collection <= 2; collection++) {

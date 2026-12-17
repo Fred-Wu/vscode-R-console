@@ -73,10 +73,6 @@ export class InputState {
     return this._text.slice(0, this._cursorPosition);
   }
 
-  get textAfterCursor(): string {
-    return this._text.slice(this._cursorPosition);
-  }
-
   get currentChar(): string {
     return this._text[this._cursorPosition] || "";
   }

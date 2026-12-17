@@ -48,13 +48,15 @@ test('binding capability preserves lookup identity and caches only within one re
 });
 
 test('binding queries reject unsupported scopes and options without inspecting a namesake', async () => {
-  const resolver = createGuardedBindingResolver(async () => assert.fail('invalid query must not inspect R'));
+  let inspections = 0;
+  const resolver = createGuardedBindingResolver(async () => { inspections++; });
   const inheritedScope = Object.assign(Object.create({ scope: { kind: 'closure' } }), query('factory'));
   assert.equal((await resolver.resolve(inheritedScope)).reason, 'invalid-request');
   for (const extra of [{ scope: { kind: 'closure', bindingId: 'captured' } }, { depth: 1 }]) {
     assert.deepEqual(await resolver.resolve(query('factory', 'function', extra)),
       { status: 'unavailable', reason: 'invalid-request' });
   }
+  assert.equal(inspections, 0);
 });
 
 test('binding limits cover concurrent source reads, lookups and invalid requests', async () => {
@@ -179,13 +181,15 @@ test('runtime-only providers cannot silently supply static completion', async ()
   const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
   const input = 'factory()$';
   const position = { line: 0, character: input.length };
+  const calls = [];
   const result = await requestStaticCompletion({
-    provideCompletionItems: async () => assert.fail('static requests require an explicit provider method'),
+    provideCompletionItems: async () => { calls.push('runtime'); },
   }, {
     document: { version: 1, getText: () => input }, input, cursor: input.length,
     position,
-    bindings: createGuardedBindingResolver(async () => assert.fail('no binding lookup without static support')),
+    bindings: createGuardedBindingResolver(async () => { calls.push('binding'); }),
   });
+  assert.deepEqual(calls, []);
   assert.equal(result.staticStatus, 'pending');
   assert.equal(result.isIncomplete, true);
   assert.equal(result.rConsoleStaticUnavailableReason, 'provider-unavailable');

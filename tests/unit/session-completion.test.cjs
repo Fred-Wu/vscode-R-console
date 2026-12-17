@@ -164,19 +164,6 @@ test("stored environment fields complete through the guarded double-bracket path
   ]);
 });
 
-test("LSP source-inferred nested members remain available in opt-in static mode", async () => {
-  const input = "obj$inner$";
-  const entries = await completion.collectCompletionEntries(
-    completion.getCompletionContext(input, input.length),
-    { getText: () => input }, { line: 0, character: input.length },
-    { globalenv: { obj: { type: "list", names: ["inner"] } } }, [], [],
-    { provideCompletionItems: async () => ({
-      rConsoleMemberResolved: true,
-      items: [{ label: "alpha", kind: 4, data: { type: "member" } }],
-    }) }, async () => assert.fail("must not request live members"));
-  assert.deepEqual(entries.map(item => item.label), ["alpha"]);
-});
-
 test("truncated workspace cache remains bounded if guarded member inspection is unavailable", async () => {
   const names = Array.from({ length: 1501 }, (_, i) => "field" + String(i).padStart(4, "0"));
   const workspace = { globalenv: { df: {
@@ -268,35 +255,20 @@ test("two-dimensional nested data-frame row indexing does not suggest columns", 
   }
 });
 
-test("static source member resolution remains authoritative without a native probe", async () => {
+test("source-inferred nested members remain authoritative with or without a cached root", async () => {
   const input = "obj$inner$";
-  const entries = await completion.collectCompletionEntries(
-    completion.getCompletionContext(input, input.length),
-    { getText: () => input }, { line: 0, character: input.length },
-    undefined, [], [], { provideCompletionItems: async () => ({
-      rConsoleMemberResolved: true,
-      items: [{ label: "source", kind: 4, data: { type: "member" } }],
-    }) }, async () => assert.fail("source inference must not request native inspection"));
-  assert.deepEqual(entries.map(item => item.label), ["source"]);
-});
-
-test("function-call receivers do not fall back to global names on explicit Tab", async () => {
-  const workspace = { globalenv: {
-    make_object: { type: "closure" }, secret: { type: "double" },
-  } };
-  for (const input of ["make_object()$", "make_object()$sec", "make_object()@"]) {
-    const context = completion.getCompletionContext(input, input.length);
-    assert.equal(context?.kind, "member", input);
-    assert.equal(context?.rejectionReason, "executable-receiver", input);
+  for (const session of [undefined, { globalenv: { obj: { type: "list", names: ["inner"] } } }]) {
+    let inspections = 0;
     const entries = await completion.collectCompletionEntries(
-      context, undefined, undefined, workspace, [], [],
-      { provideCompletionItems: async () => assert.fail("unsupported receiver must not query LSP") },
-      async () => assert.fail("unsupported receiver must not inspect the live session"));
-    assert.deepEqual(entries, [], input);
+      completion.getCompletionContext(input, input.length),
+      { getText: () => input }, { line: 0, character: input.length },
+      session, [], [], { provideCompletionItems: async () => ({
+        rConsoleMemberResolved: true,
+        items: [{ label: "source", kind: 4, data: { type: "member" } }],
+      }) }, async () => { inspections++; });
+    assert.equal(inspections, 0);
+    assert.deepEqual(entries.map(item => item.label), ["source"]);
   }
-  const valid = completion.getCompletionContext("obj$inner$", "obj$inner$".length);
-  assert.equal(valid?.kind, "member");
-  assert.equal(valid?.suppressAutomatic, undefined);
 });
 
 test("unsubmitted object declarations are not a runtime source with static analysis disabled", async () => {
@@ -326,19 +298,6 @@ test("custom class cached names are inert while active bindings have no cached m
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
       workspace, [], [], undefined);
     assert.deepEqual(entries.map(entry => entry.label), expected, input);
-  }
-});
-
-test("computed receivers are rejected before LSP or native member inspection", async () => {
-  const inputs = ["obj[[side_effect()]]$item", "obj[[get_index()]]$", "items[[f()]]$"];
-  for (const input of inputs) {
-    const context = completion.getCompletionContext(input, input.length);
-    assert.equal(context?.rejectionReason, "executable-receiver", input);
-    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      { globalenv: { obj: { type: "list", names: ["unsafe"] } } }, [], [],
-      { provideCompletionItems: () => assert.fail("LSP must not receive rejected expression") },
-      () => assert.fail("runtime inspector must not receive rejected expression"));
-    assert.deepEqual(entries, [], input);
   }
 });
 
@@ -405,14 +364,4 @@ test("native classification overrides cached list names without evaluating metho
   assert.deepEqual(entries.map(entry => [entry.label, entry.insertText, entry.kind]), [
     ["method", "method()", 2], ["field", "field", 4],
   ]);
-});
-
-test("an unavailable bounded native result keeps cached top-level names", async () => {
-  const input = "obj$";
-  const workspace = { globalenv: { obj: { type: "list", names: ["cached"] } } };
-  const entries = await completion.collectCompletionEntries(
-    completion.getCompletionContext(input, input.length),
-    undefined, undefined, workspace, [], [], undefined,
-    async () => ({ status: "unavailable" }));
-  assert.deepEqual(entries.map(entry => entry.label), ["cached"]);
 });

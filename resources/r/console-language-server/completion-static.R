@@ -139,8 +139,7 @@ console_source_overrides_opaque <- function(name, uri, workspace, document, posi
 
 # The native resolver already knows source-defined member functions. Reuse its
 # function syntax to expose formals without evaluating the receiver or its body.
-console_member_function <- function(uri, workspace, document, point, root = NULL,
-    source_root = if (!is.null(root)) console_call_binding(document, point, root, uri, workspace)) {
+console_member_function <- function(uri, workspace, document, point, root, source_root) {
     if (identical(root, "")) return(list(unknown = TRUE))
     if (!exists("member_call_location", asNamespace("languageserver"), inherits = FALSE)) return(NULL)
     location <- languageserver:::member_call_location(document, point)

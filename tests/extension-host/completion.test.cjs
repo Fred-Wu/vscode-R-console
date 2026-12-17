@@ -14,7 +14,12 @@ function completionHarness(options) {
     vscode: Object.create(null, {
       ...Object.getOwnPropertyDescriptors(vscode),
       window: { value: Object.create(vscode.window, {
-        createQuickPick: { value: (...args) => (picker = vscode.window.createQuickPick(...args)) },
+        createQuickPick: { value: (...args) => {
+          picker = vscode.window.createQuickPick(...args);
+          // Let the test close the picker after the server replies, even in a background window.
+          picker.ignoreFocusOut = true;
+          return picker;
+        } },
       }) },
     }),
   });

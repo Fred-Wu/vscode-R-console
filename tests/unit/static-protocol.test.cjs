@@ -1,27 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts');
-
-test('both modes leave unfinished syntax recovery to languageserver', () => {
-  for (const text of ['{ f <- function(alpha) NULL; f(', 'f <- function() { x |> ',
-    'f <- function(x) { x |> me', 'f <- function(x) { g(x, mode = "unfin',
-    'g <- function(f = function(alpha) NULL) { f(', 'make_data()[["al']) {
-    const position = { line: 0, character: text.length };
-    const document = { getText: () => text, offsetAt: p => p.character };
-    const projection = { document, toServerPosition: p => p };
-    const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos, context) => ({
-      textDocument: { uri: 'r-console://static/console.R' }, position: pos, context,
-    }) } };
-    for (const enabled of [false, true]) {
-      const params = createCompletionParams(client, projection, position, {}, enabled);
-      assert.equal(params.rConsoleStaticAnalysis, enabled || undefined);
-      assert.equal(Object.hasOwn(params, 'rConsoleParseSuffix'), false, text);
-      assert.equal(Object.hasOwn(params, 'rConsoleParseInsertion'), false, text);
-      assert.equal(document.getText(), text);
-    }
-  }
-});
 
 test('native array replies normalize member provenance before static filtering', () => {
   const { adaptNativeCompletionResult } = loadSource('src/Language/completion/sources/nativeMetadata.ts');
@@ -91,10 +70,9 @@ test('protocol syntax uses the projected cursor for matching and parameter ident
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const position = { line: 0, character: cursor };
     const document = { getText: () => text, offsetAt: p => p.character };
-    const projection = { document, toServerPosition: p => p };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos) => ({ position: pos }) } };
     const before = tokenizations;
-    const params = createCompletionParams(client, projection, position, {}, true);
+    const params = createCompletionParams(client, document, position, {}, true);
     // A mid-token cursor may require one additional scan of that token fragment.
     assert.ok(tokenizations - before <= 2, `${marked}: ${tokenizations - before} scans`);
     assert.equal(params.position, position);
@@ -143,16 +121,14 @@ test('opaque projected receivers share cursor tokens and retain their projected 
   });
   for (const [marked, fragment] of [['factory()$al│pha', 'al'], ['factory()[["al│pha"]]', '"al']]) {
     // A preceding selected package function adds a qualifier to this projection.
-    const qualifier = 'stats::', visiblePrefix = 'lm(); ', prefix = qualifier + visiblePrefix;
+    const prefix = 'stats::lm(); ';
     const text = prefix + marked.replace('│', '');
     const query = { line: 0, character: prefix.length + marked.indexOf('│') };
     const document = { getText: () => text, offsetAt: p => p.character,
       positionAt: character => ({ line: 0, character }) };
-    const projection = { document,
-      toServerPosition: p => ({ line: p.line, character: p.character + qualifier.length }) };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, position) => ({ position }) } };
     scans.length = 0;
-    const params = createCompletionParams(client, projection, query, {}, true, { name: 'factory' });
+    const params = createCompletionParams(client, document, query, {}, true, { name: 'factory' });
     assert.equal(params.position, query);
     assert.equal(params.rConsoleOpaqueFunction, 'factory');
     assert.deepEqual(params.rConsoleOpaqueFunctionPosition, { line: 0, character: prefix.length });

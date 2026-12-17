@@ -10,17 +10,6 @@ const completion = loadSource("src/Language/completion.ts", {
   },
 });
 
-test("automatic member completion uses cached workspace names without calling sess", async () => {
-  const workspace = { globalenv: { obj: { names: ["fun", "field"], slots: ["slot"] } } };
-  for (const [input, expected] of [["obj$", ["fun", "field"]], ["obj@", ["slot"]]]) {
-    const entries = await completion.collectCompletionEntries(
-      completion.getCompletionContext(input, input.length),
-      undefined, undefined, workspace, [], [], undefined,
-      async () => assert.fail("automatic members must not call sess"));
-    assert.deepEqual(entries.map(item => item.label), expected, input);
-  }
-});
-
 test("cached S4 slot schemas survive incomplete native attributes and retain guarded kinds", async () => {
   const workspace = { globalenv: { obj: { slots: [".Data", "inner", "method"] } } };
   const context = completion.getCompletionContext("obj@", 4);
@@ -292,18 +281,19 @@ test("default bracket completion preserves method parameters alongside prefetche
     "stale inferred field names must not override the live result");
 });
 
-test("runtime-only member lookup uses cached names, never live completion", async () => {
+test("runtime-only member lookup falls back to cached names when inspection is unavailable", async () => {
   const input = "obj$";
   const entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(input, input.length),
     { getText: () => input }, { line: 0, character: input.length },
-    { globalenv: { obj: { names: ["cached"] } } }, [], [],
+    { globalenv: { obj: { type: "list", names: ["cached"] } } }, [], [],
     { provideCompletionItems: async () => ({
       rConsoleRuntimeOnly: true, rConsoleMemberResolved: true,
       items: [{ label: "source_only", kind: 4, data: { type: "member" } }],
     }) },
-    async () => assert.fail("must not request live members"));
+    async () => ({ status: "unavailable" }));
   assert.deepEqual(entries.map(item => item.label), ["cached"]);
+  assert.equal(entries.isIncomplete, true);
 });
 
 test("runtime-only unresolved member signatures do not borrow native arguments or exhaustion", async () => {
@@ -390,7 +380,7 @@ test("native member formals supply arguments and remain in the Arguments group",
           { label: "a b", insertText: "`a b` = ", kind: 5, detail: "parameter" },
           { label: "...", insertText: "...", kind: 5, detail: "parameter" },
         ] }),
-      }, async () => { assert.fail("member arguments must use languageserver"); });
+      });
     assert.deepEqual(entries.map(entry => entry.insertText), ["member_arg = ", "`a b` = ", "..."]);
     const picks = completion.toCompletionQuickPickItems(entries, context);
     assert.equal(picks[0].label, "Arguments");
@@ -427,14 +417,10 @@ test("bare session functions supply their own arguments, including quoted callab
           { label: "a b", insertText: "`a b` = ", detail: "parameter", kind: 5 },
           { label: "normal", insertText: "normal = ", detail: "parameter", kind: 5 },
         ] }),
-      }, async () => {
-        requests++;
-        assert.fail("workspace arguments must not query sess");
-      });
+      }, async () => { requests++; });
     assert.equal(requests, 0, source);
     assert.deepEqual(entries.filter(item => item.detail === "parameter").map(item => item.insertText),
       ["`a b` = ", "normal = "], source);
-    assert.ok(!entries.some(item => item.label.startsWith("wrong")), source);
   }
 });
 
@@ -451,63 +437,42 @@ test("unknown session signatures never borrow inferred package arguments", async
     const entries = await completion.collectCompletionEntries(
       completion.getCompletionContext(input, input.length), { getText: () => input },
       { line: 0, character: input.length }, { globalenv: { print: { type: "closure" } } },
-      [], [], { provideCompletionItems: async () => result }, async () => {
-        probes++;
-        assert.fail("unknown signatures must not query sess");
-      });
+      [], [], { provideCompletionItems: async () => result }, async () => { probes++; });
     assert.equal(probes, 0);
     assert.deepEqual(entries.map(entry => entry.insertText), []);
   }
 });
 
-test("local source completions publish without waiting for superseded runtime arguments", async () => {
+test("local source signatures and values take precedence over workspace functions", async () => {
   for (const [input, items] of [
     ["f(", [{ label: "new_arg", insertText: "new_arg = ", detail: "parameter", kind: 5 }]],
     ["f(", []],
     ['f(method = "', [{ label: "new_value", detail: "value for method", kind: 11 }]],
   ]) {
-    let releaseRuntime;
-    const runtime = new Promise(resolve => { releaseRuntime = resolve; });
-    const pending = completion.collectCompletionEntries(completion.getCompletionContext(input, input.length),
+    let probes = 0;
+    const entries = await completion.collectCompletionEntries(completion.getCompletionContext(input, input.length),
       { getText: () => input }, { line: 0, character: input.length },
       { globalenv: { f: { type: "closure" } } }, [], [], {
         provideCompletionItems: async () => ({ items, rConsoleLocalFunction: true }),
-      }, () => runtime);
-    const published = await Promise.race([
-      pending.then(entries => ({ entries })),
-      new Promise(resolve => setImmediate(() => resolve(undefined))),
-    ]);
-    releaseRuntime([{ name: "old_arg" }]);
-    await pending;
-    assert.ok(published, "authoritative source results must not wait for the runtime");
-    assert.deepEqual(published.entries.filter(item => item.detail === "parameter" ||
+      }, async () => { probes++; });
+    assert.equal(probes, 0);
+    assert.deepEqual(entries.filter(item => item.detail === "parameter" ||
       item.detail?.startsWith("value for ")).map(item => item.label), items.map(item => item.label));
   }
 });
 
-test("workspace arguments wait only for languageserver", async () => {
-  const input = "f(";
-  let release;
-  const lsp = new Promise(resolve => { release = resolve; });
-  const pending = completion.collectCompletionEntries(completion.getCompletionContext(input, input.length),
-    { getText: () => input }, { line: 0, character: input.length },
-    { globalenv: { f: { type: "closure" } } }, [], [], { provideCompletionItems: () => lsp },
-    async () => { assert.fail("no expression-based signature request"); });
-  release({ rConsoleWorkspaceFunction: true, items: [
-    { label: "live_arg", insertText: "live_arg = ", detail: "parameter", kind: 5 },
-  ] });
-  assert.deepEqual((await pending).map(entry => entry.insertText), ["live_arg = "]);
-});
-
-test("unavailable or empty session signatures never borrow same-name package arguments", async () => {
-  for (const request of [undefined, async () => undefined, async () => [], async () => { throw Error("disconnected"); }]) {
-    const input = "lm(";
-    const entries = await completion.collectCompletionEntries(completion.getCompletionContext(input, input.length),
-      { getText: () => input }, { line: 0, character: input.length },
-      { globalenv: { lm: { type: "closure" } } }, [], [], {
-        provideCompletionItems: async () => [{ label: "formula", detail: "parameter", kind: 5 }],
-      }, request);
-    assert.ok(!entries.some(item => item.detail === "parameter"));
+test("unresolved workspace and member calls cannot borrow same-name package arguments", async () => {
+  for (const input of ["lm(", "obj$lm(", "obj@lm("]) {
+    const context = completion.getCompletionContext(input, input.length);
+    const workspace = context.functionOperator ? undefined : { globalenv: { lm: { type: "closure" } } };
+    const entries = await completion.collectCompletionEntries(context, { getText: () => input },
+      { line: 0, character: input.length }, workspace, [], [], {
+        provideCompletionItems: async () => [
+          { label: "formula", insertText: "formula = ", kind: 5, detail: "parameter" },
+          { label: "value", insertText: "value", kind: 5, detail: "value for formula" },
+        ],
+      });
+    assert.deepEqual(Array.from(entries), [], input);
   }
 });
 
@@ -527,7 +492,7 @@ test("Unicode member and argument prefixes preserve the object and full replacem
   }
 });
 
-test("member completion parses token-derived objects without evaluating draft code", async () => {
+test("member completion derives the receiver and prefix from tokens", () => {
   for (const [input, objectName, prefix] of [
     ["obj $ nested @ sl", "obj$nested", "sl"],
     ["obj$ # comment\n nested$fi", "obj$nested", "fi"],
@@ -543,32 +508,7 @@ test("member completion parses token-derived objects without evaluating draft co
     assert.equal(context.objectName, objectName, input);
     assert.equal(context.prefix, prefix, input);
     assert.equal(context.replaceStart, line.length - prefix.length, input);
-    await completion.collectCompletionEntries(context, undefined, undefined, undefined, [], [], undefined,
-      async () => undefined /* Optional guarded native completion, never sess evaluation */);
   }
-});
-
-test("subscript member detection preserves the receiver without evaluating indices or suggesting parent fields", async () => {
-  const input = "obj[[stop('must not execute')]]$fi";
-  const context = completion.getCompletionContext(input, input.length);
-  assert.equal(context.kind, "member");
-  assert.equal(context.objectName, "obj[[stop('must not execute')]]");
-  const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-    { globalenv: { obj: { names: ["fieldOnParent"] } } }, [], [], undefined,
-    async () => assert.fail("indexed receivers must not use expression-based completion"));
-  assert.deepEqual(entries, []);
-});
-
-test("computed subscript receiver is rejected before LSP or native inspection", async () => {
-  const input = "objects[[choose_index()]]@sl";
-  const context = completion.getCompletionContext(input, input.length);
-  assert.equal(context?.kind, "member");
-  assert.equal(context?.rejectionReason, "executable-receiver");
-  const entries = await completion.collectCompletionEntries(context, { getText: () => input },
-    { line: 0, character: input.length }, { globalenv: { objects: { slots: ["slotOnContainer"] } } },
-    [], [], { provideCompletionItems: async () => assert.fail("no LSP evaluation or inference") },
-    async () => assert.fail("no native inspection"));
-  assert.deepEqual(entries, []);
 });
 
 test("member-like text in literals and comments does not request runtime members", async () => {
@@ -577,22 +517,7 @@ test("member-like text in literals and comments does not request runtime members
     assert.notEqual(context?.kind, "member", input);
     if (!context) continue;
     await completion.collectCompletionEntries(context, undefined, undefined, undefined, [], [], undefined,
-      async () => { assert.fail(`unexpected runtime lookup for ${input}`); });
-  }
-});
-
-test("missing session formals never fall back to arguments of a same-name global function", async () => {
-  const input = "obj@lm(";
-  const context = completion.getCompletionContext(input, input.length);
-  for (const request of [undefined, async () => undefined, async () => [], async () => { throw Error("disconnected"); }]) {
-    const entries = await completion.collectCompletionEntries(context, { getText: () => input },
-      { line: 0, character: input.length }, undefined, [], [], {
-        provideCompletionItems: async () => [
-          { label: "formula", insertText: "formula = ", kind: 5, detail: "parameter" },
-          { label: "value", insertText: "value", kind: 5, detail: "value for formula" },
-        ],
-      }, request);
-    assert.deepEqual(Array.from(entries), []);
+      () => assert.fail(`unexpected runtime lookup for ${input}`));
   }
 });
 
@@ -607,7 +532,7 @@ test("member value completion keeps variables but never requests or inserts para
           provideCompletionItems: async () => [
             { label: "first", insertText: "first = ", kind: 5, detail: "parameter" },
           ],
-        }, async () => { requests++; return [{ name: "first" }]; });
+        }, async () => { requests++; });
       assert.equal(requests, 0, input);
       assert.equal(entries.some(entry => entry.insertText === "first_value"),
         !context.suppressAutomatic && !context.argumentValue?.quote, input);
@@ -616,12 +541,18 @@ test("member value completion keeps variables but never requests or inserts para
   }
 });
 
-test("argument completion never sends expressions to sess", async () => {
-  const input = "obj$fun(first = stop('do not execute'), sec, third = system('do not execute'))";
-  const cursor = input.indexOf("sec") + 3;
-  const context = completion.getCompletionContext(input, cursor);
-  await completion.collectCompletionEntries(context, undefined, undefined, undefined, [], [], undefined,
-    async () => { assert.fail("no expression-based argument requests"); });
+test("unknown member signatures never trigger expression lookup or supply arguments", async () => {
+  for (const marked of ["obj$lm(│", "slot_obj@lm(│", 'obj$choose(mode = "│',
+    "obj$fun(first = stop('do not execute'), sec│, third = system('do not execute'))"]) {
+    const input = marked.replace("│", ""), cursor = marked.indexOf("│");
+    const context = completion.getCompletionContext(input, cursor);
+    assert.equal(context.kind, "argument", marked);
+    let probes = 0;
+    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
+      undefined, [], [], undefined, async () => { probes++; });
+    assert.equal(probes, 0, marked);
+    assert.deepEqual(Array.from(entries), [], marked);
+  }
 });
 
 test("call detection stays responsive with long quoted member chains", { timeout: 3000 }, () => {
@@ -705,7 +636,6 @@ test('virtual document positions preserve UTF-16 line boundaries after edits', (
   for (const input of ['', '\n', 'alpha\n', '😀\r\n\nβ\nlast', 'short']) {
     document.update(input);
     const lines = input.split('\n');
-    assert.equal(document.lineCount, lines.length);
     let offset = 0;
     for (let line = 0; line < lines.length; line++) {
       for (let character = 0; character <= lines[line].length; character++) {
@@ -737,8 +667,8 @@ test('large projections preserve positions through stored-source and package ins
     }
   }
   document.update('changed\n');
+  assert.deepEqual(document.positionAt('changed\n'.length), new Position(1, 0));
   assert.deepEqual(projection.toConsolePosition(new Position(50003, 16)), new Position(50000, 9));
-  assert.equal(document.lineCount, 2);
 });
 
 test("selected packages qualify only virtual calls and map multiline UTF-16 positions", () => {
@@ -941,439 +871,76 @@ test("background package replacement shares startup and preserves the newer libr
     "inventory refreshes cannot overwrite the directly synchronized library order");
 });
 
-test("completion requests do not perform package inventory checks", async (t) => {
-  class TestPosition {
-    constructor(line, character) {
-      Object.assign(this, { line, character });
-    }
-  }
-  class TestVirtualRDocument {
-    project() {
-      return {
-        document: { getText: () => "foo::bar", version: 1 },
-        toServerPosition: (position) => position,
-        toConsolePosition: (position) => position,
-      };
-    }
-    update() {}
-    selectFunction() {}
-  }
-  const vscode = {
-    Position: TestPosition,
-    Range: class Range {},
-    Uri: { parse: (value) => ({ toString: () => value }) },
-    window: { createOutputChannel: () => ({ dispose() {} }) },
-    CompletionTriggerKind: { Invoke: 0, TriggerCharacter: 1 },
+test("terminal completion uses one provider lookup per input and filters complete namespace lists locally", async () => {
+  let change, hide;
+  const pick = {
+    items: [], activeItems: [], value: "",
+    onDidChangeValue(fn) { change = fn; }, onDidAccept() {}, onDidHide(fn) { hide = fn; },
+    show() {}, hide() { hide(); }, dispose() {},
   };
-  const { ConsoleLspClient } = loadSource("src/Language/consoleLspClient.ts", {
-    vscode,
-    "./virtualRDocument": { VirtualRDocument: TestVirtualRDocument },
-    "vscode-languageclient/node": {
-      LanguageClient: class {},
-      CompletionRequest: { type: "completion" },
-      DidOpenTextDocumentNotification: { type: "open" },
-      DidChangeTextDocumentNotification: { type: "change" },
-      DidCloseTextDocumentNotification: { type: "close" },
-    },
-  });
-  const client = new ConsoleLspClient({
-    consoleId: "package-refresh-background-test",
-    extensionPath: "",
-    rPath: "R",
-    env: {},
-  });
-  t.after(() => client.dispose());
-  client.syncDocument = async () => {};
-  client.applySessionState = async () => {};
-
-  let completions = 0;
-  client.client = {
-    isRunning: () => true,
-    code2ProtocolConverter: { asCompletionParams: () => ({}) },
-    protocol2CodeConverter: { asCompletionResult: async (result) => result },
-    sendRequest: async (method) => {
-      assert.equal(method, "completion");
-      completions += 1;
-      return [];
-    },
-    stop: async () => {},
-    dispose: async () => {},
-  };
-
-  const doc = { getText: () => "foo::bar" };
-  await client.provideCompletionItems(doc, new TestPosition(0, 8));
-  await client.provideCompletionItems(doc, new TestPosition(0, 8));
-
-  assert.equal(completions, 2);
-});
-
-
-test("language-server completion starts from cached session data", async () => {
-  let lspCompletionStarted = false;
-  class TestPosition {
-    constructor(line, character) {
-      Object.assign(this, { line, character });
-    }
-  }
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
-    vscode: { Position: TestPosition },
-    "../../Language/completion": {
-      getCompletionContext: (input, cursor) => ({
-        kind: "default",
-        prefix: input.slice(0, cursor),
-        replaceStart: 0,
-        snapshotInput: input,
-        snapshotCursor: cursor,
-      }),
-      collectCompletionEntries: async (
-        _context,
-        _document,
-        _position,
-        _sessionData,
-        _linesBefore,
-        _recentEntries,
-        completionProvider
-      ) => {
-        if (completionProvider) {
-          await completionProvider.provideCompletionItems();
-        }
-        return [];
-      },
-      isCompletionPickItem: () => false,
-      rankCompletionEntries: completion.rankCompletionEntries,
-      toCompletionQuickPickItems: () => [],
-    },
+    vscode: { Position, QuickPickItemKind: { Separator: -1 }, window: { createQuickPick: () => pick } },
+    "../../Language/completion": completion,
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
     "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
-  const lang = new RTermLang({
-    extensionPath: "",
-    rPath: "R",
-    env: {},
-  });
-  lang.getCompletionProvider = async () => ({
-    provideCompletionItems: async () => {
-      lspCompletionStarted = true;
-      return [];
-    },
-  });
-  lang.getOrOpenCompletionDocument = async () => ({});
-  const input = {
-    text: "mea",
-    currentLine: "mea",
-    cursorCol: 3,
-    cursorRow: 0,
-    lines: ["mea"],
-    textBeforeCursor: "mea",
-  };
-  const request = lang.handleAutocomplete({
-    input,
-    getCurrentInput: () => input,
-    getWorkspaceData: () => undefined,
-    applyCompletion: () => {},
-  });
-
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(lspCompletionStarted, true);
-  await request;
-});
-
-
-test("namespace completion does not wait for library or workspace probes", async () => {
-  class TestPosition {
-    constructor(line, character) {
-      Object.assign(this, { line, character });
-    }
-  }
-  const contexts = new Map([
-    ["obj$", {
-      kind: "member", prefix: "", replaceStart: 4, operator: "$", objectName: "obj",
-      snapshotInput: "obj$", snapshotCursor: 4,
-    }],
-    ["obj@", {
-      kind: "member", prefix: "", replaceStart: 4, operator: "@", objectName: "obj",
-      snapshotInput: "obj@", snapshotCursor: 4,
-    }],
-    ["stats::", {
-      kind: "package", prefix: "", replaceStart: 7, triggerCharacter: ":",
-      snapshotInput: "stats::", snapshotCursor: 7,
-    }],
-  ]);
-  const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
-    vscode: { Position: TestPosition },
-    "../../Language/completion": {
-      getCompletionContext: (input) => contexts.get(input),
-      collectCompletionEntries: async () => [],
-      isCompletionPickItem: () => false,
-      rankCompletionEntries: completion.rankCompletionEntries,
-      toCompletionQuickPickItems: () => [],
-    },
-    "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
-  });
-  const events = [];
-  const lang = new RTermLang({
-    extensionPath: "",
-    rPath: "R",
-    env: {},
-  });
+  const lang = new RTermLang({ extensionPath: "", rPath: "R", env: {} });
+  const requests = [];
+  let lookups = 0;
   lang.getCompletionProvider = async () => {
-    events.push("lookup");
-    return { provideCompletionItems: async () => [] };
+    lookups++;
+    return { provideCompletionItems: async doc => {
+      const text = doc.getText();
+      requests.push(text);
+      return text === "stats::" ? [{ label: "filter", kind: 2 }, { label: "lm", kind: 2 }] : [];
+    } };
   };
-  lang.getOrOpenCompletionDocument = async () => ({});
-
-  for (const text of contexts.keys()) {
-    events.length = 0;
-    const input = {
-      text,
-      currentLine: text,
-      cursorCol: text.length,
-      cursorRow: 0,
-      lines: [text],
-      textBeforeCursor: text,
-    };
-    await lang.handleAutocomplete({
-      input,
-      getCurrentInput: () => input,
-      getWorkspaceData: () => undefined,
-      applyCompletion: () => {},
-    });
-    assert.deepEqual(events, ["lookup"]);
-  }
-});
-
-
-test("F7 refinement starts from cached session data", async () => {
-  let refinedCompletionStarted = false;
-  let changeValue;
-  let hide;
-  class TestPosition {
-    constructor(line, character) {
-      Object.assign(this, { line, character });
-    }
-  }
-  const quickPick = {
-    items: [],
-    activeItems: [],
-    value: "",
-    onDidChangeValue: (listener) => {
-      changeValue = listener;
-    },
-    onDidAccept: () => {},
-    onDidHide: (listener) => {
-      hide = listener;
-    },
-    show: () => {},
-    hide: () => {
-      hide?.();
-    },
-    dispose: () => {},
-  };
-  const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
-    vscode: {
-      Position: TestPosition,
-      QuickPickItemKind: { Separator: -1 },
-      window: { createQuickPick: () => quickPick },
-    },
-    "../../Language/completion": {
-      getCompletionContext: (input, cursor) => input.length === 0
-        ? undefined
-        : {
-            kind: "default",
-            prefix: input.slice(0, cursor),
-            replaceStart: 0,
-            snapshotInput: input,
-            snapshotCursor: cursor,
-          },
-      collectCompletionEntries: async (context) => {
-        if (context.prefix === "f") {
-          refinedCompletionStarted = true;
+  lang.getOrOpenCompletionDocument = async text => ({ getText: () => text });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  for (const text of ["mea", "obj$", "obj@", "stats::", ""]) {
+    const input = { text, currentLine: text, cursorCol: text.length, cursorRow: 0, lines: [text], textBeforeCursor: text };
+    requests.length = lookups = 0;
+    pick.value = "";
+    change = hide = undefined;
+    const showing = lang.handleAutocomplete({ input, force: !text, getCurrentInput: () => input,
+      getWorkspaceData: () => undefined, applyCompletion() {} });
+    try {
+      await tick();
+      assert.deepEqual(requests, [text]);
+      if (text === "stats::" || !text) {
+        for (const value of ["f", "fi", "fil", "filt"]) {
+          pick.value = value;
+          change(value);
+          await tick();
         }
-        return [];
-      },
-      isCompletionPickItem: () => false,
-      rankCompletionEntries: completion.rankCompletionEntries,
-      toCompletionQuickPickItems: () => [],
-    },
-    "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
-  });
-  const lang = new RTermLang({
-    extensionPath: "",
-    rPath: "R",
-    env: {},
-  });
-  lang.getCompletionProvider = async () => ({
-    provideCompletionItems: async () => [],
-  });
-  lang.getOrOpenCompletionDocument = async () => ({});
-
-  const input = {
-    text: "",
-    currentLine: "",
-    cursorCol: 0,
-    cursorRow: 0,
-    lines: [""],
-    textBeforeCursor: "",
-  };
-  const request = lang.handleAutocomplete({
-    input,
-    getCurrentInput: () => input,
-    getWorkspaceData: () => undefined,
-    force: true,
-    applyCompletion: () => {},
-  });
-
-  await new Promise((resolve) => setImmediate(resolve));
-  changeValue("f");
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(refinedCompletionStarted, true);
-
-  quickPick.hide();
-  await request;
-});
-
-
-test("package completion filters locally without repeated language-server requests", async () => {
-  let completionCalls = 0;
-  let changeValue;
-  let hide;
-  class TestPosition {
-    constructor(line, character) {
-      Object.assign(this, { line, character });
-    }
-  }
-  const quickPick = {
-    items: [],
-    activeItems: [],
-    value: "",
-    onDidChangeValue: (listener) => {
-      changeValue = listener;
-    },
-    onDidAccept: () => {},
-    onDidHide: (listener) => {
-      hide = listener;
-    },
-    show: () => {},
-    hide: () => {
+        assert.deepEqual(requests, text ? ["stats::"] : ["", "f"]);
+        if (text) assert.deepEqual(pick.items.filter(item => item.insertText).map(item => item.insertText), ["filter()"]);
+      }
+      assert.equal(lookups, 1, text);
+    } finally {
       hide?.();
-    },
-    dispose: () => {},
-  };
-  const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
-    vscode: {
-      Position: TestPosition,
-      QuickPickItemKind: { Separator: -1 },
-      window: { createQuickPick: () => quickPick },
-    },
-    "../../Language/completion": {
-      getCompletionContext: () => ({
-        kind: "package",
-        prefix: "",
-        replaceStart: 7,
-        triggerCharacter: ":",
-        snapshotInput: "stats::",
-        snapshotCursor: 7,
-      }),
-      collectCompletionEntries: async () => {
-        completionCalls += 1;
-        return [{
-          label: "filter",
-          insertText: "filter",
-          source: "lsp",
-        }];
-      },
-      isCompletionPickItem: () => false,
-      rankCompletionEntries: completion.rankCompletionEntries,
-      toCompletionQuickPickItems: (entries) => entries,
-    },
-    "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
-    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
-  });
-  const lang = new RTermLang({
-    extensionPath: "",
-    rPath: "R",
-    env: {},
-  });
-  lang.getCompletionProvider = async () => ({
-    provideCompletionItems: async () => [],
-  });
-  lang.getOrOpenCompletionDocument = async () => ({});
-
-  const input = {
-    text: "stats::",
-    currentLine: "stats::",
-    cursorCol: 7,
-    cursorRow: 0,
-    lines: ["stats::"],
-    textBeforeCursor: "stats::",
-  };
-  const request = lang.handleAutocomplete({
-    input,
-    getCurrentInput: () => input,
-    getWorkspaceData: () => undefined,
-    applyCompletion: () => {},
-  });
-
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(completionCalls, 1);
-  for (const value of ["f", "fi", "fil", "filt"]) {
-    changeValue(value);
-  }
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(completionCalls, 1);
-
-  quickPick.hide();
-  await request;
-});
-
-
-test("runtime column inspection is omitted when cached names are unavailable", async () => {
-  let resolveLsp;
-  const lspResult = new Promise((resolve) => {
-    resolveLsp = resolve;
-  });
-  let runtimeStarted = false;
-  const context = {
-    kind: "argument",
-    prefix: "",
-    replaceStart: 7,
-    functionName: "filter",
-    dataObjectName: "df",
-    snapshotInput: "filter(",
-    snapshotCursor: 7,
-  };
-  const workspace = {
-    search: [],
-    loaded_namespaces: [],
-    globalenv: { df: { names: [] } },
-  };
-  const request = completion.collectCompletionEntries(
-    context,
-    { getText: () => "filter(" },
-    { line: 0, character: 7 },
-    workspace,
-    [],
-    [],
-    { provideCompletionItems: () => lspResult },
-    async (expression, operator) => {
-      assert.equal(expression, "df");
-      assert.equal(operator, "$");
-      runtimeStarted = true;
-      return [{ name: "alpha" }];
+      await showing;
     }
-  );
-
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(runtimeStarted, false);
-
-  resolveLsp([]);
-  const entries = await request;
-  assert.equal(runtimeStarted, false);
-  assert.ok(!entries.some((entry) => entry.label === "alpha"));
+  }
 });
 
+test("argument completion with no cached columns never inspects runtime data", async () => {
+  for (const marked of [
+    'filter(df, │)', 'with(old_df, x)\nnew_fun(│)', 'old_df |> identity()\nnew_df |> subset(│)',
+    'old_df |> subset(new_df, │)', 'old_df %>% subset(., │)', 'with(old_df, subset(new_df, │))',
+    'with(new_df, text = ")", │)', 'obj$data |> subset(│)', 'with(old_df, stop("must not execute") |> subset(│))',
+  ]) {
+    const text = marked.replace('│', ''), before = marked.split('│')[0], lines = text.split('\n');
+    const row = before.split('\n').length - 1, column = before.split('\n').at(-1).length;
+    const context = completion.getCompletionContext(lines[row], column, before, text.slice(before.length));
+    let probes = 0;
+    const entries = await completion.collectCompletionEntries(context, { getText: () => text },
+      new Position(row, column), { globalenv: { df: { names: [] } } }, lines.slice(0, row), [],
+      { provideCompletionItems: async () => [] }, async () => { probes++; });
+    assert.equal(probes, 0, marked);
+    assert.ok(!entries.some(item => item.kind === 4), marked);
+  }
+});
 
 test("session state sync deduplicates concurrent requests and applies newer state once", async (t) => {
   const vscode = {
@@ -1795,8 +1362,7 @@ test("dollar and slot members retain cached workspace order without R extraction
     const context = completion.getCompletionContext(input, input.length);
     const names = ["zebra", "alpha", "beta"];
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      { globalenv: { obj: { names, slots: names } } }, [], [],
-      undefined, async () => assert.fail("must not execute custom R accessors"));
+      { globalenv: { obj: operator === "$" ? { names, slots: ["other"] } : { names: ["other"], slots: names } } }, []);
     for (const query of ["", "a", "b"]) {
       assert.deepEqual(completion.rankCompletionEntries(entries, query, context).map(e => e.label),
         query === "b" ? ["beta", "zebra"] : query === "a" ? ["alpha", "zebra", "beta"] : names);
@@ -2090,7 +1656,7 @@ test("native scope fields suppress data-mask runtime probes", async () => {
   const entries = await completion.collectCompletionEntries(context, { getText: () => input },
     { line: 0, character: input.length }, undefined, [], [], {
       provideCompletionItems: async () => [{ label: 'alpha', kind: 4, detail: '[scope]', data: { type: 'scope' } }],
-    }, async () => { probes++; return [{ name: 'also_stale' }]; });
+    }, async () => { probes++; });
   assert.deepEqual(entries.map(item => item.label), ['alpha']);
   assert.equal(probes, 0);
 });

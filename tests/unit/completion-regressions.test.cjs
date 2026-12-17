@@ -20,7 +20,7 @@ test("quoted argument values do not request irrelevant runtime columns", async (
   const entries = await completion.collectCompletionEntries(context, { getText: () => text },
     { line: 0, character: context.snapshotCursor }, undefined, [], [], {
       provideCompletionItems: async () => [{ label: 'auto', kind: 11, detail: 'value for method' }],
-    }, async () => { columnRequests++; return []; });
+    }, async () => { columnRequests++; });
   assert.equal(columnRequests, 0);
   assert.deepEqual(entries.map(entry => entry.insertText), ['auto']);
 });
@@ -473,10 +473,12 @@ test("literal and comment contexts cannot request generic code completions", asy
   for (const marked of ['# │', '"│', 'r"--(│', '# glo│', '"glo│', 'r"--(glo│', 'fun(# glo│', 'fun(r"--(glo│']) {
     const context = contextAt(marked);
     assert.equal(context.suppressAutomatic, true, marked);
-    const entries = await completion.collectCompletionEntries(context, { getText: () => marked },
+    const calls = [];
+    const entries = await completion.collectCompletionEntries(context, { getText: () => marked.replace("│", "") },
       { line: 0, character: context.snapshotCursor }, { globalenv: { global_value: {} } }, [], ['global_history'], {
-        provideCompletionItems: async () => { assert.fail('no code request inside ' + marked); },
-      }, async () => { assert.fail('no runtime probe inside ' + marked); });
+        provideCompletionItems: async () => { calls.push("LSP"); },
+      }, async () => { calls.push("runtime"); });
+    assert.deepEqual(calls, [], marked);
     assert.deepEqual(entries, [], marked);
   }
 });

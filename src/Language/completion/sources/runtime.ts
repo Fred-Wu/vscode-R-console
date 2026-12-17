@@ -17,9 +17,8 @@ export function isSessionFunctionCall(context: CompletionContext, data: Workspac
   if (!globals) return false;
   if (Object.hasOwn(globals, context.functionName)) return isSessionFunction(globals[context.functionName]);
   if (!context.functionName.startsWith("`")) return false;
-  return Object.entries(globals).some(([name, item]) => isSessionFunction(item) &&
-    (context.functionName === name ||
-      context.functionName === backtickRName(name)));
+  return Object.entries(globals).some(([name, item]) =>
+    isSessionFunction(item) && context.functionName === backtickRName(name));
 }
 
 export function getSessionCompletions(

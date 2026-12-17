@@ -4,19 +4,18 @@ import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
 import type { NativeSourceBinding } from "../static/nativeStaticProvider";
 import type * as vscode from "vscode";
 import type { LanguageClient } from "vscode-languageclient/node";
-import type { VirtualRDocument } from "../../consoleLspClient/virtualRDocument";
 import { getCompletionSyntax } from "../context/contextParser";
 
 // Supplemental syntax belongs to the console adapter. Standard completion
 // position and document contents remain available to the native LSP handler.
 export function createCompletionParams(
-  client: LanguageClient, projection: ReturnType<VirtualRDocument["project"]>,
+  client: LanguageClient, document: vscode.TextDocument,
   serverPosition: vscode.Position, context: vscode.CompletionContext,
   staticAnalysis = false, sourceBinding?: NativeSourceBinding
 ) {
-  const text = projection.document.getText();
+  const text = document.getText();
   const hasContext = !!sourceBinding || text.includes("(") || text.includes("[") || text.includes("|>") || text.includes("%>%");
-  const contextOffset = hasContext ? projection.document.offsetAt(serverPosition) : 0;
+  const contextOffset = hasContext ? document.offsetAt(serverPosition) : 0;
   const syntax = getCompletionSyntax(text, contextOffset);
   const call = syntax.call;
   const pipe = syntax.pipe;
@@ -34,11 +33,11 @@ export function createCompletionParams(
       opaquePosition = serverPosition;
     }
     if (receiver?.name === sourceBinding.name && (sourceBinding.opaqueReceiver || receiver.target !== "binding")) {
-      opaquePosition = projection.document.positionAt(receiver.start);
+      opaquePosition = document.positionAt(receiver.start);
     }
   }
   return {
-    ...client.code2ProtocolConverter.asCompletionParams(projection.document, serverPosition, context),
+    ...client.code2ProtocolConverter.asCompletionParams(document, serverPosition, context),
     ...(staticAnalysis ? { rConsoleStaticAnalysis: true } : {}),
     ...(opaquePosition ? { rConsoleOpaqueFunction: sourceBinding!.name,
       rConsoleOpaqueFunctionPosition: opaquePosition } : {}),

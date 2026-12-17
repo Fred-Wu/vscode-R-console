@@ -384,7 +384,7 @@ export class ConsoleLspClient implements CompletionProvider {
               triggerCharacter: undefined,
             };
         const serverPosition = projection.toServerPosition(position);
-        const params = createCompletionParams(client, projection, serverPosition, context,
+        const params = createCompletionParams(client, projection.document, serverPosition, context,
           staticAnalysis, sourceBinding);
         const documentVersion = projection.document.version;
         const sessionState = this.sessionState;
@@ -992,11 +992,11 @@ export class ConsoleLspClient implements CompletionProvider {
       this.failedPackageRefresh = undefined;
       if (result.restart.length) {
         try {
-          const projection = this.inputDocument.project(this.inputDocument.getText(),
+          const { document } = this.inputDocument.project(this.inputDocument.getText(),
             this.options.getStaticAnalysisEnabled?.() === true);
-          await step(this.syncDocument(client, projection.document));
-          const position = projection.document.positionAt(projection.document.getText().length);
-          await step(client.sendRequest(CompletionRequest.type, createCompletionParams(client, projection,
+          await step(this.syncDocument(client, document));
+          const position = document.positionAt(document.getText().length);
+          await step(client.sendRequest(CompletionRequest.type, createCompletionParams(client, document,
             position, { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined }), cancellation.token));
         } catch {
           // Incomplete console input must not turn a successful refresh into a restart loop.
