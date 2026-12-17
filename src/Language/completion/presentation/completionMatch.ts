@@ -1,22 +1,13 @@
-/** Prefer contiguous matches, then accept characters in order (rdcsv -> read.csv).
+/** Match the entire query as a case-insensitive substring.
  * Offsets use UTF-16, as do completion edit ranges and terminal input snapshots. */
 export function completionMatch(label: string, query: string): number[] | undefined {
   const text = label.toLowerCase();
   const needle = query.toLowerCase();
   if (!needle) return [];
   const start = text.indexOf(needle);
+  if (start < 0) return undefined;
   const positions: number[] = [];
-  if (start >= 0) {
-    for (let i = 0; i < needle.length; i++) positions.push(start + i);
-  } else {
-    let offset = 0;
-    for (const character of needle) {
-      const index = text.indexOf(character, offset);
-      if (index < 0) return undefined;
-      for (let i = 0; i < character.length; i++) positions.push(index + i);
-      offset = index + character.length;
-    }
-  }
+  for (let i = 0; i < needle.length; i++) positions.push(start + i);
   if (text.length === label.length) return positions;
   // Case conversion can expand a character (İ -> i + combining dot). Map
   // matches back to the original label rather than highlighting shifted text.

@@ -3,28 +3,6 @@ const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
 const parser = loadSource("src/Language/syntax/parser.ts");
 
-test("completion parsing closes unfinished delimiters without mistaking literal text for syntax", () => {
-  const definition = 'g <- function(`a b`, normal) NULL\n';
-  for (const [input, suffix] of [
-    [definition + 'g(`a b` = 1, ', ')'],
-    ['{\n' + definition + 'g(`a b` = 1, ', ')}'],
-    ['{\n' + definition + 'g(`a b` = 1, )', '}'],
-    ['{\n' + definition + 'g(`a b` = 1, # misleading ) }', '\n)}'],
-    ['{\n' + definition + 'g(`a b` = "[)}", ', ')}'],
-    ['{\n' + definition + 'g(normal = "fir', '")}'],
-    ['{\n' + definition + 'g(normal = "fir\\', '\\")}'],
-    ['{\n' + definition + 'g(normal = r"--[fir', ']--")}'],
-    ['{\n' + definition + 'g(`unfinished', '`)}'],
-    ['{\n' + definition + 'g(x[[1]', '])}'],
-    [definition + 'g()', ''],
-    ['{ g <- \\(x) NULL; g(', ')}'],
-  ]) assert.equal(parser.getCompletionParseSuffix(input), suffix, input);
-  for (const input of ['g(', '"function(x) {"', '# function(x) {',
-    definition + 'g(]', definition + '}']) {
-    assert.equal(parser.getCompletionParseSuffix(input), undefined, input);
-  }
-});
-
 test("expression completeness handles R syntax and balanced square brackets", async () => {
   for (const code of ["", "# comment", "x[1]", "x[[1]]", "x[x[1]]", '"[not a bracket]"',
     "`a b`", 'r"(a # [ string)"', "function(x) { x + 1 }", "\\(x) x + 1", "x |> sum()"] ) {
@@ -88,6 +66,27 @@ test("call context tracks only arguments of the enclosing call on both sides of 
     const context = parser.getEnclosingCall(marked.replace("|", ""), cursor);
     assert.equal(context?.name, name, marked);
     assert.deepEqual(context.argumentTags, tags, marked);
+  }
+});
+
+test("direct loaders and member calls accept positional strings with distinct call identities", () => {
+  const loaders = ['library("sta│old")', "base :: require('sta│old')", '`base`::`loadNamespace`("sta│old")',
+    'requireNamespace("sta│old", quietly = TRUE)', 'pacman::p_load("sta│old")'];
+  const methods = ['obj$library("sta│old")', "obj@choose('sta│old')", 'factory()$choose("sta│old")'];
+  for (const marked of [...loaders, ...methods]) {
+    const cursor = marked.indexOf("│");
+    const call = parser.getEnclosingCall(marked.replace("│", ""), cursor);
+    assert.equal(call.packageLoader === true, loaders.includes(marked), marked);
+    assert.equal(call.argumentValue.name, "", marked);
+    assert.equal(call.argumentValue.prefix, "sta", marked);
+    assert.equal(call.argumentValue.replaceStart, cursor - 3, marked);
+    assert.equal(call.argumentValue.replaceEnd, cursor + 3, marked);
+  }
+  for (const marked of ['f("sta│")', 'pkg::library("sta│")', 'obj$fn(r"(sta│)")',
+    'obj$fn("sta│" + x)', 'obj$fn(paste("sta│"))', 'obj$fn(# "sta│"\n)',
+    'library(r"(sta│)")', 'library("sta│" + x)', 'library(package = "sta│" + x)',
+    'library(# "sta│"\n)', 'library(paste("sta│"))']) {
+    assert.equal(parser.getEnclosingCall(marked.replace("│", ""), marked.indexOf("│"))?.argumentValue, undefined, marked);
   }
 });
 

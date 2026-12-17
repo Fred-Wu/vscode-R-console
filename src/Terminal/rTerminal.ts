@@ -2282,8 +2282,11 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.lang.recordCompletion(nextInput, selectionStart, { ...selection, insertText });
     this.inputState.cursorPosition = nextCursor;
     this.inputState.preferredColumn = null;
-    if (entersCall || / =\s*$/.test(selection.insertText)) {
-      // Continue the completion the user accepted, even with no argument typed.
+    if (selection.source === "lsp" && insertText.endsWith("::") && this.inlineCompletionMode() === "inline" &&
+        this.inlineCompletionContext(this.getInputSnapshot())?.kind === "package") {
+      // Continue the inline selection even when Tab opened the panel.
+      this.requestInlineCompletion(true);
+    } else if (entersCall || / =\s*$/.test(selection.insertText)) {
       this.inlineCompletionExplicit = true;
       this.scheduleInlineCompletion();
     }

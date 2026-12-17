@@ -4,25 +4,32 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { createConsoleLsp } = require("./helpers/console-lsp.cjs");
+const { createConsoleLsp, isPackage, waitFor, waitForVerifiedInventory } = require("./helpers/console-lsp.cjs");
 const loadSource = require("./helpers/load-source.cjs");
 const { staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 
-test("real R supplies abbreviation candidates with correct replacement ranges", { timeout: 60000 }, async t => {
+test("real R receives the full query once and completes only consecutive matches", { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
   const completion = loadSource("src/Language/completion.ts", { vscode: {
     Position, Range: class {},
     CompletionItemKind: { Function: 3, Text: 1, Snippet: 15 },
   } });
-  const { client } = createConsoleLsp(t);
-  for (const query of ["rdcsv", "utils::rdcsv"]) {
+  const { client, instances } = createConsoleLsp(t);
+  for (const query of ["rdcsv", "utils::rdcsv", "read.cs", "utils::READ.cs"]) {
     const context = completion.getCompletionContext(query, query.length, query);
+    const requestCount = () => instances.flatMap(instance => instance.requests).filter(r => r.params?.position).length;
+    const before = requestCount();
     const entries = await completion.collectCompletionEntries(context, { getText: () => query },
       new Position(0, query.length), undefined, [], [], client);
+    assert.equal(requestCount() - before, 1, query);
+    if (query.endsWith("rdcsv")) {
+      assert.deepEqual(entries.map(item => item.label), [], query);
+      continue;
+    }
     const entry = entries.find(entry => entry.label === "read.csv");
     assert.ok(entry, query);
     const pick = completion.toCompletionPick(entry, context);
-    assert.equal(pick.replaceStart, query.indexOf("rdcsv"));
+    assert.equal(pick.replaceStart, query.lastIndexOf(":") + 1);
     assert.equal(pick.snapshotCursor, query.length);
     assert.match(pick.insertText, /^read\.csv\(/);
   }
@@ -46,26 +53,6 @@ function temporaryLibraries(t) {
     return result;
   };
   return { session, configured, createClient };
-}
-
-async function waitFor(predicate, label) {
-  const deadline = Date.now() + 20000;
-  while (!predicate()) {
-    assert.ok(Date.now() < deadline, label);
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-}
-
-async function waitForVerifiedInventory(client, predicate = () => true, label = "verified inventory reconciled") {
-  // initialized also covers partial discovery. Absence is meaningful only
-  // after all configured libraries have been verified and published to R.
-  await waitFor(() => {
-    const inventory = client.packageInventory;
-    return inventory.initialized && inventory.libraries.length === inventory.paths.length &&
-      inventory.libraries.every((row, index) => row.path === inventory.paths[index] &&
-        !row.initializing && !row.unavailable && !row.suspended) &&
-      !inventory.pending && !client.packageRefreshPromise && predicate(inventory);
-  }, label);
 }
 
 function holdLibraryWorker(t) {
@@ -332,7 +319,7 @@ test("project startup supplies package libraries without session path probes", {
   delete env.R_PROFILE_USER;
   const { client, complete, instances, logs } = createConsoleLsp(t, { cwd: directory, args: [], env });
   projectClient = client;
-  assert.ok((await complete("ggp")).some(item => item.label === pkg), "bare prefixes find project packages");
+  assert.ok((await complete("ggp")).some(item => isPackage(item, pkg)), "bare prefixes find project packages");
   assert.ok((await complete(pkg + "::proj")).some(item => item.label === "projectFunction"));
   // R canonicalizes Windows library roots; match the unique project folder
   // and inventory count rather than comparing its entire absolute path.
@@ -345,7 +332,7 @@ test("project startup supplies package libraries without session path probes", {
     "library discovery works without any session information");
   fs.rmSync(path.join(library, pkg), { recursive: true });
   await waitFor(() => logs.some(line => line.includes("Removed: " + pkg)), "project package removal");
-  assert.ok(!(await complete("ggp")).some(item => item.label === pkg));
+  assert.ok(!(await complete("ggp")).some(item => isPackage(item, pkg)));
   await client.dispose();
   assert.ok(fs.existsSync(path.join(directory, ".Rprofile")), "disposal must preserve the project");
 });
@@ -380,7 +367,7 @@ test("background package refresh preserves unaffected libraries and switches rem
   await waitFor(() => logs.some(line => line.includes("Added: " + pkg)), "installation notification without typing");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "probeOriginal"), "refresh a previously missing namespace without editing its input");
   const names = await complete(pkg.slice(0, -2));
-  assert.equal(names.filter(item => item.label === pkg && item.data?.type === "package").length, 1);
+  assert.equal(names.filter(item => isPackage(item, pkg)).length, 1);
   assert.equal(instances.length, 1, "adding an unloaded package retains the server");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "probeOriginal"));
 
@@ -421,7 +408,7 @@ test("background package refresh preserves unaffected libraries and switches rem
   logs.length = 0;
   fs.rmSync(path.join(configured, pkg), { recursive: true });
   await waitFor(() => logs.some(line => line.includes("no copies remain")), "last-copy removal");
-  assert.ok(!(await complete(pkg.slice(0, -2))).some(item => item.label === pkg));
+  assert.ok(!(await complete(pkg.slice(0, -2))).some(item => isPackage(item, pkg)));
   assert.ok(!(await complete(pkg + "::")).some(item => item.label === "probeFallback"));
   assert.equal(instances.length, 5);
   assert.ok(instances.every(instance => !instance.requests.some(request => request.method === "rConsole/checkPackageChanges")));
@@ -617,6 +604,25 @@ function lifecycleFixture(t) {
     { encoding: "utf8" }).trim().split(/\r?\n/);
   return { first, second, root, pkg, install, defaults, createClient };
 }
+
+test("variadic package loaders complete quoted package slots only", { timeout: 90000 }, async t => {
+  const { first, install, defaults, createClient } = lifecycleFixture(t);
+  install(first, "p_load", "p_load <- function(..., char, install = TRUE, update, character.only = FALSE) NULL", "pacman");
+  const { client } = createClient({ libraries: [first, ...defaults] });
+  for (const mode of [false, true]) {
+    client.setStaticAnalysis(mode);
+    for (const [marked, expected] of [
+      ['pacman::p_load("sta│")', true], ["pacman::p_load('utils', 'sta│')", true],
+      ['pacman::p_load(char = "sta│")', true], ['pacman::p_load(update = "sta│")', false],
+      ['requireNamespace("base", "sta│")', false],
+    ]) {
+      const doc = { getText: () => marked.replace("│", "") };
+      const position = { line: 0, character: marked.indexOf("│") };
+      const result = mode ? await completeStatic(client, doc, position) : await client.provideCompletionItems(doc, position);
+      assert.equal(result.items.some(item => isPackage(item, "stats")), expected, marked);
+    }
+  }
+});
 
 test("one console evaluation updates multiple loaded packages with one LSP restart", { timeout: 120000 }, async t => {
   const { first, pkg, install, createClient } = lifecycleFixture(t);
@@ -830,7 +836,7 @@ test("replacement preserves profile-defined base and site library roots across r
     assert.equal((await complete("stats::")).length, 7, "startup completion options survive replacement");
     for (const name of [excludedSite, excludedSystem].filter(Boolean)) {
       assert.ok(!inventory.packages.has(name), "excluded package is absent from the inventory: " + name);
-      assert.ok(!(await complete(name)).some(item => item.label === name && item.data?.type === "package"),
+      assert.ok(!(await complete(name)).some(item => isPackage(item, name)),
         "excluded package is not offered for completion: " + name);
     }
     assert.ok(!(await complete(excludedSite + "::")).some(item => item.label === "excludedExport"));

@@ -1,9 +1,156 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const loadSource = require("../helpers/load-source.cjs");
+const { packageCompletionEdit, waitFor } = require("../helpers/console-lsp.cjs");
 const { nativeStaticEvidence } = require("../helpers/native-static-evidence.cjs");
 
+// Observe real Quick Picks alongside inline entries without invoking a
+// selection. Both frontends must apply edits to the original console buffer.
+function completionHarness(options) {
+  const vscode = require("vscode");
+  let picker;
+  const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
+    "vscode-languageclient/node": require("vscode-languageclient/node"),
+    // Copy descriptors without reading unrelated proposed-API getters.
+    vscode: Object.create(null, {
+      ...Object.getOwnPropertyDescriptors(vscode),
+      window: { value: Object.create(vscode.window, {
+        createQuickPick: { value: (...args) => {
+          picker = vscode.window.createQuickPick(...args);
+          // Let the test close the picker after the server replies, even in a background window.
+          picker.ignoreFocusOut = true;
+          return picker;
+        } },
+      }) },
+    }),
+  });
+  const lang = new RTermLang({
+    extensionPath: path.resolve(__dirname, "../.."),
+    rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env }, ...options,
+  });
+  async function complete(mode, marked, expected, search) {
+    const cursorCol = marked.indexOf("│"), text = marked.replace("│", "");
+    const input = { text, currentLine: text, lines: [text], cursorRow: 0,
+      cursorCol, textBeforeCursor: text.slice(0, cursorCol) };
+    picker = undefined;
+    let items = [];
+    const showing = lang.handleAutocomplete({ input, force: mode === "F7", getCurrentInput: () => input,
+      getWorkspaceData: () => undefined, applyCompletion() {},
+      onInlineEntries: mode === "inline" ? result => { items = result; } : undefined });
+    try {
+      const waitMs = 10000;
+      if (search !== undefined) {
+        const openDeadline = Date.now() + waitMs;
+        while (!picker && Date.now() < openDeadline) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.ok(picker, "Quick Pick did not open");
+        picker.value = search;
+      }
+      const results = () => mode === "inline" ? items : picker?.items ?? [];
+      const hasExpected = () => results().some(item => item.insertText === expected);
+      // Observe local results immediately while R starts. Give the server
+      // its reply window only once startup finishes.
+      await waitFor(() => hasExpected() || !lang.consoleLsp?.startPromise, "R language server startup timed out");
+      const replyDeadline = Date.now() + waitMs;
+      while (!hasExpected() && Date.now() < replyDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.ok(hasExpected(),
+        `${mode} ${marked} (search ${JSON.stringify(search)}, static ${options.getStaticAnalysisEnabled()}) ` +
+        `missing ${expected}, received ${JSON.stringify(results().map(item => item.insertText ?? item.label))}`);
+      return results().filter(item => "insertText" in item);
+    } finally {
+      picker?.hide();
+      await showing;
+    }
+  }
+  return { lang, complete };
+}
+
 suite("Completion in the VS Code extension host", () => {
+  test("F7 on empty input finds a qualified function typed inside Quick Pick", async () => {
+    let staticMode = false;
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
+    try {
+      for (staticMode of [false, true]) {
+        const [first] = await complete("F7", "│", "stats::lm()", "stats::lm");
+        assert.match(first.label, /stats::lm$/);
+        assert.equal(first.insertText, "stats::lm()");
+        assert.deepEqual([first.snapshotInput, first.replaceStart, first.replaceEnd], ["", 0, 0]);
+      }
+    } finally { await lang.dispose(); }
+  });
+
+  test("inline, Tab and F7 match consecutive letters in workspace names regardless of case", async () => {
+    let staticMode = false;
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
+    try {
+      const globalenv = {
+        my_reading: { type: "double" }, m_e_a_n: { type: "double" },
+        previous_Mean: { type: "double" }, mean_total: { type: "double" },
+      };
+      lang.updateSessionData({ search: ["package:stats", "package:base"], globalenv });
+      for (staticMode of [false, true]) {
+        for (const mode of ["inline", "Tab", "F7"]) {
+          const entries = await complete(mode, "mEaN│", "mean_total");
+          const matches = entries.map(entry => entry.insertText).filter(name => Object.hasOwn(globalenv, name));
+          assert.deepEqual(matches.sort(), ["mean_total", "previous_Mean"], mode);
+        }
+      }
+    } finally { await lang.dispose(); }
+  });
+
+  test("package edits and loader bindings reach inline, Tab and F7 in both modes", async () => {
+    let staticMode = false;
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
+    try {
+      for (staticMode of [false, true]) {
+        const session = { search: ["package:stats", "package:base"], globalenv: {} };
+        lang.updateSessionData(session);
+        // A standalone identifier can receive an early workspace-only reply.
+        const expression = "x <- stat";
+        const edit = await packageCompletionEdit(await lang.getCompletionProvider(), expression, "stats");
+        const items = await complete("inline", expression + "│", edit);
+        assert.ok(items.some(item => item.source === "lsp" && item.insertText === edit &&
+          item.replaceStart === "x <- ".length));
+        for (const mode of ["inline", "Tab", "F7"]) {
+          for (const marked of ["library(package = stat│)", 'library(package = "stat│old")',
+            'library("stat│old")', "requireNamespace('stat│old')"]) {
+            const entries = await complete(mode, marked, "stats");
+            const text = marked.replace("│", ""), item = entries.find(item => item.insertText === "stats");
+            assert.equal(text.slice(0, item.replaceStart) + item.insertText + text.slice(item.replaceEnd ?? marked.indexOf("│")),
+              marked.replace(/stat│(old)?/, "stats"), marked);
+          }
+        }
+        lang.updateSessionData({ ...session, globalenv: {
+          library: { type: "closure", str: 'function(package = c("starter", "status"))' },
+        } });
+        for (const mode of ["inline", "Tab", "F7"]) {
+          const entries = await complete(mode, 'library(package = "sta│")', "starter");
+          assert.deepEqual(entries.map(item => item.insertText).sort(), ["starter", "status"]);
+          await complete(mode, 'base::library("sta│")', "stats");
+        }
+      }
+    } finally { await lang.dispose(); }
+  });
+
+  test("quoted positional method values keep their quotes and surrounding arguments", async () => {
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => true });
+    try {
+      const source = 'obj <- list(fn = function(mode = c("blue", "black"), n = 1) NULL); ';
+      for (const mode of ["inline", "Tab", "F7"]) {
+        for (const call of ['obj$fn("bl│old", n = 2)', "obj$fn(n = 2, 'bl│old')"]) {
+          const marked = source + call;
+          const text = marked.replace("│", "");
+          const entries = await complete(mode, marked, "blue");
+          assert.deepEqual(entries.map(item => item.insertText).sort(), ["black", "blue"], marked);
+          const item = entries.find(item => item.insertText === "blue");
+          assert.equal(text.slice(0, item.replaceStart) + item.insertText + text.slice(item.replaceEnd),
+            marked.replace("bl│old", "blue"), marked);
+        }
+      }
+    } finally { await lang.dispose(); }
+  });
+
   test("stored method argument names use the real converter and preserve source precedence", async () => {
     const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
       'vscode-languageclient/node': require('vscode-languageclient/node'),
@@ -92,6 +239,14 @@ suite("Completion in the VS Code extension host", () => {
       const filtered = lang.refineInlineCompletion(snapshot('stats::cor(method = "sp'));
       assert.deepEqual(filtered.filter(item => "insertText" in item).map(item => item.insertText), ["spearman"]);
       const runtime = { globalenv: { runtime_function: { type: 'closure' } } };
+      for (const [formals, args, expected] of [
+        ["first, second, ...", "..., ", ["first = ", "second = ", "..."]],
+        ["first, ..., second", "", ["first = ", "...", "second = "]],
+      ]) {
+        const text = `obj <- list(fn = function(${formals}) NULL)\nwrap <- function(...) obj$fn(${args})`;
+        const items = await complete(text, undefined, text.length - 1);
+        assert.deepEqual(items.filter(item => item.detail === "parameter").map(item => item.insertText), expected, text);
+      }
       for (const text of ['data.frame(', 'data.frame(..., row.names = NULL, ',
         'f <- function(...) NULL\nf(1,2, ']) {
         const dots = (await complete(text)).find(item => item.insertText === '...');
@@ -170,9 +325,10 @@ suite("Completion in the VS Code extension host", () => {
         const text = `my_frob <- function(x) x\n${tail}`;
         const cursor = text.endsWith('()') ? text.length - 2 : text.length;
         const items = await complete(text, undefined, cursor);
-        if (required) assert.ok(items.some(item => item.insertText === 'my_frob()' && item.isCallable === true), tail);
+        const suffix = tail.endsWith('()') ? '' : '()';
+        if (required) assert.ok(items.some(item => item.insertText === 'my_frob' + suffix && item.isCallable === true), tail);
         const native = nativeStaticEvidence(text.slice(0, cursor) + '│' + text.slice(cursor), 'my_fr');
-        assert.deepEqual(items.map(item => item.insertText), native.functions.map(name => name + '()'), tail);
+        assert.deepEqual(items.map(item => item.insertText), native.functions.map(name => name + suffix), tail);
       }
       const shadowPrint = { search: [], globalenv: { print: {
         type: 'closure', str: 'function(x, old_arg)',
@@ -280,21 +436,7 @@ suite("Completion in the VS Code extension host", () => {
 
 suite("Subscript completion in the VS Code extension host", () => {
   test("live bracket arguments reach inline, Tab and F7 through the real language client", async () => {
-    const vscode = require('vscode');
-    let picker;
-    const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
-      'vscode-languageclient/node': require('vscode-languageclient/node'),
-      // Copy descriptors without reading unrelated proposed-API getters.
-      vscode: Object.create(null, {
-        ...Object.getOwnPropertyDescriptors(vscode),
-        window: { value: Object.create(vscode.window, {
-          createQuickPick: { value: (...args) => (picker = vscode.window.createQuickPick(...args)) },
-        }) },
-      }),
-    });
-    const lang = new RTermLang({
-      extensionPath: path.resolve(__dirname, '../..'),
-      rPath: process.env.R_TEST_EXECUTABLE || 'R', env: { ...process.env },
+    const { lang, complete } = completionHarness({
       getStaticAnalysisEnabled: () => false,
       requestRuntimeMemberCompletions: async receiver => ({
         status: 'available', names: ['alpha'],
@@ -307,26 +449,7 @@ suite("Subscript completion in the VS Code extension host", () => {
           ['DT[, key│', 'keyby = '], ['DT[, on│]', 'on = '], ['df[, dr│]', 'drop = '],
           ['DT[, │]', 'keyby = '], ['df[, │', 'drop = '], ['DT[, .S│]', '.SD'],
         ]) {
-          const cursorCol = marked.indexOf('│'), text = marked.replace('│', '');
-          const input = { text, currentLine: text, lines: [text], cursorRow: 0,
-            cursorCol, textBeforeCursor: text.slice(0, cursorCol) };
-          picker = undefined;
-          let items = [];
-          const showing = lang.handleAutocomplete({ input, force: mode === 'F7', getCurrentInput: () => input,
-            getWorkspaceData: () => undefined, applyCompletion() {},
-            onInlineEntries: mode === 'inline' ? result => { items = result; } : undefined });
-          try {
-            const deadline = Date.now() + 10000;
-            const results = () => mode === 'inline' ? items : picker?.items ?? [];
-            while (!results().some(item => item.insertText === expected) && Date.now() < deadline) {
-              await new Promise(resolve => setTimeout(resolve, 20));
-            }
-            assert.ok(results().some(item => item.insertText === expected),
-              `${mode} ${marked}: missing ${expected}; received ${JSON.stringify(results().map(item => item.insertText ?? item.label))}`);
-          } finally {
-            picker?.hide();
-            await showing;
-          }
+          await complete(mode, marked, expected);
         }
       }
     } finally {

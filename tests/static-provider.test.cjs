@@ -77,7 +77,7 @@ test('general static contract uses the real languageserver adapter and preserves
   const complete = async text => {
     const position = { line: 0, character: text.length };
     return requestStaticCompletion(client, {
-      input: text, cursor: text.length, position, contextPosition: position, requestScope: {},
+      input: text, cursor: text.length, position,
       document: { getText: () => text, version: 1 },
       bindings: createGuardedBindingResolver(async (name, lookup) => { calls.push([name, lookup]); return snapshot; }),
     });
@@ -138,7 +138,7 @@ test('source method arguments retain call-site provenance across statement layou
       const position = { line: lines.length - 1, character: lines.at(-1).length };
       const result = await requestStaticCompletion(client, {
         document: { version: 1, getText: () => input }, input, cursor: input.length,
-        position, contextPosition: position, requestScope: {},
+        position,
         bindings: createGuardedBindingResolver(async () => ({ status: 'missing' })),
       });
       assert.deepEqual(result.items.filter(item => item.detail === 'parameter').map(item => item.label), expected, input);
@@ -146,7 +146,7 @@ test('source method arguments retain call-site provenance across statement layou
   }
 });
 
-test('fuzzy method completion reuses its snapshot after a slow native response', { timeout: 60000 }, async t => {
+test('an unmatched method argument finishes after one query and one guarded read', { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
   const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Snippet: 14 } },
@@ -157,7 +157,7 @@ test('fuzzy method completion reuses its snapshot after a slow native response',
   let requests = 0, reads = 0;
   client.provideCompletionItems = async (...args) => {
     const result = await complete(...args);
-    if (++requests === 1) await new Promise(resolve => setTimeout(resolve, 1600));
+    requests++;
     return result;
   };
   const input = 'factory()$method(qqux';
@@ -167,25 +167,26 @@ test('fuzzy method completion reuses its snapshot after a slow native response',
         reads++; return { status: 'source', text: 'function() list(method=function(q_quux, zebra) NULL)' };
       }),
     });
-  assert.equal(requests, 2);
+  assert.equal(requests, 1);
   assert.equal(reads, 1);
-  assert.ok(result.entries.some(item => item.label === 'q_quux'));
+  assert.ok(!result.entries.some(item => item.label === 'q_quux'));
 });
 
-test('real static provider broadens independent symbols with unknown callable parameters', { timeout: 60000 }, async t => {
+test('real static provider keeps matching symbols with unknown callable parameters', { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
   const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Snippet: 14 } },
   });
   const { getCompletionContext } = loadSource('src/Language/completion/context/syntax.ts');
   const { client, instances } = createConsoleLsp(t);
-  for (const input of ['g <- function(f) { f(qnrm', 'g <- function(f) { f(x = qnrm']) {
+  for (const input of ['g <- function(f) { f(qnor', 'g <- function(f) { f(x = qnor', 'g <- function(f) { f(qnrm']) {
+    const before = instances.at(-1)?.requests.length ?? 0;
     const result = await getLanguageServerCompletions(getCompletionContext(input, input.length),
       { version: 1, getText: () => input }, new Position(0, input.length), [], client, undefined, 'static');
-    assert.ok(result.entries.some(item => item.label === 'qnorm'), input);
+    assert.equal(result.entries.some(item => item.label === 'qnorm'), input.endsWith('qnor'), input);
     assert.equal(result.argumentsResolved, false);
     assert.ok(result.entries.every(item => item.role !== 'argument' && item.role !== 'value'));
-    const queries = instances.at(-1).requests.filter(r => r.params?.position).slice(-2);
-    assert.deepEqual(queries.map(r => r.params.position.character), [input.length, input.length - 3]);
+    const queries = instances.at(-1).requests.slice(before).filter(r => r.params?.position);
+    assert.deepEqual(queries.map(r => r.params.position.character), [input.length]);
   }
 });

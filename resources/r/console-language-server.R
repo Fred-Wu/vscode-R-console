@@ -41,6 +41,8 @@ normalize_character <- function(value) {
     unique(value)
 }
 
+# 0.3.22 assumes a filesystem path on close. Newer servers handle virtual
+# documents themselves, including cancellation and workspace invalidation.
 console_text_document_did_close <- function(self, params) {
     textDocument <- params$textDocument
     uri <- languageserver:::uri_escape_unicode(textDocument$uri)
@@ -330,6 +332,8 @@ server$request_handlers[["rConsole/refreshPackages"]] <- function(self, id, para
     pending_package_changes <<- changed_paths[basename(changed_paths) %in% excluded]
     self$deliver(languageserver:::Response$new(id, result = list(restart = list(), changed = as.list(changed))))
 }
-server$notification_handlers[["textDocument/didClose"]] <- console_text_document_did_close
+if (utils::packageVersion("languageserver") < "0.3.23") {
+    server$notification_handlers[["textDocument/didClose"]] <- console_text_document_did_close
+}
 
 server$run()

@@ -35,7 +35,10 @@ test('native source inference supplies signatures and preserves unknown shadowin
     'f <- (function(alpha) NULL); f(|CURSOR|)',
     '(function(alpha) NULL) -> f; f(|CURSOR|)',
     'g <- function(alpha) NULL; f <- g; f(|CURSOR|)',
+    // 0.3.22 reads definitions from the index, 0.3.23 supplies formals directly.
+    // Empty formals identify a callable only when a signature exists.
     'f <- function() NULL; f(|CURSOR|)',
+    'f <- 1; f(|CURSOR|)',
     'f <- function(outer) NULL; g <- function(f) { f(|CURSOR|) }',
     'f <- unknown_factory(); f(|CURSOR|)',
     'f <- function(outer) NULL; g <- function() { f <- function(inner) NULL; f(|CURSOR|',
@@ -47,6 +50,7 @@ test('native source inference supplies signatures and preserves unknown shadowin
     { unknown: false, names: ['alpha'], source: true },
     { unknown: false, names: ['alpha'], source: true },
     { unknown: false, names: [], source: true },
+    { unknown: true, names: [], source: true },
     { unknown: true, names: [], source: true },
     { unknown: true, names: [], source: true },
     { unknown: false, names: ['inner'], source: true },
@@ -99,47 +103,6 @@ test('native binding positions exclude later and unrelated declarations', () => 
     { absent: true, unknown: false, names: [] },
     { absent: false, unknown: true, names: [] },
     { absent: false, unknown: true, names: [] },
-  ]);
-});
-
-test('native definition metadata supports providers without a formals field', () => {
-  const result = runRJson(setup + String.raw`
-    out <- lapply(inputs, function(code) {
-      f <- fixture(code)
-      binding <- console_source_binding('f', f$uri, f$workspace, f$document, f$point)
-      symbol <- languageserver:::member_symbol_info('f', binding$value,
-        binding$value$function_key, binding$index)
-      symbol$formals <- NULL
-      signature <- console_native_formals(symbol, binding$index)
-      list(unknown = signature$unknown, names = as.list(names(signature$formals)))
-    })
-    cat(jsonlite::toJSON(out, auto_unbox = TRUE))
-  `, ['f <- function(alpha) NULL; f(|CURSOR|)',
-    'g <- function(alpha) NULL; f <- g; f(|CURSOR|)',
-    'f <- function() NULL; f(|CURSOR|)']);
-  assert.deepEqual(result, [
-    { unknown: false, names: ['alpha'] },
-    { unknown: false, names: ['alpha'] },
-    { unknown: false, names: [] },
-  ]);
-});
-
-test('direct native formals distinguish an empty signature from unavailable metadata', () => {
-  const result = runRJson(setup + String.raw`
-    out <- lapply(list(
-      list(formals = alist(alpha = ), signature = 'f(alpha)'),
-      list(formals = NULL, signature = 'f()'),
-      list(formals = NULL, signature = NULL)
-    ), function(symbol) {
-      binding <- console_native_formals(symbol, NULL)
-      list(unknown = binding$unknown, names = as.list(names(binding$formals)))
-    })
-    cat(jsonlite::toJSON(out, auto_unbox = TRUE))
-  `);
-  assert.deepEqual(result, [
-    { unknown: false, names: ['alpha'] },
-    { unknown: false, names: [] },
-    { unknown: true, names: [] },
   ]);
 });
 

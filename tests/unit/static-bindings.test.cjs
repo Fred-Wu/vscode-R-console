@@ -48,13 +48,15 @@ test('binding capability preserves lookup identity and caches only within one re
 });
 
 test('binding queries reject unsupported scopes and options without inspecting a namesake', async () => {
-  const resolver = createGuardedBindingResolver(async () => assert.fail('invalid query must not inspect R'));
+  let inspections = 0;
+  const resolver = createGuardedBindingResolver(async () => { inspections++; });
   const inheritedScope = Object.assign(Object.create({ scope: { kind: 'closure' } }), query('factory'));
   assert.equal((await resolver.resolve(inheritedScope)).reason, 'invalid-request');
   for (const extra of [{ scope: { kind: 'closure', bindingId: 'captured' } }, { depth: 1 }]) {
     assert.deepEqual(await resolver.resolve(query('factory', 'function', extra)),
       { status: 'unavailable', reason: 'invalid-request' });
   }
+  assert.equal(inspections, 0);
 });
 
 test('binding limits cover concurrent source reads, lookups and invalid requests', async () => {
@@ -121,7 +123,7 @@ test('provider lifetime closes pending reads and invalidates stale document resp
   const document = { version: 1, getText: () => 'factory()$' };
   const bindings = createGuardedBindingResolver(() => new Promise(resolve => { release = resolve; }));
   const request = { document, input: document.getText(), cursor: 10, position: { line: 0, character: 10 },
-    contextPosition: { line: 0, character: 10 }, bindings, requestScope: {} };
+    bindings };
   await requestStaticCompletion({ provideStaticCompletion: async r => {
     capability = r.bindings;
     pendingRead = r.bindings.resolve(query('factory'));
@@ -140,7 +142,7 @@ test('provider lifetime closes pending reads and invalidates stale document resp
     return { status: 'resolved-empty', completion: { items: [] } };
   } }, request);
   assert.equal(retryBinding.status, 'source');
-  assert.equal(retryBinding.source, 'function() list(secret=1)', 'prefix retries retain the shared snapshot');
+  assert.equal(retryBinding.source, 'function() list(secret=1)', 'the original resolver still owns its snapshot');
   const stale = await requestStaticCompletion({ provideStaticCompletion: async () => {
     document.version++;
     return { status: 'resolved', completion: { items: [{ label: 'stale' }] } };
@@ -163,7 +165,7 @@ test('failed and cancelled providers immediately settle their outstanding bindin
       return new Promise(() => {});
     } }, {
       document: { version: 1, getText: () => input }, input, cursor: input.length,
-      position, contextPosition: position, requestScope: {},
+      position,
       bindings: { signal: controller.signal, isCurrent: () => !controller.signal.aborted,
         resolve: () => new Promise(() => {}) },
     });
@@ -179,13 +181,15 @@ test('runtime-only providers cannot silently supply static completion', async ()
   const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
   const input = 'factory()$';
   const position = { line: 0, character: input.length };
+  const calls = [];
   const result = await requestStaticCompletion({
-    provideCompletionItems: async () => assert.fail('static requests require an explicit provider method'),
+    provideCompletionItems: async () => { calls.push('runtime'); },
   }, {
     document: { version: 1, getText: () => input }, input, cursor: input.length,
-    position, contextPosition: position, requestScope: {},
-    bindings: createGuardedBindingResolver(async () => assert.fail('no binding lookup without static support')),
+    position,
+    bindings: createGuardedBindingResolver(async () => { calls.push('binding'); }),
   });
+  assert.deepEqual(calls, []);
   assert.equal(result.staticStatus, 'pending');
   assert.equal(result.isIncomplete, true);
   assert.equal(result.rConsoleStaticUnavailableReason, 'provider-unavailable');

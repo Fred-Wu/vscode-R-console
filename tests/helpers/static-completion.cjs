@@ -33,13 +33,13 @@ function staticFixtureProvider(client) {
   };
 }
 
-async function completeStatic(client, doc, position, triggerCharacter, contextPosition = position) {
+async function completeStatic(client, doc, position, triggerCharacter) {
   const input = doc.getText();
   const document = { version: 1, uri: client.inputDocument.uri, ...doc };
-  const cursor = input.split('\n').slice(0, contextPosition.line).reduce((offset, line) => offset + line.length + 1, 0) +
-    contextPosition.character;
-  return requestStaticCompletion(client, { document, input, cursor, position, contextPosition, triggerCharacter,
-    requestScope: {}, ...staticFixtureAccess() });
+  const cursor = input.split('\n').slice(0, position.line).reduce((offset, line) => offset + line.length + 1, 0) +
+    position.character;
+  return requestStaticCompletion(client, { document, input, cursor, position, triggerCharacter,
+    ...staticFixtureAccess() });
 }
 
 module.exports = { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider, completeStatic };
