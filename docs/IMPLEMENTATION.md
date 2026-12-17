@@ -872,9 +872,10 @@ contexts can trigger earlier. Tab accepts a selection. Enter also accepts it whe
 `inlineCompletion.acceptOnEnter` is enabled, otherwise Enter submits input. Stale
 visible results request a refresh before acceptance. Escape dismisses the list.
 Accepting a function preserves an existing argument list and can trigger argument
-suggestions in typing mode. When the server supplies a package edit ending in
-`::`, accepting it opens namespace suggestions. A package name in a loader
-argument keeps the provider's bare or quoted spelling.
+suggestions in typing mode. With either inline trigger, accepting a package edit
+ending in `::` opens the package's exports automatically. Quick Pick waits for
+another explicit request. A package name in a loader argument keeps the
+provider's bare or quoted spelling.
 
 The transient panel follows the input caret, terminal width, Unicode display-cell
 widths and configured suggestion colors. Keyboard navigation, group buttons,

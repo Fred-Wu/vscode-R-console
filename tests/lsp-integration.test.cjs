@@ -310,17 +310,18 @@ test("typing and accepting package functions opens real argument suggestions wit
 
   // Follow the installed provider's edit. A package in an expression opens
   // its exports on 0.3.23, while a package argument stays a bare name.
-  for (const [typed, inserted] of [
-    ...(languageserver023 ? [["stat", "stats::"]] : []),
+  for (const [typed, inserted, trigger = "typing"] of [
+    ...(languageserver023 ? [["stat", "stats::"], ["stat", "stats::", "tab"]] : []),
     ["library(package = stat", "stats"],
     ['library(package = "stat', "stats"],
     ['library("stat', "stats"],
   ]) {
     client.updateInput("");
-    const { terminal } = createTerminal(t);
+    const { terminal } = createTerminal(t, 80, 24, trigger);
     delete terminal.applyCompletion;
     terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
     terminal.applyKeyAction({ type: "text", text: typed });
+    if (trigger === "tab") terminal.applyKeyAction({ type: "tab" });
     const choices = () => terminal.inlineCompletion.items.filter(item => "insertText" in item);
     await waitFor(() => choices().some(item => item.insertText === inserted), typed);
     terminal.inlineCompletion.move(choices().findIndex(item => item.insertText === inserted) - terminal.inlineCompletion.selected);

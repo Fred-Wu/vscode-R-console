@@ -2282,10 +2282,11 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.lang.recordCompletion(nextInput, selectionStart, { ...selection, insertText });
     this.inputState.cursorPosition = nextCursor;
     this.inputState.preferredColumn = null;
-    const entersNamespace = selection.source === "lsp" && insertText.endsWith("::") &&
-      this.inlineCompletionContext(this.getInputSnapshot())?.kind === "package";
-    if (entersCall || / =\s*$/.test(selection.insertText) || entersNamespace) {
-      // The terminal owns the popup after accepting a call, argument or namespace.
+    if (selection.source === "lsp" && insertText.endsWith("::") && this.inlineCompletionMode() === "inline" &&
+        this.inlineCompletionContext(this.getInputSnapshot())?.kind === "package") {
+      // Continue the inline selection even when Tab opened the panel.
+      this.requestInlineCompletion(true);
+    } else if (entersCall || / =\s*$/.test(selection.insertText)) {
       this.inlineCompletionExplicit = true;
       this.scheduleInlineCompletion();
     }

@@ -363,6 +363,37 @@ test("moving into brackets and recalling history never opens automatic suggestio
   }
 });
 
+test("accepting a namespace edit opens exports only in inline mode", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [completionUI, trigger] of [
+    ["inline", "tab"], ["inline", "typing"], ["quickPick", "tab"], ["quickPick", "typing"],
+  ]) {
+    for (const [input, inserted, expected] of [
+      ["x <- uti", "utils::", completionUI === "inline" ? ["x <- utils::"] : []],
+      ["library(uti", "utils", []],
+      ["uti", "utils", []],
+    ]) {
+      const { terminal } = createTerminal(t, 80, 24, trigger, { completionUI });
+      delete terminal.applyCompletion;
+      terminal.lang.recordCompletion = () => {};
+      const requests = [];
+      terminal.lang.handleAutocomplete = request => {
+        assert.equal(!!request.onInlineEntries, completionUI === "inline");
+        requests.push(request.input.textBeforeCursor);
+      };
+      terminal.inputState.insertText(input);
+      terminal.applyCompletion({ source: "lsp", insertText: inserted, replaceStart: input.length - 3 });
+      t.mock.timers.tick(300);
+      assert.deepEqual(requests, expected, [completionUI, trigger, input].join(" "));
+      assert.equal(terminal.submitted, undefined);
+      if (completionUI === "quickPick" && inserted === "utils::") {
+        terminal.applyKeyAction({ type: "tab" });
+        assert.deepEqual(requests, ["x <- utils::"]);
+      }
+    }
+  }
+});
+
 test("accepting a named argument and the pipe shortcut request follow-up suggestions", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const trigger of ["typing", "tab"]) {
