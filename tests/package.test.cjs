@@ -3,7 +3,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { test } = require("node:test");
-// vsce already depends on yauzl; no additional test dependency is needed.
 const yauzl = require("yauzl");
 const { getDefaultPackageTarget, getPackageTargetInfo } = require("../scripts/sidecar-targets");
 const pkg = require("../package.json");
