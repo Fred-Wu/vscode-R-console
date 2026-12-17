@@ -610,6 +610,25 @@ function lifecycleFixture(t) {
   return { first, second, root, pkg, install, defaults, createClient };
 }
 
+test("variadic package loaders complete quoted package slots only", { timeout: 90000 }, async t => {
+  const { first, install, defaults, createClient } = lifecycleFixture(t);
+  install(first, "p_load", "p_load <- function(..., char, install = TRUE, update, character.only = FALSE) NULL", "pacman");
+  const { client } = createClient({ libraries: [first, ...defaults] });
+  for (const mode of [false, true]) {
+    client.setStaticAnalysis(mode);
+    for (const [marked, expected] of [
+      ['pacman::p_load("sta│")', true], ["pacman::p_load('utils', 'sta│')", true],
+      ['pacman::p_load(char = "sta│")', true], ['pacman::p_load(update = "sta│")', false],
+      ['requireNamespace("base", "sta│")', false],
+    ]) {
+      const doc = { getText: () => marked.replace("│", "") };
+      const position = { line: 0, character: marked.indexOf("│") };
+      const result = mode ? await completeStatic(client, doc, position) : await client.provideCompletionItems(doc, position);
+      assert.equal(result.items.some(item => isPackage(item, "stats")), expected, marked);
+    }
+  }
+});
+
 test("one console evaluation updates multiple loaded packages with one LSP restart", { timeout: 120000 }, async t => {
   const { first, pkg, install, createClient } = lifecycleFixture(t);
   const alpha = pkg + "alpha", beta = pkg + "beta", removed = pkg + "removed", added = pkg + "added";

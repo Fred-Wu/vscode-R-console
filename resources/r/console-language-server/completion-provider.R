@@ -243,8 +243,8 @@ console_supplement_completion <- function(reply, self, params) {
                 # Use its own inventory only for a matched loader parameter.
                 if (is.null(source) && identical(params$rConsolePackageLoader, "quoted") &&
                     !exists("completion_quoted_packages", asNamespace("languageserver"), inherits = FALSE) &&
-                    (name == "package" || (call$token == "library" && name == "help") ||
-                        (call$token == "p_load" && name == "char")) && grepl("^[[:alnum:].]*$", token))
+                    name %in% switch(call$token, library = c("package", "help"),
+                        p_load = c("...", "char"), "package") && grepl("^[[:alnum:].]*$", token))
                     arguments <- c(arguments, languageserver:::package_completion(token))
             }
             # A local or live function named like a loader owns its choices.

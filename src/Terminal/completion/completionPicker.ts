@@ -199,6 +199,11 @@ export async function pickCompletion({
         cancelPending?.();
         return;
       }
+      // At pkg:: the preview has no export prefix yet. A complete reply can
+      // be reused as the user types, so retain the original token boundary.
+      if (query.qualifier && context.replaceEnd !== undefined) {
+        nextContext.replaceEnd ??= context.replaceEnd + cursorCol - latestInput.cursorCol;
+      }
       if (query.context.prefix.length > 0) {
         nextContext.triggerCharacter = undefined;
       }

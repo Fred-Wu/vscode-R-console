@@ -459,18 +459,29 @@ test('switching packages in Quick Pick ignores an earlier reply and clears stale
   assert.deepEqual(picker.labels(), ['utils:::head']);
 });
 
-test('a pasted namespace search replaces the console token once and keeps surrounding code', async t => {
-  const text = 'fit <- staOld(x)';
-  const picker = await openPicker(t, text, entries(['stats::']), async (context, preview) => {
-    assert.equal(preview, 'fit <- stats::lmOld(x)');
-    assert.equal(context.prefix, 'lm');
-    return [{ label: 'lm', insertText: 'lm', kind: 2, source: 'lsp',
-      replaceStart: context.replaceStart, replaceEnd: context.replaceEnd }];
-  }, undefined, text.indexOf('Old'));
-  await picker.type('stats::lm');
-  const choice = picker.pick.items.find(item => 'insertText' in item);
-  assert.ok(choice);
-  assert.equal(text.slice(0, choice.replaceStart) + choice.insertText + text.slice(choice.replaceEnd), 'fit <- stats::lm(x)');
+test('typed and pasted namespace searches qualify an existing call without duplicating its suffix', async t => {
+  const { createTerminal } = require('../helpers/inline-terminal.cjs');
+  for (const search of [['stats::glm'], ['stats::', 'stats::g', 'stats::gl', 'stats::glm']]) {
+    const text = 'fit <- glm(y ~ x, data = df) # keep';
+    const cursor = text.indexOf('m(');
+    const calls = [];
+    const picker = await openPicker(t, text, entries(['glm']), async (context, preview) => {
+      calls.push(preview);
+      return [{ label: 'glm', insertText: 'glm()', kind: 2, source: 'lsp',
+        ...(context.prefix ? { replaceStart: context.replaceStart, replaceEnd: context.replaceEnd } : {}) }];
+    }, undefined, cursor);
+    for (const value of search) await picker.type(value);
+    assert.deepEqual(calls, [text.replace('gl', search[0])]);
+    const choice = picker.pick.activeItems[0];
+    assert.equal(choice.insertText, 'stats::glm()');
+    const { terminal } = createTerminal(t, 80, 24, 'tab', { completionUI: 'quickPick' });
+    delete terminal.applyCompletion;
+    terminal.lang.recordCompletion = () => {};
+    terminal.inputState.text = text;
+    terminal.inputState.cursorPosition = cursor;
+    terminal.applyCompletion(choice);
+    assert.equal(terminal.inputState.text, 'fit <- stats::glm(y ~ x, data = df) # keep');
+  }
 });
 
 test('Quick Pick preserves namespace groups and ordering while refining and clearing', async t => {

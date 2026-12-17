@@ -141,6 +141,8 @@ console_value_argument <- function(formal_names, tag, tags) {
         parse(text = paste0(".fn(", paste(supplied, collapse = ", "), ")"))[[1L]], expand.dots = FALSE)),
         error = function(e) NULL)
     args <- as.list(matched)[-1L]
+    # With expand.dots = FALSE, R groups variadic arguments in a pairlist.
+    if (!nzchar(tag) && any(vapply(args[["..."]], identical, logical(1), TRUE))) return("...")
     matched_name <- names(args)[vapply(args, identical, logical(1), TRUE)]
     if (length(matched_name) == 1L && matched_name %in% formal_names) matched_name else ""
 }

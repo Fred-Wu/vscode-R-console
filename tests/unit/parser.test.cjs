@@ -69,18 +69,21 @@ test("call context tracks only arguments of the enclosing call on both sides of 
   }
 });
 
-test("only a direct package loader accepts a positional string as a completion value", () => {
-  for (const marked of ['library("sta│old")', "base :: require('sta│old')", '`base`::`loadNamespace`("sta│old")',
-    'requireNamespace("sta│old", quietly = TRUE)', 'pacman::p_load("sta│old")']) {
+test("direct loaders and member calls accept positional strings with distinct call identities", () => {
+  const loaders = ['library("sta│old")', "base :: require('sta│old')", '`base`::`loadNamespace`("sta│old")',
+    'requireNamespace("sta│old", quietly = TRUE)', 'pacman::p_load("sta│old")'];
+  const methods = ['obj$library("sta│old")', "obj@choose('sta│old')", 'factory()$choose("sta│old")'];
+  for (const marked of [...loaders, ...methods]) {
     const cursor = marked.indexOf("│");
     const call = parser.getEnclosingCall(marked.replace("│", ""), cursor);
-    assert.equal(call.packageLoader, true, marked);
+    assert.equal(call.packageLoader === true, loaders.includes(marked), marked);
     assert.equal(call.argumentValue.name, "", marked);
     assert.equal(call.argumentValue.prefix, "sta", marked);
     assert.equal(call.argumentValue.replaceStart, cursor - 3, marked);
     assert.equal(call.argumentValue.replaceEnd, cursor + 3, marked);
   }
-  for (const marked of ['f("sta│")', 'obj$library("sta│")', 'pkg::library("sta│")',
+  for (const marked of ['f("sta│")', 'pkg::library("sta│")', 'obj$fn(r"(sta│)")',
+    'obj$fn("sta│" + x)', 'obj$fn(paste("sta│"))', 'obj$fn(# "sta│"\n)',
     'library(r"(sta│)")', 'library("sta│" + x)', 'library(package = "sta│" + x)',
     'library(# "sta│"\n)', 'library(paste("sta│"))']) {
     assert.equal(parser.getEnclosingCall(marked.replace("│", ""), marked.indexOf("│"))?.argumentValue, undefined, marked);

@@ -121,6 +121,24 @@ suite("Completion in the VS Code extension host", () => {
     } finally { await lang.dispose(); }
   });
 
+  test("quoted positional method values keep their quotes and surrounding arguments", async () => {
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => true });
+    try {
+      const source = 'obj <- list(fn = function(mode = c("blue", "black"), n = 1) NULL); ';
+      for (const mode of ["inline", "Tab", "F7"]) {
+        for (const call of ['obj$fn("bl│old", n = 2)', "obj$fn(n = 2, 'bl│old')"]) {
+          const marked = source + call;
+          const text = marked.replace("│", "");
+          const entries = await complete(mode, marked, "blue");
+          assert.deepEqual(entries.map(item => item.insertText).sort(), ["black", "blue"], marked);
+          const item = entries.find(item => item.insertText === "blue");
+          assert.equal(text.slice(0, item.replaceStart) + item.insertText + text.slice(item.replaceEnd),
+            marked.replace("bl│old", "blue"), marked);
+        }
+      }
+    } finally { await lang.dispose(); }
+  });
+
   test("stored method argument names use the real converter and preserve source precedence", async () => {
     const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
       'vscode-languageclient/node': require('vscode-languageclient/node'),

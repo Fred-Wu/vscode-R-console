@@ -107,7 +107,7 @@ export type CallCompletionContext = {
   // R source tags; "" is positional, "..." is unknown forwarded dots, null is the cursor. Undefined
   // means the cursor is in a value, comment, or another non-name position.
   argumentTags?: (string | null)[];
-  // An empty name marks a positional string in a package loader.
+  // An empty name marks a positional string argument.
   argumentValue?: { name: string; prefix: string; replaceStart: number; replaceEnd?: number; quote?: "\"" | "'";
     argumentTags?: (string | null)[] };
 };
@@ -512,13 +512,14 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
   const preceding = tokens[start - 1];
   if (preceding?.type === TokenType.Unknown &&
       preceding.position + preceding.value.length === tokens[start].position) return undefined;
-  // Only direct loader calls opt into positional string completion. R matches
-  // the active argument and decides whether the loader is shadowed.
+  // Identify direct loaders separately from methods with the same name.
+  // R matches the active argument and checks for shadowed bindings.
   const head = (part: string) => part.startsWith("`") ? decodeRArgumentName(part) : part;
   const namespace = parts.length === 3 && (operator === "::" || operator === ":::") ? head(parts[2]) : undefined;
   const packageLoader = ((parts.length === 1 || namespace === "base") &&
     ["library", "require", "loadNamespace", "requireNamespace"].includes(head(parts[0]) ?? "")) ||
     (namespace === "pacman" && head(parts[0]) === "p_load");
+  const acceptsPositionalString = packageLoader || operator === "$" || operator === "@";
   // Inspect only this call's top-level arguments, including those after the
   // cursor. Nested commas and equals signs belong to their own expressions.
   const argumentTags: (string | null)[] = [];
@@ -540,8 +541,8 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
     const valueStart = argumentStart + (named ? 2 : 0);
     if (argumentOffset <= cursor && cursor <= endOffset) {
       argumentTags.push(null);
-      const loaderString = packageLoader && tokens[valueStart]?.type === TokenType.String;
-      if (loaderString ? valueStart + 1 === end : named && cursor >= second.position + 1) {
+      const directString = acceptsPositionalString && tokens[valueStart]?.type === TokenType.String;
+      if (directString ? valueStart + 1 === end : named && cursor >= second.position + 1) {
         const value = completionPrefix(tokens, valueStart, end, cursor);
         if (value) argumentValue = { name: named ? first.value : "", ...value };
       }
