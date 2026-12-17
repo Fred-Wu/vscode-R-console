@@ -1,9 +1,10 @@
 import * as vscode from "vscode";
 import {
-  type CompletionContext, type CompletionEntries, type CompletionEntry, type CompletionPickItem,
+  type CompletionContext, type CompletionEntries, type CompletionPickItem,
   getCompletionContext, getStaticCompletionContext, rankCompletionEntries, isCompletionPickItem,
   toCompletionQuickPickItems,
 } from "../../Language/completion";
+import { getQualifiedCompletionContext } from "../../Language/completion/context/contextParser";
 import { composeCompletionPreviewEdits } from "../../Language/completion/presentation/refinement";
 import { backtickRName, quoteCompletionValue } from "../../Language/completion/context/rText";
 import type { InputSnapshot } from "../rTerminal/lang";
@@ -35,41 +36,21 @@ export async function pickCompletion({
     }
     return setTimeout(() => { if (pick.value.length === 0) { pick.value = context.prefix; } }, 0);
   };
-  const searchValue = (value: string): string => {
-    // Filtering and grouping must rank the same query, including the empty
-    // search box shown initially (and after clearing) for member completion.
-    if (context.kind === "member" && !value) return context.prefix;
-    if (context.kind === "package" && value.length > 0 && !value.startsWith(context.prefix)) {
-      return context.prefix + value;
+  const canSearchNamespace = context.kind === "default" ||
+    (context.kind === "argument" && !context.argumentValue?.quote);
+  const pickerQuery = (value: string) => {
+    // A namespace typed in the search box changes the candidate source. Keep
+    // literal searches and namespaces already present in the console intact.
+    const parsed = canSearchNamespace && value.includes("::") ? getQualifiedCompletionContext(value) : undefined;
+    if ((parsed?.operator === "::" || parsed?.operator === ":::") &&
+        value.slice(0, parsed.replaceStart) === parsed.objectName + parsed.operator) {
+      return { context: { ...context, kind: "package" as const, prefix: parsed.prefix },
+        qualifier: parsed.objectName + parsed.operator };
     }
-    return value;
-  };
-  const filterEntries = (sourceEntries: CompletionEntry[], value: string): CompletionEntry[] =>
-    rankCompletionEntries(sourceEntries, searchValue(value), context);
-  const quickPickContext = (value: string) => ({
-    ...context,
-    prefix: searchValue(value),
-    snapshotInput: latestInput.currentLine,
-    snapshotCursor: latestInput.cursorCol,
-  });
-  const toGroupedItems = (
-    sourceEntries: CompletionEntry[],
-    value: string
-  ): vscode.QuickPickItem[] => toCompletionQuickPickItems(
-    filterEntries(sourceEntries, value),
-    quickPickContext(value)
-  );
-  const setQuickPickItems = (
-    pick: vscode.QuickPick<vscode.QuickPickItem>,
-    sourceEntries: CompletionEntry[],
-    value: string
-  ): void => {
-    const items = toGroupedItems(sourceEntries, value);
-    pick.items = items;
-    const firstCompletion = items.find(isCompletionPickItem);
-    if (firstCompletion) {
-      pick.activeItems = [firstCompletion];
-    }
+    let prefix = value;
+    if (context.kind === "member" && !value) prefix = context.prefix;
+    if (context.kind === "package" && value && !value.startsWith(context.prefix)) prefix = context.prefix + value;
+    return { context: { ...context, prefix }, qualifier: "" };
   };
   const showCompletionQuickPick = async (
     initialEntries: CompletionEntries,
@@ -94,13 +75,30 @@ export async function pickCompletion({
     let sourceEntries = initialEntries;
     let sourceIncomplete = baselineIncomplete;
     let baselinePhase = 0;
+    let query = pickerQuery("");
+    const showItems = (): void => {
+      const { context: display, qualifier } = query;
+      const ranked = rankCompletionEntries(sourceEntries, display.prefix, display);
+      // VS Code filters labels against the full search box. Rank export names
+      // first, then include the qualifier in labels as well as the preview edit.
+      const items = toCompletionQuickPickItems(
+        qualifier ? ranked.map(entry => ({ ...entry, label: qualifier + entry.label })) : ranked,
+        {
+          ...display, prefix: qualifier + display.prefix,
+          snapshotInput: latestInput.currentLine, snapshotCursor: latestInput.cursorCol,
+        }
+      );
+      pick.items = items;
+      const first = items.find(isCompletionPickItem);
+      if (first) pick.activeItems = [first];
+    };
     Object.assign(pick, {
       matchOnDescription: false,
       matchOnDetail: false,
       sortByLabel: false,
       placeholder: completionPlaceHolder,
     });
-    setQuickPickItems(pick, sourceEntries, "");
+    showItems();
     const updateBaseline = (phase: number, nextEntries: CompletionEntries | undefined, generation = 0): void => {
       if (!active || !nextEntries || !isCurrent() || generation !== baselineGeneration || phase < baselinePhase) return;
       // A slower native-only result must not replace the completed LSP merge.
@@ -112,7 +110,7 @@ export async function pickCompletion({
       sourceEntries = nextEntries;
       sourceIncomplete = baselineIncomplete || !baselineReady;
       if (pick.value) void changeValue(pick.value).catch(() => undefined);
-      else setQuickPickItems(pick, sourceEntries, pick.value);
+      else showItems();
     };
     void stagedEntries?.then(entries => updateBaseline(delayedEntries ? 1 : 2, entries)).catch(() => undefined);
     void delayedEntries?.then(entries => updateBaseline(2, entries)).catch(() => undefined);
@@ -136,6 +134,8 @@ export async function pickCompletion({
       }
     };
     const changeValue = async (value: string): Promise<void> => {
+      const previous = query.qualifier;
+      query = pickerQuery(value);
       const refinesBlankContext =
         context.prefix.length === 0 &&
         ((context.kind === "default" && (force || !!context.dataObjectName)) ||
@@ -148,16 +148,18 @@ export async function pickCompletion({
         const currentRequest = ++request;
         sourceEntries = baselineEntries;
         sourceIncomplete = baselineIncomplete || !baselineReady;
-        setQuickPickItems(pick, sourceEntries, value);
+        showItems();
         if (wasRefined && sourceIncomplete) await requestBaseline(currentRequest);
         return;
       }
 
-      setQuickPickItems(pick, sourceEntries, value);
+      const namespaceChanged = previous !== query.qualifier;
+      if (namespaceChanged) sourceEntries = [];
+      showItems();
       const needsQuery = refinedPrefix !== undefined
         ? !value.startsWith(refinedPrefix)
         : refinesBlankContext || (context.kind !== "package" && !value.startsWith(context.prefix));
-      if (sourceIncomplete || needsQuery) {
+      if (namespaceChanged || sourceIncomplete || needsQuery) {
         refinedPrefix = value;
         const currentRequest = ++request;
         await requestRefinedEntries(value, currentRequest);
@@ -168,9 +170,7 @@ export async function pickCompletion({
       value: string,
       currentRequest: number
     ): Promise<void> => {
-      const prefix = context.kind === "package" && !value.startsWith(context.prefix)
-        ? context.prefix + value
-        : value;
+      const prefix = query.qualifier ? value : query.context.prefix;
       // The picker edits a decoded search query, while the preview is R
       // source. Retain an opening backtick and escape the replacement prefix;
       // existing suffixes (including a closing quote) stay after the cursor.
@@ -199,7 +199,7 @@ export async function pickCompletion({
         cancelPending?.();
         return;
       }
-      if (prefix.length > 0) {
+      if (query.context.prefix.length > 0) {
         nextContext.triggerCharacter = undefined;
       }
       const publish = (nextEntries: CompletionEntries): boolean => {
@@ -211,7 +211,7 @@ export async function pickCompletion({
           previewContext: nextContext,
         });
         sourceIncomplete = nextEntries.isIncomplete === true;
-        setQuickPickItems(pick, sourceEntries, pick.value);
+        showItems();
         return true;
       };
       let finished = false;

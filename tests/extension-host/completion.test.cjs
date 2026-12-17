@@ -22,7 +22,7 @@ function completionHarness(options) {
     extensionPath: path.resolve(__dirname, "../.."),
     rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env }, ...options,
   });
-  async function complete(mode, marked, expected) {
+  async function complete(mode, marked, expected, search) {
     const cursorCol = marked.indexOf("│"), text = marked.replace("│", "");
     const input = { text, currentLine: text, lines: [text], cursorRow: 0,
       cursorCol, textBeforeCursor: text.slice(0, cursorCol) };
@@ -33,6 +33,11 @@ function completionHarness(options) {
       onInlineEntries: mode === "inline" ? result => { items = result; } : undefined });
     try {
       const deadline = Date.now() + 10000;
+      if (search !== undefined) {
+        while (!picker && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.ok(picker, "Quick Pick did not open");
+        picker.value = search;
+      }
       const results = () => mode === "inline" ? items : picker?.items ?? [];
       while (!results().some(item => item.insertText === expected) && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 20));
@@ -49,6 +54,19 @@ function completionHarness(options) {
 }
 
 suite("Completion in the VS Code extension host", () => {
+  test("F7 on empty input finds a qualified function typed inside Quick Pick", async () => {
+    let staticMode = false;
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
+    try {
+      for (staticMode of [false, true]) {
+        const [first] = await complete("F7", "│", "stats::lm()", "stats::lm");
+        assert.match(first.label, /stats::lm$/);
+        assert.equal(first.insertText, "stats::lm()");
+        assert.deepEqual([first.snapshotInput, first.replaceStart, first.replaceEnd], ["", 0, 0]);
+      }
+    } finally { await lang.dispose(); }
+  });
+
   test("inline, Tab and F7 match consecutive letters in workspace names regardless of case", async () => {
     let staticMode = false;
     const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });

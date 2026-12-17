@@ -415,6 +415,64 @@ test('Quick Pick refreshes ambient symbols when an empty contextual slot becomes
   }
 });
 
+test('an empty picker switches from symbols to namespace results and keeps the qualifier in the edit', async t => {
+  const calls = [];
+  const picker = await openPicker(t, '', entries(['original']), async (context, preview) => {
+    calls.push(preview);
+    if (context.kind !== 'package') return entries(['stats::']);
+    return [
+      { label: 'glm', insertText: 'glm()', kind: 2, source: 'lsp' },
+      { label: 'lm', insertText: 'lm()', kind: 2, source: 'lsp' },
+      { label: 'l_m', insertText: 'l_m', kind: 5, source: 'lsp' },
+    ];
+  });
+  for (const prefix of ['s', 'stat', 'stats:', 'stats::', 'stats::l', 'stats::lm']) await picker.type(prefix);
+  assert.deepEqual(calls, ['s', 'stats::']);
+  assert.deepEqual(picker.labels(), ['stats::lm()', 'stats::glm()']);
+  const first = picker.pick.activeItems[0];
+  assert.match(first.label, /stats::lm$/);
+  assert.deepEqual([first.replaceStart, first.replaceEnd, first.snapshotInput, first.snapshotCursor], [0, 0, '', 0]);
+  await picker.type('stats:::lm');
+  assert.equal(calls.at(-1), 'stats:::lm');
+  assert.deepEqual(picker.labels(), ['stats:::lm()', 'stats:::glm()']);
+  await picker.type('sta');
+  assert.deepEqual(picker.labels(), ['stats::']);
+  await picker.type('');
+  assert.deepEqual(picker.labels(), ['original']);
+});
+
+test('switching packages in Quick Pick ignores an earlier reply and clears stale matches', async t => {
+  const pending = new Map();
+  const picker = await openPicker(t, '', entries(['original']), (_, preview) =>
+    new Promise(resolve => pending.set(preview, resolve)));
+  await picker.type('stats::');
+  await picker.type('utils::');
+  pending.get('utils::')(entries(['head']));
+  await tick();
+  pending.get('stats::')(entries(['lm']));
+  await tick();
+  assert.deepEqual(picker.labels(), ['utils::head']);
+  await picker.type('utils:::');
+  assert.deepEqual(picker.labels(), []);
+  pending.get('utils:::')(entries(['head']));
+  await tick();
+  assert.deepEqual(picker.labels(), ['utils:::head']);
+});
+
+test('a pasted namespace search replaces the console token once and keeps surrounding code', async t => {
+  const text = 'fit <- staOld(x)';
+  const picker = await openPicker(t, text, entries(['stats::']), async (context, preview) => {
+    assert.equal(preview, 'fit <- stats::lmOld(x)');
+    assert.equal(context.prefix, 'lm');
+    return [{ label: 'lm', insertText: 'lm', kind: 2, source: 'lsp',
+      replaceStart: context.replaceStart, replaceEnd: context.replaceEnd }];
+  }, undefined, text.indexOf('Old'));
+  await picker.type('stats::lm');
+  const choice = picker.pick.items.find(item => 'insertText' in item);
+  assert.ok(choice);
+  assert.equal(text.slice(0, choice.replaceStart) + choice.insertText + text.slice(choice.replaceEnd), 'fit <- stats::lm(x)');
+});
+
 test('Quick Pick preserves namespace groups and ordering while refining and clearing', async t => {
   const candidates = [['setDT', 2], ['setZ', 5], ['setattr', 2], ['setAlpha', 5]]
     .map(([label, kind]) => ({ label, kind, source: 'lsp', insertText: label }));

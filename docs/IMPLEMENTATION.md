@@ -860,8 +860,10 @@ refreshes. Matching is case-insensitive and requires the typed
 characters to appear consecutively. Symbol suggestions rank exact matches
 first, then prefixes, then matches within the name.
 
-Quick Pick supports asynchronous initial results and search refinement. Each
-picker owns cancellation and validates replies against its current query. Clearing
+Quick Pick supports asynchronous initial results and search refinement. Typing
+`stats::lm` in an open picker searches the `stats` namespace for `lm` and keeps
+`stats::` in the displayed result and the accepted edit. Each picker owns
+cancellation and validates replies against its current query. Clearing
 a search restores a complete baseline or requests the original input again.
 Provider edits are composed with the preview and checked against the original
 buffer, including quoted prefixes and multiline suffixes.
