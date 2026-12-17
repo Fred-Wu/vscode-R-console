@@ -8,6 +8,11 @@ const { createConsoleLsp } = require("./helpers/console-lsp.cjs");
 const loadSource = require("./helpers/load-source.cjs");
 const { staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 
+// 0.3.23 distinguishes a package's identity from its namespace insertion.
+function isPackage(item, name) {
+  return item.data?.type === "package" && (item.data.matching_name ?? item.label) === name;
+}
+
 test("real R supplies abbreviation candidates with correct replacement ranges", { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
   const completion = loadSource("src/Language/completion.ts", { vscode: {
@@ -332,7 +337,7 @@ test("project startup supplies package libraries without session path probes", {
   delete env.R_PROFILE_USER;
   const { client, complete, instances, logs } = createConsoleLsp(t, { cwd: directory, args: [], env });
   projectClient = client;
-  assert.ok((await complete("ggp")).some(item => item.label === pkg), "bare prefixes find project packages");
+  assert.ok((await complete("ggp")).some(item => isPackage(item, pkg)), "bare prefixes find project packages");
   assert.ok((await complete(pkg + "::proj")).some(item => item.label === "projectFunction"));
   // R canonicalizes Windows library roots; match the unique project folder
   // and inventory count rather than comparing its entire absolute path.
@@ -345,7 +350,7 @@ test("project startup supplies package libraries without session path probes", {
     "library discovery works without any session information");
   fs.rmSync(path.join(library, pkg), { recursive: true });
   await waitFor(() => logs.some(line => line.includes("Removed: " + pkg)), "project package removal");
-  assert.ok(!(await complete("ggp")).some(item => item.label === pkg));
+  assert.ok(!(await complete("ggp")).some(item => isPackage(item, pkg)));
   await client.dispose();
   assert.ok(fs.existsSync(path.join(directory, ".Rprofile")), "disposal must preserve the project");
 });
@@ -380,7 +385,7 @@ test("background package refresh preserves unaffected libraries and switches rem
   await waitFor(() => logs.some(line => line.includes("Added: " + pkg)), "installation notification without typing");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "probeOriginal"), "refresh a previously missing namespace without editing its input");
   const names = await complete(pkg.slice(0, -2));
-  assert.equal(names.filter(item => item.label === pkg && item.data?.type === "package").length, 1);
+  assert.equal(names.filter(item => isPackage(item, pkg)).length, 1);
   assert.equal(instances.length, 1, "adding an unloaded package retains the server");
   assert.ok((await complete(pkg + "::")).some(item => item.label === "probeOriginal"));
 
@@ -421,7 +426,7 @@ test("background package refresh preserves unaffected libraries and switches rem
   logs.length = 0;
   fs.rmSync(path.join(configured, pkg), { recursive: true });
   await waitFor(() => logs.some(line => line.includes("no copies remain")), "last-copy removal");
-  assert.ok(!(await complete(pkg.slice(0, -2))).some(item => item.label === pkg));
+  assert.ok(!(await complete(pkg.slice(0, -2))).some(item => isPackage(item, pkg)));
   assert.ok(!(await complete(pkg + "::")).some(item => item.label === "probeFallback"));
   assert.equal(instances.length, 5);
   assert.ok(instances.every(instance => !instance.requests.some(request => request.method === "rConsole/checkPackageChanges")));
@@ -830,7 +835,7 @@ test("replacement preserves profile-defined base and site library roots across r
     assert.equal((await complete("stats::")).length, 7, "startup completion options survive replacement");
     for (const name of [excludedSite, excludedSystem].filter(Boolean)) {
       assert.ok(!inventory.packages.has(name), "excluded package is absent from the inventory: " + name);
-      assert.ok(!(await complete(name)).some(item => item.label === name && item.data?.type === "package"),
+      assert.ok(!(await complete(name)).some(item => isPackage(item, name)),
         "excluded package is not offered for completion: " + name);
     }
     assert.ok(!(await complete(excludedSite + "::")).some(item => item.label === "excludedExport"));

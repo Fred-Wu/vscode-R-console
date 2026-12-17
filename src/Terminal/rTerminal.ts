@@ -2282,8 +2282,10 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.lang.recordCompletion(nextInput, selectionStart, { ...selection, insertText });
     this.inputState.cursorPosition = nextCursor;
     this.inputState.preferredColumn = null;
-    if (entersCall || / =\s*$/.test(selection.insertText)) {
-      // Continue the completion the user accepted, even with no argument typed.
+    const entersNamespace = selection.source === "lsp" && insertText.endsWith("::") &&
+      this.inlineCompletionContext(this.getInputSnapshot())?.kind === "package";
+    if (entersCall || / =\s*$/.test(selection.insertText) || entersNamespace) {
+      // The terminal owns the popup after accepting a call, argument or namespace.
       this.inlineCompletionExplicit = true;
       this.scheduleInlineCompletion();
     }

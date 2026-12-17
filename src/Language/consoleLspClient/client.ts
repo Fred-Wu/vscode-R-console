@@ -484,7 +484,8 @@ export class ConsoleLspClient implements CompletionProvider {
         if (!isCurrent()) return undefined;
         // VS Code's converter preserves standard LSP fields only. Carry this
         // source decision separately so an empty signature stays authoritative.
-        for (const key of ["rConsoleRuntimeOnly", "rConsoleWorkspaceFunction", "rConsoleLocalFunction",
+        if (completions && !staticAnalysis) completions.rConsoleRuntimeOnly = true;
+        for (const key of ["rConsoleWorkspaceFunction", "rConsoleLocalFunction",
           "rConsoleMemberResolved", "rConsoleNativeArguments", "rConsoleArgumentsExhausted"] as const) {
           if (completions && (result as CompletionResult | null)?.[key] === true) completions[key] = true;
         }

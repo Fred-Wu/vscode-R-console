@@ -41,7 +41,10 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
       this.protocol2CodeConverter = { asCompletionResult: async (result) => {
         for (const item of Array.isArray(result) ? result : result?.items ?? []) {
           if (item.textEdit) {
-            item.range = new Range(item.textEdit.range.start, item.textEdit.range.end);
+            const asRange = range => new Range(range.start, range.end);
+            item.range = item.textEdit.range ? asRange(item.textEdit.range) : {
+              inserting: asRange(item.textEdit.insert), replacing: asRange(item.textEdit.replace),
+            };
             item.insertText = item.insertTextFormat === 2 ? { value: item.textEdit.newText } : item.textEdit.newText;
           }
         }
@@ -61,7 +64,7 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
         workspaceFolders: [{ uri: rootUri, name: "R Console" }],
         capabilities: {
           workspace: { workspaceFolders: true },
-          textDocument: { completion: { completionItem: { snippetSupport: true } } },
+          textDocument: { completion: { completionItem: { snippetSupport: true, insertReplaceSupport: true } } },
         },
       });
       await this.connection.sendNotification("initialized", {});

@@ -11,6 +11,7 @@ const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 const { runRJson } = require("./helpers/run-r-json.cjs");
+const languageserver023 = runRJson('cat(jsonlite::toJSON(packageVersion("languageserver") >= "0.3.23", auto_unbox = TRUE))');
 const { nativeStaticEvidence } = require("./helpers/native-static-evidence.cjs");
 const { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspSocketAuth.ts");
@@ -71,14 +72,12 @@ test("console supplements reuse native members, constructor signatures and packa
     document <- languageserver:::Document$new(uri, language = "r", version = 1L, content = text)
     document$update_parse_data(languageserver:::parse_document(uri, text))
     console_member_function <- function(...) stop("duplicate receiver inspection")
-    console_completion_parse <- function(...) stop("duplicate parse of complete input")
     signature <- 'new(cols, \x60a b\x60 = stop("defaults stay inert"), ...)'
     constructor <- list(label = "cols", kind = languageserver:::CompletionItemKind$Variable,
         data = list(type = "member", parameter = "cols", signature = signature))
     reply <- console_supplement_completion(list(result = list(items = list(constructor))), self,
         list(textDocument = list(uri = uri), position = list(line = 0L, character = nchar(text)),
-            rConsoleStaticAnalysis = TRUE, rConsoleCall = "pkg::Factory$new", rConsoleArgumentTags = list(NULL),
-            rConsoleParseSuffix = ""))
+            rConsoleStaticAnalysis = TRUE, rConsoleCall = "pkg::Factory$new", rConsoleArgumentTags = list(NULL)))
     stopifnot(isTRUE(reply$result$rConsoleArgumentsResolved), isTRUE(reply$result$rConsoleNativeArguments))
     names <- vapply(console_native_signature(list(constructor), uri), console_argument_name, character(1))
     stopifnot(identical(names, c("cols", "a b", "...")))
@@ -109,10 +108,20 @@ test("console supplements reuse native members, constructor signatures and packa
     reply <- console_supplement_completion(list(result = list(items = list())), self,
         list(textDocument = list(uri = uri), position = list(line = 0L, character = 0L),
             rConsoleCall = "pkg::target", rConsoleArgumentTags = list(NULL)))
-    stopifnot(calls == 2L)
+    recovery_lookups <- calls
     labels <- vapply(reply$result$items, function(item) item$label, character(1))
     stopifnot(identical(labels, c("cols", "mode")))
-    cat(jsonlite::toJSON(list(lookups = calls, parameters = names), auto_unbox = TRUE))
+    # A complete reply already has the choices and signature. Preserve its
+    # value edit without asking the package metadata provider again.
+    document$detect_call <- function(point) list(token = "target", accessor = "::", package = "pkg")
+    ready <- languageserver:::arg_completion(uri, workspace, point, "", "target", "pkg")
+    choices <- languageserver:::arg_value_completion(uri, workspace, document, point, "", "target", "pkg")
+    before <- calls
+    reply <- console_supplement_completion(list(result = list(items = c(ready, choices))), self,
+        list(textDocument = list(uri = uri), position = list(line = 0L, character = 0L),
+            rConsoleCall = "pkg::target", rConsoleArgument = "mode", rConsolePrefix = ""))
+    stopifnot(calls == before, identical(reply$result$items, choices))
+    cat(jsonlite::toJSON(list(lookups = recovery_lookups, parameters = names), auto_unbox = TRUE))
   `);
   assert.equal(result.lookups, 2);
   assert.deepEqual(result.parameters, ['cols', 'a b', '...']);
@@ -142,7 +151,6 @@ test("completion supplement failures never deliver unvalidated native candidates
         stopifnot(identical(delivered$id, 1L), !length(result$items),
             isTRUE(result$isIncomplete), identical(result$rConsoleMemberResolved, FALSE),
             identical(result$rConsoleArgumentsResolved, FALSE),
-            identical(result$rConsoleRuntimeOnly, !isTRUE(request$rConsoleStaticAnalysis)),
             identical(result$rConsoleStaticUnavailableReason, reason),
             is.null(result$rConsoleNativeArguments))
     }
@@ -156,10 +164,9 @@ test("completion supplement failures never deliver unvalidated native candidates
         list(rConsoleCall = "api$scan", rConsoleRuntimeArgumentsRefused = TRUE),
         list(rConsoleCall = "api$scan", rConsoleRuntimeArgumentNames = list("live")),
         list(rConsoleCall = "f", rConsoleRuntimeSignature = "function(live) NULL"),
-        list(rConsoleSubscriptClass = "data.frame"), list())
+        list(rConsoleSubscriptClass = "data.frame"), list(rConsoleEmptyPipe = TRUE))
     for (extra in cases) verify(extra, "request-failed")
-    # Successful validation still delivers its result unchanged.
-    console_supplement_completion <- function(reply, self, params) reply
+    # Ordinary runtime requests go directly to the installed handler.
     handler(self, 2L, params)
     stopifnot(identical(delivered$result, native_result), identical(delivered$id, 2L))
     cat(jsonlite::toJSON(list(failures = length(cases) + 1L), auto_unbox = TRUE))
@@ -289,6 +296,34 @@ test("typing and accepting package functions opens real argument suggestions wit
         item.snapshotInput === terminal.inputState.currentLine), "next argument after accepting help");
       assert.equal(terminal.inlineCompletion.current().insertText, "pos = ");
     }
+    terminal.dismissInlineCompletion(false);
+    terminal.lang.cancelCompletion();
+  }
+
+  // Follow the installed provider's edit. A package in an expression opens
+  // its exports on 0.3.23, while a package argument stays a bare name.
+  for (const [typed, inserted] of [
+    ...(languageserver023 ? [["stat", "stats::"]] : []),
+    ["library(package = stat", "stats"],
+    ...(languageserver023 ? [['library(package = "stat', "stats"]] : []),
+  ]) {
+    client.updateInput("");
+    const { terminal } = createTerminal(t);
+    delete terminal.applyCompletion;
+    terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
+    terminal.applyKeyAction({ type: "text", text: typed });
+    const choices = () => terminal.inlineCompletion.items.filter(item => "insertText" in item);
+    await waitFor(() => choices().some(item => item.insertText === inserted), typed);
+    terminal.inlineCompletion.move(choices().findIndex(item => item.insertText === inserted) - terminal.inlineCompletion.selected);
+    terminal.applyKeyAction({ type: "tab" });
+    assert.equal(terminal.inputState.text, typed.slice(0, -4) + inserted);
+    if (inserted === "stats::") {
+      // An unfiltered namespace list can be truncated before lm.
+      await waitFor(() => choices().some(item => item.snapshotInput === "stats::"), "namespace popup after accepting stats::");
+      terminal.applyKeyAction({ type: "text", text: "lm" });
+      await waitFor(() => choices().some(item => item.insertText === "lm()"), "filter the namespace popup");
+    }
+    assert.equal(terminal.submitted, undefined);
     terminal.dismissInlineCompletion(false);
     terminal.lang.cancelCompletion();
   }
@@ -1492,9 +1527,17 @@ test("pipe completion preserves native recovery without synthetic source edits",
     const context = completion.getCompletionContext(lines[position.line], position.character, before, text.slice(before.length));
     const entries = await collectStaticEntries(client, context, doc, position, undefined,
       lines.slice(0, position.line), []);
-    if (required) assert.ok(entries.some(item => item.insertText === 'my_frob()'), marked);
+    const expected = marked.endsWith('│()') ? 'my_frob' : 'my_frob()';
+    const found = entries.find(item => item.insertText === expected);
+    if (required) assert.ok(found, marked);
     const native = nativeStaticEvidence(marked, context.prefix);
-    assert.equal(entries.some(item => item.insertText === 'my_frob()'), native.functions.includes('my_frob'), marked);
+    assert.equal(!!found, native.functions.includes('my_frob'), marked);
+    if (required) {
+      const pick = completion.toCompletionPick(found, context);
+      const line = lines[position.line];
+      assert.equal(line.slice(0, pick.replaceStart) + pick.insertText +
+        line.slice(pick.replaceEnd ?? position.character), line.split('my_fr')[0] + 'my_frob()', marked);
+    }
     // Incomplete native-pipe destinations may remain unresolved upstream. Never
     // synthesize a call/closing braces to manufacture static source bindings.
     const params = instances.at(-1).requests.filter(request => request.params?.position).at(-1).params;
@@ -1528,7 +1571,8 @@ test("complex defaults cannot suppress source argument completions", { timeout: 
   const { client } = require('./helpers/console-lsp.cjs').createConsoleLsp(t);
   for (const expression of ['c(base::identity("never evaluate"))',
     'c((function() stop("never evaluate"))())', 'c("known", base::stop("never evaluate"))',
-    'c(I("known"), , base::stop("never evaluate"))']) {
+    'c(I("known"), , base::stop("never evaluate"))',
+    'base::c(base::I("known"), base::stop("never evaluate"))']) {
     const text = `f <- function(x = ${expression}, good) NULL\nf()`;
     const result = await completeStatic(client, { getText: () => text }, { line: 1, character: 2 });
     assert.ok(result, expression);
@@ -1548,6 +1592,7 @@ test("complex defaults cannot suppress source argument completions", { timeout: 
 test("sess literal choices use native extraction without evaluating defaults", { timeout: 90000 }, async t => {
   const { client } = require('./helpers/console-lsp.cjs').createConsoleLsp(t);
   for (const expression of ['c(I("known"), , base::stop("never evaluate"))',
+    'base::c(base::I("known"), base::stop("never evaluate"))',
     'c("known", base::identity("never evaluate"))', 'c((function() stop("never evaluate"))())']) {
     client.setRuntimeSignatures({ f: 'function(x = ' + expression + ')' });
     const result = await client.provideCompletionItems({ getText: () => 'f(x = "")' }, { line: 0, character: 7 });
@@ -1590,12 +1635,13 @@ test("native member inference owns edits, callable snippets and empty source obj
     ['obj <- list(alpha = 1)\nobj$missing│', []],
     ['obj <- list(`fun$1` = function(x) NULL)\nobj$fu│', ['`fun$1`()']],
     ['obj <- list(fun = function(x) NULL)\nobj$fu│n(123)', ['fun']],
+    ...(languageserver023 ? [['make_data <- function() list(alpha = 1)\nmake_data()[["al│old"]]', ['"alpha"']]] : []),
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const before = text.slice(0, cursor).split('\n');
     const position = { line: before.length - 1, character: before.at(-1).length };
     const line = text.split('\n')[position.line];
-    const context = completion.getCompletionContext(line, position.character, text.slice(0, cursor), text.slice(cursor));
+    const context = completion.getStaticCompletionContext(line, position.character, text.slice(0, cursor), text.slice(cursor));
     let probes = 0;
     const entries = await collectStaticEntries(client, context,
       { getText: () => text, uri: client.inputDocument.uri }, position,
@@ -1606,6 +1652,10 @@ test("native member inference owns edits, callable snippets and empty source obj
     if (expected[0] === 'alpha') {
       const pick = completion.toCompletionPick(entries[0], context);
       assert.equal(line.slice(0, pick.replaceStart) + pick.insertText + line.slice(pick.replaceEnd), 'obj$alpha');
+    }
+    if (expected[0] === '"alpha"') {
+      const pick = completion.toCompletionPick(entries[0], context);
+      assert.equal(line.slice(0, pick.replaceStart) + pick.insertText + line.slice(pick.replaceEnd), 'make_data()[["alpha"]]');
     }
     if (expected[0] === 'fun') {
       const { terminal } = require('./helpers/inline-terminal.cjs').createTerminal(t);
@@ -1638,7 +1688,7 @@ test("static completion explains missing source and unresolved accessors using n
     [definition + '\nmake_object()$inner$', undefined, true, ['secret']],
     ['obj <- list()\nobj$', undefined, true, []],
     ['obj <- list(alpha = 1)\nobj$missing', undefined, true, []],
-    ['make_object()[["se', 'unsupported-context', false, []],
+    ['make_object()[["se', languageserver023 ? 'receiver-unresolved' : 'unsupported-context', false, []],
     ['again <- function() again()\nagain()$', 'analysis-limit', false, []],
   ]) {
     const lines = text.split('\n'), line = lines.at(-1);
@@ -2151,7 +2201,16 @@ test("subscript symbols and fields come from the real language server", { timeou
       async () => assert.fail("source inference must not query sess"));
   };
   for (const [marked, insertion] of [['DT[, fca│]', 'fcase()'], ['df[, mea│]', 'mean()']]) {
-    assert.ok((await collect(marked)).some(e => e.kind === 2 && e.insertText === insertion), marked);
+    // 0.3.23 can publish a partial list while attached namespaces load.
+    // Repeat the same request only while the provider advertises more results.
+    const hasFunction = entries => entries.some(e => e.kind === 2 && e.insertText === insertion);
+    const deadline = Date.now() + 10000;
+    let entries = await collect(marked);
+    while (entries.isIncomplete && !hasFunction(entries) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      entries = await collect(marked);
+    }
+    assert.ok(hasFunction(entries), marked);
   }
   const specials = await collect('DT[, .N│]');
   assert.equal(specials.filter(e => e.label === '.N').length, 1);

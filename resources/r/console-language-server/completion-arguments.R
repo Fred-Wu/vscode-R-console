@@ -20,9 +20,15 @@ console_call_identity <- function(source) {
 
 console_is_argument_item <- function(item) {
     !is.null(item$data$parameter) ||
+        identical(item$data$type, "member_value") ||
         isTRUE(grepl("(parameter|argument_value)$", item$data$type)) ||
         identical(item$detail, "parameter") ||
         (is.character(item$detail) && startsWith(item$detail, "value for "))
+}
+
+console_is_member_argument <- function(item) {
+    (identical(item$data$type, "member") && !is.null(item$data$parameter)) ||
+        identical(item$data$type, "member_value")
 }
 
 console_argument_name <- function(item) {
@@ -33,16 +39,46 @@ console_argument_name <- function(item) {
     item$label
 }
 
-console_source_signature <- function(source, uri) {
+console_source_signature <- function(source, uri, parameters = list()) {
     # A lexical binding can shadow a package function without revealing its
     # signature. NULL means unknown; list() means a known zero-argument function.
     if (isTRUE(source$unknown)) return(NULL)
+    labels <- vapply(parameters, console_argument_name, character(1))
     lapply(names(source$formals), function(name) {
+        # Keep the server's edit for each verified formal. Aliases, incomplete
+        # declarations and live functions can have no LSP parameter items.
+        i <- match(name, labels)
+        if (!is.na(i)) return(parameters[[i]])
         spelling <- paste(deparse(as.name(name), backtick = TRUE), collapse = "")
         list(label = spelling, kind = languageserver:::CompletionItemKind$Variable,
             detail = "parameter", insertText = if (name == "...") "..." else paste0(spelling, " = "),
             data = list(type = "parameter", uri = uri))
     })
+}
+
+# A truncated list cannot establish a complete signature or set of choices.
+console_package_items <- function(result, call, type) {
+    if (isTRUE(result$isIncomplete)) return(list())
+    Filter(function(item) identical(item$data$type, type) &&
+        identical(item$data$funct, call$token) && !is.null(item$data$package) &&
+        (is.null(call$package) || identical(item$data$package, call$package)), result$items)
+}
+
+# The console checks supplied tags against the entire signature. Native
+# parameter items already supply that list for a complete, unfiltered reply.
+console_package_signature <- function(result, call, document, point, uri, workspace) {
+    if (!nzchar(document$detect_token(point, forward = FALSE)$token)) {
+        parameters <- console_package_items(result, call, "parameter")
+        if (length(parameters)) return(parameters)
+    }
+    signature <- languageserver:::arg_completion(uri, workspace, point, "", call$token,
+        call$package, exported_only = call$accessor != ":::")
+    if (length(signature)) return(signature)
+    # Missing and zero-argument functions both return no parameter items.
+    declaration <- workspace$get_signature(call$token, call$package,
+        exported_only = call$accessor != ":::", uri = uri)
+    if (is.character(declaration) && length(declaration) == 1L &&
+        grepl("\\(\\s*\\)$", trimws(declaration))) list() else NULL
 }
 
 # Native constructor/S3 items already carry their complete signature. Reuse
@@ -53,7 +89,7 @@ console_native_signature <- function(items, uri) {
         formals <- item$data$s3$method$formals
         if (!is.null(formals)) return(console_source_signature(list(formals = formals), uri))
         declaration <- item$data$signature
-        if (!identical(item$data$type, "member") || is.null(item$data$parameter) ||
+        if (!console_is_member_argument(item) ||
             !is.character(declaration) || length(declaration) != 1L || is.na(declaration) ||
             nchar(declaration, type = "bytes") > 65536L ||
             !exists("signature_info", asNamespace("languageserver"), inherits = FALSE)) next
@@ -62,21 +98,6 @@ console_native_signature <- function(items, uri) {
         if (!is.null(definition)) return(console_source_signature(list(formals = definition[[2L]]), uri))
     }
     NULL
-}
-
-# Read literal choices without inspecting a computed call head as a scalar
-# name. Defaults such as c(pkg::fun()) and c((function() ...)()) are valid R
-# syntax, but cannot supply known values and must never be evaluated.
-console_default_values <- function(expression) {
-    if (missing(expression)) return(NULL)
-    if (is.character(expression)) return(expression)
-    if (!is.call(expression) || !identical(expression[[1L]], quote(c))) return(NULL)
-    unlist(lapply(as.list(expression)[-1L], function(value) {
-        if (is.character(value)) return(value)
-        if (is.call(value) && identical(value[[1L]], quote(I)) && length(value) > 1L &&
-            is.character(value[[2L]])) return(value[[2L]])
-        NULL
-    }), use.names = FALSE)
 }
 
 # Use the whole call's tags so exact matches can disambiguate a partial tag.
@@ -98,31 +119,18 @@ console_value_argument <- function(formal_names, tag, tags) {
     if (length(matched_name) == 1L && matched_name %in% formal_names) matched_name else ""
 }
 
-console_valid_argument_items <- function(items, tags, call, uri, workspace, point, signature = NULL) {
+console_valid_argument_items <- function(items, tags, signature) {
     is_value <- function(item) is.character(item$detail) && startsWith(item$detail, "value for ")
     is_parameter <- function(item) identical(item$detail, "parameter") ||
         (!is.null(item$data$parameter) && identical(item$kind, languageserver:::CompletionItemKind$Variable))
-    if (is.null(call) || is.null(tags)) return(items)
-    # Ask the same provider for the complete signature, including local source
-    # definitions and dots. Defaults and function bodies are never evaluated.
+    if (is.null(signature)) return(items)
     forwarded_dots <- "..." %in% unlist(tags, use.names = FALSE)
-    known_signature <- !is.null(signature) && !identical(attr(signature, "known_signature"), FALSE)
-    if (is.null(signature)) signature <- languageserver:::arg_completion(uri, workspace, point, "", call$token,
-        call$package, exported_only = call$accessor != ":::")
     formal_names <- unique(vapply(signature, console_argument_name, character(1)))
-    if (!known_signature && !length(formal_names) && !call$accessor %in% c("$", "@")) {
-        # No parameter items can mean either an unknown callable or a known
-        # zero-argument package function. Consult cached signature metadata.
-        declaration <- languageserver:::call_with_optional_uri(workspace$get_signature,
-            call$token, call$package, exported_only = call$accessor != ":::", uri = uri)
-        known_signature <- is.character(declaration) && length(declaration) == 1L &&
-            grepl("\\(\\s*\\)$", trimws(declaration))
-    }
     # An empty filtered parameter list is not evidence of exhaustion. Use the
     # full signature and count supplied slots (including implicit pipe input).
     # Unknown signatures and dots must retain ordinary expression completion.
     supplied_count <- sum(vapply(tags, function(tag) !is.null(tag) && !identical(tag, "..."), logical(1)))
-    if ((known_signature || length(formal_names) > 0L) && !"..." %in% formal_names &&
+    if (!"..." %in% formal_names &&
         sum(vapply(tags, is.null, logical(1))) == 1L && supplied_count >= length(formal_names)) {
         return(structure(list(), arguments_exhausted = TRUE))
     }
@@ -165,28 +173,3 @@ console_valid_argument_items <- function(items, tags, call, uri, workspace, poin
         }, error = function(e) FALSE)
     }, items)
 }
-
-# Keep one parse of the current completion input. An unfinished enclosing block
-# otherwise makes languageserver discard every local definition. Parsing a
-# delimiter-completed copy does not run definitions, defaults, or user code.
-console_completion_parse <- local({
-    cache <- NULL
-    function(uri, document, suffix, insertion = NULL) {
-        content <- document$content
-        if (is.list(insertion) && insertion$text %in% c("()", "identity()")) {
-            at <- document$from_lsp_position(insertion$position)
-            line <- content[[at$row + 1L]]
-            content[[at$row + 1L]] <- paste0(substr(line, 1L, at$col), insertion$text,
-                substring(line, at$col + 1L))
-        }
-        content <- strsplit(paste0(paste(content, collapse = "\n"), suffix), "\n", fixed = TRUE)[[1L]]
-        if (is.null(cache) || !identical(cache$uri, uri) || !identical(cache$content, content)) {
-            parsed <- languageserver:::parse_document(uri, content)
-            parsed$xml_doc <- tryCatch(xml2::read_xml(parsed$xml_data), error = function(e) NULL)
-            cache <<- list(uri = uri, content = content, parsed = parsed)
-        }
-        cache$parsed$version <- document$version
-        cache$parsed
-    }
-})
-

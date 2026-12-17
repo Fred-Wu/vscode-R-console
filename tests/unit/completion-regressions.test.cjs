@@ -312,18 +312,6 @@ test("raw-string edits keep automatic completion outside the literal", () => {
   }
 });
 
-test("native pipe parse repairs finish only the destination without duplicating calls", () => {
-  for (const marked of ["1 |> na│me", "1 |> name│", "{ 1 |> name│ }", "1 |> │"]) {
-    const text = marked.replace("│", ""), cursor = marked.indexOf("│");
-    const repair = parser.getCompletionParseInsertion(text, cursor);
-    const repaired = text.slice(0, repair.offset) + repair.text + text.slice(repair.offset);
-    assert.ok(repaired.includes(marked.endsWith("|> │") ? "identity()" : "name()"));
-  }
-  for (const marked of ["1 %>% name│", "1 |> name│()", "1 |> name│ (x)", '"1 |> name│"']) {
-    assert.equal(parser.getCompletionParseInsertion(marked.replace("│", ""), marked.indexOf("│")), undefined, marked);
-  }
-});
-
 test("Unicode identifiers replace the whole prefix at top level", async () => {
   for (const prefix of ["α", "αfoo", "变量", "变量foo", "𐐀foo"]) {
     const text = `x <- ${prefix}`;

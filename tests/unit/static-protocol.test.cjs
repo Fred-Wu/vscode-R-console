@@ -3,8 +3,9 @@ const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
 const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts');
 
-test('static requests leave unfinished syntax recovery to languageserver', () => {
-  for (const text of ['{ f <- function(alpha) NULL; f(', 'f <- function() { x |>',
+test('both modes leave unfinished syntax recovery to languageserver', () => {
+  for (const text of ['{ f <- function(alpha) NULL; f(', 'f <- function() { x |> ',
+    'f <- function(x) { x |> me', 'f <- function(x) { g(x, mode = "unfin',
     'g <- function(f = function(alpha) NULL) { f(', 'make_data()[["al']) {
     const position = { line: 0, character: text.length };
     const document = { getText: () => text, offsetAt: p => p.character };
@@ -12,11 +13,13 @@ test('static requests leave unfinished syntax recovery to languageserver', () =>
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos, context) => ({
       textDocument: { uri: 'r-console://static/console.R' }, position: pos, context,
     }) } };
-    const params = createCompletionParams(client, projection, position, position, {}, true);
-    assert.equal(params.rConsoleStaticAnalysis, true);
-    assert.equal(Object.hasOwn(params, 'rConsoleParseSuffix'), false, text);
-    assert.equal(Object.hasOwn(params, 'rConsoleParseInsertion'), false, text);
-    assert.equal(document.getText(), text);
+    for (const enabled of [false, true]) {
+      const params = createCompletionParams(client, projection, position, position, {}, enabled);
+      assert.equal(params.rConsoleStaticAnalysis, enabled || undefined);
+      assert.equal(Object.hasOwn(params, 'rConsoleParseSuffix'), false, text);
+      assert.equal(Object.hasOwn(params, 'rConsoleParseInsertion'), false, text);
+      assert.equal(document.getText(), text);
+    }
   }
 });
 
@@ -82,7 +85,8 @@ test('protocol syntax shares tokenization and preserves the actual cursor on fuz
   for (const [marked, expected] of [
     ['factory()[[1]] |> target(│)', { rConsoleCall: 'target', rConsoleArgumentTags: ['', null] }],
     ['target(df[, col│])', { rConsoleDataObject: 'df', rConsoleSubscriptOperator: '[', rConsoleSubscriptTags: ['', null] }],
-    ['target(df[1]) |> fo│obar()', { rConsolePipe: true, rConsolePrefix: 'f' }],
+    ['target(df[1]) |> fo│obar()', { rConsoleEmptyPipe: undefined, rConsolePrefix: undefined }],
+    ['target(df[1]) |> │', { rConsoleEmptyPipe: true }],
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const position = { line: 0, character: cursor }, query = { line: 0, character: cursor - 1 };

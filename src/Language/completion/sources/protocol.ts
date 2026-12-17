@@ -5,7 +5,7 @@ import type { NativeSourceBinding } from "../static/nativeStaticProvider";
 import type * as vscode from "vscode";
 import type { LanguageClient } from "vscode-languageclient/node";
 import type { VirtualRDocument } from "../../consoleLspClient/virtualRDocument";
-import { getCompletionSyntax, getCompletionParseInsertion, getCompletionParseSuffix } from "../context/contextParser";
+import { getCompletionSyntax } from "../context/contextParser";
 
 // Supplemental syntax belongs to the console adapter. Standard completion
 // position and document contents remain available to the native LSP handler.
@@ -21,11 +21,6 @@ export function createCompletionParams(
   const call = syntax.call;
   const pipe = syntax.pipe;
   const bracket = syntax.bracket;
-  // Static parsing and incomplete-input recovery belong to languageserver.
-  // The legacy repair is used only to match inert runtime signature metadata.
-  const parseSuffix = staticAnalysis ? undefined : getCompletionParseSuffix(text);
-  const parseInsertion = parseSuffix !== undefined && pipe
-    ? getCompletionParseInsertion(text, contextOffset) : undefined;
   // Projected package qualifications decide whether a live binding still
   // shadows this callable. All supplemental parameters use the same document.
   let opaquePosition: vscode.Position | undefined;
@@ -43,22 +38,18 @@ export function createCompletionParams(
     }
   }
   // Fuzzy requests move within a prefix. Preserve the original cursor
-  // context for argument matching, literal values and unfinished-input repair.
+  // context for argument matching and literal values.
   return {
     ...client.code2ProtocolConverter.asCompletionParams(projection.document, serverPosition, context),
     ...(staticAnalysis ? { rConsoleStaticAnalysis: true } : {}),
     ...(opaquePosition ? { rConsoleOpaqueFunction: sourceBinding!.name,
       rConsoleOpaqueFunctionPosition: opaquePosition } : {}),
-    ...(parseSuffix !== undefined ? { rConsoleParseSuffix: parseSuffix } : {}),
     ...(bracket ? {
       rConsoleDataObject: bracket.objectName,
       rConsoleSubscriptOperator: bracket.operator,
       rConsoleSubscriptTags: bracket.argumentTags,
       ...(bracket.argumentName ? { rConsoleSubscriptArgument: bracket.argumentName } : {}),
     } : {}),
-    ...(parseInsertion ? { rConsoleParseInsertion: {
-      position: projection.document.positionAt(parseInsertion.offset), text: parseInsertion.text,
-    } } : {}),
     ...((call?.argumentTags || call?.argumentValue)
       ? { rConsoleCall: call.name } : {}),
     ...(call?.argumentTags
@@ -69,7 +60,6 @@ export function createCompletionParams(
       rConsolePrefix: call.argumentValue.prefix.slice(0,
         Math.max(0, projection.document.offsetAt(serverPosition) - call.argumentValue.replaceStart)),
     } : {}),
-    ...(pipe ? { rConsolePipe: true, rConsolePrefix: pipe.prefix.slice(0,
-      Math.max(0, projection.document.offsetAt(serverPosition) - pipe.replaceStart)) } : {}),
+    ...(pipe?.prefix === "" ? { rConsoleEmptyPipe: true } : {}),
   };
 }

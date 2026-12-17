@@ -97,18 +97,6 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
   };
 }
 
-/** Make an unfinished native-pipe destination parseable without changing input
- * or evaluating it. Its name and cursor remain at their original positions. */
-export function getCompletionParseInsertion(code: string, cursor: number): { offset: number; text: string } | undefined {
-  const pipe = getCompletionSyntax(code, cursor).pipe;
-  if (!pipe || !code.slice(0, pipe.replaceStart).trimEnd().endsWith("|>")) return undefined;
-  const name = completionTokens(code).find(token => token.type === TokenType.Identifier &&
-    token.position === pipe.replaceStart && token.position + token.value.length >= cursor);
-  const offset = name ? name.position + name.value.length : cursor;
-  if (name && getCallOpenings(code).has(offset)) return undefined;
-  return { offset, text: name ? "()" : "identity()" };
-}
-
 export type CallCompletionContext = {
   // Callable source reconstructed from tokens, without inter-token whitespace
   // or comments between selectors. Balanced receiver expressions retain their
@@ -147,36 +135,6 @@ export function isCompletionInLiteral(code: string, cursor = code.length, tokens
       (cursor === token.position + token.value.length && (token.closed === false || token.type === TokenType.Comment))) &&
     (token.type === TokenType.Comment || token.type === TokenType.String || token.type === TokenType.RawString ||
       (token.type === TokenType.Identifier && token.value.startsWith("`"))));
-}
-
-/** Complete delimiters for runtime signature matching in the native adapter.
- * The suffix is never inserted into the console or evaluated. */
-export function getCompletionParseSuffix(code: string): string | undefined {
-  if (!code.includes("function") && !code.includes("\\")) return undefined;
-  const tokens = tokenize(code);
-  if (!tokens.some(token => token.type === TokenType.Function ||
-      (token.type === TokenType.Operator && token.value === "\\"))) return undefined;
-  const closing: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
-  const stack: string[] = [];
-  let suffix = "";
-  for (const token of tokens) {
-    if ([TokenType.LeftParen, TokenType.LeftBracket, TokenType.LeftBrace].includes(token.type)) {
-      for (const opening of token.value) stack.push(closing[opening]);
-    } else if ([TokenType.RightParen, TokenType.RightBracket, TokenType.RightBrace].includes(token.type)) {
-      for (const ending of token.value) if (stack.pop() !== ending) return undefined;
-    } else if (token.closed === false) {
-      if (token.type === TokenType.RawString) {
-        const opening = /^[rR](["'])(-*)([([{])/.exec(token.value)!;
-        suffix = closing[opening[3]] + opening[2] + opening[1];
-      } else {
-        const trailingSlashes = /\\+$/.exec(token.value)?.[0].length ?? 0;
-        suffix = (trailingSlashes % 2 ? "\\" : "") + token.value[0];
-      }
-    } else if (token.type === TokenType.Comment && token.position + token.value.length === code.length) {
-      suffix = "\n";
-    }
-  }
-  return suffix + stack.reverse().join("");
 }
 
 /** Decode typed R string keys without evaluation. Valid complete escapes use the

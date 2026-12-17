@@ -24,12 +24,18 @@ console_native_formals <- function(symbol, index) {
 # ranges provide an additional identity check while editing a definition;
 # declarations elsewhere do not describe the binding visible at this cursor.
 console_enclosing_source_function <- function(document, point, name) {
+    line <- point$row + 1L
+    column <- point$col + 1L
     declarations <- languageserver:::navigation_definitions(document$parse_data,
-        point$row + 1L, point$col + 1L, name, "signature")
-    enclosing <- Filter(function(row) languageserver:::position_is_in_lsp_range(
-        document, point$row, point$col, languageserver:::navigation_range(
-            document, document$parse_data$syntax_data, row)), declarations)
-    tail(enclosing, 1L)
+        line, column, name, "signature")
+    # Both releases report inclusive, one-based code-point bounds here.
+    # Compare in parser coordinates, before conversion to LSP UTF-16 offsets.
+    syntax <- document$parse_data$syntax_data
+    after_start <- syntax$line1[declarations] < line |
+        (syntax$line1[declarations] == line & syntax$col1[declarations] <= column)
+    before_end <- syntax$line2[declarations] > line |
+        (syntax$line2[declarations] == line & syntax$col2[declarations] >= column)
+    tail(declarations[after_start & before_end], 1L)
 }
 
 console_source_binding <- function(name, uri, workspace, document, point, location = NULL) {

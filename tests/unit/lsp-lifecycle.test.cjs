@@ -7,6 +7,11 @@ class Position {
   constructor(line, character) { Object.assign(this, { line, character }); }
 }
 
+function assertRuntimeCompletion(result) {
+  assert.equal(result.rConsoleRuntimeOnly, true);
+  assert.deepEqual([...result], [{ label: "lm" }]);
+}
+
 function createClient(t, { reply, completion, packageChanges, librarySync, start, stop, libraries = [], getCachedWorkspaceData, staticAnalysis = false, requestRuntimeFunctionArguments, showWarningMessage } = {}) {
   const instances = [];
   const logs = [];
@@ -607,8 +612,7 @@ test("a package refresh recovers a stopped server and restores session state", a
   const refresh = requests.findIndex(request => request.method === "rConsole/refreshPackages");
   assert.ok(sync >= 0 && refresh > sync);
   assert.deepEqual(requests[refresh].params.changed, [], "a fresh server already loads the updated files");
-  assert.deepEqual(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)),
-    [{ label: "lm" }]);
+  assertRuntimeCompletion(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)));
 });
 
 
@@ -676,7 +680,7 @@ test("completion survives a background replacement while its response is pending
   };
   const result = await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8));
   await sync;
-  assert.deepEqual(result, [{ label: "lm" }]);
+  assertRuntimeCompletion(result);
   assert.equal(instances.length, 2);
   assert.equal(instances[1].documents.at(-1), "stats::l", "reopen the document on the replacement server");
 });
@@ -693,8 +697,7 @@ test("completion retries a request interrupted by a server replacement", async (
     },
   });
   await client.start();
-  assert.deepEqual(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)),
-    [{ label: "lm" }]);
+  assertRuntimeCompletion(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)));
   assert.equal(instances.length, 2);
 });
 
@@ -730,7 +733,7 @@ test("package replacement and a simultaneous session update share one restart", 
   assert.equal(instances.length, 1, "do not launch a server while its predecessor is stopping");
   releaseStop();
   const [result] = await Promise.all([request, sync, refresh]);
-  assert.deepEqual(result, [{ label: "lm" }]);
+  assertRuntimeCompletion(result);
   assert.equal(instances.length, 2);
   assert.deepEqual(instances[1].requests.find(({ method }) => method === "rConsole/syncSessionState").params, state);
 });
@@ -1192,7 +1195,7 @@ test("a replacement that still requests restart fails refresh without declaring 
   await client.refreshPackages(updated);
   assert.equal(client.failedPackageRefresh, undefined);
   assert.equal(instances.length, 3, "verification can recover without another restart");
-  assert.deepEqual(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)), [{ label: "lm" }]);
+  assertRuntimeCompletion(await client.provideCompletionItems({ getText: () => "stats::l" }, new Position(0, 8)));
 });
 
 test("package refresh sends pinned installations and explicit monitoring exclusions", async t => {

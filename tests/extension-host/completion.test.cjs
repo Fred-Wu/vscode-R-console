@@ -2,8 +2,33 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const loadSource = require("../helpers/load-source.cjs");
 const { nativeStaticEvidence } = require("../helpers/native-static-evidence.cjs");
+const { runRJson } = require("../helpers/run-r-json.cjs");
 
 suite("Completion in the VS Code extension host", () => {
+  test("package edits preserve namespace and loader syntax in runtime mode", async () => {
+    const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
+      "vscode-languageclient/node": require("vscode-languageclient/node"),
+    });
+    const lang = new RTermLang({
+      extensionPath: path.resolve(__dirname, "../.."), rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
+    });
+    const cases = [["library(package = stat│)", "library(package = stats)"]];
+    if (runRJson('cat(jsonlite::toJSON(packageVersion("languageserver") >= "0.3.23", auto_unbox = TRUE))')) {
+      cases.push(["stat│", "stats::"], ['library(package = "stat│old")', 'library(package = "stats")']);
+    }
+    try {
+      for (const [marked, expected] of cases) {
+        const cursorCol = marked.indexOf("│"), text = marked.replace("│", "");
+        const input = { text, lines: [text], currentLine: text, cursorRow: 0, cursorCol, textBeforeCursor: text.slice(0, cursorCol) };
+        let entries;
+        await lang.handleAutocomplete({ input, getCurrentInput: () => input,
+          getWorkspaceData: () => undefined, applyCompletion() {}, onInlineEntries: value => { entries = value; } });
+        assert.ok(entries?.some(item => "insertText" in item &&
+          text.slice(0, item.replaceStart) + item.insertText + text.slice(item.replaceEnd ?? cursorCol) === expected), marked);
+      }
+    } finally { await lang.dispose(); }
+  });
+
   test("stored method argument names use the real converter and preserve source precedence", async () => {
     const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
       'vscode-languageclient/node': require('vscode-languageclient/node'),
@@ -170,9 +195,10 @@ suite("Completion in the VS Code extension host", () => {
         const text = `my_frob <- function(x) x\n${tail}`;
         const cursor = text.endsWith('()') ? text.length - 2 : text.length;
         const items = await complete(text, undefined, cursor);
-        if (required) assert.ok(items.some(item => item.insertText === 'my_frob()' && item.isCallable === true), tail);
+        const suffix = tail.endsWith('()') ? '' : '()';
+        if (required) assert.ok(items.some(item => item.insertText === 'my_frob' + suffix && item.isCallable === true), tail);
         const native = nativeStaticEvidence(text.slice(0, cursor) + '│' + text.slice(cursor), 'my_fr');
-        assert.deepEqual(items.map(item => item.insertText), native.functions.map(name => name + '()'), tail);
+        assert.deepEqual(items.map(item => item.insertText), native.functions.map(name => name + suffix), tail);
       }
       const shadowPrint = { search: [], globalenv: { print: {
         type: 'closure', str: 'function(x, old_arg)',
