@@ -59,6 +59,9 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
       - name: Restore sidecar from previous release
         id: restore-sidecar
         shell: bash
@@ -150,11 +153,6 @@ jobs:
             exit 0
           fi
 
-          if ! command -v unzip >/dev/null; then
-            echo "unzip is required to restore the unchanged ${TARGET} runtime binary." >&2
-            exit 1
-          fi
-
           rm -rf .restore-sidecar
           mkdir -p .restore-sidecar bundled/bin
           vsix=".restore-sidecar/vsc-r-console-${previous_tag#v}-${TARGET}.vsix"
@@ -171,22 +169,8 @@ jobs:
             --source-ref "${previous_ref}" \
             --source-digest "${previous_commit}" \
             --deny-self-hosted-runners
-          manifest="$(unzip -p "${vsix}" extension.vsixmanifest)"
-          if ! grep -Fq "TargetPlatform=\"${TARGET}\"" <<< "${manifest}"; then
-            echo "Previous VSIX does not target ${TARGET}." >&2
-            exit 1
-          fi
-
-          executable="R_CONSOLE_HOST"
-          if [[ "${TARGET}" == win32-* ]]; then
-            executable="R_CONSOLE_HOST.exe"
-          fi
-
+          executable="$(node scripts/extract-sidecar.js "${vsix}" "${TARGET}")"
           candidate=".restore-sidecar/${executable}"
-          if ! unzip -p "${vsix}" "extension/bundled/bin/${executable}" > "${candidate}"; then
-            echo "Could not restore ${executable} from the ${previous_tag} VSIX." >&2
-            exit 1
-          fi
           gh attestation verify "${candidate}" \
             --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
@@ -206,9 +190,6 @@ jobs:
       - name: Install Rust target
         if: steps.restore-sidecar.outputs.restored != 'true'
         run: rustup target add ${{ matrix.rust_target }}
-
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
 
       - name: Bundle extension
         run: npm run package:extension
