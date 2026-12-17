@@ -100,11 +100,6 @@ class ConsoleLanguageClient extends LanguageClient {
 }
 
 export class ConsoleLspClient implements CompletionProvider {
-  private readonly argumentInspections = new WeakMap<object, {
-    expression: string;
-    isCurrent: () => boolean;
-    result: MemberInspectionResult | undefined;
-  }>();
   private readonly outputChannel: vscode.OutputChannel;
   private readonly workingDirectory: string;
   private readonly inputDocument: VirtualRDocument;
@@ -342,7 +337,7 @@ export class ConsoleLspClient implements CompletionProvider {
     return provideNativeStaticCompletion(async binding => {
       if (!await ready || !request.bindings.isCurrent()) return undefined;
       return this.provideCompletionItems(request.document, request.position, request.triggerCharacter,
-        request.contextPosition, undefined, "static", request.requestScope, binding, request.bindings.signal);
+        undefined, "static", binding, request.bindings.signal);
     }, request);
   }
 
@@ -350,15 +345,16 @@ export class ConsoleLspClient implements CompletionProvider {
     doc: vscode.TextDocument,
     position: vscode.Position,
     triggerCharacter?: string,
-    contextPosition: vscode.Position = position,
     runtimeBracketKind?: "data.frame" | "data.table" | null,
     analysisMode?: CompletionAnalysisMode,
-    requestScope: object = {},
     sourceBinding?: NativeSourceBinding,
     signal?: AbortSignal
   ): Promise<CompletionResult | undefined> {
+    // A transport restart can retry this request only before live arguments
+    // have been inspected. A changed session needs a fresh completion.
+    let inspectedArguments = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (signal?.aborted) return undefined;
+      if (inspectedArguments || signal?.aborted) return undefined;
       await this.packageRefreshPromise;
       if (signal?.aborted) return undefined;
       const revision = this.packageRevision;
@@ -374,7 +370,7 @@ export class ConsoleLspClient implements CompletionProvider {
         if (this.client !== client) {
           continue;
         }
-        const projection = this.inputDocument.project(doc.getText(), staticAnalysis, contextPosition,
+        const projection = this.inputDocument.project(doc.getText(), staticAnalysis, position,
           staticAnalysis ? sourceBinding : undefined);
         await this.syncDocument(client, projection.document, signal);
         if (signal?.aborted) return undefined;
@@ -388,16 +384,15 @@ export class ConsoleLspClient implements CompletionProvider {
               triggerCharacter: undefined,
             };
         const serverPosition = projection.toServerPosition(position);
-        const params = createCompletionParams(client, projection, serverPosition, contextPosition, context,
+        const params = createCompletionParams(client, projection.document, serverPosition, context,
           staticAnalysis, sourceBinding);
         const documentVersion = projection.document.version;
         const sessionState = this.sessionState;
         const runtimeRevision = this.runtimeRevision;
-        const snapshotCurrent = () => !this.disposed && this.client === client &&
+        const isCurrent = () => !signal?.aborted && !this.disposed && this.client === client &&
           revision === this.packageRevision && runtimeRevision === this.runtimeRevision &&
           this.sessionState === sessionState &&
           this.syncedDocuments.get(projection.document.uri.toString())?.version === documentVersion;
-        const isCurrent = () => !signal?.aborted && snapshotCurrent();
         // Use the already-published workspace snapshot; completion must not
         // query sess to resolve or inspect runtime objects.
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
@@ -438,21 +433,13 @@ export class ConsoleLspClient implements CompletionProvider {
         let functionInspection: MemberInspectionResult | undefined;
         if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
             this.options.requestRuntimeFunctionArguments) {
-          const cached = this.argumentInspections.get(requestScope);
-          if (cached) {
-            if (cached.expression !== params.rConsoleCall || !cached.isCurrent()) return undefined;
-            functionInspection = cached.result;
-          } else {
-            try {
-              // A requester can decline an inspection (busy session, missing
-              // capability or queue limit) without returning a status.
-              functionInspection = (await this.options.requestRuntimeFunctionArguments(params.rConsoleCall!)) ??
-                { status: "unavailable" };
-            } catch { functionInspection = { status: "unavailable" }; }
-            if (!isCurrent()) return undefined;
-            this.argumentInspections.set(requestScope, { expression: params.rConsoleCall!,
-              isCurrent: snapshotCurrent, result: functionInspection });
-          }
+          inspectedArguments = true;
+          try {
+            // An unavailable inspector cannot authorize package inference.
+            functionInspection = (await this.options.requestRuntimeFunctionArguments(params.rConsoleCall!)) ??
+              { status: "unavailable" };
+          } catch { functionInspection = { status: "unavailable" }; }
+          if (!isCurrent()) return undefined;
           if (functionInspection?.status === "arguments") {
             Object.assign(params, { rConsoleRuntimeArgumentNames: functionInspection.names,
               rConsoleRuntimeArgumentRoot: functionQuery.root });
@@ -484,7 +471,8 @@ export class ConsoleLspClient implements CompletionProvider {
         if (!isCurrent()) return undefined;
         // VS Code's converter preserves standard LSP fields only. Carry this
         // source decision separately so an empty signature stays authoritative.
-        for (const key of ["rConsoleRuntimeOnly", "rConsoleWorkspaceFunction", "rConsoleLocalFunction",
+        if (completions && !staticAnalysis) completions.rConsoleRuntimeOnly = true;
+        for (const key of ["rConsoleWorkspaceFunction", "rConsoleLocalFunction",
           "rConsoleMemberResolved", "rConsoleNativeArguments", "rConsoleArgumentsExhausted"] as const) {
           if (completions && (result as CompletionResult | null)?.[key] === true) completions[key] = true;
         }
@@ -1004,12 +992,12 @@ export class ConsoleLspClient implements CompletionProvider {
       this.failedPackageRefresh = undefined;
       if (result.restart.length) {
         try {
-          const projection = this.inputDocument.project(this.inputDocument.getText(),
+          const { document } = this.inputDocument.project(this.inputDocument.getText(),
             this.options.getStaticAnalysisEnabled?.() === true);
-          await step(this.syncDocument(client, projection.document));
-          const position = projection.document.positionAt(projection.document.getText().length);
-          await step(client.sendRequest(CompletionRequest.type, createCompletionParams(client, projection,
-            position, position, { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined }), cancellation.token));
+          await step(this.syncDocument(client, document));
+          const position = document.positionAt(document.getText().length);
+          await step(client.sendRequest(CompletionRequest.type, createCompletionParams(client, document,
+            position, { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined }), cancellation.token));
         } catch {
           // Incomplete console input must not turn a successful refresh into a restart loop.
         }

@@ -149,7 +149,7 @@ test('Quick Pick composes provider edits across prefix growth, shrinking, quotin
     const original = fixture.marked.replace('│', '');
     const h = await openStaticPicker(t, fixture.marked, async request => {
       if (request.input === original) return pending();
-      const position = request.contextPosition;
+      const position = request.position;
       return resolved([{ label: fixture.label ?? 'column', insertText: fixture.insertion,
         role: fixture.noRange ? 'symbol' : 'member', kind: 4,
         ...(fixture.noRange ? {} : { range: {

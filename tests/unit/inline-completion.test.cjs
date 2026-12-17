@@ -59,7 +59,7 @@ test("inline selection follows the shared ranking including R identifier case", 
   }
 });
 
-test("data-context refinements start at the first suggestion instead of retaining a fuzzy function", () => {
+test("data-context refinements reset manual selection only when the query changes", () => {
   const panel = new InlineCompletion(unicode);
   const field = item('$(symbol-field) col.name');
   const fn = item('$(symbol-function) as.numeric');
@@ -331,7 +331,7 @@ for (const operator of ["$", "@", "::", ":::"]) {
           { line: 0, character: prefix.length }, undefined, [], [],
           { provideCompletionItems: async () => [{ label: "fun", kind: 2, insertText: "fun()",
             ...(operator === "$" || operator === "@" ? { data: { type: "member" } } : {}) }] },
-          async () => assert.fail("live member completion must not execute"));
+          () => assert.fail("live member completion must not execute"));
         const choice = completion.toCompletionPick(entries[0], context);
         terminal.inlineCompletion.set([choice], terminal.inlineCompletion.token);
         const requests = [];

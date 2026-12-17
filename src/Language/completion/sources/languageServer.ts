@@ -2,9 +2,8 @@ import * as vscode from "vscode";
 import { createGuardedBindingResolver } from "../static/bindings";
 import { requestStaticCompletion } from "../static/staticProvider";
 import { adaptNativeCompletionResult } from "./nativeMetadata";
-import type { CompletionAnalysisMode, CompletionCandidate, CompletionContext, CompletionEntry, CompletionProvider, StaticCompletionAccess, StaticCompletionOutcome } from "../types";
+import type { CompletionAnalysisMode, CompletionCandidate, CompletionContext, CompletionEntry, CompletionProvider, StaticCompletionAccess, StaticCompletionOutcome, StaticCompletionResult } from "../types";
 import { allowsSymbolCompletions } from "../policy";
-import { completionMatch } from "../presentation/completionMatch";
 import { staticCompletionUnavailableReason, type StaticCompletionUnavailableReason, type CompletionSuppressionReason } from "../diagnostics/diagnostics";
 import { isCallableName } from "../context/contextParser";
 import { getFieldInsertText, isCallableCompletionKind } from "../presentation/candidates";
@@ -24,7 +23,6 @@ export async function getLanguageServerCompletions(
     return { entries: [], isIncomplete: true, staticUnavailableReason: "provider-unavailable" };
   }
   try {
-    const requestScope = {};
     const input = doc.getText();
     const documentUri = doc.uri?.toString();
     const inputLines = input.split("\n");
@@ -34,69 +32,25 @@ export async function getLanguageServerCompletions(
       lineOffsets.push(offset);
       offset += line.length + 1;
     }
-    const access = staticAccess ?? { bindings: createGuardedBindingResolver() };
-    const query = (queryPosition: vscode.Position) => analysisMode === "static"
-      ? requestStaticCompletion(completionProvider, {
-          ...access, document: doc, input,
-          cursor: lineOffsets[position.line] + position.character,
-          position: queryPosition, contextPosition: position,
-          triggerCharacter: context.triggerCharacter, requestScope,
-        })
-      : Promise.resolve(completionProvider.provideCompletionItems?.(doc, queryPosition, context.triggerCharacter,
-          position, runtimeBracketKind, analysisMode, requestScope)).then(result => result && adaptNativeCompletionResult(result, context));
-    let result = await query(position);
-    let runtimeOnly = result?.rConsoleRuntimeOnly === true;
-    let localFunction = result?.rConsoleLocalFunction === true;
-    let workspaceFunction = result?.rConsoleWorkspaceFunction === true;
-    let memberResolved = result?.rConsoleMemberResolved === true;
-    let staticReason = staticCompletionUnavailableReason(result?.rConsoleStaticUnavailableReason);
-    let nativeArguments = result?.rConsoleNativeArguments === true;
-    let argumentsExhausted = result?.rConsoleArgumentsExhausted === true;
-    let argumentsResolved = result?.rConsoleArgumentsResolved;
-    let argumentSuppressionReason = result?.rConsoleArgumentSuppressionReason;
-
-    let items = result?.items ?? [];
-    const usable = (item: CompletionCandidate): boolean =>
+    let result: StaticCompletionResult | undefined;
+    if (analysisMode === "static") {
+      result = await requestStaticCompletion(completionProvider, {
+        ...(staticAccess ?? { bindings: createGuardedBindingResolver() }),
+        document: doc, input, cursor: lineOffsets[position.line] + position.character,
+        position, triggerCharacter: context.triggerCharacter,
+      });
+    } else {
+      const reply = await completionProvider.provideCompletionItems?.(doc, position, context.triggerCharacter,
+        runtimeBracketKind, analysisMode);
+      if (reply) result = adaptNativeCompletionResult(reply, context);
+    }
+    const workspaceFunction = result?.rConsoleWorkspaceFunction === true;
+    const filteredItems = (result?.items ?? []).filter(item =>
       !(workspaceFunction && !context.argumentValue && item.role === "value") &&
       isLanguageServerCompletionItem(context, item, documentUri) &&
       (context.kind === "static"
         ? result?.staticStatus === "resolved" && validStaticEdit(item, inputLines, position)
-        : analysisMode !== "static" || !item.range || validStaticEdit(item, inputLines, position, false));
-    // Some R language servers only return contiguous matches. If that lookup
-    // has no usable candidates, request at the first prefix character and
-    // apply our matcher to the returned candidates. Keep the real document and
-    // its replacement start intact; never rewrite code to manufacture results.
-    // Independent expression symbols can broaden even when parameters are
-    // unavailable. The native adapter retains the parameter barrier on retries.
-    const structuralFailure = (context.kind === "member" || context.kind === "bracket") &&
-      staticReason !== undefined && [
-      "receiver-unresolved", "unresolved-dispatch", "unsupported-context",
-      "analysis-limit", "inference-cycle", "no-receiver-members",
-    ].includes(staticReason);
-    const expressionSymbols = analysisMode === "static" && context.kind === "argument" && allowsSymbolCompletions(context);
-    if (result?.staticStatus !== "resolved-empty" && result?.staticStatus !== "unresolved" &&
-        result?.staticStatus !== "pending" && !structuralFailure && context.prefix.length > 1 &&
-        (argumentsResolved !== false || expressionSymbols) && !memberResolved &&
-        !argumentsExhausted && !restrictsBracketSymbols(context) &&
-        !items.some(item => usable(item) &&
-          completionMatch(getCompletionLabel(item), context.prefix))) {
-      const firstCharacter = [...context.prefix][0];
-      result = await query(new vscode.Position(position.line, context.replaceStart + firstCharacter.length));
-      runtimeOnly ||= result?.rConsoleRuntimeOnly === true;
-      localFunction ||= result?.rConsoleLocalFunction === true;
-      workspaceFunction ||= result?.rConsoleWorkspaceFunction === true;
-      memberResolved ||= result?.rConsoleMemberResolved === true;
-      staticReason = staticCompletionUnavailableReason(result?.rConsoleStaticUnavailableReason);
-      nativeArguments ||= result?.rConsoleNativeArguments === true;
-      argumentsExhausted ||= result?.rConsoleArgumentsExhausted === true;
-      argumentsResolved = result?.rConsoleArgumentsResolved ?? argumentsResolved;
-      argumentSuppressionReason = result?.rConsoleArgumentSuppressionReason;
-      items = result?.items ?? [];
-    }
-
-    const filteredItems = items.filter((item) =>
-      usable(item)
-    );
+        : analysisMode !== "static" || !item.range || validStaticEdit(item, inputLines, position, false)));
 
     return {
       entries: filteredItems.map((item) => ({
@@ -113,16 +67,17 @@ export async function getLanguageServerCompletions(
       })),
       isIncomplete: result?.staticStatus === "pending" || result?.isIncomplete === true,
       staticStatus: result?.staticStatus,
-      rConsoleLocalFunction: localFunction,
-      runtimeOnly,
-      memberResolved: memberResolved || result?.staticStatus === "resolved-empty",
-      staticUnavailableReason: result == null ? "no-response" : staticReason,
+      rConsoleLocalFunction: result?.rConsoleLocalFunction === true,
+      runtimeOnly: result?.rConsoleRuntimeOnly === true,
+      memberResolved: result?.rConsoleMemberResolved === true || result?.staticStatus === "resolved-empty",
+      staticUnavailableReason: result == null ? "no-response" :
+        staticCompletionUnavailableReason(result.rConsoleStaticUnavailableReason),
       bindingSuppressionReason: result?.rConsoleBindingSuppressionReason,
       workspaceFunction,
-      nativeArguments,
-      argumentsExhausted,
-      argumentsResolved,
-      argumentSuppressionReason,
+      nativeArguments: result?.rConsoleNativeArguments === true,
+      argumentsExhausted: result?.rConsoleArgumentsExhausted === true,
+      argumentsResolved: result?.rConsoleArgumentsResolved,
+      argumentSuppressionReason: result?.rConsoleArgumentSuppressionReason,
     };
   } catch {
     return { entries: [], isIncomplete: true, staticUnavailableReason: "request-failed" };

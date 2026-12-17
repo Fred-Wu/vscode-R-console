@@ -65,10 +65,10 @@ test('member Quick Pick keeps exact matches selected across field and function g
   for (const operator of ['$', '@']) {
     for (const delayed of [false, true]) {
       for (const exactKind of [vscode.CompletionItemKind.Field, vscode.CompletionItemKind.Function]) {
-        const fuzzyKind = exactKind === vscode.CompletionItemKind.Field
+        const substringKind = exactKind === vscode.CompletionItemKind.Field
           ? vscode.CompletionItemKind.Function : vscode.CompletionItemKind.Field;
         const candidates = [
-          { label: 'alphabetagamma', insertText: 'alphabetagamma', source: 'session', kind: fuzzyKind },
+          { label: 'alphabetagamma', insertText: 'alphabetagamma', source: 'session', kind: substringKind },
           { label: 'beta', insertText: exactKind === 2 ? 'beta()' : 'beta', source: 'session', kind: exactKind },
         ];
         const expected = candidates[1].insertText;
@@ -213,6 +213,19 @@ test('refined staged results cannot replace newer queries or their final merge',
   cleared.resolve(entries(['cancelled']));
   await tick();
   assert.deepEqual(picker.labels(), [], 'clearing the query cancels staged and final replies');
+});
+
+test('a pasted Quick Pick query keeps the entire search and filters cached labels consecutively', async t => {
+  const calls = [];
+  const picker = await openPicker(t, '', entries([]), async context => {
+    calls.push(context.prefix);
+    return entries(['my_reading', 'm_e_a_n', 'previous_Mean', 'MEAN_value', 'mean']);
+  });
+  await picker.type('mean');
+  assert.deepEqual(picker.labels(), ['mean', 'MEAN_value', 'previous_Mean']);
+  await picker.type('meanv');
+  assert.deepEqual(picker.labels(), []);
+  assert.deepEqual(calls, ['mean']);
 });
 
 test('Quick Pick changing the first character refreshes a blank-context query', async t => {
@@ -399,6 +412,75 @@ test('Quick Pick refreshes ambient symbols when an empty contextual slot becomes
     assert.deepEqual(calls, ['i'], text);
     await picker.type('');
     assert.deepEqual(picker.labels(), [], text);
+  }
+});
+
+test('an empty picker switches from symbols to namespace results and keeps the qualifier in the edit', async t => {
+  const calls = [];
+  const picker = await openPicker(t, '', entries(['original']), async (context, preview) => {
+    calls.push(preview);
+    if (context.kind !== 'package') return entries(['stats::']);
+    return [
+      { label: 'glm', insertText: 'glm()', kind: 2, source: 'lsp' },
+      { label: 'lm', insertText: 'lm()', kind: 2, source: 'lsp' },
+      { label: 'l_m', insertText: 'l_m', kind: 5, source: 'lsp' },
+    ];
+  });
+  for (const prefix of ['s', 'stat', 'stats:', 'stats::', 'stats::l', 'stats::lm']) await picker.type(prefix);
+  assert.deepEqual(calls, ['s', 'stats::']);
+  assert.deepEqual(picker.labels(), ['stats::lm()', 'stats::glm()']);
+  const first = picker.pick.activeItems[0];
+  assert.match(first.label, /stats::lm$/);
+  assert.deepEqual([first.replaceStart, first.replaceEnd, first.snapshotInput, first.snapshotCursor], [0, 0, '', 0]);
+  await picker.type('stats:::lm');
+  assert.equal(calls.at(-1), 'stats:::lm');
+  assert.deepEqual(picker.labels(), ['stats:::lm()', 'stats:::glm()']);
+  await picker.type('sta');
+  assert.deepEqual(picker.labels(), ['stats::']);
+  await picker.type('');
+  assert.deepEqual(picker.labels(), ['original']);
+});
+
+test('switching packages in Quick Pick ignores an earlier reply and clears stale matches', async t => {
+  const pending = new Map();
+  const picker = await openPicker(t, '', entries(['original']), (_, preview) =>
+    new Promise(resolve => pending.set(preview, resolve)));
+  await picker.type('stats::');
+  await picker.type('utils::');
+  pending.get('utils::')(entries(['head']));
+  await tick();
+  pending.get('stats::')(entries(['lm']));
+  await tick();
+  assert.deepEqual(picker.labels(), ['utils::head']);
+  await picker.type('utils:::');
+  assert.deepEqual(picker.labels(), []);
+  pending.get('utils:::')(entries(['head']));
+  await tick();
+  assert.deepEqual(picker.labels(), ['utils:::head']);
+});
+
+test('typed and pasted namespace searches qualify an existing call without duplicating its suffix', async t => {
+  const { createTerminal } = require('../helpers/inline-terminal.cjs');
+  for (const search of [['stats::glm'], ['stats::', 'stats::g', 'stats::gl', 'stats::glm']]) {
+    const text = 'fit <- glm(y ~ x, data = df) # keep';
+    const cursor = text.indexOf('m(');
+    const calls = [];
+    const picker = await openPicker(t, text, entries(['glm']), async (context, preview) => {
+      calls.push(preview);
+      return [{ label: 'glm', insertText: 'glm()', kind: 2, source: 'lsp',
+        ...(context.prefix ? { replaceStart: context.replaceStart, replaceEnd: context.replaceEnd } : {}) }];
+    }, undefined, cursor);
+    for (const value of search) await picker.type(value);
+    assert.deepEqual(calls, [text.replace('gl', search[0])]);
+    const choice = picker.pick.activeItems[0];
+    assert.equal(choice.insertText, 'stats::glm()');
+    const { terminal } = createTerminal(t, 80, 24, 'tab', { completionUI: 'quickPick' });
+    delete terminal.applyCompletion;
+    terminal.lang.recordCompletion = () => {};
+    terminal.inputState.text = text;
+    terminal.inputState.cursorPosition = cursor;
+    terminal.applyCompletion(choice);
+    assert.equal(terminal.inputState.text, 'fit <- stats::glm(y ~ x, data = df) # keep');
   }
 });
 

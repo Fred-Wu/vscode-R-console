@@ -16,8 +16,7 @@ export async function requestStaticCompletion(
   let finished = false;
   const lifetime = new AbortController();
   const cancelledBinding = () => ({ status: "unavailable" as const, reason: "cancelled" as const });
-  // Release this invocation's readers immediately while retaining the shared
-  // resolver snapshot for a subsequent prefix retry in the same request.
+  // Release pending binding reads when this provider invocation ends.
   const cancelledReads = new Promise<StaticBindingResult>(resolve => {
     lifetime.signal.addEventListener("abort", () => resolve(cancelledBinding()), { once: true });
   });

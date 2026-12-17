@@ -64,8 +64,7 @@ export function rankCompletionEntries(
       if (label === query) return 0;
       if (value === normalized) return 1;
       if (value.startsWith(normalized)) return 2;
-      if (value.includes(normalized)) return 3;
-      return 4;
+      return 3;
     };
     return matched.map((entry, index) => ({ entry, index }))
       .sort((a, b) => rank(a.entry.label) - rank(b.entry.label) || a.index - b.index)
@@ -97,12 +96,11 @@ function rankSymbolEntries(entries: CompletionEntry[], query: string): Completio
     .sort((a, b) => {
       const aLabel = a.entry.label.toLowerCase();
       const bLabel = b.entry.label.toLowerCase();
-      const aRank = aLabel === needle ? 0 : aLabel.startsWith(needle) ? 1 : aLabel.includes(needle) ? 2 : 3;
-      const bRank = bLabel === needle ? 0 : bLabel.startsWith(needle) ? 1 : bLabel.includes(needle) ? 2 : 3;
+      const aRank = aLabel === needle ? 0 : aLabel.startsWith(needle) ? 1 : 2;
+      const bRank = bLabel === needle ? 0 : bLabel.startsWith(needle) ? 1 : 2;
       return aRank - bRank ||
         Number(b.entry.label === query) - Number(a.entry.label === query) ||
         a.match![0] - b.match![0] ||
-        a.match!.at(-1)! - a.match![0] - (b.match!.at(-1)! - b.match![0]) ||
         compareCompletionLabels(a.entry, b.entry) || a.index - b.index;
     })
     .map(({ entry }) => entry);
@@ -158,11 +156,9 @@ export function toCompletionQuickPickItems(
   const exactMatchGroups = getExactMatchGroups(grouped, context.prefix).filter(
     (group) => !pinnedGroups.includes(group)
   );
-  // Member kind groups must not undo the shared match ranking. In particular,
-  // a case-insensitive function match cannot precede an exact field, and a
-  // fuzzy field cannot precede a function whose name starts with the query.
-  // Order groups by their strongest candidate; retain normal browsing order
-  // when there is no query.
+  // Order member groups by their strongest candidate so that a prefix match
+  // on a function can outrank a substring match on a field. Keep the default
+  // browsing order when the query is empty.
   const groups = context.kind === "member" && context.prefix
     ? [...new Set(rankCompletionEntries(entries, context.prefix, context)
         .map(entry => getCompletionGroup(entry, context)))]

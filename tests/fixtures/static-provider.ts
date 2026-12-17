@@ -5,7 +5,7 @@ export const provider: CompletionProvider = {
   async provideStaticCompletion(request) {
     const member: StaticCompletionCandidate = {
       label: "alpha", insertText: "alpha", kind: vscode.CompletionItemKind.Field,
-      role: "member", range: new vscode.Range(request.position, request.contextPosition),
+      role: "member", range: new vscode.Range(request.position, request.position),
     };
     return { status: "resolved", completion: { items: [member], isIncomplete: false } };
   },

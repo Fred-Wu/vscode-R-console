@@ -1,24 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts');
-
-test('static requests leave unfinished syntax recovery to languageserver', () => {
-  for (const text of ['{ f <- function(alpha) NULL; f(', 'f <- function() { x |>',
-    'g <- function(f = function(alpha) NULL) { f(', 'make_data()[["al']) {
-    const position = { line: 0, character: text.length };
-    const document = { getText: () => text, offsetAt: p => p.character };
-    const projection = { document, toServerPosition: p => p };
-    const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos, context) => ({
-      textDocument: { uri: 'r-console://static/console.R' }, position: pos, context,
-    }) } };
-    const params = createCompletionParams(client, projection, position, position, {}, true);
-    assert.equal(params.rConsoleStaticAnalysis, true);
-    assert.equal(Object.hasOwn(params, 'rConsoleParseSuffix'), false, text);
-    assert.equal(Object.hasOwn(params, 'rConsoleParseInsertion'), false, text);
-    assert.equal(document.getText(), text);
-  }
-});
 
 test('native array replies normalize member provenance before static filtering', () => {
   const { adaptNativeCompletionResult } = loadSource('src/Language/completion/sources/nativeMetadata.ts');
@@ -73,7 +55,7 @@ test('terminal static contexts share one syntax snapshot across classification a
   }
 });
 
-test('protocol syntax shares tokenization and preserves the actual cursor on fuzzy requests', () => {
+test('protocol syntax uses the projected cursor for matching and parameter identity', () => {
   const lexer = loadSource('src/Language/syntax/lexer.ts');
   let tokenizations = 0;
   const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts', {
@@ -82,18 +64,18 @@ test('protocol syntax shares tokenization and preserves the actual cursor on fuz
   for (const [marked, expected] of [
     ['factory()[[1]] |> target(│)', { rConsoleCall: 'target', rConsoleArgumentTags: ['', null] }],
     ['target(df[, col│])', { rConsoleDataObject: 'df', rConsoleSubscriptOperator: '[', rConsoleSubscriptTags: ['', null] }],
-    ['target(df[1]) |> fo│obar()', { rConsolePipe: true, rConsolePrefix: 'f' }],
+    ['target(df[1]) |> fo│obar()', { rConsoleEmptyPipe: undefined, rConsolePrefix: undefined }],
+    ['target(df[1]) |> │', { rConsoleEmptyPipe: true }],
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
-    const position = { line: 0, character: cursor }, query = { line: 0, character: cursor - 1 };
+    const position = { line: 0, character: cursor };
     const document = { getText: () => text, offsetAt: p => p.character };
-    const projection = { document, toServerPosition: p => p };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos) => ({ position: pos }) } };
     const before = tokenizations;
-    const params = createCompletionParams(client, projection, query, position, {}, true);
+    const params = createCompletionParams(client, document, position, {}, true);
     // A mid-token cursor may require one additional scan of that token fragment.
     assert.ok(tokenizations - before <= 2, `${marked}: ${tokenizations - before} scans`);
-    assert.equal(params.position, query);
+    assert.equal(params.position, position);
     for (const [name, value] of Object.entries(expected)) assert.deepEqual(params[name], value, marked + ': ' + name);
   }
 });
@@ -139,17 +121,14 @@ test('opaque projected receivers share cursor tokens and retain their projected 
   });
   for (const [marked, fragment] of [['factory()$al│pha', 'al'], ['factory()[["al│pha"]]', '"al']]) {
     // A preceding selected package function adds a qualifier to this projection.
-    const qualifier = 'stats::', visiblePrefix = 'lm(); ', prefix = qualifier + visiblePrefix;
+    const prefix = 'stats::lm(); ';
     const text = prefix + marked.replace('│', '');
-    const contextPosition = { line: 0, character: visiblePrefix.length + marked.indexOf('│') };
-    const query = { line: 0, character: contextPosition.character + qualifier.length - 1 };
+    const query = { line: 0, character: prefix.length + marked.indexOf('│') };
     const document = { getText: () => text, offsetAt: p => p.character,
       positionAt: character => ({ line: 0, character }) };
-    const projection = { document,
-      toServerPosition: p => ({ line: p.line, character: p.character + qualifier.length }) };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, position) => ({ position }) } };
     scans.length = 0;
-    const params = createCompletionParams(client, projection, query, contextPosition, {}, true, { name: 'factory' });
+    const params = createCompletionParams(client, document, query, {}, true, { name: 'factory' });
     assert.equal(params.position, query);
     assert.equal(params.rConsoleOpaqueFunction, 'factory');
     assert.deepEqual(params.rConsoleOpaqueFunctionPosition, { line: 0, character: prefix.length });

@@ -28,8 +28,6 @@ export async function collectCompletionEntries(
     !(doc && position && completionProvider?.getCallContext?.(doc, position)?.operator);
   const memberArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
-  const includeLspItems =
-    !!doc && !!position;
   // The bracket inspector starts independently of LSP startup. Its confirmed
   // receiver class is authoritative when sess workspace metadata is missing;
   // only await the bounded prefetched result on the final LSP-enriched pass.
@@ -40,8 +38,8 @@ export async function collectCompletionEntries(
     prefetchedResult?.status === "available" ? prefetchedResult.bracketKind ?? null :
     prefetchedResult?.status === "suppressed" ? null : undefined;
   const rawLspItemsRequest: ReturnType<typeof getLanguageServerCompletions> =
-    !includeLspItems
-      ? Promise.resolve({ entries: [] as CompletionEntry[], isIncomplete: false, rConsoleLocalFunction: false, runtimeOnly: false, memberResolved: false, workspaceFunction: false, nativeArguments: false, argumentsExhausted: false })
+    !doc || !position
+      ? Promise.resolve({ entries: [], isIncomplete: false })
       : getLanguageServerCompletions(
           context,
           doc,
@@ -63,13 +61,14 @@ export async function collectCompletionEntries(
   const runtimeQuery = context.objectName ? parseRuntimeMemberQuery(context.objectName) : undefined;
   const runtimeReceiver = runtimeQuery !== undefined;
   const rawLspResult = await rawLspItemsRequest;
-  const inferred = rawLspResult.memberResolved ||
-    rawLspResult.entries.some(entry => entry.role === "member");
+  const runtimeOnly = rawLspResult.runtimeOnly === true;
+  const nativeMembers = !runtimeOnly &&
+    (rawLspResult.memberResolved || rawLspResult.entries.some(entry => entry.role === "member"));
   // Bracket requests can start native inspection while the language server
   // starts. Keep its parameter candidates, and avoid a second native probe.
   const shouldInspectRuntime = runtimeReceiver &&
     (context.kind === "member" || context.kind === "bracket") &&
-    (rawLspResult.runtimeOnly || !inferred);
+    !nativeMembers;
   const runtimeRequested = prefetchedBracketMembers !== undefined ||
     (shouldInspectRuntime && requestRuntimeMemberCompletions !== undefined);
   const runtimeRequest = prefetchedBracketMembers ?? (shouldInspectRuntime
@@ -107,9 +106,6 @@ export async function collectCompletionEntries(
       source: "session" as const,
     };
   });
-  const runtimeOnly = rawLspResult.runtimeOnly === true;
-  const nativeMembers = !runtimeOnly &&
-    (rawLspResult.memberResolved || rawLspResult.entries.some(entry => entry.role === "member"));
   // Package-specific symbols are not stored receiver columns, so their
   // presence must not suppress cached names when inspection is unavailable.
   const nativeFields = rawLspResult.entries.some(entry =>
@@ -138,8 +134,7 @@ export async function collectCompletionEntries(
       (context.operator === "@" || (context.operator === "$" && !ordinaryClass))
       ? sessionItems.map(item => runtimeMembers?.find(member => member.label === item.label) ?? item)
       : undefined;
-    const entries = cachedSchema ?? (runtimeMembers !== undefined ? runtimeMembers : runtimeOnly ? sessionItems
-      : nativeMembers ? rawLspResult.entries : sessionItems);
+    const entries = cachedSchema ?? runtimeMembers ?? (nativeMembers ? rawLspResult.entries : sessionItems);
     return asCompletionEntries(dedupeCompletionEntries(filterCompletionEntries(entries, context.prefix)),
       rawLspResult.isIncomplete || retryableRuntime, rawLspResult.staticUnavailableReason);
   }
@@ -223,7 +218,7 @@ export async function collectCompletionEntries(
       ...defaultColumnFiltered,
       ...lspItems,
       ...sessionItems,
-      ...(!context.pipe ? fallbackBufferItems : []),
+      ...fallbackBufferItems,
     ],
     context.prefix
   )), rawLspResult.isIncomplete, rawLspResult.staticUnavailableReason);

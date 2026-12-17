@@ -1,3 +1,4 @@
+const assert = require("node:assert/strict");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
@@ -41,7 +42,10 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
       this.protocol2CodeConverter = { asCompletionResult: async (result) => {
         for (const item of Array.isArray(result) ? result : result?.items ?? []) {
           if (item.textEdit) {
-            item.range = new Range(item.textEdit.range.start, item.textEdit.range.end);
+            const asRange = range => new Range(range.start, range.end);
+            item.range = item.textEdit.range ? asRange(item.textEdit.range) : {
+              inserting: asRange(item.textEdit.insert), replacing: asRange(item.textEdit.replace),
+            };
             item.insertText = item.insertTextFormat === 2 ? { value: item.textEdit.newText } : item.textEdit.newText;
           }
         }
@@ -61,7 +65,7 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
         workspaceFolders: [{ uri: rootUri, name: "R Console" }],
         capabilities: {
           workspace: { workspaceFolders: true },
-          textDocument: { completion: { completionItem: { snippetSupport: true } } },
+          textDocument: { completion: { completionItem: { snippetSupport: true, insertReplaceSupport: true } } },
         },
       });
       await this.connection.sendNotification("initialized", {});
@@ -157,4 +161,41 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
   return { client, instances, logs, complete };
 }
 
-module.exports = { createConsoleLsp };
+// The server can add a namespace suffix to a package's label and edit.
+function isPackage(item, name) {
+  return item.data?.type === "package" && (item.data.matching_name ?? item.label) === name;
+}
+
+// Compare both frontends with the edit from their own running language server.
+async function packageCompletionEdit(client, expression, name) {
+  const result = await client.provideCompletionItems({ getText: () => expression },
+    { line: 0, character: expression.length });
+  const items = Array.isArray(result) ? result : result?.items;
+  const pkg = items?.find(item => isPackage(item, name));
+  assert.ok(pkg, `the server must offer the installed ${name} package for ${expression}`);
+  const edit = pkg.insertText ?? pkg.label;
+  assert.ok(edit === name || edit === name + "::", `unexpected package edit: ${edit}`);
+  return edit;
+}
+
+async function waitFor(predicate, label) {
+  const deadline = Date.now() + 20000;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, label);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
+async function waitForVerifiedInventory(client, predicate = () => true, label = "verified inventory reconciled") {
+  // initialized also covers partial discovery. Absence is meaningful only
+  // after all configured libraries have been verified and published to R.
+  await waitFor(() => {
+    const inventory = client.packageInventory;
+    return inventory.initialized && inventory.libraries.length === inventory.paths.length &&
+      inventory.libraries.every((row, index) => row.path === inventory.paths[index] &&
+        !row.initializing && !row.unavailable && !row.suspended) &&
+      !inventory.pending && !client.packageRefreshPromise && predicate(inventory);
+  }, label);
+}
+
+module.exports = { createConsoleLsp, isPackage, packageCompletionEdit, waitFor, waitForVerifiedInventory };

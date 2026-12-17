@@ -20,7 +20,7 @@ test("quoted argument values do not request irrelevant runtime columns", async (
   const entries = await completion.collectCompletionEntries(context, { getText: () => text },
     { line: 0, character: context.snapshotCursor }, undefined, [], [], {
       provideCompletionItems: async () => [{ label: 'auto', kind: 11, detail: 'value for method' }],
-    }, async () => { columnRequests++; return []; });
+    }, async () => { columnRequests++; });
   assert.equal(columnRequests, 0);
   assert.deepEqual(entries.map(entry => entry.insertText), ['auto']);
 });
@@ -312,18 +312,6 @@ test("raw-string edits keep automatic completion outside the literal", () => {
   }
 });
 
-test("native pipe parse repairs finish only the destination without duplicating calls", () => {
-  for (const marked of ["1 |> na│me", "1 |> name│", "{ 1 |> name│ }", "1 |> │"]) {
-    const text = marked.replace("│", ""), cursor = marked.indexOf("│");
-    const repair = parser.getCompletionParseInsertion(text, cursor);
-    const repaired = text.slice(0, repair.offset) + repair.text + text.slice(repair.offset);
-    assert.ok(repaired.includes(marked.endsWith("|> │") ? "identity()" : "name()"));
-  }
-  for (const marked of ["1 %>% name│", "1 |> name│()", "1 |> name│ (x)", '"1 |> name│"']) {
-    assert.equal(parser.getCompletionParseInsertion(marked.replace("│", ""), marked.indexOf("│")), undefined, marked);
-  }
-});
-
 test("Unicode identifiers replace the whole prefix at top level", async () => {
   for (const prefix of ["α", "αfoo", "变量", "变量foo", "𐐀foo"]) {
     const text = `x <- ${prefix}`;
@@ -485,10 +473,12 @@ test("literal and comment contexts cannot request generic code completions", asy
   for (const marked of ['# │', '"│', 'r"--(│', '# glo│', '"glo│', 'r"--(glo│', 'fun(# glo│', 'fun(r"--(glo│']) {
     const context = contextAt(marked);
     assert.equal(context.suppressAutomatic, true, marked);
-    const entries = await completion.collectCompletionEntries(context, { getText: () => marked },
+    const calls = [];
+    const entries = await completion.collectCompletionEntries(context, { getText: () => marked.replace("│", "") },
       { line: 0, character: context.snapshotCursor }, { globalenv: { global_value: {} } }, [], ['global_history'], {
-        provideCompletionItems: async () => { assert.fail('no code request inside ' + marked); },
-      }, async () => { assert.fail('no runtime probe inside ' + marked); });
+        provideCompletionItems: async () => { calls.push("LSP"); },
+      }, async () => { calls.push("runtime"); });
+    assert.deepEqual(calls, [], marked);
     assert.deepEqual(entries, [], marked);
   }
 });

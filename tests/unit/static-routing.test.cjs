@@ -19,7 +19,7 @@ const { provideNativeStaticCompletion } = loadSource('src/Language/completion/st
 // Model the production native adapter explicitly; runtime-only providers have no static capability.
 const nativeProvider = provider => ({ ...provider, provideStaticCompletion: request =>
   provideNativeStaticCompletion(binding => provider.provideCompletionItems(request.document, request.position,
-    request.triggerCharacter, request.contextPosition, undefined, 'static', request.requestScope, binding), request) });
+    request.triggerCharacter, undefined, 'static', binding), request) });
 const snapshot = (text, cursor = text.length) => {
   const before = text.slice(0, cursor);
   const lines = text.split("\n");
@@ -63,7 +63,7 @@ function harness({ staticAnalysis = true, inspected, lspItems, sessionData, stor
         inspected ?? { status: "available", names: [] });
     },
   });
-  const provider = nativeProvider({ provideCompletionItems: async (doc, position, trigger, contextPosition, bracket, mode, requestScope, sourceDefinition) => {
+  const provider = nativeProvider({ provideCompletionItems: async (doc, position, trigger, bracket, mode, sourceDefinition) => {
     requests.push({ text: doc.getText(), position, mode, sourceDefinition });
     return typeof lspItems === "function" ? lspItems(mode, sourceDefinition) : lspItems ?? {
       rConsoleMemberResolved: true,
@@ -295,7 +295,7 @@ test("static fallback uses only inferred member results and the requested analys
   assert.deepEqual(items.map(item => item.label), ["alpha"]);
   assert.equal(items[0].replaceStart, context.replaceStart);
   assert.equal(items.staticResolved, true);
-  assert.equal(calls[0][5], "static");
+  assert.equal(calls[0][4], "static");
 });
 
 test("safe live members take precedence without any language-server request", async () => {
@@ -364,10 +364,7 @@ test("unsupported unquoted bracket positions do not borrow method arguments or l
     assert.deepEqual(labels(await h.complete(expression)), [], expression);
   }
   assert.deepEqual(h.native, [], "executable receivers never reach the inspector");
-  // An unresolved unquoted prefix can trigger the normal first-character
-  // LSP retry. Every request must still remain source-only, not native.
-  assert.ok(h.requests.length >= 3 && h.requests.length <= 6);
-  assert.ok(h.requests.every(request => request.mode === "static"));
+  assert.deepEqual(h.requests.map(request => request.mode), ["static", "static", "static"]);
 });
 
 test("native-confirmed missing roots retain opt-in source completions from the current input", async () => {
@@ -853,12 +850,12 @@ test("source bracket routing counts individual nested delimiters", async () => {
 });
 
 
-test("structural inference failures skip prefix retries while pending analysis stays retryable", async () => {
+test("empty static results keep the full query while pending analysis stays retryable", async () => {
   for (const reason of ['receiver-unresolved', 'unresolved-dispatch', 'unsupported-context',
     'analysis-limit', 'inference-cycle', 'no-receiver-members', 'analysis-pending', undefined]) {
     const h = harness({ lspItems: { items: [], rConsoleStaticUnavailableReason: reason } });
     await h.complete('unknown_factory()$abc');
-    assert.equal(h.requests.length, reason === undefined ? 2 : 1, reason);
+    assert.equal(h.requests.length, 1, reason ?? 'no match');
     if (reason === 'analysis-pending') {
       await h.complete('unknown_factory()$abc');
       assert.equal(h.requests.length, 2, 'a later request retries pending analysis');
@@ -963,7 +960,7 @@ test('typed static candidates supply members and arguments without native annota
       label: 'alpha', insertText, kind: 4, role,
       // Display text is independent of a candidate's semantic role.
       detail: role === 'argument' ? 'parameter' : 'provider description',
-      range: { start: new Position(0, request.cursor - 2), end: request.contextPosition },
+      range: { start: new Position(0, request.cursor - 2), end: request.position },
     }] } }) });
     assert.deepEqual(labels(await h.complete(text)), [insertText], text);
   }
@@ -1011,7 +1008,7 @@ test('static choices preserve different edit ranges and package identities', asy
 test('inline members with edits that cannot be rebased request fresh provider results', async () => {
   const h = harness({ staticProvider: async request => ({ status: 'resolved', completion: { items: [{
     label: 'alpha', insertText: 'alpha'.slice(request.input.length - 'factory()$'.length), kind: 4, role: 'member',
-    range: { start: request.contextPosition, end: request.contextPosition },
+    range: { start: request.position, end: request.position },
   }] } }) });
   assert.deepEqual(labels(await h.complete('factory()$a')), ['lpha']);
   assert.deepEqual(h.lang.refineInlineCompletion(snapshot('factory()$al')), []);
@@ -1051,7 +1048,7 @@ test('unknown static contexts reach providers with full source and validated rep
       calls++;
       assert.equal(request.input, text);
       assert.equal(request.cursor, cursor);
-      assert.deepEqual(request.contextPosition, new Position(input.cursorRow, input.cursorCol));
+      assert.deepEqual(request.position, new Position(input.cursorRow, input.cursorCol));
       const range = { start: new Position(input.cursorRow, input.cursorCol - 2), end: new Position(input.cursorRow, input.cursorCol + 4) };
       return { status: 'resolved', completion: { items: [
         { label: 'column', insertText: 'column', kind: 4, role: 'member', range },
@@ -1166,19 +1163,24 @@ test('static edits are validated in recognized member, bracket and argument cont
   }
 });
 
-test('unknown signatures allow fuzzy expression retries while retaining parameter barriers', async () => {
+test('unknown signatures allow matching expressions without suggesting parameters or retrying', async () => {
   for (const text of ['g <- function(f) { f(qnrm', 'g <- function(f) { f(x = qnrm', 'obj$method(qnrm']) {
     let calls = 0;
-    const h = harness({ lspItems: () => ({
-      rConsoleArgumentsResolved: false,
-      rConsoleStaticUnavailableReason: text.startsWith('obj') ? 'method-arguments-unavailable' : 'receiver-unresolved',
-      items: ++calls === 1 ? [] : [
-        { label: 'qnorm', insertText: 'qnorm()', kind: 2 },
-        { label: 'qnrm_parameter', detail: 'parameter', kind: 5 },
-        { label: 'qnrm_value', detail: 'value for method', kind: 11 },
-      ],
-    }) });
-    assert.deepEqual(labels(await h.complete(text)), ['qnorm()'], text);
+    const h = harness({ lspItems: () => {
+      calls++;
+      return {
+        rConsoleArgumentsResolved: false,
+        rConsoleStaticUnavailableReason: text.startsWith('obj') ? 'method-arguments-unavailable' : 'receiver-unresolved',
+        items: [
+          { label: 'qnorm', insertText: 'qnorm()', kind: 2 },
+          { label: 'qnrm_parameter', detail: 'parameter', kind: 5 },
+          { label: 'qnrm_value', detail: 'value for method', kind: 11 },
+        ],
+      };
+    } });
+    assert.deepEqual(labels(await h.complete(text)), [], text);
+    assert.equal(calls, 1, text);
+    assert.deepEqual(labels(await h.complete(text.replace('qnrm', 'qnor'))), ['qnorm()'], text);
     assert.equal(calls, 2, text);
   }
   for (const reason of ['analysis-pending', 'analysis-limit', 'request-failed', 'document-unavailable']) {

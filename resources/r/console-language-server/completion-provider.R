@@ -2,7 +2,7 @@
 # Only inspect installed method metadata in the separate language-server process.
 # A class hint comes from a stored global binding: never evaluate a draft
 # receiver, an index expression, an extraction method, or a default value.
-console_subscript_completion <- function(params, workspace, uri, point) {
+console_subscript_completion <- function(params, workspace, uri) {
     klass <- params$rConsoleSubscriptClass
     if (!identical(params$rConsoleSubscriptOperator, "[") ||
         !is.character(klass) || length(klass) != 1L || is.na(klass) ||
@@ -17,8 +17,7 @@ console_subscript_completion <- function(params, workspace, uri, point) {
 
     pkg <- if (identical(klass, "data.table")) "data.table" else "base"
     method <- paste0("[.", klass)
-    installed_formals <- tryCatch(languageserver:::call_with_optional_uri(
-        workspace$get_formals, method, pkg, exported_only = FALSE, uri = uri),
+    installed_formals <- tryCatch(workspace$get_formals(method, pkg, exported_only = FALSE, uri = uri),
         error = function(e) NULL)
     parameters <- list()
     if (is.pairlist(installed_formals) && length(installed_formals) <= 128L) {
@@ -29,9 +28,7 @@ console_subscript_completion <- function(params, workspace, uri, point) {
         })
         # Receiver fills the method's x formal. Each bracket slot after it is
         # inert syntax, including positional slots left blank by the user.
-        parameters <- console_valid_argument_items(parameters, c(list(""), tags),
-            list(token = method, package = pkg, accessor = ":::"), uri, workspace, point,
-            signature = signature)
+        parameters <- console_valid_argument_items(parameters, c(list(""), tags), signature)
     }
 
     specials <- list()
@@ -69,9 +66,8 @@ console_static_unavailable_reason <- function(resolved) {
 # Native completion is not validated against console-specific binding,
 # argument and receiver constraints until the supplement succeeds. On failure
 # discard candidates and metadata; a later request can retry.
-console_unverified_completion <- function(reply, params, reason = "request-failed") {
+console_unverified_completion <- function(reply, reason = "request-failed") {
     reply$result <- list(items = list(), isIncomplete = TRUE,
-        rConsoleRuntimeOnly = !isTRUE(params$rConsoleStaticAnalysis),
         rConsoleMemberResolved = FALSE, rConsoleArgumentsResolved = FALSE,
         rConsoleStaticUnavailableReason = reason)
     reply
@@ -82,12 +78,11 @@ console_supplement_completion <- function(reply, self, params) {
     uri <- languageserver:::uri_escape_unicode(textDocument$uri)
     workspace <- self$get_workspace(uri)
     document <- workspace$documents$get(uri)
-    if (is.null(document)) return(console_unverified_completion(reply, params, "document-unavailable"))
+    if (is.null(document)) return(console_unverified_completion(reply, "document-unavailable"))
     if (is.null(reply$result)) reply$result <- list(items = list(), isIncomplete = FALSE)
 
     point <- document$from_lsp_position(params$position)
     static_analysis <- isTRUE(params$rConsoleStaticAnalysis)
-    reply$result$rConsoleRuntimeOnly <- !static_analysis
     if (static_analysis && !is.null(params$rConsoleOpaqueFunction) &&
         !isTRUE(tryCatch(console_source_overrides_opaque(params$rConsoleOpaqueFunction,
             uri, workspace, document, params$rConsoleOpaqueFunctionPosition), error = function(e) FALSE))) {
@@ -104,7 +99,7 @@ console_supplement_completion <- function(reply, self, params) {
         identical(item$data$type, "member") && is.null(item$data$parameter), logical(1)))
     if (static_analysis && has_members) {
         reply$result$rConsoleMemberResolved <- TRUE
-    } else if (static_analysis) {
+    } else if (static_analysis && !length(reply$result$items)) {
         cursor <- if (exists("member_cursor", asNamespace("languageserver"), inherits = FALSE) &&
             exists("member_resolve_cursor", asNamespace("languageserver"), inherits = FALSE))
             languageserver:::member_cursor(document, point) else NULL
@@ -120,14 +115,6 @@ console_supplement_completion <- function(reply, self, params) {
         reply$result$rConsoleStaticUnavailableReason <- reason
     }
 
-    if (!static_analysis && (!is.null(params$rConsoleCall) || !is.null(params$rConsoleDataObject) || isTRUE(params$rConsolePipe)) &&
-        is.character(params$rConsoleParseSuffix) && length(params$rConsoleParseSuffix) == 1L &&
-        (nzchar(params$rConsoleParseSuffix) || !is.null(params$rConsoleParseInsertion))) {
-        previous_parse <- document$parse_data
-        on.exit(document$update_parse_data(previous_parse), add = TRUE)
-        document$update_parse_data(console_completion_parse(uri, document, params$rConsoleParseSuffix, params$rConsoleParseInsertion))
-    }
-
     if (static_analysis && is.character(params$rConsoleDataObject) && length(params$rConsoleDataObject) == 1L) {
         root <- tryCatch(str2lang(params$rConsoleDataObject), error = function(e) NULL)
         while (is.call(root) && is.symbol(root[[1L]]) && as.character(root[[1L]]) %in% c("$", "@", "[[")) root <- root[[2L]]
@@ -139,8 +126,7 @@ console_supplement_completion <- function(reply, self, params) {
     }
 
     call <- console_call_identity(params$rConsoleCall)
-    member_arguments <- any(vapply(reply$result$items, function(item)
-        identical(item$data$type, "member") && !is.null(item$data$parameter), logical(1)))
+    member_arguments <- any(vapply(reply$result$items, console_is_member_argument, logical(1)))
     native_arguments <- member_arguments || any(vapply(reply$result$items, function(item)
         isTRUE(item$data$type %in% c("s3_parameter", "s3_argument_value")), logical(1)))
     member_call <- !is.null(call) && call$accessor %in% c("$", "@")
@@ -152,7 +138,8 @@ console_supplement_completion <- function(reply, self, params) {
         isTRUE(params$rConsoleRuntimeArgumentsRefused))
     native_signature <- if (native_arguments) console_native_signature(reply$result$items, uri) else NULL
     native_member <- static_analysis && member_call && member_arguments && !is.null(native_signature) &&
-        is.null(source_root) && !runtime_method_evidence && !identical(method_root, "")
+        !isTRUE(source_root$unknown) && (!runtime_method_evidence || isTRUE(source_root$source_binding)) &&
+        !identical(method_root, "")
     member_source <- if (static_analysis && member_call && !native_member)
         console_member_function(uri, workspace, document, point, method_root, source_root) else NULL
     # Only an editable source binding can supersede a verified live signature
@@ -186,26 +173,31 @@ console_supplement_completion <- function(reply, self, params) {
     if (!is.null(runtime)) {
         source <- runtime
         reply$result$rConsoleWorkspaceFunction <- TRUE
+    } else if (is.null(source) && !is.null(params$rConsoleRuntimeSignature)) {
+        # A truncated workspace signature still identifies a live binding.
+        source <- list(unknown = TRUE)
     }
     # Cached workspace signatures override package inference; unsubmitted source
     # definitions have precedence only in the opt-in static analysis mode.
     native_arguments <- native_arguments && is.null(source)
-    signature <- if (!is.null(source)) console_source_signature(source, uri) else NULL
+    parameters <- if (source_is_static && !member_call) {
+        Filter(function(item) identical(item$data$type, "parameter") &&
+            identical(item$data$uri, uri) && identical(item$data$funct, call$token), reply$result$items)
+    } else list()
+    signature <- if (!is.null(source)) console_source_signature(source, uri, parameters) else NULL
     if (source_is_static) reply$result$rConsoleLocalFunction <- TRUE
     if (native_arguments) {
         reply$result$rConsoleNativeArguments <- TRUE
         signature <- native_signature
-    }
-    # Prefix filtering, value matching and argument validation share one full
-    # lookup from the native provider within this request. Never retain a live
-    # receiver signature across requests or substitute a global for a method.
-    argument_signature <- function() {
-        if (is.null(signature) && !is.null(call) && !member_call && is.null(source)) {
-            signature <<- languageserver:::arg_completion(uri, workspace, point, "", call$token,
-                call$package, exported_only = call$accessor != ":::")
-            attr(signature, "known_signature") <<- length(signature) > 0L
+        # Member completions carry their signature in data. Keep the same
+        # parameter presentation as console and package functions.
+        if (member_arguments) {
+            reply$result$items <- console_member_parameters(reply$result$items, signature,
+                params$rConsoleArgumentTags, document$detect_token(point, forward = FALSE)$token)
         }
-        signature
+    }
+    if (!is.null(call) && !member_call && !native_arguments && is.null(source)) {
+        signature <- console_package_signature(reply$result, call, document, point, uri, workspace)
     }
     if (member_call || source_is_static) {
         reply$result$rConsoleArgumentsResolved <- !is.null(signature)
@@ -220,46 +212,65 @@ console_supplement_completion <- function(reply, self, params) {
     } else if (!native_arguments && !is.null(call) && (!member_call || !is.null(source))) {
         detected <- document$detect_call(point)
         value_mode <- is.character(params$rConsoleArgument) && length(params$rConsoleArgument) == 1L
-        if (!is.null(source) || value_mode || !identical(call$token, detected$token) ||
-            !identical(call$package, detected$package) ||
-            !identical(call$accessor, detected$accessor)) {
+        same_call <- identical(call$token, detected$token) && identical(call$package, detected$package) &&
+            identical(call$accessor, detected$accessor)
+        if (!is.null(source) || value_mode || !same_call) {
             # Resolve parameters with the same workspace/provider as ordinary
             # completion, using the lexer-selected head without rewriting code
             # or evaluating the user's function or argument expressions.
             token <- if (value_mode) params$rConsolePrefix else document$detect_token(point, forward = FALSE)$token
-            arguments <- if (!is.null(source)) {
-                parameters <- if (!value_mode) Filter(function(item) languageserver:::match_with(item$label, token), signature) else list()
+            parameters <- if (!value_mode) Filter(function(item) languageserver:::match_with(item$label, token), signature)
+            if (!is.null(source)) {
+                # The protocol cannot accept live formals. Use the package's
+                # own literal extractor and item builder for these signatures.
                 values <- unlist(lapply(names(source$formals), function(name) {
-                    defaults <- console_default_values(source$formals[[name]])
-                    if (is.null(defaults)) return(list())
-                    lapply(defaults[languageserver:::match_with(defaults, token)], function(value) {
-                        list(label = value, kind = languageserver:::CompletionItemKind$Value,
-                            detail = paste0("value for ", name), insertText = encodeString(value, quote = '\"'))
-                    })
-                }), recursive = FALSE)
-                c(parameters, values)
-            } else c(
-                if (!value_mode) Filter(function(item) languageserver:::match_with(item$label, token), argument_signature()),
-                languageserver:::arg_value_completion(uri, workspace, document, point, token,
-                    call$token, call$package, exported_only = call$accessor != ":::")
-            )
+                    languageserver:::argument_value_items(
+                        languageserver:::extract_default_values(source$formals[[name]]),
+                        call$token, NULL, name, token, uri)
+                }), recursive = FALSE, use.names = FALSE)
+            } else {
+                # Quoted values and lexer-recovered calls can lack native choices.
+                values <- if (same_call) console_package_items(reply$result, call, "argument_value")
+                if (!length(values)) values <- languageserver:::arg_value_completion(uri, workspace,
+                    document, point, token, call$token, call$package, exported_only = call$accessor != ":::")
+            }
+            arguments <- c(parameters, values)
             if (value_mode) {
-                value_signature <- argument_signature()
-                name <- console_value_argument(vapply(value_signature, console_argument_name, character(1)),
+                name <- console_value_argument(vapply(signature, console_argument_name, character(1)),
                     params$rConsoleArgument, params$rConsoleValueTags)
                 arguments <- Filter(function(item) nzchar(name) && identical(item$detail, paste0("value for ", name)), arguments)
+                # 0.3.22 supplies package names without quoted-string edits.
+                # Use its own inventory only for a matched loader parameter.
+                if (is.null(source) && identical(params$rConsolePackageLoader, "quoted") &&
+                    !exists("completion_quoted_packages", asNamespace("languageserver"), inherits = FALSE) &&
+                    name %in% switch(call$token, library = c("package", "help"),
+                        p_load = c("...", "char"), "package") && grepl("^[[:alnum:].]*$", token))
+                    arguments <- c(arguments, languageserver:::package_completion(token))
             }
-            other <- Filter(function(item) !console_is_argument_item(item), reply$result$items)
-            items <- c(arguments, other)
-            nmax <- languageserver:::lsp_settings$get("max_completions")
-            reply$result$items <- head(items, nmax)
-            reply$result$isIncomplete <- isTRUE(reply$result$isIncomplete) || length(items) > nmax
+            # A local or live function named like a loader owns its choices.
+            # Preserve ordinary namespace suggestions in expression positions.
+            shadowed_loader <- !is.null(source) && !is.null(params$rConsolePackageLoader)
+            other <- Filter(function(item) !console_is_argument_item(item) &&
+                !(shadowed_loader && identical(item$data$type, "package") && !endsWith(item$label, "::")),
+                reply$result$items)
+            reply$result$items <- c(arguments, other)
+        }
+    }
+    # Bound per-candidate argument matching even for a large restored signature.
+    if (!is.null(call)) {
+        nmax <- languageserver:::lsp_settings$get("max_completions")
+        if (length(reply$result$items) > nmax) {
+            reply$result$items <- head(reply$result$items, nmax)
+            reply$result$isIncomplete <- TRUE
         }
     }
     # Validate each proposed name using R's matching rules. Positional values,
     # partial tags and pipe insertion can make an otherwise unused name invalid.
-    if (!isTRUE(source$unknown) && ((!native_arguments && (!member_call || !is.null(source))) || !is.null(signature))) reply$result$items <- console_valid_argument_items(reply$result$items,
-        params$rConsoleArgumentTags, call, uri, workspace, point, argument_signature())
+    if (!is.null(call) && !is.null(params$rConsoleArgumentTags) && !isTRUE(source$unknown) &&
+        (!native_arguments || !is.null(signature))) {
+        reply$result$items <- console_valid_argument_items(reply$result$items,
+            params$rConsoleArgumentTags, signature)
+    }
     if (isTRUE(attr(reply$result$items, "arguments_exhausted"))) {
         reply$result$rConsoleArgumentsExhausted <- TRUE
         reply$result$items <- list()
@@ -267,17 +278,16 @@ console_supplement_completion <- function(reply, self, params) {
     }
     if (!static_analysis && !is.null(params$rConsoleSubscriptClass)) {
         reply$result$items <- c(reply$result$items,
-            console_subscript_completion(params, workspace, uri, point))
+            console_subscript_completion(params, workspace, uri))
     }
-    if (isTRUE(params$rConsolePipe)) {
-        token <- params$rConsolePrefix
+    if (isTRUE(params$rConsoleEmptyPipe)) {
+        # With no token, ordinary LSP completion omits workspace functions.
         nmax <- languageserver:::lsp_settings$get("max_completions")
-        scope <- languageserver:::scope_completion(uri, workspace, token, point, TRUE, nmax)
-        symbols <- languageserver:::workspace_completion(workspace, token, snippet_support = TRUE, limit = nmax, uri = uri)
-        candidates <- c(scope, symbols)
+        symbols <- languageserver:::workspace_completion(workspace, "", snippet_support = TRUE, limit = nmax, uri = uri)
+        candidates <- c(reply$result$items, symbols)
         functions <- Filter(function(item) identical(item$kind, languageserver:::CompletionItemKind$Function), candidates)
         reply$result$items <- head(functions, nmax)
-        reply$result$isIncomplete <- length(functions) > nmax || isTRUE(attr(scope, "truncated")) ||
+        reply$result$isIncomplete <- length(functions) > nmax ||
             isTRUE(attr(symbols, "truncated")) ||
             isTRUE(reply$result$isIncomplete)
     }
@@ -288,6 +298,12 @@ console_supplement_completion <- function(reply, self, params) {
 # re-enter this handler; the proxy changes only delivery of the final response.
 console_native_completion <- server$request_handlers[["textDocument/completion"]]
 server$request_handlers[["textDocument/completion"]] <- function(self, id, params) {
+    # Runtime documents already mask unsubmitted definitions. Ordinary
+    # completions need no console validation, scheduling or reply proxy.
+    if (!isTRUE(params$rConsoleStaticAnalysis) && is.null(params$rConsoleCall) &&
+        is.null(params$rConsoleSubscriptClass) && !isTRUE(params$rConsoleEmptyPipe)) {
+        return(console_native_completion(self, id, params))
+    }
     if (isTRUE(params$rConsoleStaticAnalysis)) {
         uri <- languageserver:::uri_escape_unicode(params$textDocument$uri)
         document <- self$get_workspace(uri)$documents$get(uri)
@@ -308,7 +324,7 @@ server$request_handlers[["textDocument/completion"]] <- function(self, id, param
                 # Do not log exceptions containing user source. Even logging
                 # failure must not prevent delivery of the safe response.
                 try(languageserver:::logger$info("console completion supplement failed"), silent = TRUE)
-                console_unverified_completion(reply, params)
+                console_unverified_completion(reply)
             })
         }
         self$deliver(reply)

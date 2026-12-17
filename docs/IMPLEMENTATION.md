@@ -796,6 +796,19 @@ completion uses the live session and installed package metadata. Unsubmitted
 definitions are masked in the language-server document while cursor positions
 are preserved. Recent Input remains available as a text source in both modes.
 
+Both modes use `textDocument/completion` with `languageserver` 0.3.22 or later.
+The server owns syntax recovery, lexical scope, package candidates, callable
+snippets and replacement ranges. The console passes unfinished calls and pipes
+through unchanged in the projected document. For an empty pipe target, the
+adapter adds workspace functions to the server's scope candidates.
+
+The console checks argument names against the full signature with R's
+`match.call`, including supplied tags, positional arguments and pipe input.
+It reuses native parameter items, literal choices and method signatures when
+they identify the requested callable. The adapter consults provider metadata
+for missing formals, live signatures and receiver identity. It uses the
+server's literal extraction rules for stored defaults without evaluating them.
+
 With static analysis enabled, the language server also infers symbols, arguments
 and members from editable input. It receives the full document and cursor through
 a provider contract, with a guarded resolver for current stored bindings. The
@@ -822,16 +835,17 @@ search paths, schemas and available signatures; typing does not request member
 inspection through `sess`.
 
 Guarded reads are bounded by count, source size and deadline, and cached only for
-one request and its prefix retry. Input, document, runtime, package or session
+one request. Input, document, runtime, package or session
 changes invalidate outstanding results. Provider outcomes distinguish resolved,
 empty, unresolved and pending analysis. Pending work can be retried on a later
 request; unavailable evidence cannot authorize candidates. Cancellation propagates
 to language-server requests and expires the provider's binding access.
 
 Native syntax recovery, lexical scope, callable inference and package catalog
-limits determine which source suggestions are available. Computed multidimensional
-subscripts and some quoted-index members remain unsupported by the compatibility
-adapter or installed provider. Virtual properties require published schema or
+limits determine which source suggestions are available. With 0.3.23, a quoted
+`[[` member can carry an edit covering the entire key, including its quotes.
+Computed multidimensional subscripts remain limited by the installed provider.
+Virtual properties require published schema or
 source evidence. Inference gaps return no receiver-specific suggestions. The
 console retains native inference diagnostics and avoids executing a receiver to
 obtain missing information. Completion logs use fixed, concise reasons without
@@ -842,12 +856,14 @@ including submitted code or object names.
 `r.console.completionUI` selects `quickPick` (the default) or `inline`. Both use
 the same candidates, matching, groups and insertion rules. Function arguments
 receive selection priority once available; explicit user selections survive
-refreshes. Matching ranks exact, prefix and contiguous matches ahead of
-subsequence matches. Eligible queries can broaden a prefix once for local fuzzy
-matching.
+refreshes. Matching is case-insensitive and requires the typed
+characters to appear consecutively. Symbol suggestions rank exact matches
+first, then prefixes, then matches within the name.
 
-Quick Pick supports asynchronous initial results and search refinement. Each
-picker owns cancellation and validates replies against its current query. Clearing
+Quick Pick supports asynchronous initial results and search refinement. Typing
+`stats::lm` in an open picker searches the `stats` namespace for `lm` and keeps
+`stats::` in the displayed result and the accepted edit. Each picker owns
+cancellation and validates replies against its current query. Clearing
 a search restores a complete baseline or requests the original input again.
 Provider edits are composed with the preview and checked against the original
 buffer, including quoted prefixes and multiline suffixes.
@@ -858,7 +874,10 @@ contexts can trigger earlier. Tab accepts a selection. Enter also accepts it whe
 `inlineCompletion.acceptOnEnter` is enabled, otherwise Enter submits input. Stale
 visible results request a refresh before acceptance. Escape dismisses the list.
 Accepting a function preserves an existing argument list and can trigger argument
-suggestions in typing mode.
+suggestions in typing mode. With either inline trigger, accepting a package edit
+ending in `::` opens the package's exports automatically. Quick Pick waits for
+another explicit request. A package name in a loader argument keeps the
+provider's bare or quoted spelling.
 
 The transient panel follows the input caret, terminal width, Unicode display-cell
 widths and configured suggestion colors. Keyboard navigation, group buttons,
@@ -875,7 +894,9 @@ A temporary LSP workspace avoids project indexing. In-memory `r-console://`
 documents hold editable input; diagnostics are disabled. A silent initial
 completion prepares caches. Static mode also prepares attached-package metadata
 through a namespace-only document, leaving metadata construction and limits to
-`languageserver`.
+`languageserver`. Version 0.3.23 handles virtual document closure and pending
+request cancellation directly. The 0.3.22 adapter handles closing documents
+without a filesystem path.
 
 Windows uses authenticated loopback TCP; Unix follows `r.lsp.use_stdio`. TCP peers
 prove possession of a per-process secret with HMAC-SHA256 and fresh nonces before
