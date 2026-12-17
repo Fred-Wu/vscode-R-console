@@ -3,8 +3,10 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { pipeline } = require("node:stream/promises");
 const { test } = require("node:test");
 const vm = require("node:vm");
+const { ZipFile } = require("yazl");
 // Mocha, used by @vscode/test-cli, supplies the YAML parser.
 const yaml = require("js-yaml");
 
@@ -210,6 +212,8 @@ test("attestation follows every existing publication path and preserves runtime 
     }
   }
   const names = job.steps.map((entry) => entry.name);
+  assert.equal(step("Install dependencies").run, "npm ci --ignore-scripts");
+  assert.ok(names.indexOf("Install dependencies") < names.indexOf("Restore sidecar from previous release"));
   assert.ok(names.indexOf("Restore sidecar from previous release") < names.indexOf("Package extension"));
   assert.ok(names.indexOf("Verify bundled sidecar") < names.indexOf("Attest sidecar build provenance"));
   assert.ok(names.indexOf("Package extension") < names.indexOf("Attest VSIX build provenance"));
@@ -265,9 +269,27 @@ test("all six targets build fresh when the runtime version changes", (t) => {
   }
 });
 
-test("reuse verifies the selected release and target, then the original sidecar before staging", (t) => {
+const runtimeBytes = Buffer.from([0x4d, 0x5a, 0, 0xff, 0x0d, 0x0a, 0x1a]);
+
+async function writeVsix(file, target, binary, mode) {
+  const zip = new ZipFile();
+  const platform = mode === "wrong-target" ? "other" : target;
+  if (mode !== "manifest-failure") {
+    zip.addBuffer(Buffer.from(`<Identity TargetPlatform="${platform}" />`), "extension.vsixmanifest");
+  }
+  const entry = `extension/bundled/bin/${binary}`;
+  if (mode !== "extraction-failure") zip.addBuffer(runtimeBytes, entry);
+  if (mode === "duplicate") zip.addBuffer(runtimeBytes, entry);
+  zip.addBuffer(Buffer.from("unrelated"), `extension/other/${binary}`);
+  const written = pipeline(zip.outputStream, fs.createWriteStream(file));
+  zip.end();
+  await written;
+}
+
+test("reuse verifies the selected release and target, then the original sidecar before staging", async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-reuse-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.symlinkSync(path.join(root, "scripts"), path.join(directory, "scripts"), "junction");
   fs.mkdirSync(path.join(directory, "sidecar/pty-host"), { recursive: true });
   const versions = Object.fromEntries(job.strategy.matrix.include.map(({ target }) => [target, "0.2.13"]));
   fs.writeFileSync(path.join(directory, "sidecar/pty-host/runtime-versions.json"), JSON.stringify(versions));
@@ -301,43 +323,26 @@ test("reuse verifies the selected release and target, then the original sidecar 
           [[ "$3" == v0.6.2 && "$4" == --pattern && "$5" == "vsc-r-console-0.6.2-$TARGET.vsix" ]] || return 91
           echo download >> "$TRACE"
           [[ "$MODE" != download-failure ]] || return 1
-          printf 'package' > ".restore-sidecar/$5" ;;
+          cp fixture.vsix ".restore-sidecar/$5" ;;
         'attestation verify')
           case "$3" in
             *.vsix)
+              [[ ! -e ".restore-sidecar/$EXECUTABLE" ]] || return 92
               [[ "$*" == "attestation verify .restore-sidecar/vsc-r-console-0.6.2-$TARGET.vsix --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/v0.6.2 --source-digest $PREVIOUS_COMMIT --deny-self-hosted-runners" ]] || return 92
               echo verify-vsix >> "$TRACE"
               [[ "$MODE" != vsix-failure ]] || return 1 ;;
             *)
               [[ "$*" == "attestation verify .restore-sidecar/$EXECUTABLE --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --deny-self-hosted-runners" ]] || return 92
-              [[ "$(cat "$3")" == runtime ]] || return 92
+              [[ -s "$3" && ! -e "bundled/bin/$EXECUTABLE" ]] || return 92
               echo verify-sidecar >> "$TRACE"
               [[ "$MODE" != sidecar-failure ]] || return 1 ;;
           esac ;;
         *) return 91 ;;
       esac
     }
-    unzip() {
-      [[ "$1" == -p && "$2" == ".restore-sidecar/vsc-r-console-0.6.2-$TARGET.vsix" ]] || return 93
-      case "$3" in
-        extension.vsixmanifest)
-          echo manifest >> "$TRACE"
-          [[ "$MODE" != manifest-failure ]] || return 1
-          if [[ "$MODE" == wrong-target ]]; then
-            printf '<Identity TargetPlatform="other" />'
-          else
-            printf '<Identity TargetPlatform="%s" />' "$TARGET"
-          fi ;;
-        "extension/bundled/bin/$EXECUTABLE")
-          echo extract >> "$TRACE"
-          [[ "$MODE" != extraction-failure ]] || return 1
-          printf runtime ;;
-        *) return 93 ;;
-      esac
-    }
     ${step("Restore sidecar from previous release").run}
   `;
-  const verified = ["download", "verify-vsix", "manifest", "extract", "verify-sidecar"];
+  const verified = ["download", "verify-vsix", "verify-sidecar"];
   const modes = [
     ["reuse", 0, true, verified],
     ["tag-reuse", 0, true, verified],
@@ -349,9 +354,10 @@ test("reuse verifies the selected release and target, then the original sidecar 
     ["workflow-failure", 1, false, []],
     ["download-failure", 1, false, ["download"]],
     ["vsix-failure", 1, false, ["download", "verify-vsix"]],
-    ["manifest-failure", 1, false, ["download", "verify-vsix", "manifest"]],
-    ["wrong-target", 1, false, ["download", "verify-vsix", "manifest"]],
-    ["extraction-failure", 1, false, ["download", "verify-vsix", "manifest", "extract"]],
+    ["manifest-failure", 1, false, ["download", "verify-vsix"]],
+    ["wrong-target", 1, false, ["download", "verify-vsix"]],
+    ["extraction-failure", 1, false, ["download", "verify-vsix"]],
+    ["duplicate", 1, false, ["download", "verify-vsix"]],
     ["sidecar-failure", 1, false, verified],
   ];
   for (const target of Object.keys(versions)) {
@@ -364,6 +370,7 @@ test("reuse verifies the selected release and target, then the original sidecar 
       fs.rmSync(path.join(directory, ".restore-sidecar"), { recursive: true, force: true });
       fs.writeFileSync(output, "");
       fs.writeFileSync(trace, "");
+      await writeVsix(path.join(directory, "fixture.vsix"), target, binary, mode);
       const result = spawnSync(bash, ["-e", "-o", "pipefail", "-c", script], {
         cwd: directory, encoding: "utf8",
         env: { ...process.env, MODE: mode, TARGET: target, EXECUTABLE: binary,
@@ -377,7 +384,8 @@ test("reuse verifies the selected release and target, then the original sidecar 
       assert.equal(fs.readFileSync(output, "utf8").trim(), `restored=${restored}`, label);
       assert.deepEqual(fs.readFileSync(trace, "utf8").trim().split(/\r?\n/).filter(Boolean), expectedTrace, label);
       assert.equal(fs.existsSync(staged), restored, label);
-      if (restored) assert.equal(fs.readFileSync(staged, "utf8"), "runtime", label);
+      assert.equal(fs.existsSync(path.join(directory, ".restore-sidecar", binary)), mode === "sidecar-failure", label);
+      if (restored) assert.deepEqual(fs.readFileSync(staged), runtimeBytes, label);
     }
   }
 });
