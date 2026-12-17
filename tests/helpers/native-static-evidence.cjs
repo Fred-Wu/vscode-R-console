@@ -20,7 +20,8 @@ function nativeStaticEvidence(marked, scopePrefix) {
     workspace <- list(member_metadata = collections::dict())
     location <- languageserver:::member_call_location(document, point, symbols = TRUE)
     symbol <- if (!is.null(location)) languageserver:::member_symbol(uri, workspace, document, location)
-    result <- list(signature = symbol$signature)
+    result <- list(signature = symbol$signature,
+        memberCursor = !is.null(languageserver:::member_cursor(document, point)))
     if (!is.null(inputs$scopePrefix)) {
       workspace <- languageserver:::Workspace$new(tempdir())
       workspace$documents$set(uri, document)

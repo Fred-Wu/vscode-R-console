@@ -4,14 +4,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { createConsoleLsp, waitFor, waitForVerifiedInventory } = require("./helpers/console-lsp.cjs");
+const { createConsoleLsp, isPackage, waitFor, waitForVerifiedInventory } = require("./helpers/console-lsp.cjs");
 const loadSource = require("./helpers/load-source.cjs");
 const { staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
-
-// 0.3.23 distinguishes a package's identity from its namespace insertion.
-function isPackage(item, name) {
-  return item.data?.type === "package" && (item.data.matching_name ?? item.label) === name;
-}
 
 test("real R receives the full query once and completes only consecutive matches", { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }

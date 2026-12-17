@@ -11,7 +11,6 @@ const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 const { runRJson } = require("./helpers/run-r-json.cjs");
-const languageserver023 = runRJson('cat(jsonlite::toJSON(packageVersion("languageserver") >= "0.3.23", auto_unbox = TRUE))');
 const { nativeStaticEvidence } = require("./helpers/native-static-evidence.cjs");
 const { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspSocketAuth.ts");
@@ -225,7 +224,7 @@ test("real language-server field and method edits preserve control characters in
 });
 
 test("typing and accepting package functions opens real argument suggestions without another keystroke", { timeout: 90000 }, async t => {
-  const { createConsoleLsp } = require("./helpers/console-lsp.cjs");
+  const { createConsoleLsp, packageCompletionEdit } = require("./helpers/console-lsp.cjs");
   const { createTerminal } = require("./helpers/inline-terminal.cjs");
   const { client } = createConsoleLsp(t);
   // The helper's host adapter returns protocol kinds; emulate VS Code's enum
@@ -308,10 +307,11 @@ test("typing and accepting package functions opens real argument suggestions wit
     terminal.lang.cancelCompletion();
   }
 
-  // Follow the installed provider's edit. A package in an expression opens
-  // its exports on 0.3.23, while a package argument stays a bare name.
+  // An assignment requests the full expression provider even during indexing.
+  const expression = "x <- stat";
+  const packageEdit = await packageCompletionEdit(client, expression, "stats");
   for (const [typed, inserted, trigger = "typing"] of [
-    ...(languageserver023 ? [["stat", "stats::"], ["stat", "stats::", "tab"]] : []),
+    [expression, packageEdit], [expression, packageEdit, "tab"],
     ["library(package = stat", "stats"],
     ['library(package = "stat', "stats"],
     ['library("stat', "stats"],
@@ -329,7 +329,8 @@ test("typing and accepting package functions opens real argument suggestions wit
     assert.equal(terminal.inputState.text, typed.slice(0, -4) + inserted);
     if (inserted === "stats::") {
       // An unfiltered namespace list can be truncated before lm.
-      await waitFor(() => choices().some(item => item.snapshotInput === "stats::"), "namespace popup after accepting stats::");
+      await waitFor(() => choices().some(item => item.snapshotInput === terminal.inputState.text),
+        "namespace popup after accepting stats::");
       terminal.applyKeyAction({ type: "text", text: "lm" });
       await waitFor(() => choices().some(item => item.insertText === "lm()"), "filter the namespace popup");
     }
@@ -1651,13 +1652,14 @@ test("sess literal choices use native extraction without evaluating defaults", {
 
 test("native member inference owns edits, callable snippets and empty source objects", { timeout: 90000 }, async t => {
   const { client } = require('./helpers/console-lsp.cjs').createConsoleLsp(t);
+  const quoted = 'make_data <- function() list(alpha = 1)\nmake_data()[["al│old"]]';
   for (const [marked, expected] of [
     ['obj <- list(alpha = 1, beta = 2)\nobj$al│pha', ['alpha']],
     ['obj <- list()\nobj$│', []],
     ['obj <- list(alpha = 1)\nobj$missing│', []],
     ['obj <- list(`fun$1` = function(x) NULL)\nobj$fu│', ['`fun$1`()']],
     ['obj <- list(fun = function(x) NULL)\nobj$fu│n(123)', ['fun']],
-    ...(languageserver023 ? [['make_data <- function() list(alpha = 1)\nmake_data()[["al│old"]]', ['"alpha"']]] : []),
+    [quoted, nativeStaticEvidence(quoted).memberCursor ? ['"alpha"'] : []],
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const before = text.slice(0, cursor).split('\n');
@@ -1697,6 +1699,7 @@ test("native member inference owns edits, callable snippets and empty source obj
 
 test("static completion explains missing source and unresolved accessors using native inference evidence", { timeout: 90000 }, async t => {
   const { client } = require('./helpers/console-lsp.cjs').createConsoleLsp(t);
+  const quoted = 'make_object()[["se';
   const definition = [
     'probe <- new.env(parent = emptyenv())',
     'probe$calls <- 0L',
@@ -1710,7 +1713,7 @@ test("static completion explains missing source and unresolved accessors using n
     [definition + '\nmake_object()$inner$', undefined, true, ['secret']],
     ['obj <- list()\nobj$', undefined, true, []],
     ['obj <- list(alpha = 1)\nobj$missing', undefined, true, []],
-    ['make_object()[["se', languageserver023 ? 'receiver-unresolved' : 'unsupported-context', false, []],
+    [quoted, nativeStaticEvidence(quoted + '│').memberCursor ? 'receiver-unresolved' : 'unsupported-context', false, []],
     ['again <- function() again()\nagain()$', 'analysis-limit', false, []],
   ]) {
     const lines = text.split('\n'), line = lines.at(-1);
@@ -2225,7 +2228,7 @@ test("subscript symbols and fields come from the real language server", { timeou
       { line: row, character: col }, undefined, lines.slice(0, row));
   };
   for (const [marked, insertion] of [['DT[, fca│]', 'fcase()'], ['df[, mea│]', 'mean()']]) {
-    // 0.3.23 can publish a partial list while attached namespaces load.
+    // The server can publish a partial list while attached namespaces load.
     // Repeat the same request only while the provider advertises more results.
     const hasFunction = entries => entries.some(e => e.kind === 2 && e.insertText === insertion);
     const deadline = Date.now() + 10000;

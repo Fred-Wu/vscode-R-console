@@ -161,6 +161,23 @@ function createConsoleLsp(t, { libraries = [], afterResponse, cwd, args = ["--va
   return { client, instances, logs, complete };
 }
 
+// The server can add a namespace suffix to a package's label and edit.
+function isPackage(item, name) {
+  return item.data?.type === "package" && (item.data.matching_name ?? item.label) === name;
+}
+
+// Compare both frontends with the edit from their own running language server.
+async function packageCompletionEdit(client, expression, name) {
+  const result = await client.provideCompletionItems({ getText: () => expression },
+    { line: 0, character: expression.length });
+  const items = Array.isArray(result) ? result : result?.items;
+  const pkg = items?.find(item => isPackage(item, name));
+  assert.ok(pkg, `the server must offer the installed ${name} package for ${expression}`);
+  const edit = pkg.insertText ?? pkg.label;
+  assert.ok(edit === name || edit === name + "::", `unexpected package edit: ${edit}`);
+  return edit;
+}
+
 async function waitFor(predicate, label) {
   const deadline = Date.now() + 20000;
   while (!predicate()) {
@@ -181,4 +198,4 @@ async function waitForVerifiedInventory(client, predicate = () => true, label = 
   }, label);
 }
 
-module.exports = { createConsoleLsp, waitFor, waitForVerifiedInventory };
+module.exports = { createConsoleLsp, isPackage, packageCompletionEdit, waitFor, waitForVerifiedInventory };

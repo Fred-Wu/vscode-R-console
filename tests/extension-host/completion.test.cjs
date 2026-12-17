@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const loadSource = require("../helpers/load-source.cjs");
+const { packageCompletionEdit } = require("../helpers/console-lsp.cjs");
 const { nativeStaticEvidence } = require("../helpers/native-static-evidence.cjs");
 
 // Observe real Quick Picks alongside inline entries without invoking a
@@ -95,16 +96,15 @@ suite("Completion in the VS Code extension host", () => {
     let staticMode = false;
     const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
     try {
-      // Use the same R executable and startup files as the language client.
-      const namespaceEdit = require("node:child_process").execFileSync(process.env.R_TEST_EXECUTABLE || "R",
-        ["--silent", "--no-echo", "--no-save", "--no-restore", "-e",
-          'cat(if (packageVersion("languageserver") >= "0.3.23") "stats::" else "stats")'],
-        { encoding: "utf8", timeout: 15000 }).trim();
       for (staticMode of [false, true]) {
         const session = { search: ["package:stats", "package:base"], globalenv: {} };
         lang.updateSessionData(session);
-        // The 0.3.22 early runtime reply can contain only workspace symbols.
-        if (staticMode || namespaceEdit === "stats::") await complete("inline", "stat│", namespaceEdit);
+        // A standalone identifier can receive an early workspace-only reply.
+        const expression = "x <- stat";
+        const edit = await packageCompletionEdit(await lang.getCompletionProvider(), expression, "stats");
+        const items = await complete("inline", expression + "│", edit);
+        assert.ok(items.some(item => item.source === "lsp" && item.insertText === edit &&
+          item.replaceStart === "x <- ".length));
         for (const mode of ["inline", "Tab", "F7"]) {
           for (const marked of ["library(package = stat│)", 'library(package = "stat│old")',
             'library("stat│old")', "requireNamespace('stat│old')"]) {
