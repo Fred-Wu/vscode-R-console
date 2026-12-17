@@ -13,21 +13,28 @@ function isPackage(item, name) {
   return item.data?.type === "package" && (item.data.matching_name ?? item.label) === name;
 }
 
-test("real R supplies abbreviation candidates with correct replacement ranges", { timeout: 60000 }, async t => {
+test("real R receives the full query once and completes only consecutive matches", { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
   const completion = loadSource("src/Language/completion.ts", { vscode: {
     Position, Range: class {},
     CompletionItemKind: { Function: 3, Text: 1, Snippet: 15 },
   } });
-  const { client } = createConsoleLsp(t);
-  for (const query of ["rdcsv", "utils::rdcsv"]) {
+  const { client, instances } = createConsoleLsp(t);
+  for (const query of ["rdcsv", "utils::rdcsv", "read.cs", "utils::READ.cs"]) {
     const context = completion.getCompletionContext(query, query.length, query);
+    const requestCount = () => instances.flatMap(instance => instance.requests).filter(r => r.params?.position).length;
+    const before = requestCount();
     const entries = await completion.collectCompletionEntries(context, { getText: () => query },
       new Position(0, query.length), undefined, [], [], client);
+    assert.equal(requestCount() - before, 1, query);
+    if (query.endsWith("rdcsv")) {
+      assert.deepEqual(entries.map(item => item.label), [], query);
+      continue;
+    }
     const entry = entries.find(entry => entry.label === "read.csv");
     assert.ok(entry, query);
     const pick = completion.toCompletionPick(entry, context);
-    assert.equal(pick.replaceStart, query.indexOf("rdcsv"));
+    assert.equal(pick.replaceStart, query.lastIndexOf(":") + 1);
     assert.equal(pick.snapshotCursor, query.length);
     assert.match(pick.insertText, /^read\.csv\(/);
   }

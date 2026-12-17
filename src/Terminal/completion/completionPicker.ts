@@ -153,25 +153,14 @@ export async function pickCompletion({
         return;
       }
 
-      const refinesEmptyContext =
-        value.length > 0 &&
-        refinesBlankContext;
       setQuickPickItems(pick, sourceEntries, value);
-      if (sourceIncomplete || (refinedPrefix !== undefined && !value.startsWith(refinedPrefix)) ||
-          (refinedPrefix === undefined && context.kind !== "package" && !value.startsWith(context.prefix))) {
+      const needsQuery = refinedPrefix !== undefined
+        ? !value.startsWith(refinedPrefix)
+        : refinesBlankContext || (context.kind !== "package" && !value.startsWith(context.prefix));
+      if (sourceIncomplete || needsQuery) {
         refinedPrefix = value;
         const currentRequest = ++request;
         await requestRefinedEntries(value, currentRequest);
-        return;
-      }
-      if (refinesEmptyContext) {
-        if (refinedPrefix !== undefined && value.startsWith(refinedPrefix)) {
-          return;
-        }
-        refinedPrefix = [...value][0];
-        const currentRequest = ++request;
-        await requestRefinedEntries(refinedPrefix, currentRequest);
-        return;
       }
     };
     pick.onDidChangeValue(value => void changeValue(value).catch(() => undefined));

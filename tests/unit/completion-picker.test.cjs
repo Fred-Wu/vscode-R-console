@@ -65,10 +65,10 @@ test('member Quick Pick keeps exact matches selected across field and function g
   for (const operator of ['$', '@']) {
     for (const delayed of [false, true]) {
       for (const exactKind of [vscode.CompletionItemKind.Field, vscode.CompletionItemKind.Function]) {
-        const fuzzyKind = exactKind === vscode.CompletionItemKind.Field
+        const substringKind = exactKind === vscode.CompletionItemKind.Field
           ? vscode.CompletionItemKind.Function : vscode.CompletionItemKind.Field;
         const candidates = [
-          { label: 'alphabetagamma', insertText: 'alphabetagamma', source: 'session', kind: fuzzyKind },
+          { label: 'alphabetagamma', insertText: 'alphabetagamma', source: 'session', kind: substringKind },
           { label: 'beta', insertText: exactKind === 2 ? 'beta()' : 'beta', source: 'session', kind: exactKind },
         ];
         const expected = candidates[1].insertText;
@@ -213,6 +213,19 @@ test('refined staged results cannot replace newer queries or their final merge',
   cleared.resolve(entries(['cancelled']));
   await tick();
   assert.deepEqual(picker.labels(), [], 'clearing the query cancels staged and final replies');
+});
+
+test('a pasted Quick Pick query keeps the entire search and filters cached labels consecutively', async t => {
+  const calls = [];
+  const picker = await openPicker(t, '', entries([]), async context => {
+    calls.push(context.prefix);
+    return entries(['my_reading', 'm_e_a_n', 'previous_Mean', 'MEAN_value', 'mean']);
+  });
+  await picker.type('mean');
+  assert.deepEqual(picker.labels(), ['mean', 'MEAN_value', 'previous_Mean']);
+  await picker.type('meanv');
+  assert.deepEqual(picker.labels(), []);
+  assert.deepEqual(calls, ['mean']);
 });
 
 test('Quick Pick changing the first character refreshes a blank-context query', async t => {

@@ -121,7 +121,7 @@ test('provider lifetime closes pending reads and invalidates stale document resp
   const document = { version: 1, getText: () => 'factory()$' };
   const bindings = createGuardedBindingResolver(() => new Promise(resolve => { release = resolve; }));
   const request = { document, input: document.getText(), cursor: 10, position: { line: 0, character: 10 },
-    contextPosition: { line: 0, character: 10 }, bindings, requestScope: {} };
+    bindings };
   await requestStaticCompletion({ provideStaticCompletion: async r => {
     capability = r.bindings;
     pendingRead = r.bindings.resolve(query('factory'));
@@ -140,7 +140,7 @@ test('provider lifetime closes pending reads and invalidates stale document resp
     return { status: 'resolved-empty', completion: { items: [] } };
   } }, request);
   assert.equal(retryBinding.status, 'source');
-  assert.equal(retryBinding.source, 'function() list(secret=1)', 'prefix retries retain the shared snapshot');
+  assert.equal(retryBinding.source, 'function() list(secret=1)', 'the original resolver still owns its snapshot');
   const stale = await requestStaticCompletion({ provideStaticCompletion: async () => {
     document.version++;
     return { status: 'resolved', completion: { items: [{ label: 'stale' }] } };
@@ -163,7 +163,7 @@ test('failed and cancelled providers immediately settle their outstanding bindin
       return new Promise(() => {});
     } }, {
       document: { version: 1, getText: () => input }, input, cursor: input.length,
-      position, contextPosition: position, requestScope: {},
+      position,
       bindings: { signal: controller.signal, isCurrent: () => !controller.signal.aborted,
         resolve: () => new Promise(() => {}) },
     });
@@ -183,7 +183,7 @@ test('runtime-only providers cannot silently supply static completion', async ()
     provideCompletionItems: async () => assert.fail('static requests require an explicit provider method'),
   }, {
     document: { version: 1, getText: () => input }, input, cursor: input.length,
-    position, contextPosition: position, requestScope: {},
+    position,
     bindings: createGuardedBindingResolver(async () => assert.fail('no binding lookup without static support')),
   });
   assert.equal(result.staticStatus, 'pending');

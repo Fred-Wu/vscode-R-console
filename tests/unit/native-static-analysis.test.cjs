@@ -19,7 +19,7 @@ function adapter() {
   return { provideNativeStaticCompletion, scans, discoveries };
 }
 
-test('native fuzzy retries reuse analysis while new collections read fresh stored source', async () => {
+test('each unmatched query inspects stored source once at the original position', async () => {
   const h = adapter();
   const vscode = { Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
     CompletionItemKind: { Text: 0, Method: 1, Function: 2, Field: 4, Snippet: 14 } };
@@ -49,27 +49,24 @@ test('native fuzzy retries reuse analysis while new collections read fresh store
     });
     const result = await getLanguageServerCompletions(context, document, position, [heading.slice(0, -1)],
       provider, undefined, 'static', { bindings });
-    assert.deepEqual(result.entries.map(item => [item.insertText, item.replaceStart]), [['alpha = ', context.replaceStart]]);
-    assert.equal(h.scans.length, collection, 'one analysis per collection, including its fuzzy retry');
-    assert.equal(h.discoveries.length, collection, 'receiver discovery is shared with the retry');
-    assert.equal(reads.length, collection, 'guarded source reads remain request-local');
-    assert.deepEqual(projections.slice(-2), [0, 1].map(() => ({ name: 'factory', body: source })));
-    const [initial, retry] = queries.slice(-2);
-    assert.equal(initial.requestScope, retry.requestScope);
-    assert.equal(initial.cursor, cursor);
-    assert.equal(retry.cursor, cursor);
-    assert.equal(retry.position.character, context.replaceStart + 1);
+    assert.deepEqual(result.entries, []);
+    assert.equal(h.scans.length, collection);
+    assert.equal(h.discoveries.length, collection);
+    assert.equal(reads.length, collection);
+    assert.equal(queries.length, collection);
+    assert.deepEqual(projections.at(-1), { name: 'factory', body: source });
+    assert.equal(queries.at(-1).cursor, cursor);
+    assert.equal(queries.at(-1).position, position);
     source = 'function() list(method = function(alpha, beta) NULL)';
   }
-  assert.notEqual(queries[0].requestScope, queries[2].requestScope);
 });
 
-test('cached native syntax preserves cancellation, current bindings and runtime refusals', async () => {
+test('native analysis respects cancellation, current bindings and runtime refusals', async () => {
   const h = adapter();
   const input = 'factory()$al';
   let current = true, source = 'function() list(alpha=1)';
   const reads = [], projections = [];
-  const request = { input, cursor: input.length, requestScope: {}, bindings: {
+  const request = { input, cursor: input.length, bindings: {
     isCurrent: () => current,
     resolve: async query => { reads.push(query); return { status: 'source', source }; },
   } };
@@ -86,33 +83,32 @@ test('cached native syntax preserves cancellation, current bindings and runtime 
   await h.provideNativeStaticCompletion(complete, { ...request,
     runtimeRefusal: { expression: 'factory', reason: 'active-binding' } });
   assert.deepEqual(projections.at(-1), { name: 'factory', opaqueReceiver: true });
-  assert.equal(reads.length, 2, 'refusal bypasses dependency lookup even with cached analysis');
+  assert.equal(reads.length, 2, 'refusal bypasses dependency lookup');
   await h.provideNativeStaticCompletion(complete, { ...request, bindings: {
     isCurrent: () => true, resolve: async () => ({ status: 'missing' }),
   } });
   assert.equal(projections.at(-1), undefined, 'the current invocation owns binding eligibility');
-  assert.equal(h.scans.length, 1);
-  assert.equal(h.discoveries.length, 1);
+  assert.equal(h.scans.length, 4);
+  assert.equal(h.discoveries.length, 3);
 });
 
-test('native analysis checks input and actual cursor and caches absent contexts and receivers', async () => {
-  const h = adapter(), scope = {}, names = [];
+test('native analysis uses the current cursor and skips absent contexts', async () => {
+  const h = adapter(), names = [];
   const bindings = { isCurrent: () => true, resolve: async query => { names.push(query.name); return { status: 'missing' }; } };
-  const run = (input, cursor = input.length, requestScope = scope) => h.provideNativeStaticCompletion(
-    async () => ({ items: [] }), { input, cursor, requestScope, bindings });
+  const run = (input, cursor = input.length) => h.provideNativeStaticCompletion(
+    async () => ({ items: [] }), { input, cursor, bindings });
   await run('factory()$alpha', 12);
   await run('factory()$alpha', 13);
   await run('builder()$alpha', 13);
   assert.equal(h.scans.length, 3, 'cursor moves and same-length edits each invalidate analysis');
   assert.deepEqual(names, ['factory', 'factory', 'builder']);
-  await run('builder()$alpha', 13, {});
+  await run('builder()$alpha', 13);
   assert.equal(h.scans.length, 4, 'independent requests do not share analysis');
   const before = h.discoveries.length;
   for (const input of ['', 'ordinary', '# comment']) {
     const count = h.scans.length;
     await run(input);
-    await run(input);
     assert.equal(h.scans.length, count + 1, input);
   }
-  assert.equal(h.discoveries.length, before + 1, 'an absent receiver is discovered once; absent and suppressed contexts skip discovery');
+  assert.equal(h.discoveries.length, before + 1, 'absent and suppressed contexts skip receiver discovery');
 });

@@ -49,6 +49,25 @@ function completionHarness(options) {
 }
 
 suite("Completion in the VS Code extension host", () => {
+  test("inline, Tab and F7 match consecutive letters in workspace names regardless of case", async () => {
+    let staticMode = false;
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
+    try {
+      const globalenv = {
+        my_reading: { type: "double" }, m_e_a_n: { type: "double" },
+        previous_Mean: { type: "double" }, mean_total: { type: "double" },
+      };
+      lang.updateSessionData({ search: ["package:stats", "package:base"], globalenv });
+      for (staticMode of [false, true]) {
+        for (const mode of ["inline", "Tab", "F7"]) {
+          const entries = await complete(mode, "mEaN│", "mean_total");
+          const matches = entries.map(entry => entry.insertText).filter(name => Object.hasOwn(globalenv, name));
+          assert.deepEqual(matches.sort(), ["mean_total", "previous_Mean"], mode);
+        }
+      }
+    } finally { await lang.dispose(); }
+  });
+
   test("package edits and loader bindings reach inline, Tab and F7 in both modes", async () => {
     let staticMode = false;
     const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });

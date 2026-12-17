@@ -14,7 +14,7 @@ test('both modes leave unfinished syntax recovery to languageserver', () => {
       textDocument: { uri: 'r-console://static/console.R' }, position: pos, context,
     }) } };
     for (const enabled of [false, true]) {
-      const params = createCompletionParams(client, projection, position, position, {}, enabled);
+      const params = createCompletionParams(client, projection, position, {}, enabled);
       assert.equal(params.rConsoleStaticAnalysis, enabled || undefined);
       assert.equal(Object.hasOwn(params, 'rConsoleParseSuffix'), false, text);
       assert.equal(Object.hasOwn(params, 'rConsoleParseInsertion'), false, text);
@@ -76,7 +76,7 @@ test('terminal static contexts share one syntax snapshot across classification a
   }
 });
 
-test('protocol syntax shares tokenization and preserves the actual cursor on fuzzy requests', () => {
+test('protocol syntax uses the projected cursor for matching and parameter identity', () => {
   const lexer = loadSource('src/Language/syntax/lexer.ts');
   let tokenizations = 0;
   const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts', {
@@ -89,15 +89,15 @@ test('protocol syntax shares tokenization and preserves the actual cursor on fuz
     ['target(df[1]) |> │', { rConsoleEmptyPipe: true }],
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
-    const position = { line: 0, character: cursor }, query = { line: 0, character: cursor - 1 };
+    const position = { line: 0, character: cursor };
     const document = { getText: () => text, offsetAt: p => p.character };
     const projection = { document, toServerPosition: p => p };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos) => ({ position: pos }) } };
     const before = tokenizations;
-    const params = createCompletionParams(client, projection, query, position, {}, true);
+    const params = createCompletionParams(client, projection, position, {}, true);
     // A mid-token cursor may require one additional scan of that token fragment.
     assert.ok(tokenizations - before <= 2, `${marked}: ${tokenizations - before} scans`);
-    assert.equal(params.position, query);
+    assert.equal(params.position, position);
     for (const [name, value] of Object.entries(expected)) assert.deepEqual(params[name], value, marked + ': ' + name);
   }
 });
@@ -145,15 +145,14 @@ test('opaque projected receivers share cursor tokens and retain their projected 
     // A preceding selected package function adds a qualifier to this projection.
     const qualifier = 'stats::', visiblePrefix = 'lm(); ', prefix = qualifier + visiblePrefix;
     const text = prefix + marked.replace('│', '');
-    const contextPosition = { line: 0, character: visiblePrefix.length + marked.indexOf('│') };
-    const query = { line: 0, character: contextPosition.character + qualifier.length - 1 };
+    const query = { line: 0, character: prefix.length + marked.indexOf('│') };
     const document = { getText: () => text, offsetAt: p => p.character,
       positionAt: character => ({ line: 0, character }) };
     const projection = { document,
       toServerPosition: p => ({ line: p.line, character: p.character + qualifier.length }) };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, position) => ({ position }) } };
     scans.length = 0;
-    const params = createCompletionParams(client, projection, query, contextPosition, {}, true, { name: 'factory' });
+    const params = createCompletionParams(client, projection, query, {}, true, { name: 'factory' });
     assert.equal(params.position, query);
     assert.equal(params.rConsoleOpaqueFunction, 'factory');
     assert.deepEqual(params.rConsoleOpaqueFunctionPosition, { line: 0, character: prefix.length });

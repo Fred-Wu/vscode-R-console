@@ -82,7 +82,7 @@ test("safety refusals cannot fall back to cached receiver schemas or installed i
       const context = completion.getCompletionContext(input, input.length);
       const result = { status: 'suppressed', reason };
       const hints = [];
-      const provider = { async provideCompletionItems(_doc, _position, _trigger, _context, bracketKind) {
+      const provider = { async provideCompletionItems(_doc, _position, _trigger, bracketKind) {
         hints.push(bracketKind);
         return { rConsoleRuntimeOnly: true, items: [
           { label: 'stale', kind: 4, data: { type: 'scope' } },
@@ -324,7 +324,7 @@ test("runtime-only unresolved member signatures do not borrow native arguments o
   assert.deepEqual(live.filter(item => item.detail === "parameter").map(item => item.label), ["new_arg"]);
 });
 
-test("an unresolved method signature does not repeat inspection for a broader prefix", async () => {
+test("empty method results never retry with a shorter prefix", async () => {
   const input = 'task$levels(co';
   for (const resolved of [false, true, undefined]) {
     let requests = 0;
@@ -336,8 +336,7 @@ test("an unresolved method signature does not repeat inspection for a broader pr
             ...(resolved === false ? { rConsoleArgumentSuppressionReason: 'unsafe-dispatch' } : {}) };
         },
       });
-    assert.equal(requests, resolved === false ? 1 : 2,
-      'known signatures and older providers must retain abbreviation fallback');
+    assert.equal(requests, 1, String(resolved));
   }
 });
 
@@ -1824,23 +1823,37 @@ test("shared typed ranking places exact matches before longer prefix matches", (
     ["library", "library.extra", "librarySuffix", "otherlibrary"]);
 });
 
-test("fuzzy ranking keeps exact, prefix, and contiguous matches ahead of abbreviations", async () => {
+test("only exact, prefix, and contiguous matches survive ranking and member collection", async () => {
   const entries = ["read.csv", "other_rdcsv", "rdcsvLong", "rdcsv", "reversed"].map(label => ({
     label, insertText: label, source: "session",
   }));
   assert.deepEqual(completion.rankCompletionEntries(entries, "rdcsv").map(entry => entry.label),
-    ["rdcsv", "rdcsvLong", "other_rdcsv", "read.csv"]);
+    ["rdcsv", "rdcsvLong", "other_rdcsv"]);
   const context = completion.getCompletionContext("df$rdcsv", 8, "df$rdcsv");
   const result = await completion.collectCompletionEntries(context, undefined, undefined,
     { globalenv: { df: { names: ["read.csv", "wrong"] } } }, []);
-  assert.deepEqual(result.map(entry => entry.label), ["read.csv"], "candidate collection must retain fuzzy matches");
+  assert.deepEqual(result.map(entry => entry.label), [], "a skipped-character query leaves no members");
+});
+
+test("runtime and provider suggestions require the complete case-insensitive substring", async () => {
+  const globalenv = { my_reading: { type: "double" }, previous_Mean: { type: "double" },
+    mean_total: { type: "double" }, m_e_a_n: { type: "closure" } };
+  const provider = { provideCompletionItems: async () => ({ items: [
+    { label: "mean", kind: 2 }, { label: "sample_median", kind: 2 },
+  ] }) };
+  for (const [text, expected] of [["mEaN", ["mean", "mean_total", "previous_Mean"]], ["meant", []]]) {
+    const context = completion.getCompletionContext(text, text.length, text);
+    const result = await completion.collectCompletionEntries(context, { getText: () => text },
+      new Position(0, text.length), { globalenv }, [], [], provider);
+    assert.deepEqual(result.map(entry => entry.label).sort(), expected);
+  }
 });
 
 test("match highlighting uses original UTF-16 offsets after case conversion", () => {
   const { completionMatch } = loadSource("src/Language/completion/presentation/completionMatch.ts");
   assert.deepEqual(completionMatch("İx", "x"), [1]);
   assert.deepEqual(completionMatch("İx", "i\u0307"), [0]);
-  assert.deepEqual(completionMatch("read.csv", "rdcsv"), [0, 3, 5, 6, 7]);
+  assert.deepEqual(completionMatch("read.csv", "rdcsv"), undefined);
   assert.deepEqual(completionMatch("a😀value", "😀v"), [1, 2, 3]);
   assert.equal(completionMatch("read.csv", "csvread"), undefined);
 });
@@ -2175,20 +2188,21 @@ test("bracket methods preserve native parameter suggestions and column fields", 
   assert.ok(entries.some(item => item.label === "keyboard"), "ordinary native fields remain available");
 });
 
-test("accessor completion ranks exact and prefix matches before fuzzy members", () => {
+test("accessor completion ranks exact and prefix matches before substrings and excludes gaps", () => {
   const context = completion.getCompletionContext("task$data", "task$data".length);
   const entries = [
     { label: "add_strata", insertText: "add_strata()", kind: 2, source: "session" },
+    { label: "my_data", insertText: "my_data", kind: 4, source: "session" },
     { label: "dataset", insertText: "dataset", kind: 4, source: "session" },
     { label: "data", insertText: "data()", kind: 2, source: "session" },
   ];
   const ranked = completion.rankCompletionEntries(entries, "data", context);
-  assert.deepEqual(ranked.map(entry => entry.label), ["data", "dataset", "add_strata"]);
+  assert.deepEqual(ranked.map(entry => entry.label), ["data", "dataset", "my_data"]);
   const picker = completion.toCompletionQuickPickItems(ranked, context);
   assert.equal(picker.find(item => "insertText" in item).insertText, "data()");
-  assert.deepEqual(entries.map(entry => entry.label), ["add_strata", "dataset", "data"]);
+  assert.deepEqual(entries.map(entry => entry.label), ["add_strata", "my_data", "dataset", "data"]);
   const prefix = completion.rankCompletionEntries(entries, "da", { ...context, prefix: "da" });
-  assert.deepEqual(prefix.map(entry => entry.label), ["dataset", "data", "add_strata"]);
+  assert.deepEqual(prefix.map(entry => entry.label), ["dataset", "data", "my_data"]);
 });
 
 test("nested bracket completion accepts safe scalar index names but rejects calls", () => {

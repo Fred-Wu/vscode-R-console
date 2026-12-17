@@ -27,7 +27,7 @@ export function createGuardedBindingResolver(
       const key = JSON.stringify([lookup, name]);
       const previous = cache.get(key);
       if (previous) return previous.then(result => isCurrent() ? result : unavailable("cancelled"));
-      // Settled snapshots remain valid for prefix retries in the same request.
+      // Repeated lookups in the same request share a settled snapshot.
       // Pending reads retain their original deadline and cancellation handler.
       if (Date.now() >= deadline || cache.size >= limits.lookups) return unavailable("analysis-limit");
       const pending = new Promise<StaticBindingResult>(resolve => {

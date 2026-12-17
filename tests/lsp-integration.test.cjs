@@ -424,9 +424,9 @@ test("typing and accepting package functions opens real argument suggestions wit
   const { terminal: piped } = createTerminal(t);
   delete piped.applyCompletion;
   piped.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
-  piped.applyKeyAction({ type: "text", text: '"file.csv" |> rdcsv' });
+  piped.applyKeyAction({ type: "text", text: '"file.csv" |> read.cs' });
   const pipeChoices = () => piped.inlineCompletion.items.filter(item => "insertText" in item);
-  await waitFor(() => pipeChoices().some(item => item.insertText === "read.csv()"), "fuzzy pipe function completion");
+  await waitFor(() => pipeChoices().some(item => item.insertText === "read.csv()"), "pipe function completion");
   piped.inlineCompletion.move(pipeChoices().findIndex(item => item.insertText === "read.csv()") - piped.inlineCompletion.selected);
   piped.applyKeyAction({ type: "tab" });
   assert.equal(piped.inputState.textBeforeCursor, '"file.csv" |> read.csv(');
@@ -664,7 +664,8 @@ test("current source signatures supersede older session definitions, including e
   for (const [marked, expected] of [
     ["{\n f <- function(new_arg) NULL\n f(│", ["new_arg"]],
     ["f <- function(new_arg) NULL\nf(│)", ["new_arg"]],
-    ["{\n f <- function(new_argument) NULL\n f(nwrg│", ["new_argument"]],
+    ["{\n f <- function(new_argument) NULL\n f(nwrg│", []],
+    ["{\n f <- function(new_argument) NULL\n f(NEW_│", ["new_argument"]],
     ["{\n f <- function(new_arg) NULL\n f(zzzz│", []],
     ["{\n f <- function(new_arg) NULL\n f(new_arg = 1, │", []],
     ["{\n f <- function() NULL\n f(│", []],
@@ -945,14 +946,14 @@ test("multiline arguments use parsed call identities and selected packages in th
   }
 });
 
-test("multiline fuzzy arguments retain call identity and the original replacement span", { timeout: 90000 }, async t => {
+test("multiline argument completions retain call identity and the original replacement span", { timeout: 90000 }, async t => {
   const { createConsoleLsp } = require("./helpers/console-lsp.cjs");
   const { client, instances } = createConsoleLsp(t);
   for (const [head, prefix, parameter, selectedPackage] of [
-    ["stats::lm", "sgk", "singular.ok"],
-    ["stats:::lm", "sgk", "singular.ok"],
-    ["lm", "sgk", "singular.ok", "stats"],
-    ["local_fn", "zzlprzz", "zzlocal_parameterzz"],
+    ["stats::lm", "sing", "singular.ok"],
+    ["stats:::lm", "sing", "singular.ok"],
+    ["lm", "sing", "singular.ok", "stats"],
+    ["local_fn", "local_par", "zzlocal_parameterzz"],
   ]) {
     const input = `local_fn <- function(zzlocal_parameterzz) {}; outer(${head} # continuation\n(${prefix}))`;
     client.updateInput("");
@@ -977,11 +978,9 @@ test("multiline fuzzy arguments retain call identity and the original replacemen
     assert.equal(pick.replaceStart, 1, input);
     assert.equal(pick.snapshotCursor, column, input);
     assert.equal(pick.insertText, `${parameter} = `, input);
-    const requests = instances.at(-1).requests.filter(request => request.params?.position).slice(-2);
-    assert.equal(requests[0].params.position.character, column);
-    assert.equal(requests[1].params.position.character, 2);
-    assert.equal(requests[1].params.rConsoleCall, requests[0].params.rConsoleCall);
-    assert.ok(requests[1].params.rConsoleCall);
+    const { params } = instances.at(-1).requests.filter(request => request.params?.position).at(-1);
+    assert.equal(params.position.character, column);
+    assert.equal(params.rConsoleCall, selectedPackage ? selectedPackage + "::" + head : head);
   }
 });
 
@@ -1021,7 +1020,7 @@ test("Unicode call identity never substitutes a same-suffix global function", { 
   assert.ok(result.items.every(item => item.detail !== "parameter" && !item.detail?.startsWith("value for ")));
 });
 
-test("fuzzy fallback preserves value, comment and member-call identities", { timeout: 90000 }, async t => {
+test("unmatched prefixes preserve value, comment and member-call identities without shorter requests", { timeout: 90000 }, async t => {
   const { createConsoleLsp } = require("./helpers/console-lsp.cjs");
   const { client, instances } = createConsoleLsp(t);
   for (const [head, tail] of [
@@ -1043,9 +1042,8 @@ test("fuzzy fallback preserves value, comment and member-call identities", { tim
       assert.equal(instances.at(-1)?.requests.length ?? 0, previousRequests, 'literal/comment context must not query code completions');
       continue;
     }
-    const requests = instances.at(-1).requests.filter(request => request.params?.position).slice(-2);
-    assert.equal(requests[0].params.position.character, column, input);
-    assert.equal(requests[1].params.position.character, column - 2, input);
+    const requests = instances.at(-1).requests.slice(previousRequests).filter(request => request.params?.position);
+    assert.ok(requests.length && requests.every(request => request.params.position.character === column), input);
     if (tail.startsWith("method =")) {
       assert.ok(requests.every(request => request.params.rConsoleCall === head && request.params.rConsoleArgument === "method"), input);
     } else if (head === "obj$lm") {

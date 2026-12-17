@@ -11,12 +11,12 @@ import { getCompletionSyntax } from "../context/contextParser";
 // position and document contents remain available to the native LSP handler.
 export function createCompletionParams(
   client: LanguageClient, projection: ReturnType<VirtualRDocument["project"]>,
-  serverPosition: vscode.Position, contextPosition: vscode.Position, context: vscode.CompletionContext,
+  serverPosition: vscode.Position, context: vscode.CompletionContext,
   staticAnalysis = false, sourceBinding?: NativeSourceBinding
 ) {
   const text = projection.document.getText();
   const hasContext = !!sourceBinding || text.includes("(") || text.includes("[") || text.includes("|>") || text.includes("%>%");
-  const contextOffset = hasContext ? projection.document.offsetAt(projection.toServerPosition(contextPosition)) : 0;
+  const contextOffset = hasContext ? projection.document.offsetAt(serverPosition) : 0;
   const syntax = getCompletionSyntax(text, contextOffset);
   const call = syntax.call;
   const pipe = syntax.pipe;
@@ -31,14 +31,12 @@ export function createCompletionParams(
     const receiver = receiverContext && storedCompletionReceiver(receiverContext, text, contextOffset, syntax);
     const root = visible?.objectName && parseRuntimeMemberQuery(visible.objectName)?.root;
     if (sourceBinding.opaqueReceiver && root === sourceBinding.name) {
-      opaquePosition = projection.toServerPosition(contextPosition);
+      opaquePosition = serverPosition;
     }
     if (receiver?.name === sourceBinding.name && (sourceBinding.opaqueReceiver || receiver.target !== "binding")) {
       opaquePosition = projection.document.positionAt(receiver.start);
     }
   }
-  // Fuzzy requests move within a prefix. Preserve the original cursor
-  // context for argument matching and literal values.
   return {
     ...client.code2ProtocolConverter.asCompletionParams(projection.document, serverPosition, context),
     ...(staticAnalysis ? { rConsoleStaticAnalysis: true } : {}),
@@ -58,8 +56,7 @@ export function createCompletionParams(
     ...(call?.argumentValue ? {
       rConsoleArgument: call.argumentValue.name,
       rConsoleValueTags: call.argumentValue.argumentTags,
-      rConsolePrefix: call.argumentValue.prefix.slice(0,
-        Math.max(0, projection.document.offsetAt(serverPosition) - call.argumentValue.replaceStart)),
+      rConsolePrefix: call.argumentValue.prefix,
     } : {}),
     ...(pipe?.prefix === "" ? { rConsoleEmptyPipe: true } : {}),
   };

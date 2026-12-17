@@ -208,12 +208,12 @@ test('cancelled startup cannot replace a newer stored-source projection', { time
   let text = 'factory()$';
   const doc = { getText: () => text };
   const old = client.provideCompletionItems(doc, new Position(0, text.length), undefined, undefined,
-    undefined, 'static', {}, { name: 'factory', body: 'function() list(alpha=1)' }, controller.signal);
+    'static', { name: 'factory', body: 'function() list(alpha=1)' }, controller.signal);
   while (!instances[0]?.running) await new Promise(resolve => setImmediate(resolve));
   controller.abort();
   text = 'other()$';
   const latest = client.provideCompletionItems(doc, new Position(0, text.length), undefined, undefined,
-    undefined, 'static', {}, { name: 'other', body: 'function() list(beta=1)' });
+    'static', { name: 'other', body: 'function() list(beta=1)' });
   await sent;
   releaseStartup([]);
   assert.equal(await old, undefined);
@@ -250,12 +250,12 @@ test('cancellation during session preparation or queued synchronization prevents
     }
     const controller = new AbortController();
     const old = client.provideCompletionItems({ getText: () => 'old(' }, new Position(0, 4),
-      undefined, undefined, undefined, 'static', {}, undefined, controller.signal);
+      undefined, undefined, 'static', undefined, controller.signal);
     await waiting;
     controller.abort();
     if (phase === 'refresh') client.packageRefreshPromise = undefined;
     const latest = client.provideCompletionItems({ getText: () => 'new(' }, new Position(0, 4),
-      undefined, undefined, undefined, 'static');
+      undefined, undefined, 'static');
     release();
     assert.equal(await old, undefined, phase);
     assert.ok(await latest, phase);
@@ -269,8 +269,8 @@ test("explicit completion mode uses the existing virtual document and controls s
   const source = "object <- list(alpha = 1)\nobject$";
   const doc = { getText: () => source };
   const cursor = new Position(1, 7);
-  await client.provideCompletionItems(doc, cursor, undefined, undefined, undefined, "runtime");
-  await client.provideCompletionItems(doc, cursor, undefined, undefined, undefined, "static");
+  await client.provideCompletionItems(doc, cursor, undefined, undefined, "runtime");
+  await client.provideCompletionItems(doc, cursor, undefined, undefined, "static");
   const requests = instances[0].requests.filter(item => item.method === "completion");
   assert.equal(requests.length, 2);
   assert.equal(requests[0].params.rConsoleStaticAnalysis, undefined);
@@ -301,7 +301,7 @@ test("guarded source overlay preserves console replacement offsets and uses one 
   const doc = { getText: () => text };
   const definition = { name: "make_data", body: "function() {\n  list(alpha = 1)\n}" };
   const result = await client.provideCompletionItems(doc, cursor, undefined,
-    undefined, undefined, "static", undefined, definition);
+    undefined, "static", definition);
   const request = instances[0].requests.find(item => item.method === "completion");
   const expectedPrelude = `\`make_data\` <- function() {\n  list(alpha = 1)\n}\n`;
   assert.equal(request.params.text, expectedPrelude + text);
@@ -310,7 +310,7 @@ test("guarded source overlay preserves console replacement offsets and uses one 
   assert.equal(result.items[0].range.inserting.start.line, 0,
     "provider edit points back to original console input");
   assert.equal(result.items[0].range.inserting.start.character, text.length);
-  await client.provideCompletionItems(doc, cursor, undefined, undefined, undefined, "static");
+  await client.provideCompletionItems(doc, cursor, undefined, undefined, "static");
   const requests = instances[0].requests.filter(item => item.method === "completion");
   assert.equal(requests[1].params.text, text, "request-scoped overlay is not retained");
   assert.equal(client.syncedDocuments.size, 1, "overlay never starts a second language server");
@@ -392,7 +392,7 @@ test("stored method arguments are fetched afresh and never borrowed from global 
   assert.equal(inspected.length, 2, 'executable receivers cannot reach native inspection');
 });
 
-test("prefix retries share native argument snapshots only within the current request", async t => {
+test("unmatched values issue one completion and one native argument inspection per request", async t => {
   const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Field: 4 } },
   });
@@ -413,32 +413,34 @@ test("prefix retries share native argument snapshots only within the current req
     for (let request = 1; request <= 2; request++) {
       await getLanguageServerCompletions(context, doc, position, [], client, undefined, mode);
       assert.equal(inspections, request, 'each new completion reads fresh live arguments');
-      assert.equal(instances[0].requests.filter(item => item.method === 'completion').length, request * 2,
-        'the prefix retry remains available after the preceding invocation expires');
+      const queries = instances[0].requests.filter(item => item.method === 'completion');
+      assert.equal(queries.length, request);
+      assert.deepEqual(queries.at(-1).params.position, position);
+      assert.equal(queries.at(-1).params.rConsolePrefix, 'zzz');
     }
   }
 });
 
-test("a shared request never reuses arguments after runtime, document or session changes", async t => {
+test("a completion in flight discards inspected arguments when its snapshot changes", async t => {
   for (const change of ['runtime', 'document', 'session', 'packages', 'client']) {
-    let inspections = 0;
+    let inspections = 0, started, release;
+    const sent = new Promise(resolve => { started = resolve; });
     const { client, instances } = createClient(t, {
       requestRuntimeFunctionArguments: () => { inspections++; return { status: 'arguments', names: ['old'] }; },
-      completion: () => ({ items: [] }),
+      completion: () => new Promise(resolve => { release = resolve; started(); }),
     });
-    const scope = {}, text = 'obj$fun(zzz';
-    const doc = { getText: () => text }, position = new Position(0, text.length);
-    const complete = (document = doc) => client.provideCompletionItems(document, position,
-      undefined, position, undefined, undefined, scope);
-    await complete();
-    const sent = instances.reduce((n, instance) => n + instance.requests.filter(r => r.method === 'completion').length, 0);
+    const text = 'obj$fun(zzz';
+    const pending = client.provideCompletionItems({ getText: () => text }, new Position(0, text.length));
+    await sent;
     if (change === 'runtime') client.invalidateRuntimeCompletion();
+    if (change === 'document') await client.prepareDocument({ getText: () => text + 'z' });
     if (change === 'session') await client.syncSessionState({ attachedPackages: ['base'] });
     if (change === 'packages') client.packageRevision++;
     if (change === 'client') { client.client = undefined; client.startPromise = undefined; }
-    assert.equal(await complete(change === 'document' ? { getText: () => 'obj$fun(zzzz' } : doc), undefined, change);
+    release({ items: [{ label: 'stale' }] });
+    assert.equal(await pending, undefined, change);
     assert.equal(inspections, 1, change);
-    assert.equal(instances.reduce((n, instance) => n + instance.requests.filter(r => r.method === 'completion').length, 0), sent, change);
+    assert.equal(instances.flatMap(instance => instance.requests).filter(r => r.method === 'completion').length, 1, change);
   }
 });
 
@@ -446,13 +448,13 @@ test("opaque source bindings preserve input and respect projected package select
   const { client, instances } = createClient(t, { staticAnalysis: true });
   const text = 'data.frame(fake = 1)$';
   const doc = { getText: () => text }, position = new Position(0, text.length);
-  await client.provideCompletionItems(doc, position, undefined, undefined, undefined, 'static', undefined, { name: 'data.frame' });
+  await client.provideCompletionItems(doc, position, undefined, undefined, 'static', { name: 'data.frame' });
   let params = instances[0].requests.filter(item => item.method === 'completion').at(-1).params;
   assert.equal(params.text, text, 'an opaque binding adds no invented R source');
   assert.equal(params.rConsoleOpaqueFunction, 'data.frame');
   client.updateInput(text);
   client.recordCompletion(text, 0, { insertText: 'data.frame()', packageName: 'base' });
-  await client.provideCompletionItems(doc, position, undefined, undefined, undefined, 'static', undefined, { name: 'data.frame' });
+  await client.provideCompletionItems(doc, position, undefined, undefined, 'static', { name: 'data.frame' });
   params = instances[0].requests.filter(item => item.method === 'completion').at(-1).params;
   assert.equal(params.text, 'base::' + text);
   assert.equal(params.rConsoleOpaqueFunction, undefined);
@@ -1164,7 +1166,7 @@ test('static provider cancellation reaches the LSP and rejects late results', as
   const position = new Position(0, input.length);
   const pending = requestStaticCompletion(client, {
     document: { version: 1, getText: () => input }, input, cursor: input.length,
-    position, contextPosition: position, requestScope: {},
+    position,
     bindings: createGuardedBindingResolver(undefined, { signal: controller.signal }),
   });
   await waiting;

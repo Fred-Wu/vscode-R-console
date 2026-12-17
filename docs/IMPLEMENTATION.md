@@ -835,7 +835,7 @@ search paths, schemas and available signatures; typing does not request member
 inspection through `sess`.
 
 Guarded reads are bounded by count, source size and deadline, and cached only for
-one request and its prefix retry. Input, document, runtime, package or session
+one request. Input, document, runtime, package or session
 changes invalidate outstanding results. Provider outcomes distinguish resolved,
 empty, unresolved and pending analysis. Pending work can be retried on a later
 request; unavailable evidence cannot authorize candidates. Cancellation propagates
@@ -856,9 +856,9 @@ including submitted code or object names.
 `r.console.completionUI` selects `quickPick` (the default) or `inline`. Both use
 the same candidates, matching, groups and insertion rules. Function arguments
 receive selection priority once available; explicit user selections survive
-refreshes. Matching ranks exact, prefix and contiguous matches ahead of
-subsequence matches. Eligible queries can broaden a prefix once for local fuzzy
-matching.
+refreshes. Matching is case-insensitive and requires the typed
+characters to appear consecutively. Symbol suggestions rank exact matches
+first, then prefixes, then matches within the name.
 
 Quick Pick supports asynchronous initial results and search refinement. Each
 picker owns cancellation and validates replies against its current query. Clearing

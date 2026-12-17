@@ -131,7 +131,7 @@ test("bracket metadata comes from guarded inspection even when sess workspace st
     await completion.collectCompletionEntries(
       context, { getText: () => input }, { line: 0, character: input.length },
       undefined, [], [], { provideCompletionItems: async (...args) => {
-        observed.push([input, args[4]]);
+        observed.push([input, args[3]]);
         return { rConsoleRuntimeOnly: true, items: [
           { label: "keyby", kind: 5, detail: "parameter", insertText: "keyby = ",
             data: { type: "subscript_parameter" } },

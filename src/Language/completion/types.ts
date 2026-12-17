@@ -137,9 +137,7 @@ export type StaticCompletionRequest = StaticCompletionAccess & {
   input: string;
   cursor: number;
   position: vscode.Position;
-  contextPosition: vscode.Position;
   triggerCharacter?: string;
-  requestScope: object;
 };
 
 export type StaticCompletionOutcome =
@@ -155,13 +153,9 @@ export interface CompletionProvider {
     doc: vscode.TextDocument,
     position: vscode.Position,
     triggerCharacter?: string,
-    // Keep the user's cursor when position is moved to broaden matching.
-    contextPosition?: vscode.Position,
     // Safe, already-inspected receiver class; null means no supported class.
     runtimeBracketKind?: "data.frame" | "data.table" | null,
-    analysisMode?: CompletionAnalysisMode,
-    // Shared only by the initial query and its prefix retry.
-    requestScope?: object
+    analysisMode?: CompletionAnalysisMode
   ): Promise<CompletionResult | undefined>;
 }
 
