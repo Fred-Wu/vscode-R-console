@@ -2,6 +2,12 @@
 
 All notable changes to R Console will be documented in this file.
 
+## [0.6.4] - 2026-12-18
+
+### Changed
+
+- Updated the `languageserver` integration to support v0.3.23. The minimum supported `languageserver` version remains v0.3.22. This release reuses the existing v0.2.14 runtime binaries without rebuilding them.
+
 ## [0.6.3] - 2026-12-14
 
 ### Changed
