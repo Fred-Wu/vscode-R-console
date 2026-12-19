@@ -964,6 +964,96 @@ test('failed startup shutdown keeps the live runtime for an explicit retry', { t
   assert.equal(cleanups, 1);
 });
 
+test('Windows loads the external math library only in the requested R process', {
+  skip: process.platform !== 'win32', timeout: 60000,
+}, async t => {
+  const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
+  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(path.resolve(__dirname, '..')));
+  const home = execFileSync(process.env.R_TEST_EXECUTABLE || 'R', ['RHOME'], { encoding: 'utf8' }).trim();
+  const bin = [path.join(home, 'bin', 'x64'), path.join(home, 'bin', 'arm64'), path.join(home, 'bin')]
+    .find(folder => fs.existsSync(path.join(folder, 'R.dll')));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'r-console-math-'));
+  const folder = path.join(cwd, 'external math');
+  fs.mkdirSync(folder);
+  t.after(() => fs.promises.rm(cwd, { recursive: true, force: true, maxRetries: 10 }));
+  const pair = ['Rblas.dll', 'Rlapack.dll'];
+  for (const name of pair) fs.copyFileSync(path.join(bin, name), path.join(folder, name));
+
+  async function run(externalMathLibraryFolder) {
+    // Even an R argument matching the host flag must stay an R argument.
+    const args = [path.join(home, 'bin', 'R.exe'), '--vanilla', '--quiet', '--args', '--external-math-dir', folder];
+    const handle = backend.start(args, { cwd, env: { ...process.env, R_HOME: home }, externalMathLibraryFolder });
+    let ready = false, output = '', error;
+    backend.attach(handle, {
+      onControl(event) {
+        if (event.type === 'prompt' || (event.type === 'session-state' && event.wait.kind === 'top-level')) ready = true;
+      },
+      onStdout: text => { output += text; }, onStderr: text => { output += text; },
+      onError: failure => { error = failure; },
+    });
+    const deadline = Date.now() + 10000;
+    async function waitFor(check) {
+      while (!check()) {
+        if (error) throw error;
+        assert.ok(Date.now() < deadline, output || 'R startup timed out');
+        await delay(20, undefined, { signal: t.signal });
+      }
+    }
+    try {
+      await waitFor(() => ready && backend.canUseSessionCommands(handle));
+      assert.ok(backend.sendSessionCommand(handle, { type: 'submit',
+        code: '{ a <- matrix(c(5,2,2,4), 2); stopifnot(max(abs(a %*% solve(a) - diag(2))) < 1e-10); cat("MATH_OK") }',
+      }));
+      await waitFor(() => output.includes('MATH_OK'));
+      const pid = backend.getPid(handle);
+      const modules = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::OutputEncoding = [Text.Encoding]::UTF8; ' +
+        `(Get-Process -Id ${pid}).Modules | ForEach-Object { $_.FileName }`],
+      { encoding: 'utf8', windowsHide: true }).trim().split(/\r?\n/);
+      for (const name of [...pair, 'R.dll', 'Rgraphapp.dll', 'Riconv.dll']) {
+        const expected = externalMathLibraryFolder && pair.includes(name) ? externalMathLibraryFolder : bin;
+        const paths = modules.filter(file => path.basename(file).toLowerCase() === name.toLowerCase());
+        assert.deepEqual(paths.map(file => fs.realpathSync.native(file).toLowerCase()),
+          [fs.realpathSync.native(path.join(expected, name)).toLowerCase()], name);
+      }
+    } finally {
+      if (backend.getPid(handle)) await backend.closeAndWait(handle);
+      backend.detach(handle);
+    }
+  }
+
+  await run(folder);
+  await run(undefined);
+  const linked = path.join(cwd, 'local junction');
+  fs.symlinkSync(folder, linked, 'junction');
+  await run(linked);
+  await t.test('local file links keep the DLL names imported by R', async child => {
+    const aliases = path.join(cwd, 'local links');
+    fs.mkdirSync(aliases);
+    for (const name of pair) {
+      const target = path.join(cwd, 'local-' + name);
+      fs.copyFileSync(path.join(bin, name), target);
+      try {
+        fs.symlinkSync(target, path.join(aliases, name), 'file');
+      } catch (error) {
+        if (error.code !== 'EPERM') throw error;
+        return child.skip('Windows requires permission to create file symlinks');
+      }
+    }
+    await run(aliases);
+  });
+  await assert.rejects(run('\\\\localhost\\share\\math'), /local drives.*Network drives/);
+  fs.unlinkSync(path.join(folder, 'Rlapack.dll'));
+  await assert.rejects(run(folder), /accessible local copies of Rblas\.dll and Rlapack\.dll/);
+  fs.mkdirSync(path.join(folder, 'Rlapack.dll'));
+  await assert.rejects(run(folder), /accessible local copies/);
+  fs.rmdirSync(path.join(folder, 'Rlapack.dll'));
+  // A BLAS-only library cannot serve as LAPACK just by renaming it.
+  fs.copyFileSync(path.join(bin, 'Rblas.dll'), path.join(folder, 'Rlapack.dll'));
+  await assert.rejects(run(folder), /Could not load the external math library/);
+  await assert.rejects(run(bin), /dedicated.*R\.dll/);
+});
+
 function startShutdownSession(t) {
   const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource('src/Runtime/backend/runtimeBackend.ts');
   const { isProcessAlive } = loadSource('src/Runtime/sessions/persistentSessionRegistry.ts');

@@ -2029,6 +2029,7 @@ mod windows_host {
     };
     use libloading::os::windows::{
         Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LOAD_LIBRARY_SEARCH_USER_DIRS,
     };
     use libloading::{Library, Symbol};
     use std::collections::VecDeque;
@@ -2315,16 +2316,30 @@ mod windows_host {
     const STARTUP_INTERRUPT_HANDLER_INPUT: &str = r#"base::local({ if (base::getRversion() >= "4.0.0") { handler <- function(e) { restart <- base::findRestart("abort"); if (!base::is.null(restart)) base::invokeRestart(restart) }; handlers <- base::globalCallingHandlers(); base::globalCallingHandlers(NULL); handlers <- c(handlers, list(interrupt = handler)); base::do.call(base::globalCallingHandlers, handlers) }; base::invisible(NULL) }, envir = base::new.env(parent = base::baseenv()))"#;
 
     pub(crate) fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-        if args.is_empty() {
-            return Err("missing R executable path".into());
-        }
-
-        let r_executable = PathBuf::from(&args[0]);
-        let r_args = &args[1..];
+        let (external_math, args) = match args.as_slice() {
+            [flag, folder, rest @ ..] if flag == "--external-math-dir" => {
+                (Some(Path::new(folder)), rest)
+            }
+            args => (None, args),
+        };
+        let (executable, r_args) = args.split_first().ok_or("missing R executable path")?;
+        let r_executable = PathBuf::from(executable);
         let layout = resolve_r_layout(&r_executable)?;
-        let mut api = unsafe { RApi::load(&layout)? };
-
         let session_transport = session_transport_config().is_some();
+        let external_math = external_math
+            .map(external_math_files)
+            .transpose()
+            .inspect_err(|code| {
+                if session_transport {
+                    println!("{{\"error\":\"{code}\"}}");
+                }
+            })?;
+        let mut api = unsafe { RApi::load(&layout, external_math.as_ref()) }.inspect_err(|_| {
+            // The detached host has no stderr. Report a fixed error on the startup pipe.
+            if session_transport && external_math.is_some() {
+                println!("{{\"error\":\"external-math\"}}");
+            }
+        })?;
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
         if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
@@ -4180,20 +4195,32 @@ mod windows_host {
     }
 
     impl RApi {
-        unsafe fn load(layout: &RLayout) -> Result<Self, Box<dyn Error>> {
-            let mut support_libraries = Vec::new();
+        unsafe fn load(
+            layout: &RLayout,
+            external_math: Option<&[PathBuf; 2]>,
+        ) -> Result<Self, Box<dyn Error>> {
+            // Rgraphapp imports R, which imports Rblas. Bind the pair before that chain begins.
+            let mut support_libraries = match external_math {
+                Some(files) => preload_external_math(files, &layout.dll_dir)?,
+                None => Vec::new(),
+            };
+            let load = |path: &Path| load_windows_library(path, external_math.is_none());
             let rgraphapp_path = layout.dll_dir.join("Rgraphapp.dll");
-            let rgraphapp_library = load_windows_library(&rgraphapp_path)?;
+            let rgraphapp_library = load(&rgraphapp_path)?;
             let ga_initapp = load_optional_function(&rgraphapp_library, b"GA_initapp\0");
             let ga_peekevent = load_optional_function(&rgraphapp_library, b"GA_peekevent\0");
             support_libraries.push(rgraphapp_library);
 
-            for support_name in ["Rblas.dll", "Riconv.dll", "Rlapack.dll"] {
-                let support_path = layout.dll_dir.join(support_name);
-                support_libraries.push(load_windows_library(&support_path)?);
+            let support_names: &[&str] = if external_math.is_some() {
+                &["Riconv.dll"]
+            } else {
+                &["Rblas.dll", "Riconv.dll", "Rlapack.dll"]
+            };
+            for name in support_names {
+                support_libraries.push(load(&layout.dll_dir.join(name))?);
             }
 
-            let library = load_windows_library(&layout.library_path)?;
+            let library = load(&layout.library_path)?;
 
             Ok(Self {
                 setup_rmainloop: load_function(&library, b"setup_Rmainloop\0")?,
@@ -4432,10 +4459,96 @@ mod windows_host {
         }
     }
 
-    unsafe fn load_windows_library(path: &Path) -> Result<Library, Box<dyn Error>> {
+    fn is_local_drive_type(kind: u32) -> bool {
+        use windows_sys::Win32::System::WindowsProgramming::{
+            DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+        };
+        matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK)
+    }
+
+    fn check_math_drive(path: &Path) -> Result<(), &'static str> {
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+        const LOCATION: &str = "external-math-location";
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return Err(LOCATION);
+        };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+            return Err(LOCATION);
+        };
+        let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+        if !path.is_absolute() || !is_local_drive_type(unsafe { GetDriveTypeW(root.as_ptr()) }) {
+            return Err(LOCATION);
+        }
+        Ok(())
+    }
+
+    fn external_math_files(folder: &Path) -> Result<[PathBuf; 2], &'static str> {
+        const FILES: &str = "external-math-files";
+
+        // Reject mapped drives before any file lookup. Resolving links can change the volume.
+        check_math_drive(folder)?;
+        let folder = folder.canonicalize().map_err(|_| FILES)?;
+        check_math_drive(&folder)?;
+        // Dependencies are resolved in the DLL directory first. Reject a second R installation.
+        for name in ["R.dll", "Rgraphapp.dll", "Riconv.dll"] {
+            if folder.join(name).try_exists().map_err(|_| FILES)? {
+                return Err("external-math-conflict");
+            }
+        }
+        // Validate both files before the first load can execute any native code.
+        let library = |name| {
+            let path = folder.join(name);
+            let target = path.canonicalize().map_err(|_| FILES)?;
+            check_math_drive(&target)?;
+            if !target.is_file() {
+                return Err(FILES);
+            }
+            // R binds imports by DLL name. A local link target can have another name.
+            Ok(path)
+        };
+        Ok([library("Rblas.dll")?, library("Rlapack.dll")?])
+    }
+
+    unsafe fn preload_external_math(
+        [blas, lapack]: &[PathBuf; 2],
+        r_bin: &Path,
+    ) -> Result<Vec<Library>, Box<dyn Error>> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{AddDllDirectory, RemoveDllDirectory};
+
+        // R's BLAS and LAPACK can themselves import R.dll. Keep the selected R installation
+        // available during these two loads without searching the working directory or PATH.
+        let wide: Vec<u16> = r_bin.as_os_str().encode_wide().chain([0]).collect();
+        let cookie = AddDllDirectory(wide.as_ptr());
+        if cookie.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+            | LOAD_LIBRARY_SEARCH_USER_DIRS
+            | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        let result = [(blas, b"dgemm_\0"), (lapack, b"dgesv_\0")]
+            .into_iter()
+            .map(|(path, symbol)| {
+                let library = WindowsLibrary::load_with_flags(path, flags)?;
+                library.get::<*const c_void>(symbol)?;
+                Ok(Library::from(library))
+            })
+            .collect();
+        RemoveDllDirectory(cookie);
+        result
+    }
+
+    unsafe fn load_windows_library(
+        path: &Path,
+        allow_fallback: bool,
+    ) -> Result<Library, Box<dyn Error>> {
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        let library = WindowsLibrary::load_with_flags(path, flags)
-            .or_else(|_| WindowsLibrary::load_with_flags(path, 0))?;
+        let library = match WindowsLibrary::load_with_flags(path, flags) {
+            Err(_) if allow_fallback => WindowsLibrary::load_with_flags(path, 0)?,
+            result => result?,
+        };
         Ok(Library::from(library))
     }
 
@@ -4497,6 +4610,23 @@ mod windows_host {
         };
         use crate::protocol::PromptKind;
 
+        #[test]
+        fn external_math_requires_a_known_local_drive() {
+            use std::path::Path;
+            use windows_sys::Win32::System::WindowsProgramming::{
+                DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_REMOVABLE, DRIVE_UNKNOWN,
+            };
+
+            for kind in [DRIVE_REMOTE, DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR] {
+                assert!(!super::is_local_drive_type(kind));
+            }
+            for kind in [DRIVE_FIXED, DRIVE_REMOVABLE] {
+                assert!(super::is_local_drive_type(kind));
+            }
+            for path in [r"C:libs", r"\libs", r"\\server\share", r"\\?\UNC\server\share"] {
+                assert_eq!(super::check_math_drive(Path::new(path)), Err("external-math-location"));
+            }
+        }
 
         #[test]
         fn expired_member_request_is_dropped_without_native_inspection() {

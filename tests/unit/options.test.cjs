@@ -6,6 +6,7 @@ const loadSource = require("../helpers/load-source.cjs");
 function resolver(platform) {
   const files = new Set();
   const settings = {};
+  const userSettings = {};
   const errors = [];
   const folder = path.resolve("test workspace");
   const pathFolder =
@@ -16,23 +17,69 @@ function resolver(platform) {
   const api = loadSource("src/Terminal/rTerminal/options.ts", {
     vscode: {
       workspace: {
-        getConfiguration: () => ({ get: (key) => settings[key] }),
+        getConfiguration: () => ({
+          get: key => settings[key],
+          inspect: key => ({ globalValue: userSettings[key], workspaceValue: settings[key] }),
+        }),
         workspaceFolders: [{ uri: { fsPath: folder } }],
         getWorkspaceFolder: () => ({ uri: { fsPath: folder } }),
       },
       window: {
         activeTextEditor: { document: { uri: { fsPath: path.join(folder, "file.R") } } },
-        showErrorMessage: message => errors.push(message),
+        showErrorMessage: async message => { errors.push(message); },
       },
     },
-    fs: { existsSync: (file) => files.has(file) },
+    fs: { existsSync: file => files.has(file) },
     child_process: {
       spawnSync: () => ({ stdout: registry }),
       execFile: (_file, _args, _options, callback) => callback(null, registry),
     },
   }, { "process.platform": JSON.stringify(platform), "process.env.PATH": JSON.stringify(pathFolder) });
-  return { ...api, files, settings, errors, folder, pathFolder, setRegistry: (value) => { registry = value; } };
+  return { ...api, files, settings, userSettings, errors, folder, pathFolder, setRegistry: (value) => { registry = value; } };
 }
+
+test("external math requires a Windows workspace and a machine-scoped folder", () => {
+  const { configuration, commands, menus } = require("../../package.json").contributes;
+  const setting = configuration.properties["r.console.externalMathLibraryFolder"];
+  assert.equal(setting.scope, "machine");
+  assert.equal(setting.default, "");
+  assert.ok(setting.tags.includes("experimental"));
+  assert.match(setting.markdownDescription, /two copies.*Rblas\.dll.*Rlapack\.dll/);
+  const command = "r-console.createTerminalWithExternalMath";
+  const launch = commands.find(item => item.command === command);
+  assert.equal(launch.title, "Create R Console with an External Math Library");
+  const windowsWorkspace = "workspacePlatform == windows";
+  assert.equal(launch.enablement, windowsWorkspace);
+  assert.equal(menus.commandPalette.find(item => item.command === command).when, windowsWorkspace);
+  const linux = resolver("linux");
+  assert.equal(linux.resolveRTerminalOptions(true), undefined);
+  assert.match(linux.errors[0], /Windows/);
+});
+
+test("only explicit external launches forward the account's folder for validation by the host", async () => {
+  const r = resolver("win32");
+  const key = "console.externalMathLibraryFolder";
+  const trusted = "C:\\Users\\R User\\OpenBLAS";
+  r.settings.executablePath = path.join(r.folder, "bin", "R.exe");
+  r.settings.sessionWatcher = false;
+  r.files.add(r.settings.executablePath);
+  r.files.add(r.folder);
+  r.setRegistry(r.folder);
+  r.settings[key] = "C:\\project\\libs";
+  for (const value of [undefined, "", "libs", "\\libs", "C:libs", "${workspaceFolder}\\libs",
+    "C:\\${workspaceFolder}\\libs", "\\\\server\\share\\libs", "\\\\?\\UNC\\server\\share\\libs"]) {
+    r.userSettings[key] = value;
+    assert.equal(r.resolveRTerminalOptions(true), undefined);
+    assert.match(r.errors.at(-1), /r\.console\.externalMathLibraryFolder/);
+  }
+  r.userSettings[key] = trusted;
+  const external = r.resolveRTerminalOptions(true);
+  assert.equal(external.externalMathLibraryFolder, trusted);
+  assert.equal(r.resolveRTerminalOptions().externalMathLibraryFolder, undefined);
+  assert.equal((await r.windowsAttachmentOptions()).externalMathLibraryFolder, undefined);
+  assert.ok(!Object.values(external.env).some(value => value?.includes(trusted)));
+  assert.deepEqual(external.rArgs, []);
+});
 
 for (const [platform, legacyKey] of Object.entries({ linux: "rpath.linux", darwin: "rpath.mac", win32: "rpath.windows" })) {
   test(`missing R directs users to the current executable setting (${platform})`, async () => {
