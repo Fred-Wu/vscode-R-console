@@ -185,8 +185,7 @@ It derives or uses `R_HOME`, then locates `R.dll` in this order:
 4. `R_HOME/bin/arm64`
 5. `R_HOME/bin`
 
-Before loading `R.dll`, the backend preloads support DLLs from the selected R
-DLL directory:
+Standard launches load DLLs from the selected R installation in this order:
 
 1. `Rgraphapp.dll`
 2. `Rblas.dll`
@@ -194,7 +193,19 @@ DLL directory:
 4. `Rlapack.dll`
 5. `R.dll`
 
-The preload order resolves R and its support DLLs from the selected installation.
+The external math command is available when `workspacePlatform == windows`.
+It reads the machine-scoped `r.console.externalMathLibraryFolder` from User or
+Remote settings and passes `--external-math-dir` before the R executable.
+The Windows host checks the drive type before accessing the folder. It resolves
+the folder and both DLL paths, checks that each resolves to a local drive, and
+rejects folders containing `R.dll`, `Rgraphapp.dll` or `Riconv.dll`.
+
+After validating both files, the host loads them under the names R imports,
+`Rblas.dll` and `Rlapack.dll`, even when local links point to differently named
+files. It checks for the exports `dgemm_` and `dgesv_`, respectively, before
+loading `Rgraphapp.dll`. Dependency lookup for the pair includes the DLL directory,
+the selected R binary directory and System32. The user must trust the DLLs
+and their dependencies. Each selection applies to one new R process.
 
 ### 1.5 Windows Symbol Loading And Initialization
 

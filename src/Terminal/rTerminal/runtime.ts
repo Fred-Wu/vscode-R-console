@@ -299,6 +299,7 @@ async function startRuntimeInternal(host: RuntimeHost): Promise<void> {
     host.rProcess = host.runtimeBackend.start(args, {
       cwd: host.options.cwd,
       env: runtimeEnv,
+      externalMathLibraryFolder: host.options.externalMathLibraryFolder,
       registerRuntime: host.registerRuntime,
     });
     integration.afterRuntimeStarted();
