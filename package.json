@@ -70,7 +70,7 @@
         "command": "r-console.createTerminalWithExternalMath",
         "title": "Create R Console with an External Math Library",
         "category": "R Console",
-        "enablement": "isWindows"
+        "enablement": "workspacePlatform == windows"
       },
       {
         "command": "r-console.managePersistentSessions",
@@ -121,7 +121,7 @@
       "commandPalette": [
         {
           "command": "r-console.createTerminalWithExternalMath",
-          "when": "isWindows"
+          "when": "workspacePlatform == windows"
         },
         {
           "command": "r-console.triggerCompletion",

@@ -41,7 +41,7 @@ function resolver(platform) {
   return { ...api, files, settings, userSettings, errors, folder, pathFolder, setRegistry: (value) => { registry = value; } };
 }
 
-test("external math is an opt-in Windows command with a machine-scoped folder", () => {
+test("external math requires a Windows workspace and a machine-scoped folder", () => {
   const { configuration, commands, menus } = require("../../package.json").contributes;
   const setting = configuration.properties["r.console.externalMathLibraryFolder"];
   assert.equal(setting.scope, "machine");
@@ -51,8 +51,9 @@ test("external math is an opt-in Windows command with a machine-scoped folder", 
   const command = "r-console.createTerminalWithExternalMath";
   const launch = commands.find(item => item.command === command);
   assert.equal(launch.title, "Create R Console with an External Math Library");
-  assert.equal(launch.enablement, "isWindows");
-  assert.equal(menus.commandPalette.find(item => item.command === command).when, "isWindows");
+  const windowsWorkspace = "workspacePlatform == windows";
+  assert.equal(launch.enablement, windowsWorkspace);
+  assert.equal(menus.commandPalette.find(item => item.command === command).when, windowsWorkspace);
   const linux = resolver("linux");
   assert.equal(linux.resolveRTerminalOptions(true), undefined);
   assert.match(linux.errors[0], /Windows/);
