@@ -590,16 +590,11 @@ function resolveExternalMathLibraryFolder(): string | undefined {
   const configured = getRConfig().inspect<string>(key)?.globalValue;
   const folder = typeof configured === "string" ? configured.trim() : "";
   if (/^[a-z]:[\\/]/i.test(folder) && !folder.includes("${")) {
-    try {
-      if (["Rblas.dll", "Rlapack.dll"].every(name => fs.statSync(path.win32.join(folder, name)).isFile())) {
-        return path.win32.normalize(folder);
-      }
-    } catch {
-      // A missing or inaccessible DLL prevents this launch.
-    }
+    // The Windows host checks the drive type before accessing the folder.
+    return path.win32.normalize(folder);
   }
   void vscode.window.showErrorMessage(
-    `Set r.${key} in User settings to the absolute path of a trusted folder containing two copies of your math library DLL named Rblas.dll and Rlapack.dll.`,
+    `Set r.${key} to the absolute path of a trusted local folder containing Rblas.dll and Rlapack.dll. Network paths are unsupported.`,
     "Open Settings"
   ).then(choice => {
     if (choice) void vscode.commands.executeCommand("workbench.action.openSettings", `r.${key}`);

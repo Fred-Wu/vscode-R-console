@@ -29,10 +29,7 @@ function resolver(platform) {
         showErrorMessage: async message => { errors.push(message); },
       },
     },
-    fs: {
-      existsSync: file => files.has(file),
-      statSync: file => ({ isFile: () => files.has(file) }),
-    },
+    fs: { existsSync: file => files.has(file) },
     child_process: {
       spawnSync: () => ({ stdout: registry }),
       execFile: (_file, _args, _options, callback) => callback(null, registry),
@@ -59,26 +56,23 @@ test("external math requires a Windows workspace and a machine-scoped folder", (
   assert.match(linux.errors[0], /Windows/);
 });
 
-test("only explicit external launches use the account's DLL pair, independent of workspace settings", async () => {
+test("only explicit external launches forward the account's folder for validation by the host", async () => {
   const r = resolver("win32");
   const key = "console.externalMathLibraryFolder";
   const trusted = "C:\\Users\\R User\\OpenBLAS";
-  const workspace = "C:\\project\\libs";
   r.settings.executablePath = path.join(r.folder, "bin", "R.exe");
   r.settings.sessionWatcher = false;
   r.files.add(r.settings.executablePath);
   r.files.add(r.folder);
   r.setRegistry(r.folder);
-  r.settings[key] = workspace;
-  for (const name of ["Rblas.dll", "Rlapack.dll"]) r.files.add(path.win32.join(workspace, name));
-  for (const value of [undefined, "", "libs", "\\libs", "C:libs", "${workspaceFolder}\\libs", trusted]) {
+  r.settings[key] = "C:\\project\\libs";
+  for (const value of [undefined, "", "libs", "\\libs", "C:libs", "${workspaceFolder}\\libs",
+    "C:\\${workspaceFolder}\\libs", "\\\\server\\share\\libs", "\\\\?\\UNC\\server\\share\\libs"]) {
     r.userSettings[key] = value;
     assert.equal(r.resolveRTerminalOptions(true), undefined);
     assert.match(r.errors.at(-1), /r\.console\.externalMathLibraryFolder/);
   }
-  r.files.add(path.win32.join(trusted, "Rblas.dll"));
-  assert.equal(r.resolveRTerminalOptions(true), undefined);
-  r.files.add(path.win32.join(trusted, "Rlapack.dll"));
+  r.userSettings[key] = trusted;
   const external = r.resolveRTerminalOptions(true);
   assert.equal(external.externalMathLibraryFolder, trusted);
   assert.equal(r.resolveRTerminalOptions().externalMathLibraryFolder, undefined);

@@ -1070,6 +1070,13 @@ function readStartupConnection(child: ChildProcess, sessionId: string, executabl
       if (!bytes.includes("\n")) return;
       try {
         const value = JSON.parse(bytes.trim());
+        if (value.error === "external-math-location") {
+          return finish(new Error("Set r.console.externalMathLibraryFolder to a trusted local folder. " +
+            "The folder and both DLLs must be on accessible local drives. Network drives are unsupported."));
+        }
+        if (value.error === "external-math-files") {
+          return finish(new Error("Check that r.console.externalMathLibraryFolder contains accessible local copies of Rblas.dll and Rlapack.dll."));
+        }
         if (value.error === "external-math-conflict") {
           return finish(new Error("Choose a dedicated r.console.externalMathLibraryFolder without R.dll, Rgraphapp.dll or Riconv.dll."));
         }

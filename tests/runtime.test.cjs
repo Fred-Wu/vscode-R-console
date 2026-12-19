@@ -1024,8 +1024,30 @@ test('Windows loads the external math library only in the requested R process', 
 
   await run(folder);
   await run(undefined);
+  const linked = path.join(cwd, 'local junction');
+  fs.symlinkSync(folder, linked, 'junction');
+  await run(linked);
+  await t.test('local file links keep the DLL names imported by R', async child => {
+    const aliases = path.join(cwd, 'local links');
+    fs.mkdirSync(aliases);
+    for (const name of pair) {
+      const target = path.join(cwd, 'local-' + name);
+      fs.copyFileSync(path.join(bin, name), target);
+      try {
+        fs.symlinkSync(target, path.join(aliases, name), 'file');
+      } catch (error) {
+        if (error.code !== 'EPERM') throw error;
+        return child.skip('Windows requires permission to create file symlinks');
+      }
+    }
+    await run(aliases);
+  });
+  await assert.rejects(run('\\\\localhost\\share\\math'), /local drives.*Network drives/);
   fs.unlinkSync(path.join(folder, 'Rlapack.dll'));
-  await assert.rejects(run(folder), /Could not load the external math library/);
+  await assert.rejects(run(folder), /accessible local copies of Rblas\.dll and Rlapack\.dll/);
+  fs.mkdirSync(path.join(folder, 'Rlapack.dll'));
+  await assert.rejects(run(folder), /accessible local copies/);
+  fs.rmdirSync(path.join(folder, 'Rlapack.dll'));
   // A BLAS-only library cannot serve as LAPACK just by renaming it.
   fs.copyFileSync(path.join(bin, 'Rblas.dll'), path.join(folder, 'Rlapack.dll'));
   await assert.rejects(run(folder), /Could not load the external math library/);
