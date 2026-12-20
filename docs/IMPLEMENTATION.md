@@ -567,7 +567,7 @@ begins after a request is sent to a ready R session.
 | Detached backend output | 1,000,000 bytes or 4,096 frames | Retains a rolling backlog until a frontend connects. |
 | Session proxy admission | 8 pending clients; 3 seconds to send attach | Bounds incomplete attachments. Active sessions are replaced only after an attach message, independently of these resource guards. |
 | Session proxy messages | 16 MiB per JSON line | Bounds a complete message. Forwarding follows writable stream backpressure. |
-| Guarded workspace snapshot | 16 MiB per binary result, 10,000 bindings each for the global environment and namespace registry, 1,000 names per list | Shares the native inspection deadline. Concurrent workspace reads share one request. |
+| Guarded workspace snapshot | 16 MiB per binary result, 10,000 bindings each for the global environment and namespace registry, 1,000 names per list and 65,536 list names per snapshot | Shares the native inspection deadline. Concurrent workspace reads share one request. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
 | Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
 | Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
@@ -771,6 +771,12 @@ and visible global bindings at an idle main prompt. The backend checks active
 bindings before lookup, uses the cached value of a forced promise and marks an
 unevaluated promise as deferred. It reads stored attributes and bounded closure
 formals directly. Metadata that requires dispatch or ALTREP callbacks is omitted.
+The snapshot reserves space for all visible binding names before collecting
+metadata. It reads list and column names last, starting with shorter lists.
+When the time, name or byte budget runs out, the snapshot keeps the current
+symbols and any completed previews. Direct completion on a receiver has its
+own inspection budget.
+
 Watcher polls yield to interactive inspection and code submission. The proxy
 keeps a stable revision across identical snapshots. While inspection is
 unavailable it serves the last snapshot for that connection or an empty one.
@@ -853,7 +859,11 @@ They can reuse the cached value of a promise after R has evaluated it.
 - For S3 dispatch, the backend checks the search path and method registry in
   class order. It recognizes stored accessor syntax for exact name tests,
   direct reads and method tables. It checks nested operations in the accessor's
-  lexical environment. Earlier matches shadow later tables, including when
+  lexical environment. An unchanged tail call to base `NextMethod()` or
+  `NextMethod("$")` continues through the remaining `$` methods in class
+  order. Ordinary storage is available only once the backend verifies that
+  no further method, including `$.default`, handles the lookup.
+  Earlier matches shadow later sources, including when
   the first value is deferred. A verified accessor determines the entire
   member list, including when a workspace snapshot contains private fields.
   A closure binder that only changes the method environment retains its formals.

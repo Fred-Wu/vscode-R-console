@@ -25,10 +25,10 @@ const CLASS_PROPERTIES: &[&str] = &[
 
 // Each source represents one name test and the corresponding read. A
 // computed branch still shadows later sources for every name it accepts.
-struct Source {
-    storage: Sexp,
-    include_hidden: bool,
-    direct: bool,
+enum Source {
+    Table { storage: Sexp, include_hidden: bool, direct: bool },
+    // The primitive $ fallback also allows unique partial matches on lists.
+    Dollar,
 }
 
 fn alias_value(aliases: &[(Sexp, Sexp)], symbol: Sexp) -> Sexp {
@@ -47,8 +47,8 @@ impl Native {
 
         let selected = match self.s3_method(classes, operator) {
             Ok(None) => return Ok(default),
-            Ok(Some(selected)) if (self.type_of)(selected.value) == CLOSURE => selected,
-            Ok(_) | Err(Suppression::UnsafeDispatch) => return Ok(Access::Unknown),
+            Ok(Some(selected)) => selected,
+            Err(Suppression::UnsafeDispatch) => return Ok(Access::Unknown),
             Err(reason) => return Err(reason),
         };
         let S3Method { index, value: method } = selected;
@@ -64,7 +64,26 @@ impl Native {
                 None => Ok(Access::Unknown),
             };
         }
-        Ok(self.lookup_branches(value, method, index).unwrap_or(Access::Unknown))
+        // NextMethod resumes dispatch after the selected class. Only a verified
+        // end of the class chain (including $.default) exposes raw storage.
+        let mut sources = Vec::new();
+        let mut current = method;
+        let mut remaining = &classes[index + 1..];
+        for _ in 0..MAX_DEPTH {
+            let delegation = self.lookup_branches(value, current, &mut sources);
+            if slot || delegation.is_none() { break; }
+            match self.s3_method(remaining, "$") {
+                Ok(Some(next)) => {
+                    current = next.value;
+                    remaining = &remaining[next.index + 1..];
+                }
+                Ok(None) => { sources.push(Source::Dollar); break; }
+                Err(_) => break,
+            }
+        }
+        Ok(if sources.iter().any(|s| matches!(s, Source::Dollar | Source::Table { direct: true, .. })) {
+            Access::Lookup { index, sources }
+        } else { Access::Unknown })
     }
 
     // Follow a delayed registration only to an already stored closure.
@@ -160,10 +179,9 @@ impl Native {
                 Accessor::Method { operator, index }
             }
             Access::Unknown if target == Target::Slot => return Err(Suppression::UnsafeDispatch),
-            Access::Unknown | Access::Storage if (self.type_of)(value) != ENV => {
-                let direct = matches!(access, Access::Storage);
-                members = self.storage_members(value, target, direct)?;
-                if direct { Accessor::Dollar } else { Accessor::Unknown }
+            Access::Unknown if (self.type_of)(value) != ENV => {
+                members = self.storage_members(value, target, false)?;
+                Accessor::Unknown
             }
             Access::Unknown => {
                 members.names = self.environment_names(value)?;
@@ -178,13 +196,17 @@ impl Native {
                 Accessor::Unknown
             }
             Access::Storage => {
-                members = self.environment_members(value, self.environment_names(value)?)?;
+                members = self.dollar_members(value)?;
                 Accessor::Dollar
             }
             Access::Lookup { index, sources } => {
                 let mut seen = HashSet::new();
                 for source in sources {
-                    let found = self.exact_members(&source)?;
+                    let found = match source {
+                        Source::Dollar => self.dollar_members(value)?,
+                        Source::Table { storage, include_hidden, direct } =>
+                            self.exact_members(storage, include_hidden, direct)?,
+                    };
                     for (name, kind) in found.names.into_iter().zip(found.kinds) {
                         if !seen.insert(name.clone()) { continue; }
                         if members.names.len() >= MAX_NAMES { return Err(Suppression::InspectionLimit); }
@@ -220,35 +242,49 @@ impl Native {
                 self.stored_property(value, declarations, index, name)?
                     .map(Some).ok_or(Suppression::UnsafeDispatch)
             }
-            Access::Storage => match (self.type_of)(value) {
-                ENV => self.binding(value, name),
-                VECTOR | EXPRESSION | LIST | LANGUAGE => {
-                    let Some(index) = self.index_of(value, name, true)? else { return Ok(None); };
-                    self.item(value, index)
-                }
-                _ => Ok(None),
-            },
+            Access::Storage => self.dollar_member(value, name),
             Access::Unknown => Err(Suppression::UnsafeDispatch),
             Access::Lookup { sources, .. } => {
                 for source in sources {
-                    if !source.include_hidden && name.starts_with('.') { continue; }
-                    if let Some(member) = self.exact_member(source.storage, name)? {
-                        return if source.direct { Ok(Some(member)) } else { Err(Suppression::UnsafeDispatch) };
+                    let Source::Table { storage, include_hidden, direct } = source else {
+                        return self.dollar_member(value, name);
+                    };
+                    if !include_hidden && name.starts_with('.') { continue; }
+                    if let Some(member) = self.exact_member(storage, name)? {
+                        return if direct { Ok(Some(member)) } else { Err(Suppression::UnsafeDispatch) };
                     }
                 }
-                // The fallback may compute a column, call NextMethod, etc.
+                // An unverified fallback may compute the result.
                 Err(Suppression::UnsafeDispatch)
             }
         }
     }
 
+    unsafe fn dollar_members(&self, value: Sexp) -> Result<Members, Suppression> {
+        if (self.type_of)(value) == ENV {
+            self.environment_members(value, self.environment_names(value)?)
+        } else {
+            self.storage_members(value, Target::Dollar, true)
+        }
+    }
+
+    unsafe fn dollar_member(&self, value: Sexp, name: &str) -> Result<Option<Sexp>, Suppression> {
+        match (self.type_of)(value) {
+            ENV => self.binding(value, name),
+            VECTOR | EXPRESSION | LIST | LANGUAGE => {
+                let Some(index) = self.index_of(value, name, true)? else { return Ok(None); };
+                self.item(value, index)
+            }
+            _ => Ok(None),
+        }
+    }
+
     // Explicit name tests and [[ use exact keys, even for list receivers.
-    unsafe fn exact_members(&self, source: &Source) -> Result<Members, Suppression> {
-        let value = source.storage;
-        if (self.type_of)(value) == VECTOR { return self.vector_members(value, source.direct); }
+    unsafe fn exact_members(&self, value: Sexp, include_hidden: bool, direct: bool) -> Result<Members, Suppression> {
+        if (self.type_of)(value) == VECTOR { return self.vector_members(value, direct); }
         let mut names = self.environment_names(value)?;
-        if !source.include_hidden { names.retain(|name| !name.starts_with('.')); }
-        if source.direct { return self.environment_members(value, names); }
+        if !include_hidden { names.retain(|name| !name.starts_with('.')); }
+        if direct { return self.environment_members(value, names); }
         Ok(Members { kinds: vec![0; names.len()], names, ..Members::empty() })
     }
 
@@ -462,17 +498,20 @@ impl Native {
         }
     }
 
-    // Follow only a bounded chain of exact membership tests in dispatch
-    // order. An opaque fallback ends the chain. Its body is never traversed.
-    unsafe fn lookup_branches(&self, value: Sexp, method: Sexp, index: usize) -> Option<Access> {
+    // Append exact membership tests in dispatch order. Return Some only for
+    // an unchanged tail call to base NextMethod, allowing a later class.
+    unsafe fn lookup_branches(&self, value: Sexp, method: Sexp, sources: &mut Vec<Source>) -> Option<()> {
         let scope = self.closure_env?(method);
         let formals = self.function_arguments(method).ok()?.names;
         if formals.len() != 2 && !(formals.len() == 3 && formals[2] == "...") { return None; }
         let object = self.symbol(&formals[0])?;
         let key = self.symbol(&formals[1])?;
         let (aliases, mut branch) = self.lookup_body(self.body?(method), scope, object, key)?;
-        let mut sources = Vec::new();
-        for _ in 0..MAX_DEPTH {
+        for _ in sources.len()..MAX_DEPTH {
+            if self.call(branch, "NextMethod", []).is_some() ||
+                self.call(branch, "NextMethod", [""]).is_some_and(|[op]| self.scalar_text(op).as_deref() == Some("$")) {
+                return self.base_bindings(scope, &["NextMethod"]);
+            }
             let (test, read, next) = if let Some([test, yes, no]) = self.call(branch, "if", [""; 3]) {
                 (Some(test), yes, Some(no))
             } else if let Some([test, yes]) = self.call(branch, "if", [""; 2]) {
@@ -508,11 +547,11 @@ impl Native {
                 self.base_bindings(scope, &["ls"]).is_none()) { break; }
             let direct = read.is_some_and(|read| self.direct_read(storage, scope, read, symbol, key, test.is_some()));
             if !direct && test.is_none() { break; }
-            sources.push(Source { storage, include_hidden, direct });
+            sources.push(Source::Table { storage, include_hidden, direct });
             let Some(no) = next else { break; };
             branch = self.single_statement(no);
         }
-        sources.iter().any(|source| source.direct).then_some(Access::Lookup { index, sources })
+        None
     }
 
     unsafe fn direct_read(&self, value: Sexp, scope: Sexp, getter: Sexp, object: Sexp,

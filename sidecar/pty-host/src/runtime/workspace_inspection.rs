@@ -5,6 +5,9 @@ use crate::protocol::MAX_FRAME_BYTES;
 
 // Whole environments have a larger enumeration budget than member completion.
 const MAX_WORKSPACE_BINDINGS: usize = 10_000;
+// Each name requires guarded R calls and a decoded string in the frontend.
+// Bound this optional work independently of the per-list and byte limits.
+const MAX_WORKSPACE_LIST_NAMES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Workspace {
@@ -40,29 +43,76 @@ impl Native {
             env = (self.enclosing_env)(env);
         }
         let namespaces = self.environment_names_with_limit(self.namespace_registry, MAX_WORKSPACE_BINDINGS)?;
-        let mut globals = Vec::new();
-        let mut budget = MAX_FRAME_BYTES;
-        for name in self.environment_names_with_limit(self.global, MAX_WORKSPACE_BINDINGS)? {
-            if name.starts_with('.') { continue; }
-            let mut item = Global { name, ..Global::default() };
+        // Reserve the entire current symbol set before collecting optional
+        // metadata. A slow preview must never revive deleted bindings.
+        let mut globals: Vec<_> = self.environment_names_with_limit(self.global, MAX_WORKSPACE_BINDINGS)?
+            .into_iter().filter(|name| !name.starts_with('.'))
+            .map(|name| Global { name, kind: "unknown", ..Global::default() }).collect();
+        // Status byte, search and namespace counts, then eight length/count
+        // prefixes per global with room for its type and decimal length.
+        let required = 1 + 2 * 4 + search.iter().chain(&namespaces).map(|s| 4 + s.len()).sum::<usize>()
+            + globals.iter().map(|item| 8 * 4 + item.name.len() + "active_binding".len() + 20).sum::<usize>();
+        let mut budget = MAX_FRAME_BYTES.checked_sub(required).ok_or(Suppression::InspectionLimit)?;
+        let mut lists = Vec::new();
+        for (index, item) in globals.iter_mut().enumerate() {
             match self.stored_binding(self.global, &item.name) {
                 Err(Suppression::ActiveBinding) => item.kind = "active_binding",
+                Err(Suppression::InspectionLimit) => break,
                 Err(reason) => return Err(reason),
                 Ok(None) => continue,
                 Ok(Some(raw)) => match self.cached_value(raw) {
-                    Some(value) => self.workspace_item(value, &mut item)?,
+                    Some(value) => self.workspace_item(value, item),
                     None => item.kind = "promise",
                 },
             }
-            let bytes = item.name.len() + item.signature.len() + item.names.iter()
-                .chain(&item.slots).chain(&item.classes).map(|s| 4 + s.len()).sum::<usize>();
-            budget = budget.checked_sub(bytes).ok_or(Suppression::InspectionLimit)?;
-            globals.push(item);
+            let bytes = item.signature.len() + item.dim.len() * (4 + 20) +
+                item.slots.iter().chain(&item.classes).map(|s| 4 + s.len()).sum::<usize>();
+            if let Some(left) = budget.checked_sub(bytes) {
+                budget = left;
+            } else {
+                *item = Global {
+                    name: std::mem::take(&mut item.name), kind: item.kind, length: item.length,
+                    ..Global::default()
+                };
+            }
+            if let ("list", Some(length)) = (item.kind, item.length) {
+                lists.push((length.min(MAX_NAMES), index));
+            }
         }
+        self.workspace_list_names(&mut globals, lists, budget);
         Ok(Workspace { search, namespaces, globals })
     }
 
-    unsafe fn workspace_item(&self, value: Sexp, item: &mut Global) -> Result<(), Suppression> {
+    unsafe fn workspace_list_names(&self, globals: &mut [Global], mut lists: Vec<(usize, usize)>, mut budget: usize) {
+        // Small schemas first, with the enumeration order breaking ties.
+        // Recheck the binding instead of retaining unprotected R pointers.
+        lists.sort_unstable();
+        let mut remaining = MAX_WORKSPACE_LIST_NAMES;
+        for (count, index) in lists {
+            if count > remaining || count * 4 > budget || self.check_deadline().is_err() { break; }
+            let item = &mut globals[index];
+            let Ok(Some(value)) = self.binding(self.global, &item.name) else { continue; };
+            if (self.type_of)(value) != VECTOR || (self.altrep)(value) != 0 { continue; }
+            let names = (self.get_attrib)(value, self.names);
+            if (self.type_of)(names) != STRING || (self.altrep)(names) != 0 ||
+                (self.xlength)(names) < count as isize { continue; }
+            let mut preview = Vec::with_capacity(count);
+            let mut bytes = 0;
+            for i in 0..count {
+                if i % 32 == 0 && self.check_deadline().is_err() { break; }
+                let name = self.text((self.string_elt)(names, i as isize)).unwrap_or_default();
+                bytes += 4 + name.len();
+                if bytes > budget { break; }
+                preview.push(name);
+            }
+            if preview.len() != count { break; }
+            budget -= bytes;
+            remaining -= count;
+            item.names = preview;
+        }
+    }
+
+    unsafe fn workspace_item(&self, value: Sexp, item: &mut Global) {
         let kind = (self.type_of)(value);
         item.kind = match kind {
             0 => "NULL", 1 => "symbol", LIST => "pairlist", CLOSURE => "closure",
@@ -75,7 +125,7 @@ impl Native {
         if (self.is_s4)(value) != 0 { item.slots = self.slot_names(value).unwrap_or_default(); }
         // ALTREP length and element access can enter external code. Read
         // only attributes and stored vector lengths for ordinary objects.
-        if (self.altrep)(value) != 0 { return Ok(()); }
+        if (self.altrep)(value) != 0 { return; }
         match kind {
             ENV if !self.custom_database(value).unwrap_or(true) => {
                 item.length = self.envlength.and_then(|len| usize::try_from(len(value)).ok());
@@ -90,28 +140,18 @@ impl Native {
             }
             _ => {}
         }
-        if kind == VECTOR {
-            let names = (self.get_attrib)(value, self.names);
-            if (self.type_of)(names) == STRING && (self.altrep)(names) == 0 {
-                for i in 0..(self.xlength)(names).min(MAX_NAMES as isize) {
-                    if i % 32 == 0 { self.check_deadline()?; }
-                    item.names.push(self.text((self.string_elt)(names, i)).unwrap_or_default());
-                }
-            }
-        }
         if let Some(integer) = self.integer_elt {
             if kind == VECTOR && item.classes.iter().any(|class| class == "data.frame") {
                 if let (Some(rows), Some(cols)) = (self.row_count(value), item.length) {
                     item.dim = vec![rows, cols];
                 }
             } else {
-                let dim = self.attribute(value, "dim")?;
+                let Ok(dim) = self.attribute(value, "dim") else { return; };
                 if (self.type_of)(dim) == INTEGER && (self.altrep)(dim) == 0 && (self.xlength)(dim) <= 128 {
                     item.dim = (0..(self.xlength)(dim)).map(|i| integer(dim, i) as usize).collect();
                 }
             }
         }
-        Ok(())
     }
 
     // Rf_getAttrib expands compact row names. Read the stored count instead.

@@ -184,6 +184,7 @@ suite("Completion in the VS Code extension host", () => {
         await submit('df <- polars::as_polars_df(iris); lazy_methods <- function() rlang::env_binding_are_lazy(asNamespace("polars"), c("$.polars_data_frame", "polars_dataframe__methods", "$.polars_group_by")); before <- lazy_methods()');
       }
       await submit('ops <- list(fit = function(data, weights) stop("do not call")); `$.model` <- function(x, name) if (name %in% names(x)) x[[name]] else ops[[name]]; model <- structure(list(title = "example"), class = "model")');
+      await submit('`$.view` <- function(x, name) if (name %in% names(ops)) ops[[name]] else NextMethod(); obj <- structure(list(public_field = 42L), class = "view")');
       await submit('methods::setClass("ModelHolder", slots = c(model = "ANY", reset = "function")); holder <- methods::new("ModelHolder", model = model, reset = function(seed) NULL)');
       const harness = completionHarness({
         getStaticAnalysisEnabled: () => staticMode,
@@ -212,6 +213,8 @@ suite("Completion in the VS Code extension host", () => {
             assert.equal(pick.isCallable, true);
           }
           await harness.complete(mode, "holder@model$fit(data = 1, we│)", "weights = ");
+          await harness.complete(mode, "obj$pub│", "public_field");
+          await harness.complete(mode, "obj$fi│", "fit()");
           if (output.includes("HAVE_POLARS")) {
             const choices = await harness.complete(mode, "df$col│", "columns");
             assert.equal(choices.find(entry => entry.insertText === "columns").isCallable, false);

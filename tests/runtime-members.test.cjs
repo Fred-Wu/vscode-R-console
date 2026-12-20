@@ -95,6 +95,117 @@ test("verified accessors and S4 declarations agree with the live workspace and n
   assert.equal((await inspect("grid@.Data")).reason, "unsafe-dispatch");
 });
 
+test("NextMethod follows verified dollar fallbacks in class order without calling them", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'hits <- 0L',
+    'api <- list(extra = 2, run = function(public) NULL)',
+    'obj <- structure(list(public_field = 42L, run = function(private) NULL, child = list(go = function(arg) NULL)), class = "view")',
+    '`$.view` <- function(x, name) if (name %in% names(api)) api[[name]] else NextMethod()',
+    'stopifnot(obj$public_field == 42L, obj$extra == 2, identical(obj$run, api$run), is.function(obj$child$go))',
+    'box <- list(obj = obj)',
+    'cat("FALLBACK_VERIFIED\\n")',
+  ].join("; "));
+  assert.match(output, /FALLBACK_VERIFIED/);
+  const snapshot = await inspect(".GlobalEnv", "workspace");
+  for (const root of ["obj", "box$obj"]) {
+    const text = root + "$pub";
+    const entries = await completion.collectCompletionEntries(completion.getCompletionContext(text, text.length),
+      undefined, undefined, snapshot.data, [], [], undefined, inspect);
+    assert.deepEqual(entries.map(item => item.insertText), ["public_field"]);
+    const members = await inspect(root);
+    assert.equal(members.accessor, "$.view");
+    assert.deepEqual(members.names, ["extra", "run", "public_field", "child"]);
+    assert.deepEqual(members.kinds, [0, 1, 0, 0]);
+    assert.deepEqual((await inspect(root + "$run", "arguments")).names, ["public"]);
+    assert.deepEqual((await inspect(root + "$chi$go", "arguments")).names, ["arg"]);
+  }
+  await submit([
+    'class(obj) <- c("view", "parent")',
+    'parent_api <- list(child = list(go = function(parent_arg) NULL), run = FALSE)',
+    '`$.parent` <- function(x, name) if (name %in% names(parent_api)) parent_api[[name]] else { NextMethod("$") }',
+    'stopifnot(identical(obj$child, parent_api$child), obj$public_field == 42L, identical(obj$run, api$run))',
+    'cat("PARENT_VERIFIED\\n")',
+  ].join("; "));
+  assert.match(output, /PARENT_VERIFIED/);
+  assert.deepEqual((await inspect("obj")).names, ["extra", "run", "child", "public_field"]);
+  assert.deepEqual((await inspect("obj$child$go", "arguments")).names, ["parent_arg"]);
+  await submit('`$.default` <- function(x, name) { hits <<- hits + 1L; NULL }');
+  assert.deepEqual((await inspect("obj")).names, ["extra", "run", "child"]);
+  assert.equal((await inspect("obj$public_field")).reason, "unsafe-dispatch");
+  await submit('rm("$.default", "$.parent"); delayedAssign("$.parent", { hits <<- hits + 1L; function(x, name) NULL })');
+  assert.deepEqual((await inspect("obj")).names, ["extra", "run"]);
+  assert.equal((await inspect("obj$child")).reason, "unsafe-dispatch");
+  await submit('rm("$.parent"); NextMethod <- function(...) { hits <<- hits + 1L; NULL }');
+  assert.deepEqual((await inspect("obj")).names, ["extra", "run"]);
+  assert.equal((await inspect("obj$child")).reason, "unsafe-dispatch");
+  await submit([
+    'rm(NextMethod)',
+    'env <- new.env(parent = emptyenv())',
+    'makeActiveBinding("active", function() { hits <<- hits + 1L; NULL }, env)',
+    'delayedAssign("late", { hits <<- hits + 1L; NULL }, assign.env = env)',
+    'class(env) <- "view"',
+  ].join("; "));
+  assert.deepEqual((await inspect("env")).kinds, [0, 1, 2, 3]);
+  assert.equal((await inspect("env$active")).reason, "active-binding");
+  assert.equal((await inspect("env$late")).reason, "deferred-binding");
+  await submit('stopifnot(hits == 0L); cat("NO_FALLBACK_CALLS\\n")');
+  assert.match(output, /NO_FALLBACK_CALLS/);
+});
+
+test("wide workspaces publish current console symbols even when column metadata is too expensive", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  const snapshot = async () => {
+    const result = await inspect(".GlobalEnv", "workspace");
+    assert.equal(result?.status, "workspace", output);
+    return result.data;
+  };
+  await submit('stage_before <- TRUE');
+  assert.ok((await snapshot()).globalenv.stage_before);
+  await submit([
+    'tbl <- as.data.frame(matrix(0, 2, 1000))',
+    'for (i in 1:1000) assign(paste0("batch_", i), tbl)',
+    'rm(stage_before)',
+    'stage_after <- TRUE',
+    'stopifnot(length(ls()) == 1003L)',
+    'cat("WIDE_READY\\n")',
+  ].join("; "));
+  assert.match(output, /WIDE_READY/);
+  const data = await snapshot();
+  assert.equal(Object.keys(data.globalenv).length, 1003);
+  assert.equal(data.globalenv.stage_after.type, "logical");
+  assert.ok(!Object.hasOwn(data.globalenv, "stage_before"));
+  for (const [prefix, expected] of [["stage_be", []], ["stage_af", ["stage_after"]]]) {
+    const entries = await completion.collectCompletionEntries(completion.getCompletionContext(prefix, prefix.length),
+      undefined, undefined, data, [], [], undefined, inspect);
+    assert.deepEqual(entries.map(item => item.insertText), expected);
+  }
+  // Preview work is bounded across the snapshot. Later bindings retain
+  // their own metadata and can still be inspected directly.
+  const previews = Object.values(data.globalenv).filter(item => item.names);
+  assert.ok(previews.length * 1000 <= 65536);
+  assert.ok(previews.every(item => item.names.length === 1000));
+  assert.deepEqual(data.globalenv.tbl.dim, [2, 1000]);
+  assert.equal(data.globalenv.tbl.names, undefined);
+  assert.equal((await inspect("tbl")).names[999], "V1000");
+  await submit([
+    'hits <- 0L',
+    'zz_small <- list(id = 1L)',
+    'delayedAssign("zz_late", { hits <<- hits + 1L; tbl })',
+    'makeActiveBinding("zz_active", function() { hits <<- hits + 1L; tbl }, .GlobalEnv)',
+  ].join("; "));
+  const mixed = await snapshot();
+  assert.deepEqual(mixed.globalenv.zz_small.names, ["id"]);
+  assert.equal(mixed.globalenv.zz_late.type, "promise");
+  assert.equal(mixed.globalenv.zz_active.type, "active_binding");
+  await submit('stopifnot(hits == 0L); cat("WIDE_GUARDS_VERIFIED\\n")');
+  assert.match(output, /WIDE_GUARDS_VERIFIED/);
+  await submit('rm(list = ls(pattern = "^batch_"))');
+  assert.equal((await snapshot()).globalenv.tbl.names[999], "V1000");
+});
+
 test("workspace snapshots accommodate wide tables and thousands of bindings without enlarging member queries", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });
