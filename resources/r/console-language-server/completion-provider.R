@@ -83,19 +83,6 @@ console_supplement_completion <- function(reply, self, params) {
 
     point <- document$from_lsp_position(params$position)
     static_analysis <- isTRUE(params$rConsoleStaticAnalysis)
-    chain <- params$rConsoleMethodChain
-    if (!is.null(chain)) {
-        binding <- if (static_analysis) console_source_binding(chain$root, uri, workspace, document, point)
-        if (isTRUE(binding$unknown)) return(console_unverified_completion(reply, "receiver-unresolved"))
-        # Editable definitions retain the native provider's own candidates.
-        owner <- params$rConsoleMethodOwner
-        if (is.null(binding) && !(static_analysis && isTRUE(owner$status %in% c("missing", "package")))) {
-            items <- console_chain_methods(chain, owner)
-            reply$result <- list(items = items, rConsoleMemberResolved = length(items) > 0L,
-                isIncomplete = identical(owner$status, "unavailable"))
-            return(reply)
-        }
-    }
     if (static_analysis && !is.null(params$rConsoleOpaqueFunction) &&
         !isTRUE(tryCatch(console_source_overrides_opaque(params$rConsoleOpaqueFunction,
             uri, workspace, document, params$rConsoleOpaqueFunctionPosition), error = function(e) FALSE))) {
@@ -147,13 +134,17 @@ console_supplement_completion <- function(reply, self, params) {
     source_root <- if (static_analysis && member_call && !is.null(method_root))
         console_call_binding(document, point, method_root, uri, workspace) else NULL
     runtime_method <- if (member_call) console_runtime_arguments(params) else NULL
+    # A definition in the current input describes a different binding.
+    # Otherwise an inferred signature cannot replace stored formals.
+    if (!is.null(runtime_method) && !isTRUE(source_root$source_binding)) source_root <- NULL
     runtime_method_evidence <- member_call && (!is.null(runtime_method) ||
         isTRUE(params$rConsoleRuntimeArgumentsRefused))
     native_signature <- if (native_arguments) console_native_signature(reply$result$items, uri) else NULL
     native_member <- static_analysis && member_call && member_arguments && !is.null(native_signature) &&
         !isTRUE(source_root$unknown) && (!runtime_method_evidence || isTRUE(source_root$source_binding)) &&
         !identical(method_root, "")
-    member_source <- if (static_analysis && member_call && !native_member)
+    member_source <- if (static_analysis && member_call && !native_member &&
+        (is.null(runtime_method) || !is.null(source_root)))
         console_member_function(uri, workspace, document, point, method_root, source_root) else NULL
     # Only an editable source binding can supersede a verified live signature
     # or refusal. A package catalog may describe a shadowed namesake.
@@ -313,7 +304,7 @@ console_native_completion <- server$request_handlers[["textDocument/completion"]
 server$request_handlers[["textDocument/completion"]] <- function(self, id, params) {
     # Runtime documents already mask unsubmitted definitions. Ordinary
     # completions need no console validation, scheduling or reply proxy.
-    if (!isTRUE(params$rConsoleStaticAnalysis) && is.null(params$rConsoleMethodChain) && is.null(params$rConsoleCall) &&
+    if (!isTRUE(params$rConsoleStaticAnalysis) && is.null(params$rConsoleCall) &&
         is.null(params$rConsoleSubscriptClass) && !isTRUE(params$rConsoleEmptyPipe)) {
         return(console_native_completion(self, id, params))
     }

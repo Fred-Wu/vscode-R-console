@@ -158,7 +158,9 @@ suite("Completion in the VS Code extension host", () => {
     try {
       const { submit, inspect } = await startInspector({ after: fn => { close = fn; } }, text => { output += text; });
       await submit('if (requireNamespace("polars", quietly = TRUE)) cat("HAVE_POLARS\\n")');
-      if (output.includes("HAVE_POLARS")) await submit("df <- polars::as_polars_df(iris)");
+      if (output.includes("HAVE_POLARS")) {
+        await submit('df <- polars::as_polars_df(iris); lazy_methods <- function() rlang::env_binding_are_lazy(asNamespace("polars"), c("$.polars_data_frame", "polars_dataframe__methods", "$.polars_group_by")); before <- lazy_methods()');
+      }
       await submit('ops <- list(fit = function(data, weights) stop("do not call")); `$.model` <- function(x, name) if (name %in% names(x)) x[[name]] else ops[[name]]; model <- structure(list(title = "example"), class = "model")');
       await submit('methods::setClass("ModelHolder", slots = c(model = "ANY", reset = "function")); holder <- methods::new("ModelHolder", model = model, reset = function(seed) NULL)');
       const harness = completionHarness({
@@ -168,6 +170,18 @@ suite("Completion in the VS Code extension host", () => {
       });
       lang = harness.lang;
       for (staticMode of [false, true]) {
+        if (output.includes("HAVE_POLARS")) {
+          for (const text of ['df$unpivot(index = "Species")$coll',
+            'df$group_by({ stop("never run"); "Species" })$ag',
+            'df$group_by("Species")$agg(n = polars::pl$len())$sort(descend']) {
+            const input = { text, lines: [text], cursorRow: 0, currentLine: text,
+              cursorCol: text.length, textBeforeCursor: text };
+            let items;
+            await lang.handleAutocomplete({ input, getCurrentInput: () => input,
+              getWorkspaceData: () => undefined, applyCompletion() {}, onInlineEntries: result => { items = result; } });
+            assert.deepEqual(items.filter(item => item.insertText), [], text);
+          }
+        }
         for (const mode of ["inline", "Tab", "F7"]) {
           for (const [marked, expected] of [["holder@re│", "reset()"], ["holder@model$fi│", "fit()"]]) {
             const entries = await harness.complete(mode, marked, expected);
@@ -179,7 +193,19 @@ suite("Completion in the VS Code extension host", () => {
           if (output.includes("HAVE_POLARS")) {
             const choices = await harness.complete(mode, "df$col│", "columns");
             assert.equal(choices.find(entry => entry.insertText === "columns").isCallable, false);
-            await harness.complete(mode, 'df$group_by("Species")$ag│', "agg()");
+          }
+        }
+      }
+      if (output.includes("HAVE_POLARS")) {
+        await submit('stopifnot(identical(before, lazy_methods())); cat("STILL_LAZY\\n")');
+        assert.match(output, /STILL_LAZY/);
+        await submit('grouped <- df$group_by("Species"); result <- grouped$agg(n = polars::pl$len())');
+        for (staticMode of [false, true]) {
+          for (const mode of ["inline", "Tab", "F7"]) {
+            await harness.complete(mode, "df$gro│", "group_by()");
+            await harness.complete(mode, "df$group_by(.main│)", ".maintain_order = ");
+            await harness.complete(mode, "grouped$ag│", "agg()");
+            await harness.complete(mode, "result$sort(descend│)", "descending = ");
           }
         }
       }

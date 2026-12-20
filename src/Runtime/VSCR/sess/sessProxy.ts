@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { isDeepStrictEqual } from "util";
 import { PipeSecuritySelection, type PipeMember } from "../../sessions/windowsHelper";
 import * as fs from "fs";
 import * as net from "net";
@@ -8,10 +9,7 @@ import type {
   WorkspaceData,
 } from "../types";
 
-type PendingRequest = {
-  resolve: (value: unknown | undefined) => void;
-  timeout: NodeJS.Timeout;
-};
+type WorkspaceReader = () => Promise<WorkspaceData | undefined>;
 
 type SessProxyOptions = {
   upstreamPipePath: string;
@@ -19,8 +17,6 @@ type SessProxyOptions = {
   security?: PipeMember;
 };
 
-const REQUEST_TIMEOUT_MS = 2000;
-const R_SOCKET_WAIT_TIMEOUT_MS = 1200;
 const MAX_SESS_LINE_BYTES = 16 * 1024 * 1024;
 // Bound resources held by clients that have not sent an attach message.
 // These guards do not apply to established session traffic or R execution.
@@ -45,9 +41,9 @@ export class SessProxy {
   private pendingRSockets = new Set<net.Socket>();
   private rBuffer = "";
   private upstreamBuffer = "";
-  private pendingRequests = new Map<string, PendingRequest>();
-  private forwardedRequests = new Map<string, string>();
-  private rSocketWaiters: Array<(socket: net.Socket | undefined) => void> = [];
+  private readWorkspace: WorkspaceReader | undefined;
+  private refresh: Promise<WorkspaceData | undefined> | undefined;
+  private revision = 0;
   private workspaceData: WorkspaceData | undefined;
   private sessionId: string | undefined;
   private onWorkspaceData: ((data: WorkspaceData) => void) | undefined;
@@ -100,13 +96,7 @@ export class SessProxy {
   }
 
   dispose(): void {
-    for (const pending of this.pendingRequests.values()) {
-      clearTimeout(pending.timeout);
-      pending.resolve(undefined);
-    }
-    this.pendingRequests.clear();
-    this.forwardedRequests.clear();
-    this.resolveRSocketWaiters(undefined);
+    this.refresh = undefined;
     for (const socket of this.pendingRSockets) socket.destroy();
     this.pendingRSockets.clear();
     this.rSocket?.destroy();
@@ -133,25 +123,41 @@ export class SessProxy {
     if (directory) void fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
   }
 
-  async requestWorkspace(): Promise<WorkspaceData | undefined> {
+  // Both the watcher and the console refresh automatically. The sess
+  // workspace handler reads env[[name]], which forces delayed bindings.
+  // Use only the guarded reader, including for upstream polling requests.
+  requestWorkspace(): Promise<WorkspaceData | undefined> {
+    if (this.refresh) return this.refresh;
     const socket = this.rSocket;
-    const result = await this.request("workspace", {});
-    if (!isWorkspaceData(result)) {
+    const read = this.readWorkspace;
+    if (!socket || socket.destroyed || !read) return Promise.resolve(this.workspaceData);
+    const refresh = read().catch(() => undefined).then(data => {
+      if (socket !== this.rSocket || socket.destroyed || this.refresh !== refresh) return undefined;
+      if (data) {
+        // Stable revisions let the watcher skip unchanged polls and keep
+        // an open completion list valid while the user is typing.
+        const next = { ...data, revision: this.revision };
+        if (!this.workspaceData || !isDeepStrictEqual(this.workspaceData, next)) {
+          next.revision = ++this.revision;
+          this.workspaceData = next;
+        }
+        this.onWorkspaceData?.(this.workspaceData);
+      }
       return this.workspaceData;
-    }
-    // Do not restore data from a previous R socket after it disconnects.
-    if (socket && (this.rSocket !== socket || socket.destroyed)) {
-      return this.workspaceData;
-    }
-    this.setWorkspaceData(result);
-    return result;
+    }).finally(() => {
+      if (this.refresh === refresh) this.refresh = undefined;
+    });
+    this.refresh = refresh;
+    return refresh;
   }
 
   getWorkspaceData(): WorkspaceData | undefined {
     return this.workspaceData;
   }
 
-  setWorkspaceDataListener(listener: ((data: WorkspaceData) => void) | undefined): void {
+  setWorkspaceDataListener(listener: ((data: WorkspaceData) => void) | undefined, reader?: WorkspaceReader): void {
+    this.readWorkspace = reader;
+    this.refresh = undefined;
     this.onWorkspaceData = listener;
     if (listener && this.workspaceData) {
       listener(this.workspaceData);
@@ -250,8 +256,7 @@ export class SessProxy {
   private attachRSocket(socket: net.Socket, initialData: string): void {
     this.rSocket?.destroy();
     this.upstreamSocket?.destroy();
-    this.resolvePendingRequests();
-    this.forwardedRequests.clear();
+    this.refresh = undefined;
     // A new attach can replace an old R socket during sess recovery.
     this.sessionId = undefined;
     this.workspaceData = undefined;
@@ -263,7 +268,6 @@ export class SessProxy {
     upstream.setEncoding("utf8");
     this.rBuffer = "";
     this.upstreamBuffer = "";
-    this.resolveRSocketWaiters(socket);
 
     socket.on("data", (chunk) => {
       if (this.rSocket !== socket) {
@@ -314,9 +318,7 @@ export class SessProxy {
       this.sessionId = undefined;
       this.workspaceData = undefined;
       if (wasAttached) { this.onConnectionChange?.("disconnected"); }
-      this.forwardedRequests.clear();
-      this.resolveRSocketWaiters(undefined);
-      this.resolvePendingRequests();
+      this.refresh = undefined;
     };
     socket.on("close", close);
     socket.on("error", close);
@@ -380,26 +382,6 @@ export class SessProxy {
       return true;
     }
 
-    const id = getMessageId(message);
-    if (id && !message.method) {
-      const pending = this.pendingRequests.get(id);
-      if (pending) {
-        this.pendingRequests.delete(id);
-        clearTimeout(pending.timeout);
-        pending.resolve(message.error ? undefined : message.result);
-        return false;
-      }
-
-      const forwardedMethod = this.forwardedRequests.get(id);
-      if (forwardedMethod) {
-        this.forwardedRequests.delete(id);
-        if (forwardedMethod === "workspace" && isWorkspaceData(message.result)) {
-          this.setWorkspaceData(message.result);
-        }
-      }
-      return true;
-    }
-
     if (message.method === "attach") {
       const params = message.params;
       if (params && typeof params === "object" && !Array.isArray(params)) {
@@ -409,8 +391,8 @@ export class SessProxy {
           this.onConnectionChange?.("attached");
         }
       }
-      void this.requestWorkspace();
-    } else if (message.method === "workspace_updated") {
+    }
+    if (message.method === "attach" || message.method === "workspace_updated") {
       void this.requestWorkspace();
     }
     return true;
@@ -418,80 +400,27 @@ export class SessProxy {
 
   private handleUpstreamLine(line: string): boolean {
     const message = parseJsonObject(line);
-    const id = message ? getMessageId(message) : undefined;
-    if (id && typeof message?.method === "string") {
-      this.forwardedRequests.set(id, message.method);
+    if (message?.method !== "workspace") return true;
+    const upstream = this.upstreamSocket;
+    const id = message.id;
+    if (upstream && (typeof id === "string" || typeof id === "number")) {
+      void this.requestWorkspace().then(snapshot => {
+        const send = () => {
+          if (this.upstreamSocket !== upstream || upstream.destroyed) return;
+          if (upstream.writableNeedDrain) {
+            upstream.once("drain", send);
+            return;
+          }
+          const revision = (message.params as { revision?: unknown } | undefined)?.revision;
+          const result = snapshot && snapshot.revision === revision
+            ? { revision, unchanged: true }
+            : snapshot ?? { search: [], loaded_namespaces: [], globalenv: {} };
+          this.writeToSocket(upstream, `${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`, this.rSocket);
+        };
+        send();
+      });
     }
-    return true;
-  }
-
-  private async request(
-    method: string,
-    params: Record<string, unknown>
-  ): Promise<unknown | undefined> {
-    const socket = await this.waitForRSocket();
-    // Optional workspace/completion probes must not bypass stream backpressure
-    // or accumulate requests that will time out before they can be sent.
-    if (!socket || socket.destroyed || socket.writableNeedDrain) {
-      return undefined;
-    }
-
-    return new Promise((resolve) => {
-      const id = `r-console-${randomUUID()}`;
-      const timeout = setTimeout(() => {
-        const pending = this.pendingRequests.get(id);
-        if (!pending) {
-          return;
-        }
-        this.pendingRequests.delete(id);
-        pending.resolve(undefined);
-      }, REQUEST_TIMEOUT_MS);
-      this.pendingRequests.set(id, { resolve, timeout });
-      if (!this.writeToSocket(socket, `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)) {
-        this.pendingRequests.delete(id);
-        clearTimeout(timeout);
-        resolve(undefined);
-      }
-    });
-  }
-
-  private waitForRSocket(): Promise<net.Socket | undefined> {
-    const socket = this.rSocket;
-    if (socket && !socket.destroyed) {
-      return Promise.resolve(socket);
-    }
-
-    return new Promise((resolve) => {
-      const done = (nextSocket: net.Socket | undefined): void => {
-        clearTimeout(timer);
-        resolve(nextSocket && !nextSocket.destroyed ? nextSocket : undefined);
-      };
-      const timer = setTimeout(() => {
-        this.rSocketWaiters = this.rSocketWaiters.filter((waiter) => waiter !== done);
-        resolve(undefined);
-      }, R_SOCKET_WAIT_TIMEOUT_MS);
-      this.rSocketWaiters.push(done);
-    });
-  }
-
-  private resolveRSocketWaiters(socket: net.Socket | undefined): void {
-    const waiters = this.rSocketWaiters.splice(0);
-    for (const waiter of waiters) {
-      waiter(socket);
-    }
-  }
-
-  private setWorkspaceData(data: WorkspaceData): void {
-    this.workspaceData = data;
-    this.onWorkspaceData?.(data);
-  }
-
-  private resolvePendingRequests(): void {
-    for (const pending of this.pendingRequests.values()) {
-      clearTimeout(pending.timeout);
-      pending.resolve(undefined);
-    }
-    this.pendingRequests.clear();
+    return false;
   }
 }
 
@@ -504,23 +433,4 @@ function parseJsonObject(line: string): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
-}
-
-function getMessageId(message: Record<string, unknown>): string | undefined {
-  const id = message.id;
-  return typeof id === "string" || typeof id === "number" ? String(id) : undefined;
-}
-
-function isWorkspaceData(value: unknown): value is WorkspaceData {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  const data = value as WorkspaceData;
-  return (
-    Array.isArray(data.search) &&
-    Array.isArray(data.loaded_namespaces) &&
-    !!data.globalenv &&
-    typeof data.globalenv === "object" &&
-    !Array.isArray(data.globalenv)
-  );
 }

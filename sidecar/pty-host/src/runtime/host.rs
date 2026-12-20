@@ -338,7 +338,7 @@ mod unix_host {
 
         let session_transport = session_transport_config().is_some();
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "method-owner"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "workspace-inspection"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }
@@ -797,8 +797,12 @@ mod unix_host {
     fn queue_member_names(request_id: u32, query: MemberQuery) {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
-        let cancelled = discard_queued_member_requests(&mut state);
-        let idle = !state.busy && state.shutdown.is_none() &&
+        // Background watcher polls must never displace an interactive request.
+        let background = query.target == member_inspection::Target::Workspace;
+        let occupied = background && state.pending_commands.iter()
+            .any(|command| matches!(command, PendingCommand::MemberNames { .. }));
+        let cancelled = if background { Vec::new() } else { discard_queued_member_requests(&mut state) };
+        let idle = !occupied && !state.busy && state.shutdown.is_none() &&
             !state.startup_input_pending && state.active_submission_lines.is_empty() &&
             state.pending_fragment.is_none() &&
             matches!(state.wait_state.as_ref(), Some(StoredWaitState::TopLevel(PromptKind::Main))) &&
@@ -2337,7 +2341,7 @@ mod windows_host {
             }
         })?;
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "method-owner"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "workspace-inspection"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }
@@ -2798,8 +2802,12 @@ mod windows_host {
     fn queue_member_names(request_id: u32, query: MemberQuery) {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
-        let cancelled = discard_queued_member_requests(&mut state);
-        let idle = !state.busy && state.shutdown.is_none() &&
+        // Background watcher polls must never displace an interactive request.
+        let background = query.target == member_inspection::Target::Workspace;
+        let occupied = background && state.pending_commands.iter()
+            .any(|command| matches!(command, PendingCommand::MemberNames { .. }));
+        let cancelled = if background { Vec::new() } else { discard_queued_member_requests(&mut state) };
+        let idle = !occupied && !state.busy && state.shutdown.is_none() &&
             !state.startup_input_pending && state.active_submission_lines.is_empty() &&
             state.pending_fragment.is_none() &&
             matches!(state.wait_state.as_ref(), Some(StoredWaitState::TopLevel(PromptKind::Main))) &&

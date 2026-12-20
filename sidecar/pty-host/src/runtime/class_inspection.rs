@@ -5,7 +5,6 @@ use super::*;
 struct S3Method {
     index: usize,
     value: Sexp,
-    namespace: Option<Sexp>,
 }
 
 enum Access {
@@ -52,7 +51,7 @@ impl Native {
             Ok(_) | Err(Suppression::UnsafeDispatch) => return Ok(Access::Unknown),
             Err(reason) => return Err(reason),
         };
-        let S3Method { index, value: method, .. } = selected;
+        let S3Method { index, value: method } = selected;
         if slot && classes[index] == "S7_object" {
             // Class metadata alone cannot identify the effective @ method.
             let Some(ns) = self.binding(self.namespace_registry, "S7")? else { return Ok(Access::Unknown); };
@@ -68,96 +67,37 @@ impl Native {
         Ok(self.lookup_branches(value, method, index).unwrap_or(Access::Unknown))
     }
 
-    // Resolve in inheritance order. A delayed registration can prove the
-    // package identity even when its target closure has never been loaded.
+    // Follow a delayed registration only to an already stored closure.
     unsafe fn s3_method(&self, classes: &[String], operator: &str) -> Result<Option<S3Method>, Suppression> {
         let mut selected: Option<S3Method> = None;
         let verified = self.check_s3_methods(self.global, classes, operator, |index, env, symbol| {
             if selected.as_ref().is_some_and(|prior| index > prior.index) { return Ok(true); }
             if index == classes.len() || (self.active)(symbol, env) != 0 { return Ok(false); }
             let raw = (self.find)(env, symbol);
-            let (value, namespace) = match self.cached_value(raw) {
-                Some(value) if (self.type_of)(value) == CLOSURE =>
-                    (value, self.closure_env.map(|enclosing| enclosing(value))),
+            let value = match self.cached_value(raw) {
+                Some(value) if (self.type_of)(value) == CLOSURE => value,
                 None => {
-                    let Some((method, home)) = self.registered_target(raw)? else { return Ok(false); };
-                    (method, Some(home))
+                    let Some(method) = self.registered_target(raw)? else { return Ok(false); };
+                    if (self.type_of)(method) != CLOSURE { return Ok(false); }
+                    method
                 }
                 _ => return Ok(false),
             };
             if selected.as_ref().is_some_and(|prior| index == prior.index && prior.value != value) {
                 return Ok(false);
             }
-            selected = Some(S3Method { index, value, namespace });
+            selected = Some(S3Method { index, value });
             Ok(true)
         })?;
         if !verified { return Err(Suppression::UnsafeDispatch); }
         Ok(selected)
     }
 
-    unsafe fn scalar_text(&self, value: Sexp) -> Option<String> {
+    pub(super) unsafe fn scalar_text(&self, value: Sexp) -> Option<String> {
         if (self.type_of)(value) != STRING || (self.altrep)(value) != 0 || (self.xlength)(value) != 1 {
             return None;
         }
         self.text((self.string_elt)(value, 0)).filter(|name| !name.is_empty())
-    }
-
-    // Only the stored prefix reaches R. Verify the effective accessor against
-    // its namespace and exclude object-specific overrides before consulting Rd.
-    pub(super) unsafe fn method_owner(&self, value: Sexp, step: &Step) -> Result<Vec<String>, Suppression> {
-        let refuse = Suppression::UnsafeDispatch;
-        let (Step::Field(name) | Step::Slot(name)) = step else { return Err(refuse); };
-        if (self.is_s4)(value) != 0 || (self.is_object)(value) == 0 { return Err(refuse); }
-        match (self.type_of)(value) {
-            ENV if self.stored_binding(value, name)?.is_none() => {}
-            VECTOR if (self.altrep)(value) == 0 && self.index_of(value, name, false)?.is_none() => {}
-            _ => return Err(refuse),
-        }
-        let op = step.accessor();
-        let classes = self.classes(value)?;
-        let method = self.s3_method(&classes, op)?.ok_or(refuse)?;
-        let ns = method.namespace.ok_or(refuse)?;
-        let (info, spec, package) = self.namespace_info(ns).ok_or(refuse)?;
-        let class = &classes[method.index];
-        if (self.xlength)(spec) != 2 { return Err(refuse); }
-        let version = self.text((self.string_elt)(spec, 1)).ok_or(refuse)?;
-        let path = self.scalar_text(self.binding(info, "path")?.ok_or(refuse)?).ok_or(refuse)?;
-        let mut identity = vec![package, version, path, class.clone()];
-
-        // R uses either a character or list matrix for registrations. Only include
-        // classes whose operator still selects this installation's binding.
-        let methods = self.binding(info, "S3methods")?.ok_or(refuse)?;
-        let dim = self.attribute(methods, "dim")?;
-        let kind = (self.type_of)(methods);
-        if !matches!(kind, VECTOR | STRING) || (self.altrep)(methods) != 0 ||
-            (self.type_of)(dim) != INTEGER || (self.altrep)(dim) != 0 || (self.xlength)(dim) != 2 {
-            return Err(refuse);
-        }
-        let integer = self.integer_elt.ok_or(refuse)?;
-        let rows = integer(dim, 0) as usize;
-        if rows > MAX_SCANNED_ENTRIES || integer(dim, 1) != 4 || (self.xlength)(methods) as usize != rows * 4 {
-            return Err(refuse);
-        }
-        let entry = |index: usize| if kind == STRING {
-            self.text((self.string_elt)(methods, index as isize)).filter(|s| !s.is_empty())
-        } else {
-            self.scalar_text((self.vector_elt)(methods, index as isize))
-        };
-        for i in 0..rows {
-            self.check_deadline()?;
-            if entry(i).as_deref() != Some(op) { continue; }
-            let Some(candidate) = entry(rows + i) else { continue; };
-            let Some(raw) = self.stored_binding(ns, &format!("{op}.{candidate}"))? else { continue; };
-            let expected = self.cached_value(raw).unwrap_or(raw);
-            if candidate == *class {
-                if expected != method.value { return Err(refuse); }
-            } else if !matches!(self.s3_method(std::slice::from_ref(&candidate), op),
-                Ok(Some(found)) if found.value == expected) { continue; }
-            if identity.len() >= 132 { return Err(Suppression::InspectionLimit); }
-            identity.push(candidate);
-        }
-        if !identity[4..].contains(class) { return Err(refuse); }
-        Ok(identity)
     }
 
     pub(super) unsafe fn class_members(&self, value: Sexp, target: Target, typed: bool)
@@ -295,7 +235,7 @@ impl Native {
         self.item(value, index)
     }
 
-    unsafe fn attribute(&self, value: Sexp, name: &str) -> Result<Sexp, Suppression> {
+    pub(super) unsafe fn attribute(&self, value: Sexp, name: &str) -> Result<Sexp, Suppression> {
         let symbol = self.symbol(name).ok_or(Suppression::UnsafeDispatch)?;
         Ok((self.get_attrib)(value, symbol))
     }
@@ -565,7 +505,7 @@ impl Native {
             self.base_bindings(scope, &["get"]).is_some()
     }
 
-    unsafe fn namespace_info(&self, scope: Sexp) -> Option<(Sexp, Sexp, String)> {
+    unsafe fn namespace_info(&self, scope: Sexp) -> Option<()> {
         let info = self.binding(scope, ".__NAMESPACE__.").ok()??;
         if (self.type_of)(info) != ENV { return None; }
         let spec = self.binding(info, "spec").ok()??;
@@ -573,6 +513,6 @@ impl Native {
             return None;
         }
         let name = self.text((self.string_elt)(spec, 0))?;
-        (self.binding(self.namespace_registry, &name).ok()? == Some(scope)).then_some((info, spec, name))
+        (self.binding(self.namespace_registry, &name).ok()? == Some(scope)).then_some(())
     }
 }

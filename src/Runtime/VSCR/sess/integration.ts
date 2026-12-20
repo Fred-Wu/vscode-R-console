@@ -548,7 +548,12 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private bindProxyListeners(proxy: SessProxy): void {
-    proxy.setWorkspaceDataListener((data) => this.handleWorkspaceData(data));
+    proxy.setWorkspaceDataListener((data) => this.handleWorkspaceData(data), async () => {
+      if (this.disposed || this.proxy !== proxy || this.host.attachment?.closing) return undefined;
+      const result = await this.host.runtimeBackend?.inspectMemberNames?.(this.host.rProcess,
+        { target: "workspace", root: ".GlobalEnv", steps: [] });
+      return result?.status === "workspace" ? result.data : undefined;
+    });
     proxy.setConnectionListener((state) => {
       if (this.proxy !== proxy || this.disposed || this.host.attachment?.closing) { return; }
       if (state === "attached") {

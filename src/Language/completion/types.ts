@@ -11,7 +11,6 @@ export type CompletionContext = {
   replaceEnd?: number;
   triggerCharacter?: string;
   objectName?: string;
-  methodChain?: boolean;
   operator?: "$" | "@";
   bracketOperator?: "[" | "[[";
   bracketQuote?: "\"" | "'";
@@ -170,7 +169,7 @@ export type RuntimeFunctionArgumentsRequester = (expression: string) =>
 
 export type RuntimeMemberCompletionRequester = (
   expression: string,
-  operator: "$" | "@" | "[" | "[[" | "method-owner"
+  operator: "$" | "@" | "[" | "[["
 ) => Promise<
   MemberInspectionResult | undefined
 > | undefined;

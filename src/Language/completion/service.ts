@@ -146,7 +146,7 @@ export async function collectCompletionEntries(
       // published columns. Schema-only names remain non-callable.
       if (live?.accessor?.startsWith("$.")) cachedSchema.push(...(runtimeMembers ?? []));
     }
-    const entries = cachedSchema ?? runtimeMembers ?? (nativeMembers || context.methodChain ? rawLspResult.entries : sessionItems);
+    const entries = cachedSchema ?? runtimeMembers ?? (nativeMembers ? rawLspResult.entries : sessionItems);
     return asCompletionEntries(dedupeCompletionEntries(filterCompletionEntries(entries, context.prefix)),
       rawLspResult.isIncomplete || retryableRuntime, rawLspResult.staticUnavailableReason);
   }

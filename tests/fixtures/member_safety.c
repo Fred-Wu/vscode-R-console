@@ -3,7 +3,11 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Altrep.h>
+#if defined(__has_include) && __has_include(<R_ext/ObjectTable.h>)
 #include <R_ext/ObjectTable.h>
+#else
+#include <R_ext/Callbacks.h>
+#endif
 #include <R_ext/Rdynload.h>
 #include <string.h>
 #include "r_api_guard.c"

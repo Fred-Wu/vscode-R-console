@@ -95,6 +95,13 @@ impl Native {
         self.text((self.printname)(value)).ok_or(Suppression::InspectionLimit)
     }
 
+    pub(super) unsafe fn workspace_signature(&self, value: Sexp) -> Option<String> {
+        let mut source = Source { text: String::from("function("), remaining: 256 };
+        self.source_arguments(self.formals?(value), true, 1, &mut source).ok()?;
+        source.push(")").ok()?;
+        Some(source.text)
+    }
+
     unsafe fn source_function(&self, formals: Sexp, body: Sexp, depth: usize, source: &mut Source)
         -> Result<(), Suppression> {
         source.push("function(")?;

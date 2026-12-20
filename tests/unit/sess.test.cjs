@@ -11,7 +11,7 @@ const { runPowerShell } = require("../helpers/run-powershell.cjs");
 const runtimeHostPath = path.resolve(__dirname, "../../bundled/bin/R_CONSOLE_HOST.exe");
 
 const windows = process.platform === "win32";
-const workspace = { search: [".GlobalEnv"], loaded_namespaces: ["base"], globalenv: {} };
+const workspace = { revision: 1, search: [".GlobalEnv"], loaded_namespaces: ["base"], globalenv: {} };
 const attach = { jsonrpc: "2.0", method: "attach", params: {
   protocol_version: 1, session_id: "stable-r-session", host: "test-host",
   sess_version: "0.1.0", pid: 123, tempdir: "/tmp/R", wd: "/workspace",
@@ -64,16 +64,11 @@ async function upstream(t) {
   return { endpoint, sockets, messages };
 }
 
-async function connectR(t, endpoint, respond = true) {
+async function connectR(t, endpoint) {
   const socket = net.createConnection(endpoint);
   t.after(() => socket.destroy());
   const messages = [];
-  readMessages(socket, (message) => {
-    messages.push(message);
-    if (respond && message.method === "workspace") {
-      send(socket, { jsonrpc: "2.0", id: message.id, result: workspace });
-    }
-  });
+  readMessages(socket, (message) => messages.push(message));
   await once(socket, "connect");
   return { socket, messages };
 }
@@ -142,6 +137,10 @@ function integrationFixture(t, info, overrides = {}, mocks = {}) {
     runtimeBackend: {
       getPid: () => undefined,
       canUseSessionCommands: () => true,
+      inspectMemberNames: async (_runtime, query) => {
+        assert.deepEqual(query, { root: ".GlobalEnv", target: "workspace", steps: [] });
+        return { status: "workspace", data: workspace };
+      },
       sendSessionCommand: (_runtime, command) => { commands.push(command); return true; },
     },
   };
@@ -177,7 +176,7 @@ test(`verified permanent closure disposes the ${restored ? 'reattached' : 'origi
   const proxy = integration.proxy;
   const server = proxy.server;
   const endpoint = proxy.getPipePath();
-  const client = await connectR(t, endpoint, false);
+  const client = await connectR(t, endpoint);
   send(client.socket, attach);
   await waitFor(() => proxy.isConnected() && upstreamServer.messages.length > 0);
   if (restored) {
@@ -258,6 +257,7 @@ test("sess proxy publishes its endpoint only after permissions succeed", { skip:
   });
   const server = await upstream(t);
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => { releasePermissions(); proxy.dispose(); });
   const starting = proxy.start();
   await waitFor(() => proxy.server?.listening);
@@ -320,7 +320,7 @@ test(`Windows startup disconnect retires bootstrap confirmation (${recovery})`, 
   integration.afterRuntimeStarted();
   integration.setTerminal(terminal);
   await waitFor(() => fixture.terminalIntegrations.has(terminal));
-  const initial = await connectR(t, integration.connection.pipePath, false);
+  const initial = await connectR(t, integration.connection.pipePath);
   send(initial.socket, attachV2);
   await waitFor(() => server.messages.some(message => message.method === 'attach'));
   server.sockets[0].destroy();
@@ -381,7 +381,7 @@ test('a retired bootstrap timeout callback cannot reject a manager Retry', { ski
   fixture.host.rProcess = { sessionId: randomUUID() };
   attachment.runtimeReady = true;
   integration.afterRuntimeStarted();
-  const initial = await connectR(t, integration.connection.pipePath, false);
+  const initial = await connectR(t, integration.connection.pipePath);
   send(initial.socket, attachV2);
   await waitFor(() => server.messages.some(message => message.method === 'attach'));
   // Leave upstream acceptance pending while the initial command returns to its prompt.
@@ -673,15 +673,16 @@ test("activation rejected before upstream attach completes retries on workspace 
   const fixture = integrationFixture(t, { protocolVersion: 1, endpoint: server.endpoint, plotBackend: "standard" }, {
     activate: async (id) => { activations.push(id); return activations.length > 1; },
   });
+  let resolveWorkspace;
+  fixture.host.runtimeBackend.inspectMemberNames = () => new Promise(resolve => { resolveWorkspace = resolve; });
   const integration = fixture.create();
   const env = {};
   await integration.prepareStart(env);
   integration.setActive(true, { name: "R Console focused" });
-  const r = await connectR(t, integration.connection.pipePath, false);
+  const r = await connectR(t, integration.connection.pipePath);
   send(r.socket, attach);
-  await waitFor(() => activations.length === 1 && r.messages.some((message) => message.method === "workspace"));
-  const workspaceRequest = r.messages.find((message) => message.method === "workspace");
-  send(r.socket, { jsonrpc: "2.0", id: workspaceRequest.id, result: workspace });
+  await waitFor(() => activations.length === 1 && resolveWorkspace);
+  resolveWorkspace({ status: "workspace", data: workspace });
   await waitFor(() => activations.length === 2);
   assert.deepEqual(activations, [attach.params.session_id, attach.params.session_id]);
   assert.deepEqual(fixture.commands, []);
@@ -1019,6 +1020,7 @@ test("proxy forwards protocol 2 attach metadata and caches workspace without ins
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
 
   const endpoint = await proxy.start();
@@ -1036,8 +1038,14 @@ test("proxy forwards protocol 2 attach metadata and caches workspace without ins
   );
   assert.deepEqual(proxy.getWorkspaceData(), workspace);
 
+  send(server.sockets[0], { jsonrpc: "2.0", id: 0, method: "workspace", params: {} });
+  await waitFor(() => server.messages.some(message => message.id === 0));
+  assert.deepEqual(server.messages.find(message => message.id === 0).result, workspace);
+  send(server.sockets[0], { jsonrpc: "2.0", id: 1, method: "workspace", params: { revision: 1 } });
+  await waitFor(() => server.messages.some(message => message.id === 1));
+  assert.deepEqual(server.messages.find(message => message.id === 1).result, { revision: 1, unchanged: true });
   assert.ok(!r.messages.some(message =>
-    message.method === "hover" || message.method === "workspace_children"),
+    message.method === "workspace" || message.method === "hover" || message.method === "workspace_children"),
     "completion must not initiate live sess inspection");
 
 });
@@ -1046,20 +1054,25 @@ test("proxy replacement survives old socket close, forwards Unicode, and propaga
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
   const endpoint = await proxy.start();
-  const first = await connectR(t, endpoint, false);
+  const first = await connectR(t, endpoint);
   send(first.socket, attach);
   await waitFor(() => proxy.getSessionId() && server.sockets.length === 1);
   const oldSocket = proxy.rSocket;
   const oldUpstream = proxy.upstreamSocket;
+  let complete;
+  const oldRead = new Promise(resolve => { complete = resolve; });
+  proxy.setWorkspaceDataListener(undefined, () => proxy.rSocket === oldSocket ? oldRead : Promise.resolve(workspace));
   const pending = proxy.requestWorkspace();
-  await waitFor(() => first.messages.some((message) => message.method === "workspace"));
   const second = await connectR(t, endpoint);
   const replacement = { ...attach, params: { ...attach.params, session_id: "replacement" } };
   send(second.socket, replacement);
   await waitFor(() => server.sockets.length === 2);
-  await pending;
+  complete({ ...workspace, globalenv: { stale: {} } });
+  assert.equal(await pending, undefined);
+  assert.deepEqual(proxy.getWorkspaceData().globalenv, {});
   assert.equal(proxy.getSessionId(), "replacement");
   oldSocket.emit("close");
   oldSocket.emit("drain");
@@ -1086,16 +1099,19 @@ test("proxy replacement survives old socket close, forwards Unicode, and propaga
   assert.equal(proxy.getWorkspaceData(), undefined);
 });
 
-test("sess workspace refresh does not issue library-path completion requests", async () => {
+test("unavailable workspace inspection never falls back to a sess read", async t => {
+  const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
-  const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: "/not-connected" });
-  const methods = [];
-  const workspace = { search: [], loaded_namespaces: [], globalenv: {} };
-  proxy.request = async (method) => { methods.push(method); return workspace; };
-  assert.deepEqual(await proxy.requestWorkspace(), workspace);
-  assert.deepEqual(proxy.getWorkspaceData(), workspace);
-  assert.deepEqual(methods, ["workspace"]);
-  proxy.dispose();
+  const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  t.after(() => proxy.dispose());
+  const r = await connectR(t, await proxy.start());
+  send(r.socket, attach);
+  await waitFor(() => server.messages.length);
+  send(server.sockets[0], { jsonrpc: "2.0", id: "poll", method: "workspace", params: {} });
+  await waitFor(() => server.messages.some(message => message.id === "poll"));
+  assert.deepEqual(server.messages.find(message => message.id === "poll").result,
+    { search: [], loaded_namespaces: [], globalenv: {} });
+  assert.deepEqual(r.messages, []);
 });
 
 test("late workspace responses cannot restore a disconnected session", async () => {
@@ -1104,7 +1120,7 @@ test("late workspace responses cannot restore a disconnected session", async () 
   const socket = { destroyed: false, destroy() { this.destroyed = true; } };
   proxy.rSocket = socket;
   let completeWorkspace;
-  proxy.request = async () => new Promise((resolve) => { completeWorkspace = resolve; });
+  proxy.setWorkspaceDataListener(undefined, () => new Promise(resolve => { completeWorkspace = resolve; }));
   const pending = proxy.requestWorkspace();
   proxy.dispose();
   completeWorkspace({ search: [".GlobalEnv"], loaded_namespaces: [], globalenv: {} });
@@ -1142,6 +1158,7 @@ for (const direction of ["R to vscode-R", "vscode-R to R"]) {
     const server = await upstream(t);
     const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
     const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+    proxy.setWorkspaceDataListener(undefined, async () => workspace);
     t.after(() => proxy.dispose());
     const r = await connectR(t, await proxy.start());
     send(r.socket, attach);
@@ -1216,29 +1233,14 @@ test("sess proxy retains the rest of a batch when a write applies backpressure",
   assert.equal(target.destroyed, false);
 });
 
-test("local sess requests respect backpressure without disconnecting R", async () => {
+test("concurrent workspace reads share one native request without writing to R", async () => {
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: "unused" });
-  let writes = 0;
-  const socket = {
-    destroyed: false, writableNeedDrain: true,
-    write(data) {
-      writes++;
-      const { id } = JSON.parse(data);
-      setImmediate(() => proxy.handleRLine(JSON.stringify({ id, result: { search: [], loaded_namespaces: [], globalenv: {} } })));
-      return true;
-    },
-    destroy() { this.destroyed = true; },
-  };
-  proxy.rSocket = socket;
-  assert.equal(await proxy.requestWorkspace(), undefined);
-  assert.equal(writes, 0);
-  assert.equal(proxy.pendingRequests.size, 0);
-  assert.equal(socket.destroyed, false);
-  socket.writableNeedDrain = false;
-  const result = await proxy.requestWorkspace();
-  assert.deepEqual(result, { search: [], loaded_namespaces: [], globalenv: {} });
-  assert.equal(writes, 1);
+  let reads = 0;
+  proxy.rSocket = { writableNeedDrain: true, destroy() {} };
+  proxy.setWorkspaceDataListener(undefined, async () => { reads++; return workspace; });
+  assert.deepEqual(await Promise.all([proxy.requestWorkspace(), proxy.requestWorkspace()]), [workspace, workspace]);
+  assert.equal(reads, 1);
   proxy.dispose();
 });
 
@@ -1246,6 +1248,7 @@ test("a silent sess connection cannot evict the active R session or receive its 
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
@@ -1264,6 +1267,7 @@ test("sess admission bounds pending clients and expires trickled attachment atte
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
@@ -1307,6 +1311,7 @@ test("sess admission rejects malformed and oversized first messages without repl
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
@@ -1329,6 +1334,7 @@ test("sess admission preserves the existing message-size allowance", async (t) =
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
   const r = await connectR(t, await proxy.start());
   const message = { ...attachV2, params: { ...attachV2.params, extra: "x".repeat(1024 * 1024 + 1) } };
@@ -1342,8 +1348,9 @@ test("sess admission preserves fragmented Unicode attach and coalesced following
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
-  const r = await connectR(t, await proxy.start(), false);
+  const r = await connectR(t, await proxy.start());
   const message = { ...attachV2, params: { ...attachV2.params, wd: "/café/😀" } };
   const following = { jsonrpc: "2.0", method: "help", params: { text: "preserved 😀" } };
   const data = Buffer.from(`\n${JSON.stringify(message)}\n${JSON.stringify(following)}\n`);
@@ -1371,6 +1378,7 @@ test("Windows read-only named-pipe client cannot evict R or read session request
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
@@ -1404,6 +1412,7 @@ test("Windows sess pipe grants access only to its local owner across instances",
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
+  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
   const endpoint = await proxy.start();
   // Inspect several fresh instances, including ones Node creates after start.

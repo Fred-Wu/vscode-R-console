@@ -54,7 +54,7 @@ test("closing a virtual completion document cancels native tasks and answers pen
 test("console supplements reuse native members, constructor signatures and package argument lookups", () => {
   const result = runRJson(String.raw`
     server <- list(request_handlers = list("textDocument/completion" = function(...) NULL))
-    for (file in c("completion-runtime.R", "completion-arguments.R", "completion-static.R", "completion-chain.R", "completion-provider.R"))
+    for (file in c("completion-runtime.R", "completion-arguments.R", "completion-static.R", "completion-provider.R"))
         source(file.path("resources/r/console-language-server", file))
     uri <- "r-console://reuse/console.R"
     point <- list(row = 0L, col = 0L)

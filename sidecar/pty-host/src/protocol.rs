@@ -242,9 +242,22 @@ impl OutputSink {
             Inspection::NotCallable => payload.push(12),
             Inspection::PackageBinding => payload.push(13),
             Inspection::Opaque => payload.push(14),
-            Inspection::MethodOwner(identity) => {
+            Inspection::Workspace(snapshot) => {
                 payload.push(16);
-                encode_string_array(identity, &mut payload);
+                encode_string_array(&snapshot.search, &mut payload);
+                encode_string_array(&snapshot.namespaces, &mut payload);
+                for item in &snapshot.globals {
+                    encode_string(&item.name, &mut payload);
+                    encode_string(item.kind, &mut payload);
+                    encode_string(&item.length.map(|n| n.to_string()).unwrap_or_default(), &mut payload);
+                    encode_string(&item.signature, &mut payload);
+                    encode_string_array(&item.classes, &mut payload);
+                    encode_string_array(&item.names, &mut payload);
+                    encode_string_array(&item.slots, &mut payload);
+                    let dim: Vec<_> = item.dim.iter().map(usize::to_string).collect();
+                    encode_string_array(&dim, &mut payload);
+                }
+                if payload.len() > 1024 * 1024 { payload = vec![0]; }
             }
             Inspection::FunctionSource(source) if !source.is_empty() && source.len() <= 64 * 1024 => {
                 payload.push(10);

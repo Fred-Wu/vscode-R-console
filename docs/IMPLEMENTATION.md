@@ -567,7 +567,7 @@ begins after a request is sent to a ready R session.
 | Detached backend output | 1,000,000 bytes or 4,096 frames | Retains a rolling backlog until a frontend connects. |
 | Session proxy admission | 8 pending clients; 3 seconds to send attach | Bounds incomplete attachments. Active sessions are replaced only after an attach message, independently of these resource guards. |
 | Session proxy messages | 16 MiB per JSON line | Bounds a complete message. Forwarding follows writable stream backpressure. |
-| Optional workspace requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace data when the request expires. |
+| Guarded workspace snapshot | 1 MiB per result, 1,000 bindings per environment and 1,000 names per list | Shares the native inspection deadline. Concurrent workspace reads share one request. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
 | Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
 | Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
@@ -580,8 +580,8 @@ file locking, and close waits coordinate storage and shutdown.
 
 ## 3. `vscode-R` Integration
 
-R Console uses vscode-R's public session APIs to attach its embedded R session
-and obtain workspace metadata. vscode-R manages
+R Console uses vscode-R's public session APIs to attach its embedded R session.
+The native backend supplies workspace metadata. vscode-R manages
 the shared session services, including plots, data viewers, help, and addins.
 
 Implementation files:
@@ -648,11 +648,10 @@ policy. R Console selects the integration through vscode-R's public session API.
 The transport is a Unix socket on macOS/Linux or a Windows named pipe. Messages
 are JSON-RPC 2.0 objects framed as newline-delimited JSON.
 
-The `SessProxy` is a transparent IPC proxy. The embedded R session connects to
-the console-owned proxy endpoint, and the proxy connects to vscode-R's endpoint.
-Raw newline-delimited JSON-RPC messages are forwarded in both directions. R
-Console observes workspace responses and can request a workspace snapshot outside
-the completion path. It never injects `completion` or `hover` requests while typing. It uses vscode-R's
+The embedded R session connects to the console-owned `SessProxy`, which connects
+to vscode-R's endpoint. It forwards newline-delimited JSON-RPC messages in both
+directions and answers `workspace` requests with guarded native metadata.
+R Console uses vscode-R's
 public API for connection discovery, attachment preparation, terminal
 registration, connection references, and session activation.
 
@@ -684,8 +683,8 @@ On Unix the socket resides in a private directory with owner-only permissions.
 Forwarding follows Node's [stream backpressure contract](https://nodejs.org/api/stream.html#event-drain):
 after a write returns false, the proxy pauses the source and retains the
 unprocessed remainder of the current batch. On drain, it forwards that remainder
-before resuming reads. Optional local workspace requests resolve as
-unavailable while the destination is blocked. Each JSON line is limited to
+before resuming reads. Workspace responses wait for drain on the same
+connection. Each JSON line is limited to
 16 MiB, and stream drain events govern forwarding to slow receivers.
 
 The proxy is scoped to the embedded backend runtime session and is indexed by
@@ -760,12 +759,23 @@ vscode-R prepares the `sess` bootstrap.
 
 ### 3.3 Session Metadata
 
-The `SessProxy` forwards the JSON-RPC session connection between R and vscode-R.
-It observes attachment, detachment and workspace updates, caches forwarded
-workspace responses, and requests a fresh workspace snapshot after attachment
-or a workspace-update notification. The snapshot contains the search path,
-loaded namespaces and global-environment summary. Disconnecting the R socket
-clears its cached identity and workspace state.
+The console-owned proxy handles automatic workspace refreshes after attachment,
+on workspace updates and when vscode-R polls the session. In vscode-R 3.6.0,
+the `sess` workspace handler reads each visible binding with `env[[name]]`.
+That read can execute a delayed expression before the user requests completion.
+The proxy therefore answers the automatic request at the boundary it controls.
+Explicit viewer and child expansion requests continue through the session API.
+
+The `workspace-inspection` capability reads the search path, namespace names
+and visible global bindings at an idle main prompt. The backend checks active
+bindings before lookup, uses the cached value of a forced promise and marks an
+unevaluated promise as deferred. It reads stored attributes and bounded closure
+formals directly. Metadata that requires dispatch or ALTREP callbacks is omitted.
+Watcher polls yield to interactive inspection and code submission. The proxy
+keeps a stable revision across identical snapshots. While inspection is
+unavailable it serves the last snapshot for that connection or an empty one.
+Older hosts without this capability provide no automatic workspace metadata.
+Disconnecting clears the cached identity and workspace data.
 
 After a window reload, the console obtains a new endpoint through vscode-R's
 public session API and reconnects at an empty main prompt. A console detached
@@ -799,6 +809,7 @@ metadata generation.
 | `src/Language/packageInventory/` | Library workers, filesystem monitoring and inventory publication. |
 | `resources/r/console-language-server.R` and its adapter directory | R-side session synchronization, package refresh and completion providers. |
 | `sidecar/pty-host/src/runtime/member_inspection.rs` | Guarded live member, formal-name and stored-source inspection. |
+| `sidecar/pty-host/src/runtime/workspace_inspection.rs` | Guarded workspace metadata for the session proxy. |
 | `sidecar/pty-host/src/runtime/class_inspection.rs` | Live class identity, accessor selection and ordered member lookup for `$` and `@`. |
 
 #### Completion Modes And Safety
@@ -856,17 +867,14 @@ they can cross Rust frames. Verified callable names receive call edits. Their
 stored formals feed the language server's argument matching in both modes,
 including for previously executed objects whose constructor text is absent.
 
-For a chain of named calls such as `df$group_by("Species")$ag`, the console
-skips balanced argument lists and retains up to twelve method names using the
-same operator. The `method-owner` request inspects only the stored path through
-the first method name. It verifies the effective S3 accessor, checks for an
-instance override, and identifies the loaded package and its registered
-accessor classes. The language server adapter in `completion-chain.R` matches
-the package path and version against its own library search order. It uses
-installed help topics with matching usage and a single documented return class
-at each step to suggest methods such as `agg()`. Ambiguous returns, masked
-accessors and mismatched installations yield no inferred methods. In static
-mode, current source bindings retain precedence.
+For a chain of named calls such as `df$group_by("Species")$ag`, a return
+value exists only after the user runs the call. The guarded path accepts stored
+receivers and stops at call boundaries. Optional static analysis can infer
+methods and arguments from the available source in the language server.
+The console leaves unresolved candidates empty. A result stored by the user
+becomes eligible for live inspection under its own binding. For example,
+after `grouped <- df$group_by("Species")`, completion on `grouped$` uses the
+actual result and any safely readable method table.
 
 The inspector reads the active-binding flag even when the accessor is still
 lazy. It can therefore list a property such as `df$columns` as soon as the

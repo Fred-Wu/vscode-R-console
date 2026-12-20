@@ -61,21 +61,15 @@ test("quoted member selectors decode R escapes safely and reject invalid express
   }
 });
 
-test("method chains retain only a stored head and balanced method names", () => {
-  const { getCompletionSyntax } = loadSource("src/Language/completion/context/contextParser.ts");
-  const chain = text => getCompletionSyntax(text).member?.chain;
-  assert.deepEqual(chain('outer(x[["df"]]$group_by(f(")"), y[i])$agg({ update(); 1 })$so'), {
-    head: 'x[["df"]]$group_by', root: "x", operator: "$", methods: ["group_by", "agg"],
-  });
-  assert.deepEqual(chain("obj@prepare()@re"), {
-    head: "obj@prepare", root: "obj", operator: "@", methods: ["prepare"],
-  });
-  for (const text of ["factory()$", "x[[f()]]$a()$", "x$a()@b", "x$a(])$", "f()$a()$",
-    "x" + "$a()".repeat(13) + "$"]) assert.equal(chain(text), undefined, text);
-  assert.equal(parseRuntimeMemberQuery("x$group_by()"), undefined);
+test("method calls cannot enter a stored receiver path", () => {
+  for (const text of ['x[["df"]]$group_by(f(")"), y[i])$agg({ update(); 1 })',
+    'df$group_by("Species")$agg', "obj@prepare()@reset", "factory()$child"]) {
+    assert.equal(parseRuntimeMemberQuery(text), undefined, text);
+    assert.equal(parseRuntimeMemberQuery(text, "arguments"), undefined, text);
+  }
   assert.throws(() => encodeMemberNamesRequestFrame(1, {
-    root: "x", steps: [], target: "method-owner", searchPath: true,
-  }), /requires a stored member/);
+    root: "x", steps: [], target: "workspace",
+  }), /global environment/);
 });
 
 test("native request includes only parsed selectors and target operator", () => {
@@ -150,14 +144,14 @@ test("search-path outcomes are negotiated and older absence results remain unkno
     assert.deepEqual(await request, { status: 'unavailable' }, 'older backends checked only .GlobalEnv');
   }
   state.capabilities.add('member-inspection-search-path');
-  const owner = parseRuntimeMemberQuery("obj@prepare", "method-owner");
-  assert.equal(backend.inspectMemberNames(session, owner), undefined);
-  state.capabilities.add("method-owner");
-  const inspection = backend.inspectMemberNames(session, owner);
-  assert.equal(frames.at(-1)[12], 0x4a);
+  const workspace = { root: ".GlobalEnv", steps: [], target: "workspace" };
+  assert.equal(backend.inspectMemberNames(session, workspace), undefined);
+  state.capabilities.add("workspace-inspection");
+  const inspection = backend.inspectMemberNames(session, workspace);
+  assert.equal(frames.at(-1)[12], 10);
   backend.handleSessionControlEvent(state, { type: "member-names-result", requestId: state.nextRequestId,
-    result: { status: "missing" } });
-  assert.deepEqual(await inspection, { status: "missing" });
+    result: { status: "unavailable" } });
+  assert.deepEqual(await inspection, { status: "unavailable" });
   for (const typed of [false, true]) {
     if (typed) state.capabilities.add('member-inspection-classes');
     for (const [operator, code] of [["$", 0], ["@", 1], ["[[", 3], ["arguments", 5]]) {
@@ -280,22 +274,17 @@ test("native results distinguish silent empty from unavailable and unsafe access
   assert.match(parseBackendFrames(frame(classFrame(4, 2))).error, /invalid inspected accessor/);
   assert.match(parseBackendFrames(frame(classFrame(0))).error, /invalid inspected member names/);
   assert.match(parseBackendFrames(frame(oversizedClasses)).error, /too many inspected classes/);
-  const owner = (...values) => frame(Buffer.concat([Buffer.from([16, values.length, 0, 0, 0]),
-    ...values.flatMap(value => [Buffer.from([value.length, 0, 0, 0]), Buffer.from(value)])]));
-  assert.deepEqual(parseBackendFrames(owner("pkg", "1.0", "/lib/pkg", "A", "A", "B")).events[0].result, {
-    status: "method-owner", packageName: "pkg", version: "1.0", path: "/lib/pkg", className: "A", classes: ["A", "B"],
-  });
-  const invalidOwner = owner("pkg", "1.0", "/lib/pkg", "A", "A").subarray(12);
-  assert.match(parseBackendFrames(frame(Buffer.concat([invalidOwner, Buffer.from([0])]))).error, /invalid method owner/);
+  const emptyWorkspace = Buffer.alloc(9);
+  emptyWorkspace[0] = 16;
+  assert.equal(parseBackendFrames(frame(emptyWorkspace)).events[0].result.status, "workspace");
+  assert.match(parseBackendFrames(frame(emptyWorkspace.subarray(0, 8))).error, /truncated/);
+  emptyWorkspace.writeUInt32LE(1001, 1);
+  assert.match(parseBackendFrames(frame(emptyWorkspace)).error, /oversized workspace list/);
   const property = classFrame(0);
   property[property.length - 2] = 2;
   assert.deepEqual(parseBackendFrames(frame(property)).events[0].result.kinds, [2, 0]);
   property[property.length - 2] = 4;
   assert.match(parseBackendFrames(frame(property)).error, /invalid inspected member names/);
-  for (const pkg of ["pkg", "../pkg"]) {
-    assert.match(parseBackendFrames(owner(pkg, "1.0", "/lib/pkg", "A", pkg === "pkg" ? "B" : "A")).error,
-      /invalid method owner/);
-  }
   assert.match(parseBackendFrames(frame(Buffer.concat([typed, Buffer.from([1])]))).error,
     /invalid inspected member names/);
   const oversized = Buffer.alloc(5);

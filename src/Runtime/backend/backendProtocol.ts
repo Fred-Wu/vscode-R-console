@@ -1,3 +1,5 @@
+import type { WorkspaceData } from "../VSCR/types";
+
 const FRAME_HEADER_LEN = 12;
 export const BACKEND_PROTOCOL_VERSION = 4;
 export const MAX_BACKEND_FRAME_BYTES = 16 * 1024 * 1024;
@@ -64,7 +66,7 @@ export type BackendCapability =
   | "member-inspection-utf8-escapes"
   | "member-inspection-search-path"
   | "member-inspection-classes"
-  | "method-owner"
+  | "workspace-inspection"
   | "function-source"
   | "function-source-value"
   | "function-arguments";
@@ -101,7 +103,7 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "method-owner";
+export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "workspace";
 
 type ReceiverMetadata = {
   classes: string[];
@@ -109,7 +111,7 @@ type ReceiverMetadata = {
 };
 
 export type MemberInspectionResult =
-  | { status: "method-owner"; packageName: string; version: string; path: string; className: string; classes: string[] }
+  | { status: "workspace"; data: WorkspaceData }
   | ({ status: "available"; names: string[]; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
       & Partial<ReceiverMetadata>)
   | { status: "missing" }
@@ -233,7 +235,7 @@ function isBackendCapability(value: string): value is BackendCapability {
     value === "member-inspection-utf8-escapes" ||
     value === "member-inspection-search-path" ||
     value === "member-inspection-classes" ||
-    value === "method-owner" ||
+    value === "workspace-inspection" ||
     value === "function-source" ||
     value === "function-source-value" ||
     value === "function-arguments"
@@ -307,6 +309,55 @@ function parseStringArray(
     offset = result.offset;
   }
   return { values, offset };
+}
+
+function parseWorkspace(payload: Buffer): WorkspaceData {
+  let offset = 1;
+  const read = () => {
+    const item = parseString(payload, offset);
+    if (!Buffer.from(item.value).equals(payload.subarray(offset + 4, item.offset)) || item.value.includes("\0")) {
+      throw new Error("invalid workspace string");
+    }
+    offset = item.offset;
+    return item.value;
+  };
+  const list = () => {
+    const count = parseU32(payload, offset);
+    if (count > 1000) throw new Error("oversized workspace list");
+    offset += 4;
+    return Array.from({ length: count }, read);
+  };
+  const number = (text: string) => {
+    if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) throw new Error("invalid workspace size");
+    return Number(text);
+  };
+  const search = list();
+  const loaded_namespaces = list();
+  const globalenv: WorkspaceData["globalenv"] = Object.create(null);
+  let count = 0;
+  while (offset < payload.length) {
+    const name = read(), type = read(), size = read(), signature = read();
+    if (++count > 1000 || !name || !type || Object.hasOwn(globalenv, name)) throw new Error("invalid workspace item");
+    const classes = list(), names = list(), slots = list(), dim = list().map(number);
+    const length = size ? number(size) : undefined;
+    if (!classes.length) {
+      if (dim.length === 2) classes.push("matrix", "array");
+      else if (dim.length) classes.push("array");
+      else classes.push(["closure", "builtin", "special"].includes(type) ? "function" :
+        type === "double" ? "numeric" : type);
+    }
+    const label = classes[0];
+    const str = signature || (type === "active_binding" ? "(active-binding)" :
+      type === "promise" ? "(unevaluated)" : dim.length ? `${label}: ${dim.join(" x ")}` :
+      type === "environment" ? "<environment>" : length === undefined ? label : `${label}, length ${length}`);
+    globalenv[name] = {
+      type, class: classes, str, ...(length !== undefined ? { length } : {}),
+      ...(names.length ? { names } : {}), ...(slots.length ? { slots } : {}), ...(dim.length ? { dim } : {}),
+      has_children: slots.length > 0 || (["environment", "list", "pairlist"].includes(type) &&
+        !classes.includes("POSIXlt") && length !== 0),
+    };
+  }
+  return { search, loaded_namespaces, globalenv };
 }
 
 function parseDialogRequest(payload: Buffer): BackendDialogRequest {
@@ -393,15 +444,7 @@ function parseControlFrame(
         throw new Error("invalid member inspection result");
       }
       if (payload[0] === 16) {
-        if (parseU32(payload, 1) > 132) throw new Error("too many accessor classes");
-        const { values, offset } = parseStringArray(payload, 1, true);
-        const [packageName, version, path, className, ...classes] = values;
-        if (offset !== payload.length || !classes.includes(className) || !/^[A-Za-z][A-Za-z0-9.]*$/.test(packageName) ||
-            values.some(value => !value || value.includes("\0") || Buffer.byteLength(value, "utf8") > 4096)) {
-          throw new Error("invalid method owner");
-        }
-        return { type: "member-names-result", requestId,
-          result: { status: "method-owner", packageName, version, path, className, classes } };
+        return { type: "member-names-result", requestId, result: { status: "workspace", data: parseWorkspace(payload) } };
       }
       if (payload[0] === 11) {
         if (parseU32(payload, 1) > 128) throw new Error("too many inspected arguments");
@@ -719,10 +762,10 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  if (query.target === "method-owner" && (!query.searchPath || !["field", "slot"].includes(query.steps.at(-1)?.kind ?? ""))) {
-    throw new Error("method owner requires a stored member");
+  if (query.target === "workspace" && (query.root !== ".GlobalEnv" || query.steps.length || query.utf8ByteEscapes || query.searchPath)) {
+    throw new Error("workspace inspection only supports the global environment");
   }
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "method-owner": 10 };
+  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, workspace: 10 };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,

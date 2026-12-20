@@ -380,12 +380,11 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         (query.target === "source-value" && (!state.capabilities.has("function-source-value") ||
           !state.capabilities.has("member-inspection-search-path"))) ||
         (query.target === "arguments" && !state.capabilities.has("function-arguments")) ||
-        (query.target === "method-owner" && (!state.capabilities.has("method-owner") ||
-          !state.capabilities.has("member-inspection-search-path"))) ||
+        (query.target === "workspace" && !state.capabilities.has("workspace-inspection")) ||
         (query.target === "binding" && !state.capabilities.has("member-inspection-search-path")) ||
         (query.utf8ByteEscapes && !state.capabilities.has("member-inspection-utf8-escapes")) ||
         state.pendingMemberRequests.size >= 16) return undefined;
-    const searchPath = state.capabilities.has("member-inspection-search-path");
+    const searchPath = query.target !== "workspace" && state.capabilities.has("member-inspection-search-path");
     const classMetadata = state.capabilities.has("member-inspection-classes");
     return new Promise<MemberInspectionResult>(resolve => {
       const requestId = ++state.nextRequestId;

@@ -79,7 +79,6 @@ export class VirtualRDocument {
     const document = this.projectedDocument;
     return {
       document: document as unknown as vscode.TextDocument,
-      unmaskedInput: !staticAnalysis && completionText !== text ? text : undefined,
       toServerPosition(position: vscode.Position): vscode.Position {
         const offset = visible.offsetAt(position);
         const added = insertions.reduce((sum, selection) =>

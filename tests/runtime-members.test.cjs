@@ -14,18 +14,54 @@ const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Method: 1, Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
 } });
 
+test("automatic workspace metadata leaves active bindings, promises and accessors untouched", async t => {
+  let output = "";
+  const { backend, session, submit, inspect } = await startInspector(t, text => { output += text; });
+  assert.ok(backend.hasCapability(session, "workspace-inspection"));
+  await submit([
+    'flag <- tempfile()',
+    'delayedAssign("report", {file.create(flag); list(id=1)})',
+    'hits <- 0L',
+    'makeActiveBinding("meter", function() { hits <<- hits + 1L; 42 }, .GlobalEnv)',
+    'box <- new.env()',
+    'delayedAssign("child", { hits <<- hits + 1L; list(id=2) }, assign.env=box)',
+    'obj <- structure(list(field = 1), class = "guarded")',
+    'length.guarded <- names.guarded <- str.guarded <- function(...) { hits <<- hits + 1L; stop("unexpected") }',
+    'fn <- function(x, choice = c("red", "green")) NULL',
+    'frame <- data.frame(x=1:3, y=4:6)',
+    '`__proto__` <- 1',
+  ].join("; "));
+  for (let i = 0; i < 2; i++) {
+    const snapshot = await inspect(".GlobalEnv", "workspace");
+    assert.equal(snapshot.status, "workspace", output);
+    assert.ok(snapshot.data.search.includes("package:base"));
+    assert.ok(snapshot.data.loaded_namespaces.includes("base"));
+    const globals = snapshot.data.globalenv;
+    assert.equal(globals.report.type, "promise");
+    assert.equal(globals.meter.type, "active_binding");
+    assert.deepEqual(globals.obj.names, ["field"]);
+    assert.deepEqual(globals.frame.dim, [3, 2]);
+    assert.deepEqual(globals.frame.names, ["x", "y"]);
+    assert.match(globals.fn.str, /^function\(.*choice.*red.*green/);
+    assert.equal(globals.__proto__.type, "double");
+    assert.equal((await inspect("report")).reason, "deferred-binding");
+    assert.equal((await inspect("box$child")).reason, "deferred-binding");
+  }
+  await submit('stopifnot(!file.exists(flag), hits == 0L); invisible(report); invisible(box$child); stopifnot(file.exists(flag), hits == 1L); cat("EXPLICIT_ONLY\\n")');
+  assert.match(output, /EXPLICIT_ONLY/);
+  assert.deepEqual((await inspect(".GlobalEnv", "workspace")).data.globalenv.report.names, ["id"]);
+});
+
 test("class-aware completion follows live accessors and local overrides without evaluation", { timeout: 90000 }, async t => {
   let output = "";
   const { backend, session, submit, inspect } = await startInspector(t, text => { output += text; });
   assert.ok(backend.hasCapability(session, "member-inspection-classes"));
-  assert.ok(backend.hasCapability(session, "method-owner"));
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     requestRuntimeFunctionArguments: expression => inspect(expression, "arguments"),
-    requestRuntimeMemberCompletions: inspect,
   });
   const entries = text => {
     const context = completion.getCompletionContext(text, text.length, text);
-    const doc = context.kind === "member" && !context.methodChain ? undefined :
+    const doc = context.kind === "member" ? undefined :
       { getText: () => text, uri: client.inputDocument.uri };
     return completion.collectCompletionEntries(context, doc, { line: 0, character: text.length },
       undefined, [], [], doc && client, inspect);
@@ -191,6 +227,14 @@ test("class-aware completion follows live accessors and local overrides without 
     await submit('df <- polars::as_polars_df(iris); chain_lazy <- function() rlang::env_binding_are_lazy(asNamespace("polars"), c("$.polars_data_frame", "polars_dataframe__methods", "$.polars_group_by")); cold <- chain_lazy()');
     for (const enabled of [false, true]) {
       client.setStaticAnalysis(enabled);
+      // Never infer that an unexecuted transformation has a particular
+      // return class. An unmaterialized method table supplies no formals.
+      if ((await inspect("df")).accessor === null) {
+        assert.deepEqual(await argumentsFor("df$group_by("), []);
+        assert.equal((await entries("df$gro")).length, 0);
+      }
+      assert.deepEqual(await argumentsFor('df$group_by("Species")$agg(n = polars::pl$len())$sort(descend'), []);
+      assert.deepEqual(await entries('df$unpivot(index="Species")$coll'), []);
       const property = await item("df", "columns");
       assert.equal(property.kind, 9);
       assert.equal(property.insertText, "columns");
@@ -200,11 +244,19 @@ test("class-aware completion follows live accessors and local overrides without 
       for (const text of ['df$group_by()$ag', 'df$group_by("Species")$',
         'df$group_by({ hits <<- hits + 1L; "Species" })$agg',
         'df$filter(polars::pl$col("Sepal.Length") > 5)$group_by("Species")$ag']) {
-        assert.ok((await entries(text)).some(entry => entry.insertText === "agg()"), text);
+        assert.equal((await entries(text)).length, 0, text);
       }
-      assert.equal((await item('df$group_by("Species")$agg(n = polars::pl$len())', "sort")).insertText, "sort()");
       assert.equal((await entries('df$unknown()$')).length, 0);
     }
+    await submit('`$.polars_data_frame` <- function(x, key) { hits <<- hits + 1L; NULL }');
+    for (const enabled of [false, true]) {
+      client.setStaticAnalysis(enabled);
+      assert.equal((await inspect("df")).accessor, null);
+      assert.deepEqual(await argumentsFor("df$group_by("), []);
+      assert.deepEqual(await argumentsFor('df$group_by("Species")$agg()$sort('), []);
+      assert.equal((await entries('df$group_by("Species")$ag')).length, 0);
+    }
+    await submit('rm("$.polars_data_frame")');
     await submit('stopifnot(identical(cold, chain_lazy()), hits == 0L); cat("CHAIN_LAZY_VERIFIED\\n")');
     assert.match(output, /CHAIN_LAZY_VERIFIED/);
     await submit('frame <- polars::pl$DataFrame(a = 1:3); container <- list(frame = frame); s3 <- get(".__S3MethodsTable__.", baseenv()); lazy <- function() rlang::env_binding_are_lazy(s3, "$.polars_data_frame"); before <- lazy()');
@@ -214,6 +266,7 @@ test("class-aware completion follows live accessors and local overrides without 
     assert.ok((await argumentsFor("frame$sort(descending = TRUE, ")).includes("nulls_last"));
     await submit('stopifnot(identical(before, lazy()), is.function(frame$sort)); cat("SORT_VERIFIED\\n")');
     assert.match(output, /SORT_VERIFIED/);
+    assert.equal((await inspect("frame$sort", "arguments")).status, "arguments");
     await submit('result <- df$group_by("Species")$agg(mean_sepal = polars::pl$col("Sepal.Length")$mean()); stopifnot(result$height == 3L); cat("IRIS_VERIFIED\\n")');
     assert.match(output, /IRIS_VERIFIED/);
     await submit('stopifnot(bindingIsActive("columns", df), identical(names(df), names(iris)), df[["Species"]]$len() == 150L); cat("COLUMNS_VERIFIED\\n")');
@@ -222,7 +275,11 @@ test("class-aware completion follows live accessors and local overrides without 
       assert.equal((await item(object, "columns")).kind, 9);
       assert.equal((await entries(object + "$Sp")).some(x => x.label === "Species"), false);
     }
-    assert.equal((await item('df$group_by("Species")', "agg")).insertText, "agg()");
+    await submit('grouped <- df$group_by("Species"); invisible(grouped$agg); u <- df$unpivot(index="Species")');
+    assert.equal((await item("grouped", "agg")).insertText, "agg()");
+    assert.equal((await item("u", "write_csv")).insertText, "write_csv()");
+    assert.ok(!(await entries("u$coll")).some(entry => entry.label === "collect"));
+    assert.ok((await argumentsFor("result$sort(descend")).includes("descending"));
     await submit('lazy_frame <- frame$lazy(); series <- polars::pl$Series("x", 1:3); invisible(series$len())');
     assert.equal((await item("lazy_frame", "select")).insertText, "select()");
     assert.equal((await item("series", "slice")).insertText, "slice()");
@@ -471,6 +528,10 @@ test("real embedded R completion inspects nested storage without running user co
         { status: "suppressed", reason: "unsafe-environment" }, expression + target);
     }
   }
+  const snapshot = await inspectTyped(".GlobalEnv", [], "workspace");
+  assert.equal(snapshot.status, "workspace");
+  assert.equal(snapshot.data.globalenv.alt_index.length, undefined);
+  assert.equal(snapshot.data.globalenv.native_database.length, undefined);
   await submit('cat("NATIVE_SAFETY_COUNTS:", paste(.Call("member_safety_counts"), collapse = ","), "\\n")');
   await until(() => output.includes("NATIVE_SAFETY_COUNTS:"), "native safety counters");
   assert.match(output, /NATIVE_SAFETY_COUNTS:\s*0,0,0,0,0/,
@@ -1351,22 +1412,10 @@ test("static routing preserves search-path identity, opaque callables and stored
     '}',
     '`$.rconsolebindingtest_summary` <- function(x, name) if (name == "save") summary__save', '',
   ].join('\n'));
-  fs.mkdirSync(path.join(pkg, 'man'));
-  for (const [topic, value] of [
-    ['report__build', 'An object of class \\code{rconsolebindingtest_summary}'],
-    ['summary__save', 'A report'],
-    ['report__maybe', 'A summary or NULL'],
-  ]) {
-    fs.writeFileSync(path.join(pkg, 'man', topic + '.Rd'), [
-      '\\name{' + topic + '}', '\\alias{' + topic + '}', '\\title{Report method}',
-      '\\usage{' + topic + '(...)}', '\\description{Build a report.}', '\\value{' + value + '}', '',
-    ].join('\n'));
-  }
   execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
     { stdio: 'pipe', timeout: 30000 });
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     libraries: [library], requestRuntimeFunctionArguments: (e) => inspect(e, "arguments"),
-    requestRuntimeMemberCompletions: inspect,
   });
   const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => true, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
   lang.getCompletionProvider = async () => ({ provideStaticCompletion: async request => {
@@ -1459,14 +1508,20 @@ test("static routing preserves search-path identity, opaque callables and stored
   }
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['path = ']);
   await submit('report <- new_report(); other <- new_report(build = function() NULL)');
-  assert.deepEqual((await complete('report$build(review_hits <<- 1L)$')).map(x => x.insert), ['save()']);
-  assert.deepEqual((await complete('report$build()$save()$bu')).map(x => x.insert), ['build()']);
+  assert.deepEqual(await complete('report$bu'), [], 'an opaque accessor cannot expose an unverified method');
+  assert.deepEqual((await complete('report <- list(build = function(own_arg) NULL)\nreport$bu')).map(x => x.insert),
+    ['build()'], 'a draft definition can supply a member when live dispatch is unknown');
+  assert.deepEqual(await complete('report$build(review_hits <<- 1L)$'), []);
+  assert.deepEqual(await complete('report$build()$save()$bu'), []);
+  assert.deepEqual(await complete('report$build()$save('), []);
+  assert.deepEqual((await complete('report <- list(build = function() list(draft = function(arg) NULL))\nreport$build()$draft(')).map(x => x.insert),
+    ['arg = '], 'the language server can infer arguments from an editable chain');
   assert.deepEqual((await complete('report <- list(build = function() list(draft = 1))\nreport$build()$')).map(x => x.insert),
-    ['draft'], 'an editable definition supersedes the installed return type');
+    ['draft'], 'the language server can infer members of an editable chain');
   assert.deepEqual(await complete('report$maybe()$'), [], 'an ambiguous return type is insufficient');
   assert.deepEqual(await complete('other$build()$'), [], 'the instance supplies its own method');
   await submit('`$.rconsolebindingtest_summary` <- function(x, name) NULL');
-  assert.deepEqual(await complete('report$build()$'), [], 'a masked result accessor changes the available methods');
+  assert.deepEqual(await complete('report$build()$'), [], 'a masked accessor cannot prove a return type');
   await submit('rm("$.rconsolebindingtest_summary"); stopifnot(review_hits == 0L, is.null(getOption("rconsole.accessed")), is.function(report$build()$save)); cat("REPORT_VERIFIED\\n")');
   assert.match(output, /REPORT_VERIFIED/);
   for (const setup of [

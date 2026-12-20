@@ -3,7 +3,8 @@ import type { WorkspaceStrings } from "./workspaceMetadata";
 type GlobalEnvItem = {
   class: WorkspaceStrings;
   type: string;
-  length: number;
+  length?: number;
+  has_children?: boolean;
   str: string;
   size?: number;
   dim?: number[];

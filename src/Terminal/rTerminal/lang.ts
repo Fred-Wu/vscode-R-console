@@ -179,7 +179,7 @@ export class RTermLang {
       let completionProvider: CompletionProvider | undefined;
       // Runtime-only member inspection is owned by the guarded native backend.
       // Do not make it wait for the separate language server to start or reply.
-      const runtimeMember = context.kind === "member" && !context.staticFallback && !context.methodChain &&
+      const runtimeMember = context.kind === "member" && !context.staticFallback &&
         this.options.requestRuntimeMemberCompletions !== undefined &&
         (!staticEnabled || !!(context.objectName && parseRuntimeMemberQuery(context.objectName)));
       const prefetchedBracketMembers = this.prefetchBracketMembers(context);
@@ -307,7 +307,7 @@ export class RTermLang {
                 lines[latestInput.cursorRow].slice(0, cursorCol)].join("\n").length));
           }
           if (nextContext.rejectionReason) return [];
-          const nextRuntimeMember = nextContext.kind === "member" && !nextContext.staticFallback && !nextContext.methodChain &&
+          const nextRuntimeMember = nextContext.kind === "member" && !nextContext.staticFallback &&
             this.options.requestRuntimeMemberCompletions !== undefined &&
             (!staticEnabled || !!(nextContext.objectName && parseRuntimeMemberQuery(nextContext.objectName)));
           const nextBracketMembers = this.prefetchBracketMembers(nextContext);
@@ -442,8 +442,17 @@ export class RTermLang {
       if (!isCurrent()) return undefined;
       if (result?.status === "suppressed") return fallback(true, result.reason);
       if (result?.status === "missing" || result?.status === "package") return fallback(false);
-      return collectCompletionEntries(context, undefined, undefined, sessionData,
+      const live = await collectCompletionEntries(context, undefined, undefined, sessionData,
         linesBefore, recentEntries, undefined, () => Promise.resolve(result), inputText);
+      if (!isCurrent()) return undefined;
+      // Unknown dispatch can expose stored properties while the method
+      // table is still lazy. Only a distinct editable definition can fill a
+      // gap here. Never supplement a verified lookup, even if it was empty.
+      if (!live.length && result?.status === "available" && result.accessor === null &&
+          result.classes?.length && context.operator === "$") {
+        return fallback(false, "unsafe-dispatch");
+      }
+      return live;
     }
     if (staticEnabled && context.kind === "bracket" && bracketInspection) {
       const result = await bracketInspection.catch(() => undefined);
@@ -584,7 +593,7 @@ export class RTermLang {
     if (this.disposed || !data) return false;
     this.cachedSessionData = data;
 
-    // sess includes a stable revision in unchanged workspace responses.
+    // The proxy keeps the revision stable across unchanged workspace polls.
     // Avoid cancelling suggestions on every ordinary completion-time poll.
     if (typeof data.revision === "number" && data.revision !== this.workspaceRevision) {
       this.workspaceRevision = data.revision;
@@ -675,7 +684,6 @@ export class RTermLang {
         getCachedWorkspaceData: () => this.cachedSessionData,
         getStaticAnalysisEnabled: this.options.getStaticAnalysisEnabled,
         requestRuntimeFunctionArguments: this.options.requestRuntimeFunctionArguments,
-        requestRuntimeMemberCompletions: this.options.requestRuntimeMemberCompletions,
         onPackagesChanged: () => {
           this.cancelCompletion();
           this.options.onPackagesChanged?.();

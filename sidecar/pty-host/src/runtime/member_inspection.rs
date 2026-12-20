@@ -6,6 +6,9 @@ use std::time::Instant;
 mod function_source;
 #[path = "class_inspection.rs"]
 mod class_inspection;
+#[path = "workspace_inspection.rs"]
+mod workspace_inspection;
+pub(crate) use workspace_inspection::Workspace;
 
 type Sexp = *mut c_void;
 const LIST: c_int = 2;
@@ -41,8 +44,7 @@ pub(crate) enum Target {
     Slot,
     ClassDollar,
     ClassSlot,
-    // Verify the owner of a stored method prefix for documented return types.
-    MethodOwner,
+    Workspace,
     Bracket,
     DoubleBracket,
     // Inspect a stored closure's syntax without invoking it.
@@ -69,7 +71,7 @@ pub(crate) enum Step {
 
 impl Target {
     fn accessor(self) -> &'static str {
-        match self { Self::Dollar | Self::ClassDollar => "$", Self::Slot | Self::ClassSlot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::MethodOwner => "" }
+        match self { Self::Dollar | Self::ClassDollar => "$", Self::Slot | Self::ClassSlot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::Workspace => "" }
     }
 }
 
@@ -108,12 +110,13 @@ impl MemberQuery {
             7 if depth == 0 && bytes[0] & 0xc0 == 0x40 => Target::FunctionSourceValue,
             8 if bytes[0] & 0x40 != 0 => Target::ClassDollar,
             9 if bytes[0] & 0x40 != 0 => Target::ClassSlot,
-            10 if bytes[0] & 0x40 != 0 => Target::MethodOwner,
+            10 if depth == 0 && bytes[0] == 10 => Target::Workspace,
             _ => return None,
         };
         if depth > MAX_DEPTH { return None; }
         let mut at = 2;
         let root = read_name(bytes, &mut at)?;
+        if target == Target::Workspace && root != ".GlobalEnv" { return None; }
         let mut steps = Vec::with_capacity(depth);
         for _ in 0..depth {
             let kind = *bytes.get(at)?;
@@ -130,9 +133,6 @@ impl MemberQuery {
                 _ => return None,
             };
             steps.push(step);
-        }
-        if target == Target::MethodOwner && !matches!(steps.last(), Some(Step::Field(_) | Step::Slot(_))) {
-            return None;
         }
         if at != bytes.len() { return None; }
         Some(Self { root, steps, target, utf8_byte_escapes: bytes[0] & 0x80 != 0,
@@ -288,7 +288,7 @@ impl InspectorApi {
             closure_env: symbol(b"R_ClosureEnv\0").or_else(|| symbol(b"CLOENV\0")),
             logical_elt: symbol(b"LOGICAL_ELT\0"),
             is_na: symbol(b"R_IsNA\0"),
-                                })
+        })
     }
 }
 
@@ -300,7 +300,7 @@ pub(crate) enum Inspection {
     Opaque,
     FunctionSource(String),
     FunctionArguments(Vec<String>),
-    MethodOwner(Vec<String>),
+    Workspace(Workspace),
     Suppressed(Suppression),
     Unavailable,
 }
@@ -889,7 +889,7 @@ impl Native {
     // by string: get(method, envir = home). Recognize only that exact AST and
     // already-forced method/home bindings, and verify get itself resolves to
     // base::get. No promise expression or arbitrary call is evaluated here.
-    unsafe fn registered_target(&self, value: Sexp) -> Result<Option<(Sexp, Sexp)>, Suppression> {
+    unsafe fn registered_target(&self, value: Sexp) -> Result<Option<Sexp>, Suppression> {
         if (self.type_of)(value) != PROMISE { return Ok(None); }
         let Some(car) = self.car else { return Ok(None); };
         let expr = (self.promise_expression)(value);
@@ -919,8 +919,7 @@ impl Native {
             if cursor == self.empty_env { break; }
             if (self.type_of)(cursor) != ENV { return Ok(None); }
             if let Some(get) = self.stored_binding(cursor, "get")? {
-                return Ok(target.filter(|_| canonical_get.is_some() && self.cached_value(get) == canonical_get)
-                    .map(|method| (method, home)));
+                return Ok(target.filter(|_| canonical_get.is_some() && self.cached_value(get) == canonical_get));
             }
             cursor = (self.enclosing_env)(cursor);
         }
@@ -944,7 +943,7 @@ impl Native {
             if (self.active)(symbol, env) != 0 { return Ok(false); }
             let raw = (self.find)(env, symbol);
             Ok(self.cached_value(raw).unwrap_or(raw) == expected ||
-                self.registered_target(raw)?.is_some_and(|(target, _)| target == expected))
+                self.registered_target(raw)? == Some(expected))
         })
     }
 
@@ -1439,11 +1438,7 @@ impl Native {
         let outcome = (|| -> Result<Inspection, Suppression> {
             unsafe {
                 let mut current = View::Object(root);
-                let (steps, method) = if query.target == Target::MethodOwner {
-                    let (method, steps) = query.steps.split_last().ok_or(Suppression::UnsafeDispatch)?;
-                    (steps, Some(method))
-                } else { (query.steps.as_slice(), None) };
-                for step in steps {
+                for step in &query.steps {
                     let Some(next) = self.step(current, step)? else {
                         return if query.target == Target::FunctionArguments { Err(Suppression::InspectionLimit) }
                             else { Ok(Inspection::Available(Members::empty())) };
@@ -1455,10 +1450,6 @@ impl Native {
                         protected += 1;
                     }
                     current = next;
-                }
-                if let Some(method) = method {
-                    let View::Object(value) = current else { return Err(Suppression::UnsafeDispatch); };
-                    return self.method_owner(value, method).map(Inspection::MethodOwner);
                 }
                 match current {
                     View::Object(value) => {
@@ -1507,7 +1498,9 @@ pub(crate) fn inspect(api: InspectorApi, query: MemberQuery, deadline: Instant) 
         }
         begin_inspection_guard(api);
         let result = Native::new(api, deadline).map(|native| {
-            if matches!(query.target, Target::FunctionSource | Target::FunctionSourceValue) {
+            if query.target == Target::Workspace {
+                native.workspace().map(Inspection::Workspace)
+            } else if matches!(query.target, Target::FunctionSource | Target::FunctionSourceValue) {
                 native.inspect_function_source(&query)
             } else {
                 native.inspect(&query)
@@ -1585,15 +1578,6 @@ mod tests {
         assert_eq!(MemberQuery::decode(&bytes), None, "function source cannot traverse selectors");
         bytes[0] = 0xc3;
         assert!(MemberQuery::decode(&bytes).unwrap().search_path);
-        bytes[0] = 0x4a;
-        assert_eq!(MemberQuery::decode(&bytes), None, "method owner requires a final named member");
-        let mut owner = vec![10, 1];
-        name("obj", &mut owner);
-        owner.push(1);
-        name("prepare", &mut owner);
-        assert_eq!(MemberQuery::decode(&owner), None, "method owner requires search-path semantics");
-        owner[0] |= 0x40;
-        assert_eq!(MemberQuery::decode(&owner).unwrap().target, Target::MethodOwner);
         bytes[0] = 0x20;
         assert_eq!(MemberQuery::decode(&bytes), None);
         bytes[0] = 3;
@@ -1609,6 +1593,13 @@ mod tests {
         assert_eq!(MemberQuery::decode(&root), Some(MemberQuery {
             root: "task".to_owned(), steps: Vec::new(), target: Target::FunctionSource, utf8_byte_escapes: false, search_path: false,
         }));
+        root[0] = 10;
+        assert_eq!(MemberQuery::decode(&root), None);
+        let mut workspace = vec![10, 0];
+        name(".GlobalEnv", &mut workspace);
+        assert_eq!(MemberQuery::decode(&workspace).unwrap().target, Target::Workspace);
+        workspace[0] |= 0x40;
+        assert_eq!(MemberQuery::decode(&workspace), None);
         for (code, target) in [(8, Target::ClassDollar), (9, Target::ClassSlot)] {
             root[0] = code;
             assert_eq!(MemberQuery::decode(&root), None);
