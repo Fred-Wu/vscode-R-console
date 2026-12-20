@@ -2,6 +2,7 @@
 // read on the R thread, including the binding check and the value read.
 use super::*;
 use crate::protocol::MAX_FRAME_BYTES;
+use std::collections::HashMap;
 
 // Whole environments have a larger enumeration budget than member completion.
 const MAX_WORKSPACE_BINDINGS: usize = 10_000;
@@ -42,18 +43,25 @@ impl Native {
             }
             env = (self.enclosing_env)(env);
         }
-        let namespaces = self.environment_names_with_limit(self.namespace_registry, MAX_WORKSPACE_BINDINGS)?;
+        // A known capacity limit must replace the old snapshot even if the
+        // affected section cannot be published. Busy sessions and deadlines
+        // still return unavailable, so the proxy can keep a valid snapshot.
+        let namespaces = self.environment_names_with_limit(self.namespace_registry, MAX_WORKSPACE_BINDINGS)?
+            .unwrap_or_default();
         // Reserve the entire current symbol set before collecting optional
         // metadata. A slow preview must never revive deleted bindings.
-        let mut globals: Vec<_> = self.environment_names_with_limit(self.global, MAX_WORKSPACE_BINDINGS)?
+        let mut globals: Vec<_> = self.environment_names_with_limit(self.global, MAX_WORKSPACE_BINDINGS)?.unwrap_or_default()
             .into_iter().filter(|name| !name.starts_with('.'))
             .map(|name| Global { name, kind: "unknown", ..Global::default() }).collect();
         // Status byte, search and namespace counts, then eight length/count
         // prefixes per global with room for its type and decimal length.
         let required = 1 + 2 * 4 + search.iter().chain(&namespaces).map(|s| 4 + s.len()).sum::<usize>()
             + globals.iter().map(|item| 8 * 4 + item.name.len() + "active_binding".len() + 20).sum::<usize>();
-        let mut budget = MAX_FRAME_BYTES.checked_sub(required).ok_or(Suppression::InspectionLimit)?;
+        let Some(mut budget) = MAX_FRAME_BYTES.checked_sub(required) else {
+            return Ok(Workspace { search, namespaces, globals: Vec::new() });
+        };
         let mut lists = Vec::new();
+        let mut length_dispatch = HashMap::new();
         for (index, item) in globals.iter_mut().enumerate() {
             match self.stored_binding(self.global, &item.name) {
                 Err(Suppression::ActiveBinding) => item.kind = "active_binding",
@@ -61,7 +69,19 @@ impl Native {
                 Err(reason) => return Err(reason),
                 Ok(None) => continue,
                 Ok(Some(raw)) => match self.cached_value(raw) {
-                    Some(value) => self.workspace_item(value, item),
+                    Some(value) => {
+                        self.workspace_item(value, item);
+                        // A preview describes stored fields. Its size is independent
+                        // of the element count reported by the object's class.
+                        if let ("list", Some(size)) = (item.kind, item.length) {
+                            lists.push((size.min(MAX_NAMES), index));
+                        }
+                        if let Some(size) = item.length {
+                            if (self.is_object)(value) != 0 {
+                                item.length = self.workspace_length(value, &item.classes, size, &mut length_dispatch);
+                            }
+                        }
+                    }
                     None => item.kind = "promise",
                 },
             }
@@ -75,12 +95,33 @@ impl Native {
                     ..Global::default()
                 };
             }
-            if let ("list", Some(length)) = (item.kind, item.length) {
-                lists.push((length.min(MAX_NAMES), index));
-            }
         }
         self.workspace_list_names(&mut globals, lists, budget);
         Ok(Workspace { search, namespaces, globals })
+    }
+
+    unsafe fn workspace_length(&self, value: Sexp, classes: &[String], size: usize,
+        dispatch: &mut HashMap<Vec<String>, bool>) -> Option<usize> {
+        if classes.is_empty() || (self.is_s4)(value) != 0 { return None; }
+        // Reuse the method identity check only within this idle snapshot.
+        // A custom or unresolved length method can report an arbitrary size.
+        let known = dispatch.entry(classes.to_vec()).or_insert_with(||
+            self.ordinary_s3_dispatch(self.global, value, "length", true).unwrap_or(false));
+        if !*known { return None; }
+        if !classes.iter().any(|class| class == "POSIXlt") { return Some(size); }
+
+        // Base length.POSIXlt takes the longest component, including when
+        // components have different lengths. Never dispatch on a component.
+        if (self.type_of)(value) != VECTOR || size == 0 || size > MAX_NAMES { return None; }
+        let mut length = 0;
+        for i in 0..size {
+            self.check_deadline().ok()?;
+            let part = (self.vector_elt)(value, i as isize);
+            if !matches!((self.type_of)(part), INTEGER | REAL | STRING) ||
+                (self.altrep)(part) != 0 || (self.is_object)(part) != 0 { return None; }
+            length = length.max(usize::try_from((self.xlength)(part)).ok()?);
+        }
+        Some(length)
     }
 
     unsafe fn workspace_list_names(&self, globals: &mut [Global], mut lists: Vec<(usize, usize)>, mut budget: usize) {

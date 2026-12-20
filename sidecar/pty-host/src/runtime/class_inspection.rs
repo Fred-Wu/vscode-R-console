@@ -348,8 +348,28 @@ impl Native {
     // Only read exact call shapes, including argument tags. Symbols compare
     // by R identity. Ignore unrecognized branches without walking their AST.
     unsafe fn call<const N: usize>(&self, expr: Sexp, head: &str, tags: [&str; N]) -> Option<[Sexp; N]> {
+        if (self.type_of)(expr) != LANGUAGE || self.car?(expr) != self.symbol(head)? { return None; }
+        self.call_args(expr, tags)
+    }
+
+    // A qualified call bypasses a local namesake, but :: itself may be masked.
+    // Check the stored syntax and binding identities without resolving exports.
+    unsafe fn base_call<const N: usize>(&self, scope: Sexp, expr: Sexp, name: &str, tags: [&str; N])
+        -> Option<[Sexp; N]> {
+        if (self.type_of)(expr) != LANGUAGE { return None; }
+        let head = self.car?(expr);
+        let expected = self.symbol(name)?;
+        let binding = if head == expected { name } else {
+            if self.call(head, "::", [""; 2])? != [self.symbol("base")?, expected] { return None; }
+            "::"
+        };
+        let args = self.call_args(expr, tags)?;
+        self.base_bindings(scope, &[binding])?;
+        Some(args)
+    }
+
+    unsafe fn call_args<const N: usize>(&self, expr: Sexp, tags: [&str; N]) -> Option<[Sexp; N]> {
         let car = self.car?;
-        if (self.type_of)(expr) != LANGUAGE || car(expr) != self.symbol(head)? { return None; }
         let mut node = (self.cdr)(expr);
         let mut args = [self.nil; N];
         for (i, tag) in tags.iter().enumerate() {
@@ -396,8 +416,19 @@ impl Native {
         Some(())
     }
 
-    unsafe fn single_statement(&self, expr: Sexp) -> Sexp {
-        self.call(expr, "{", [""]).map_or(expr, |[statement]| statement)
+    // Only peel one-expression wrappers in return position. An assignment,
+    // another statement or a masked wrapper can change the returned value.
+    unsafe fn tail_expression(&self, scope: Sexp, mut expr: Sexp) -> Option<Sexp> {
+        for _ in 0..MAX_DEPTH {
+            if let Some([inner]) = self.call(expr, "{", [""]) {
+                // lookup_body already verified the brace binding in this scope.
+                expr = inner;
+            } else if let Some([inner]) = self.base_call(scope, expr, "return", [""])
+                .or_else(|| self.base_call(scope, expr, "(", [""])) {
+                expr = inner;
+            } else { return Some(expr); }
+        }
+        None
     }
 
     // A common method binder copies a closure, changes only its enclosing
@@ -473,6 +504,7 @@ impl Native {
 
     // A read is either direct or returned by a verified closure binder.
     unsafe fn lookup_read(&self, scope: Sexp, object: Sexp, key: Sexp, lookup: Sexp) -> Option<Sexp> {
+        let lookup = self.tail_expression(scope, lookup)?;
         if let Some([assign, wrap]) = self.call(lookup, "{", [""; 2]) {
             let [local, read] = self.call(assign, "<-", [""; 2])?;
             self.symbol_name(local)?;
@@ -482,7 +514,16 @@ impl Native {
             self.base_bindings(scope, &["<-"])?;
             self.preserves_formals(scope, &helper)?;
             Some(read)
-        } else { Some(self.single_statement(lookup)) }
+        } else { Some(lookup) }
+    }
+
+    // unclass(list) preserves stored keys and values but bypasses S3 dispatch
+    // for the operation on that copy. Never construct the copy in live R.
+    unsafe fn table_symbol(&self, scope: Sexp, expr: Sexp) -> Option<(Sexp, bool)> {
+        if (self.type_of)(expr) == 1 { return Some((expr, false)); }
+        let [symbol] = self.base_call(scope, expr, "unclass", [""])?;
+        self.symbol_name(symbol)?;
+        Some((symbol, true))
     }
 
     unsafe fn lookup_storage(&self, value: Sexp, scope: Sexp, object: Sexp, key: Sexp,
@@ -508,9 +549,10 @@ impl Native {
         let key = self.symbol(&formals[1])?;
         let (aliases, mut branch) = self.lookup_body(self.body?(method), scope, object, key)?;
         for _ in sources.len()..MAX_DEPTH {
-            if self.call(branch, "NextMethod", []).is_some() ||
-                self.call(branch, "NextMethod", [""]).is_some_and(|[op]| self.scalar_text(op).as_deref() == Some("$")) {
-                return self.base_bindings(scope, &["NextMethod"]);
+            branch = self.tail_expression(scope, branch)?;
+            if self.base_call(scope, branch, "NextMethod", []).is_some() ||
+                self.base_call(scope, branch, "NextMethod", [""]).is_some_and(|[op]| self.scalar_text(op).as_deref() == Some("$")) {
+                return Some(());
             }
             let (test, read, next) = if let Some([test, yes, no]) = self.call(branch, "if", [""; 3]) {
                 (Some(test), yes, Some(no))
@@ -539,26 +581,30 @@ impl Native {
                     (table, true, false)
                 } else { break; }
             };
+            let (symbol, unclassed) = self.table_symbol(scope, symbol)?;
             let Some(storage) = self.lookup_storage(value, scope, object, key, &aliases, symbol) else { break; };
+            if unclassed && ((self.type_of)(storage) != VECTOR || (self.is_s4)(storage) != 0) { break; }
             if names {
                 if self.base_bindings(scope, &["names"]).is_none() ||
-                    !self.ordinary_s3_dispatch(scope, storage, "names", false).ok()? { break; }
+                    (!unclassed && !self.ordinary_s3_dispatch(scope, storage, "names", false).ok()?) { break; }
             } else if test.is_some() && ((self.type_of)(storage) != ENV ||
                 self.base_bindings(scope, &["ls"]).is_none()) { break; }
             let direct = read.is_some_and(|read| self.direct_read(storage, scope, read, symbol, key, test.is_some()));
             if !direct && test.is_none() { break; }
             sources.push(Source::Table { storage, include_hidden, direct });
             let Some(no) = next else { break; };
-            branch = self.single_statement(no);
+            branch = no;
         }
         None
     }
 
     unsafe fn direct_read(&self, value: Sexp, scope: Sexp, getter: Sexp, object: Sexp,
         key: Sexp, known_local: bool) -> bool {
-        if self.call(getter, "[[", [""; 2]) == Some([object, key]) {
-            return self.base_bindings(scope, &["[["]).is_some() &&
-                self.ordinary_s3_dispatch(scope, value, "[[", false).unwrap_or(false);
+        if let Some([table, index]) = self.call(getter, "[[", [""; 2]) {
+            let Some((symbol, unclassed)) = self.table_symbol(scope, table) else { return false; };
+            if symbol != object || index != key || self.base_bindings(scope, &["[["]).is_none() { return false; }
+            if unclassed { return (self.type_of)(value) == VECTOR && (self.is_s4)(value) == 0; }
+            return self.ordinary_s3_dispatch(scope, value, "[[", false).unwrap_or(false);
         }
         (self.type_of)(value) == ENV &&
             ((known_local && self.call(getter, "get", [""; 2]) == Some([key, object])) ||

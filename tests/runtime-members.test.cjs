@@ -154,6 +154,113 @@ test("NextMethod follows verified dollar fallbacks in class order without callin
   assert.match(output, /NO_FALLBACK_CALLS/);
 });
 
+test("qualified and returned S3 fallbacks preserve dispatch, exact reads and shadowing", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'hits <- 0L',
+    'api <- list(extra = 2, run = function(public) NULL)',
+    'obj <- structure(list(public_field = 42L, run = function(private) NULL, child = list(go = function(arg) NULL)), class = "view")',
+    'box <- list(obj = obj)',
+    'NextMethod <- function(...) { hits <<- hits + 1L; NULL }',
+  ].join("; "));
+  const snapshot = await inspect(".GlobalEnv", "workspace");
+  const method = tail => '`$.view` <- function(x, name) if (name %in% names(api)) api[[name]] else ' + tail;
+  for (const tail of ["base::NextMethod()", "return(NextMethod())", '{ return(base::NextMethod("$")) }',
+    "unclass(x)[[name]]", "return(base::unclass(x)[[name]])"]) {
+    if (tail === "return(NextMethod())") await submit("rm(NextMethod)");
+    await submit(method(tail));
+    for (const root of ["obj", "box$obj"]) {
+      const text = root + "$pub";
+      const entries = await completion.collectCompletionEntries(completion.getCompletionContext(text, text.length),
+        undefined, undefined, snapshot.data, [], [], undefined, inspect);
+      assert.deepEqual(entries.map(item => item.insertText), ["public_field"], tail);
+      assert.deepEqual((await inspect(root)).names, ["extra", "run", "public_field", "child"], tail);
+      assert.deepEqual((await inspect(root + "$run", "arguments")).names, ["public"], tail);
+      assert.deepEqual((await inspect(root + "$child$go", "arguments")).names, ["arg"], tail);
+      assert.equal((await inspect(root + "$chi$go", "arguments")).status,
+        tail.includes("unclass") ? "suppressed" : "arguments", tail);
+    }
+    await submit('stopifnot(obj$public_field == 42L, obj$extra == 2, identical(obj$run, api$run), hits == 0L); cat("CHECKED\\n")');
+  }
+  assert.equal(output.match(/CHECKED/g)?.length, 5, output);
+  await submit('class(obj) <- c("view", "parent"); `$.parent` <- function(x, name) { hits <<- hits + 1L; NULL }');
+  await submit(method("base::NextMethod()"));
+  assert.deepEqual((await inspect("obj")).names, ["extra", "run"]);
+  await submit(method("unclass(x)[[name]]"));
+  assert.deepEqual((await inspect("obj$child$go", "arguments")).names, ["arg"]);
+  await submit('rm("$.parent"); methods_env <- list2env(api, parent = emptyenv())');
+  for (const [masked, tail] of [["::", "base::NextMethod()"], ["return", "return(NextMethod())"],
+    ["unclass", "unclass(x)[[name]]"], ["[[", "unclass(x)[[name]]"]]) {
+    await submit('`$.view` <- local({ `' + masked + '` <- function(...) { hits <<- hits + 1L; NULL }; ' +
+      'function(x, name) if (name %in% ls(methods_env)) get(name, methods_env) else ' + tail + ' })');
+    assert.deepEqual((await inspect("obj")).names, ["extra", "run"], masked);
+    assert.equal((await inspect("obj$child")).reason, "unsafe-dispatch", masked);
+  }
+  await submit('stopifnot(hits == 0L); cat("GUARDS_OK\\n")');
+  assert.match(output, /GUARDS_OK/);
+});
+
+test("oversized workspaces drop old globals and retain package metadata and direct inspection", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  const snapshot = async () => {
+    const result = await inspect(".GlobalEnv", "workspace");
+    assert.equal(result?.status, "workspace", output);
+    return result.data;
+  };
+  await submit("priorReport <- 1");
+  const before = await snapshot();
+  assert.ok(before.globalenv.priorReport);
+  await submit([
+    "rm(priorReport)",
+    "latestReport <- list(field = 42)",
+    'delayedAssign("cold", { cat("FORCED"); 1 })',
+    'invisible(list2env(setNames(as.list(1:10000), paste0("feature_", 1:10000)), envir = .GlobalEnv))',
+  ].join("; "));
+  const large = await snapshot();
+  assert.deepEqual(Object.keys(large.globalenv), []);
+  assert.deepEqual(large.search, before.search);
+  assert.ok(large.loaded_namespaces.includes("base"));
+  assert.equal((await inspect("priorReport")).status, "missing");
+  assert.deepEqual((await inspect("latestReport")).names, ["field"]);
+  assert.equal((await inspect(".GlobalEnv")).status, "unavailable");
+  await submit('rm(list = ls(pattern = "^feature_"))');
+  const after = await snapshot();
+  assert.deepEqual(after.globalenv.latestReport.names, ["field"]);
+  assert.equal(after.globalenv.cold.type, "promise");
+  assert.doesNotMatch(output, /FORCED/);
+});
+
+test("workspace lengths follow stored POSIXlt components without dispatching length methods", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'hits <- 0L',
+    'single <- as.POSIXlt(Sys.time())',
+    'many <- as.POSIXlt(Sys.time() + 1:25)',
+    'empty <- as.POSIXlt(character())',
+    'custom <- structure(list(first = 1, second = 2), class = "custom")',
+    'length.custom <- function(x) { hits <<- hits + 1L; 99L }',
+    'stopifnot(length(single) == 1L, length(many) == 25L, length(empty) == 0L)',
+    'cat("DATES_OK\\n")',
+  ].join("; "));
+  assert.match(output, /DATES_OK/);
+  const globals = (await inspect(".GlobalEnv", "workspace")).data.globalenv;
+  for (const [name, size] of [["single", 1], ["many", 25], ["empty", 0]]) {
+    assert.equal(globals[name].length, size);
+    assert.equal(globals[name].str, "POSIXlt, length " + size);
+    assert.ok(globals[name].names.includes("year"));
+    assert.equal(globals[name].has_children, false);
+  }
+  assert.equal(globals.custom.length, undefined);
+  assert.deepEqual(globals.custom.names, ["first", "second"]);
+  await submit('length.POSIXlt <- length.custom');
+  assert.equal((await inspect(".GlobalEnv", "workspace")).data.globalenv.single.length, undefined);
+  await submit('stopifnot(hits == 0L, length(single) == 99L, hits == 1L); cat("LENGTH_OK\\n")');
+  assert.match(output, /LENGTH_OK/);
+});
+
 test("wide workspaces publish current console symbols even when column metadata is too expensive", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });
@@ -691,6 +798,7 @@ test("real embedded R completion inspects nested storage without running user co
     { cwd, env, encoding: "utf8", timeout: 60000 });
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);
   await submit('alt_body <- function() NULL; body(alt_body) <- substitute(list(alpha = VALUE), list(VALUE = alt_index)); alt_default <- function(x) list(alpha = 1); formals(alt_default) <- list(x = alt_index); alt_string <- function() NULL; body(alt_string) <- substitute(list(alpha = VALUE), list(VALUE = attr(native_safety$names, "names"))); .Call("member_safety_reset")');
+  await submit('alt_date <- unclass(as.POSIXlt(Sys.time())); alt_date$min <- alt_index; class(alt_date) <- c("POSIXlt", "POSIXt"); .Call("member_safety_reset")');
   for (const name of ["alt_body", "alt_default", "alt_string"]) {
     assert.deepEqual(await inspect(name, [], "source"), { status: "suppressed", reason: "unsafe-altrep" },
       "source inspection rejects embedded ALTREP before length/element callbacks");
@@ -713,6 +821,7 @@ test("real embedded R completion inspects nested storage without running user co
   const snapshot = await inspectTyped(".GlobalEnv", [], "workspace");
   assert.equal(snapshot.status, "workspace");
   assert.equal(snapshot.data.globalenv.alt_index.length, undefined);
+  assert.equal(snapshot.data.globalenv.alt_date.length, undefined);
   assert.equal(snapshot.data.globalenv.native_database.length, undefined);
   await submit('cat("NATIVE_SAFETY_COUNTS:", paste(.Call("member_safety_counts"), collapse = ","), "\\n")');
   await until(() => output.includes("NATIVE_SAFETY_COUNTS:"), "native safety counters");

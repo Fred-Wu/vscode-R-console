@@ -771,11 +771,17 @@ and visible global bindings at an idle main prompt. The backend checks active
 bindings before lookup, uses the cached value of a forced promise and marks an
 unevaluated promise as deferred. It reads stored attributes and bounded closure
 formals directly. Metadata that requires dispatch or ALTREP callbacks is omitted.
+List previews use the number of stored fields. The displayed length follows
+the object's element count when the backend can verify it. For base `POSIXlt`
+objects it reads the longest stored component. Custom length methods leave
+the count unspecified.
+
 The snapshot reserves space for all visible binding names before collecting
 metadata. It reads list and column names last, starting with shorter lists.
-When the time, name or byte budget runs out, the snapshot keeps the current
-symbols and any completed previews. Direct completion on a receiver has its
-own inspection budget.
+If preview collection reaches a limit, the snapshot keeps the current symbols
+and completed previews. When an environment exceeds 10,000 bindings, the
+snapshot clears that section. Global names that exceed the frame budget also
+clear the global section. Direct completion on a receiver has its own budget.
 
 Watcher polls yield to interactive inspection and code submission. The proxy
 keeps a stable revision across identical snapshots. While inspection is
@@ -859,10 +865,12 @@ They can reuse the cached value of a promise after R has evaluated it.
 - For S3 dispatch, the backend checks the search path and method registry in
   class order. It recognizes stored accessor syntax for exact name tests,
   direct reads and method tables. It checks nested operations in the accessor's
-  lexical environment. An unchanged tail call to base `NextMethod()` or
-  `NextMethod("$")` continues through the remaining `$` methods in class
-  order. Ordinary storage is available only once the backend verifies that
-  no further method, including `$.default`, handles the lookup.
+  lexical environment. A tail call to base `NextMethod()` or `NextMethod("$")`
+  continues through the remaining `$` methods in class order. This includes
+  `base::NextMethod()` and explicit `return()` wrappers when their operators
+  resolve to base. The primitive `$` fallback allows partial matches only
+  after ruling out later methods, including `$.default`. A verified list
+  read through `unclass(x)[[name]]` uses exact keys.
   Earlier matches shadow later sources, including when
   the first value is deferred. A verified accessor determines the entire
   member list, including when a workspace snapshot contains private fields.

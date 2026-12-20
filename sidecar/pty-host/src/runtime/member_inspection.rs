@@ -864,7 +864,7 @@ impl Native {
     // search path or S3 registry is not evidence of the installed implementation.
     unsafe fn installed_accessor(&self, class: &str, accessor: &str) -> Result<Option<Sexp>, Suppression> {
         let namespace = match (class, accessor) {
-            ("data.frame", "[" | "[[") => self.base_namespace,
+            ("data.frame", "[" | "[[") | ("POSIXlt", "length") => self.base_namespace,
             ("data.table", "[") => {
                 let Some(value) = self.stored_binding(self.namespace_registry, "data.table")? else {
                     return Ok(None);
@@ -1076,10 +1076,12 @@ impl Native {
     }
 
     unsafe fn environment_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
-        self.environment_names_with_limit(value, MAX_NAMES)
+        self.environment_names_with_limit(value, MAX_NAMES)?.ok_or(Suppression::InspectionLimit)
     }
 
-    unsafe fn environment_names_with_limit(&self, value: Sexp, limit: usize) -> Result<Vec<String>, Suppression> {
+    // None means the environment exceeds its binding budget. A deadline or
+    // unavailable API remains a transient inspection failure.
+    unsafe fn environment_names_with_limit(&self, value: Sexp, limit: usize) -> Result<Option<Vec<String>>, Suppression> {
         self.check_deadline()?;
         if self.custom_database(value)? { return Err(Suppression::UnsafeEnvironment); }
         // R_lsInternal allocates and sorts every binding before returning.
@@ -1087,31 +1089,32 @@ impl Native {
         // avoid full enumeration rather than guessing about its cost.
         let Some(envlength) = self.envlength else { return Err(Suppression::InspectionLimit); };
         let bindings = envlength(value);
-        if bindings < 0 || bindings as usize > limit { return Err(Suppression::InspectionLimit); }
+        if bindings < 0 { return Err(Suppression::InspectionLimit); }
+        if bindings as usize > limit { return Ok(None); }
         self.check_deadline()?;
         // The C callback temporarily PROTECTs the allocation while adding
         // it to R's precious list; release it after converting the names.
         let names = if let Some(ls) = self.ls3 { ls(value, 1, 1) }
             else if let Some(ls) = self.ls2 { ls(value, 1) }
             else { return Err(Suppression::InspectionLimit); };
-        if names.is_null() { return Ok(Vec::new()); }
+        if names.is_null() { return Err(Suppression::InspectionLimit); }
         if names == self.nil {
             (self.unprotect)(1); // The C guard also preserves a non-null R_NilValue.
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        let result = (|| -> Result<Vec<String>, Suppression> {
+        let result = (|| -> Result<Option<Vec<String>>, Suppression> {
             unsafe {
                 if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
                 let count = (self.xlength)(names);
-                if count < 0 { return Ok(Vec::new()); }
-                if count as usize > limit { return Err(Suppression::InspectionLimit); }
+                if count < 0 { return Err(Suppression::InspectionLimit); }
+                if count as usize > limit { return Ok(None); }
                 let mut members = Vec::new();
                 for index in 0..count {
                     if index % 32 == 0 { self.check_deadline()?; }
                     let Some(name) = self.text((self.string_elt)(names, index)) else { continue; };
                     if !name.is_empty() { members.push(name); }
                 }
-                Ok(members)
+                Ok(Some(members))
             }
         })();
         (self.unprotect)(1);
