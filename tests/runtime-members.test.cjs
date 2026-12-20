@@ -50,6 +50,49 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
   await submit('stopifnot(!file.exists(flag), hits == 0L); invisible(report); invisible(box$child); stopifnot(file.exists(flag), hits == 1L); cat("EXPLICIT_ONLY\\n")');
   assert.match(output, /EXPLICIT_ONLY/);
   assert.deepEqual((await inspect(".GlobalEnv", "workspace")).data.globalenv.report.names, ["id"]);
+  for (const receiver of ["report", "box$child"]) {
+    assert.deepEqual((await inspect(receiver)).names, ["id"], receiver);
+  }
+  await submit('stopifnot(hits == 1L); cat("CACHED_ONLY\\n")');
+  assert.match(output, /CACHED_ONLY/);
+});
+
+test("verified accessors and S4 declarations agree with the live workspace and nested receivers", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'api <- list(publicField = TRUE)',
+    'rec <- structure(list(privateField = 123), class = "view")',
+    '`$.view` <- function(x, name) api[[name]]',
+    'stopifnot(is.null(rec$privateField), identical(rec$publicField, TRUE))',
+    'methods::setClass("Measurement", contains = "numeric", slots = c(unit = "character"))',
+    'item <- methods::new("Measurement", 1:3, unit = "mm")',
+    'methods::setClass("Grid", contains = "matrix", slots = c(read = "function"))',
+    'grid <- methods::new("Grid", matrix(1:4, 2), read = function(index) stop("do not call"))',
+    'container <- list(rec = rec, item = item, grid = grid)',
+    'stopifnot(identical(methods::slotNames(item), c(".Data", "unit")), identical(methods::slotNames(grid), c(".Data", "read")))',
+    'cat("VERIFIED_R_OBJECTS\\n")',
+  ].join("; "));
+  assert.match(output, /VERIFIED_R_OBJECTS/);
+  const snapshot = await inspect(".GlobalEnv", "workspace");
+  assert.equal(snapshot.status, "workspace");
+  const globals = snapshot.data.globalenv;
+  assert.deepEqual(globals.rec.names, ["privateField"]);
+  assert.deepEqual(globals.item.slots, [".Data", "unit"]);
+  assert.deepEqual(globals.grid.slots, [".Data", "read"]);
+  for (const root of ["", "container$"]) {
+    for (const [suffix, expected] of [
+      ["rec$", ["publicField"]], ["rec$priv", []], ["item@.Da", [".Data"]],
+      ["item@un", ["unit"]], ["grid@", [".Data", "read()"]],
+    ]) {
+      const text = root + suffix;
+      const entries = await completion.collectCompletionEntries(
+        completion.getCompletionContext(text, text.length), undefined, undefined,
+        snapshot.data, [], [], undefined, inspect);
+      assert.deepEqual(entries.map(item => item.insertText), expected, text);
+    }
+  }
+  assert.equal((await inspect("grid@.Data")).reason, "unsafe-dispatch");
 });
 
 test("workspace snapshots accommodate wide tables and thousands of bindings without enlarging member queries", async t => {
@@ -794,14 +837,7 @@ test("real embedded R completion inspects nested storage without running user co
   assert.deepEqual(await inspect("s4", [{ kind: "slot", name: "inner" }]), available(["slot_value"]));
   await submit('methods::setClass("CompletionNumeric", contains = "numeric", slots = c(inner = "list")); s4data <- methods::new("CompletionNumeric", 1:3, inner = list(child = 1)); cat("DATA_SLOTS:", paste(methods::slotNames(s4data), collapse = ","), "\\n")');
   assert.match(output, /DATA_SLOTS:\s*\.Data,inner/);
-  assert.deepEqual(await inspect("s4data", [], "@"), { status: "unavailable" },
-    "raw attributes must not masquerade as the complete schema of a data-bearing S4 class");
-  const s4input = "s4data@";
-  const s4entries = await completion.collectCompletionEntries(
-    completion.getCompletionContext(s4input, s4input.length), undefined, undefined,
-    { globalenv: { s4data: { slots: [".Data", "inner"] } } }, [], [], undefined,
-    (expression, target) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
-  assert.deepEqual(s4entries.map(entry => entry.label), [".Data", "inner"]);
+  assert.deepEqual(await inspect("s4data", [], "@"), available([".Data", "inner"]));
   await submit('methods::setClass("CompletionDotSlot", slots = c(.hidden = "list"), where = .GlobalEnv); s4dot <- methods::new("CompletionDotSlot", .hidden = list(child = TRUE))');
   assert.deepEqual(await inspect("s4dot", [], "@"), available([".hidden"]));
   assert.deepEqual(await inspect("s4dot", [{ kind: "slot", name: ".hidden" }]),

@@ -732,11 +732,9 @@ impl Native {
     }
 
     unsafe fn binding(&self, env: Sexp, name: &str) -> Result<Option<Sexp>, Suppression> {
-        let value = self.stored_binding(env, name)?;
-        if value.is_some_and(|value| (self.type_of)(value) == PROMISE) {
-            return Err(Suppression::DeferredBinding);
-        }
-        Ok(value)
+        self.stored_binding(env, name)?
+            .map(|raw| self.cached_value(raw).ok_or(Suppression::DeferredBinding))
+            .transpose()
     }
 
     // Read only an already-forced value, never force a package/method promise.
@@ -802,17 +800,16 @@ impl Native {
             if env.is_null() || (self.type_of)(env) != ENV { return Err(Suppression::UnsafeEnvironment); }
             if let Some(raw) = self.stored_binding(env, &query.root)? {
                 let package = env != self.global && self.package_binding(env, &query.root, raw)?;
-                let value = if package { self.cached_value(raw) } else { Some(raw) };
-                if let Some(value) = value {
-                    let kind = (self.type_of)(value);
-                    if kind == PROMISE { return Err(Suppression::DeferredBinding); }
-                    if function_lookup && !matches!(kind, CLOSURE | SPECIAL | BUILTIN) {
-                        skipped = true;
-                        env = (self.enclosing_env)(env);
-                        continue;
-                    }
+                let Some(value) = self.cached_value(raw) else {
+                    if package { return Ok(RootBinding::Package(raw)); }
+                    return Err(Suppression::DeferredBinding);
+                };
+                if function_lookup && !matches!((self.type_of)(value), CLOSURE | SPECIAL | BUILTIN) {
+                    skipped = true;
+                    env = (self.enclosing_env)(env);
+                    continue;
                 }
-                return Ok(if package { RootBinding::Package(raw) } else { RootBinding::Stored(raw) });
+                return Ok(if package { RootBinding::Package(raw) } else { RootBinding::Stored(value) });
             }
             env = (self.enclosing_env)(env);
         }
@@ -1057,6 +1054,7 @@ impl Native {
     }
 
     unsafe fn slot_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
+        if (self.type_of)(value) != S4 { return self.data_slot_names(value); }
         let mut cursor = (self.attrib)(value);
         let mut names = Vec::new();
         let mut scanned = 0;
@@ -1409,7 +1407,7 @@ impl Native {
 
     unsafe fn binding_kind(&self, env: Sexp, name: &str) -> Result<u8, Suppression> {
         match self.stored_binding(env, name) {
-            Ok(Some(value)) => Ok(self.stored_kind(value)),
+            Ok(Some(value)) => Ok(self.cached_value(value).map_or(3, |stored| self.stored_kind(stored))),
             Ok(None) => Ok(0),
             Err(Suppression::ActiveBinding) => Ok(2),
             Err(reason) => Err(reason),

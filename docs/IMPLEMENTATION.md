@@ -846,6 +846,7 @@ and follows stored member and index chains. The `member-inspection-classes`
 capability adds the receiver's ordered class vector and selected accessor to
 `$` and `@` results. Older sessions retain the original member request format.
 Enumeration, traversal and formal-name lookup share the same resolution rules.
+They can reuse the cached value of a promise after R has evaluated it.
 
 - Default storage exposes named list entries and environment bindings, including
   inherited R6 methods. Active bindings are properties and stop traversal.
@@ -853,12 +854,16 @@ Enumeration, traversal and formal-name lookup share the same resolution rules.
   class order. It recognizes stored accessor syntax for exact name tests,
   direct reads and method tables. It checks nested operations in the accessor's
   lexical environment. Earlier matches shadow later tables, including when
-  the first value is deferred.
+  the first value is deferred. A verified accessor determines the entire
+  member list, including when a workspace snapshot contains private fields.
   A closure binder that only changes the method environment retains its formals.
-- S4 inspection reads stored slots, including inherited slots. S7 inspection
-  verifies the property accessor and reads declarations from the instance's
-  class. Computed properties contribute names only. Class definitions expose
-  their public metadata and stored constructor signatures.
+- S4 inspection reads stored slots, including inherited slots. For extensions
+  of basic R types it reads the slot declarations in the loaded class definition
+  for both completion and workspace snapshots. This includes the implicit
+  `.Data` slot. Traversal stops before extracting the data part.
+- S7 inspection verifies the property accessor and reads declarations from
+  the instance's class. Computed properties contribute names only. Class
+  definitions expose their public metadata and stored constructor signatures.
 
 The resolver never invokes accessors, methods or active bindings, forces
 promises, or evaluates defaults. Unverified dispatch prevents traversal and
@@ -915,6 +920,12 @@ receive selection priority once available; explicit user selections survive
 refreshes. Matching is case-insensitive and requires the typed
 characters to appear consecutively. Symbol suggestions rank exact matches
 first, then prefixes, then matches within the name.
+
+For `::` and `:::` the console requests up to 4,096 candidates by default
+so users can browse package members before entering a prefix. The console
+language server restores its ordinary limit after each request and respects
+an explicit `languageserver.max_completions` option. Typing a prefix can
+retrieve matches beyond the initial list.
 
 Quick Pick supports asynchronous initial results and search refinement. Typing
 `stats::lm` in an open picker searches the `stats` namespace for `lm` and keeps

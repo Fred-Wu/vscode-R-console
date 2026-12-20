@@ -302,6 +302,16 @@ console_supplement_completion <- function(reply, self, params) {
 # re-enter this handler; the proxy changes only delivery of the final response.
 console_native_completion <- server$request_handlers[["textDocument/completion"]]
 server$request_handlers[["textDocument/completion"]] <- function(self, id, params) {
+    # The console sends ":" for :: and :::, including explicit Tab and F7.
+    # Let users browse a package before typing a prefix. Keep the normal
+    # budget for other requests and respect an explicit language-server option.
+    if (identical(params$context$triggerCharacter, ":") &&
+        is.null(getOption("languageserver.max_completions"))) {
+        settings <- languageserver:::lsp_settings
+        previous <- settings$get("max_completions")
+        on.exit(settings$set("max_completions", previous), add = TRUE)
+        settings$set("max_completions", max(previous, 4096L))
+    }
     # Runtime documents already mask unsubmitted definitions. Ordinary
     # completions need no console validation, scheduling or reply proxy.
     if (!isTRUE(params$rConsoleStaticAnalysis) && is.null(params$rConsoleCall) &&

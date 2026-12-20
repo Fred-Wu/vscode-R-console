@@ -124,9 +124,9 @@ export async function collectCompletionEntries(
     !includeColumns || nativeFields ||
     (context.kind === "bracket" && rawLspResult.memberResolved) ? [] : cachedColumnItems;
   if (context.kind === "member") {
-    // S4 slots and custom .DollarNames metadata can expose members absent
-    // from storage. Retain the published schema without calling its methods.
-    // Ordinary storage still uses fresh native names, including empty lists.
+    // Class-aware results describe the selected accessor. A snapshot's raw
+    // list names can include private storage that the accessor never exposes.
+    // Keep matching published schemas for older hosts and unresolved dispatch.
     const metadata = runtimeQuery?.steps.length === 0
       ? sessionData?.globalenv?.[runtimeQuery.root] : undefined;
     const classes = workspaceStrings(metadata?.class);
@@ -136,15 +136,12 @@ export async function collectCompletionEntries(
     const liveClasses = live?.classes;
     const sameClass = !liveClasses || (liveClasses.length === classes.length &&
       classes.every((name, index) => name === liveClasses[index]));
-    const slotSchema = context.operator === "@" && (live?.accessor === undefined || live.accessor === "@");
-    const namedSchema = context.operator === "$" && !ordinaryClass && live?.accessor !== "$";
+    const slotSchema = context.operator === "@" && live?.accessor === undefined;
+    const namedSchema = context.operator === "$" && !ordinaryClass && !live?.accessor;
     let cachedSchema: CompletionEntry[] | undefined;
     if (runtimeRequested && sameClass && sessionItems.length && (slotSchema || namedSchema)) {
       const byName = new Map(runtimeMembers?.map(member => [member.label, member]));
       cachedSchema = sessionItems.map(item => byName.get(item.label) ?? item);
-      // A verified custom accessor may expose methods in addition to
-      // published columns. Schema-only names remain non-callable.
-      if (live?.accessor?.startsWith("$.")) cachedSchema.push(...(runtimeMembers ?? []));
     }
     const entries = cachedSchema ?? runtimeMembers ?? (nativeMembers ? rawLspResult.entries : sessionItems);
     return asCompletionEntries(dedupeCompletionEntries(filterCompletionEntries(entries, context.prefix)),

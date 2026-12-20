@@ -62,7 +62,7 @@ test("custom top-level member metadata survives storage inspection without leaki
   assert.deepEqual(cleared, [], "fresh empty storage still clears stale ordinary names");
 });
 
-test("verified live accessors extend matching schemas and discard stale class identities", async () => {
+test("verified live accessors supersede stored names even with matching class identities", async () => {
   const workspace = { globalenv: { obj: { type: "environment", class: ["Child", "Parent"],
     names: ["public", "run"], slots: ["slot"] } } };
   const collect = (operator, result) => completion.collectCompletionEntries(
@@ -72,8 +72,9 @@ test("verified live accessors extend matching schemas and discard stale class id
     names: ["run", "prop", "reset"], kinds: [1, 2, 1] };
   const entries = await collect("$", live);
   assert.deepEqual(entries.map(item => [item.insertText, item.kind]), [
-    ["public", 4], ["run()", 1], ["prop", 9], ["reset()", 1],
+    ["run()", 1], ["prop", 9], ["reset()", 1],
   ]);
+  assert.deepEqual(await collect("$", { ...live, names: [], kinds: [] }), []);
   const picks = completion.toCompletionQuickPickItems(entries, completion.getCompletionContext("obj$", 4));
   assert.ok(picks.some(item => item.insertText === "run()" && item.isCallable && item.description === "method"));
   for (const change of [{ classes: ["Child", "Different"] }, { accessor: "$" }, { classes: [], accessor: "$" }]) {

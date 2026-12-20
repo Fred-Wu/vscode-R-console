@@ -80,6 +80,28 @@ suite("Completion in the VS Code extension host", () => {
     } finally { await lang.dispose(); }
   });
 
+  test("inline, Tab and F7 show late package exports before a prefix is typed", async () => {
+    let staticMode = false;
+    const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
+    try {
+      const packages = [["base::", "rowSums()"]];
+      const { runRJson } = require("../helpers/run-r-json.cjs");
+      if (runRJson('cat(jsonlite::toJSON(length(find.package("Matrix", quiet = TRUE)) > 0L, auto_unbox = TRUE))')) {
+        packages.push(["Matrix::", "rowSums()"]);
+      }
+      for (staticMode of [false, true]) {
+        for (const mode of ["inline", "Tab", "F7"]) {
+          for (const [prefix, expected] of packages) {
+            const items = await complete(mode, prefix + "│", expected);
+            const choice = items.find(item => item.insertText === expected);
+            assert.equal(choice.replaceStart, prefix.length);
+            assert.equal(choice.source, "lsp");
+          }
+        }
+      }
+    } finally { await lang.dispose(); }
+  });
+
   test("inline, Tab and F7 match consecutive letters in workspace names regardless of case", async () => {
     let staticMode = false;
     const { lang, complete } = completionHarness({ getStaticAnalysisEnabled: () => staticMode });
@@ -453,14 +475,12 @@ suite("Completion in the VS Code extension host", () => {
         assert.ok(groups.has('Functions'), `function group for ${operator}`);
         assert.ok(groups.has('Fields'), `native nonfunction group for ${operator}`);
         if (operator === '::') assert.ok(groups.get('Functions').includes('setorderv'));
-        // The internal namespace is truncated by the server; the typed
-        // request below must still reach setorderv beyond that initial limit.
         assert.ok(groups.get('Fields').includes('.N'));
         for (const [group, names] of groups) {
           assert.deepEqual(names, [...names].sort((a, b) => collator.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0)), group);
         }
         const refined = await complete(`data.table${operator}set`);
-        assert.ok(refined.some(item => item.insertText === "setorderv()"), "prefix request reaches candidates beyond the initial limit");
+        assert.ok(refined.some(item => item.insertText === "setorderv()"), "prefix request retains matching exports");
         const prefixed = refined.map(item => item.label.replace(/^\$\([^)]+\) /, "")).filter(label => label.startsWith('set'));
         assert.deepEqual(prefixed, [...prefixed].sort((a, b) => collator.compare(a, b)));
         const cached = lang.refineInlineCompletion(snapshot(`data.table${operator}seta`));

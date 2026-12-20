@@ -72,6 +72,7 @@ impl Native {
             22 => "externalptr", RAW => "raw", S4 => "S4", _ => "unknown",
         };
         item.classes = self.classes(value).unwrap_or_default();
+        if (self.is_s4)(value) != 0 { item.slots = self.slot_names(value).unwrap_or_default(); }
         // ALTREP length and element access can enter external code. Read
         // only attributes and stored vector lengths for ordinary objects.
         if (self.altrep)(value) != 0 { return Ok(()); }
@@ -89,7 +90,6 @@ impl Native {
             }
             _ => {}
         }
-        if (self.is_s4)(value) != 0 { item.slots = self.slot_names(value).unwrap_or_default(); }
         if kind == VECTOR {
             let names = (self.get_attrib)(value, self.names);
             if (self.type_of)(names) == STRING && (self.altrep)(names) == 0 {

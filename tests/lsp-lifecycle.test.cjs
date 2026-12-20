@@ -677,6 +677,8 @@ test("normal startup options and large application state survive a server replac
   await waitForVerifiedInventory(client);
   assert.ok((await complete(pkg + "::")).some(item => item.label === "originalExport"));
   assert.equal((await complete("stats::")).length, 7);
+  const popup = await client.provideCompletionItems({ getText: () => "stats::" }, { line: 0, character: 7 }, ":");
+  assert.equal((popup.items ?? popup).length, 7, "namespace popups respect languageserver.max_completions");
   assert.equal(Object.hasOwn(client, "startupState"), false);
   assert.deepEqual(fs.readdirSync(client.workingDirectory), []);
   if (process.platform !== "win32") assert.equal(fs.statSync(client.workingDirectory).mode & 0o077, 0);

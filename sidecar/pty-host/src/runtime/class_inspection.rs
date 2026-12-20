@@ -100,6 +100,30 @@ impl Native {
         self.text((self.string_elt)(value, 0)).filter(|name| !name.is_empty())
     }
 
+    // Basic S4 extensions store their data in the object itself. Attributes
+    // omit .Data and may include storage details such as a matrix's dim.
+    // Read the slot declaration only from the class's existing definition.
+    pub(super) unsafe fn data_slot_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
+        let class = (self.get_attrib)(value, self.class);
+        let name = self.scalar_text(class).ok_or(Suppression::InspectionLimit)?;
+        let package = self.scalar_text(self.attribute(class, "package")?).ok_or(Suppression::InspectionLimit)?;
+        let env = if package == ".GlobalEnv" { self.global } else {
+            self.binding(self.namespace_registry, &package)?
+                .filter(|env| (self.type_of)(*env) == ENV).ok_or(Suppression::InspectionLimit)?
+        };
+        let definition = self.binding(env, &format!(".__C__{name}"))?.ok_or(Suppression::InspectionLimit)?;
+        if (self.type_of)(definition) != S4 ||
+            self.scalar_text(self.attribute(definition, "className")?) != Some(name) ||
+            self.scalar_text(self.attribute(definition, "package")?) != Some(package) {
+            return Err(Suppression::InspectionLimit);
+        }
+        let slots = self.attribute(definition, "slots")?;
+        let count = self.list_size(slots)?;
+        let names = self.vector_members(slots, false)?.names;
+        if names.len() != count { return Err(Suppression::InspectionLimit); }
+        Ok(names)
+    }
+
     pub(super) unsafe fn class_members(&self, value: Sexp, target: Target, typed: bool)
         -> Result<Members, Suppression> {
         let operator = target.accessor();
@@ -109,11 +133,8 @@ impl Native {
         let accessor = match access {
             Access::Empty => Accessor::Unknown,
             Access::Slots => {
-                // An S4 extension of basic storage has an implicit .Data
-                // slot. Preserve the published schema for this case.
-                if (self.type_of)(value) != S4 { return Err(Suppression::InspectionLimit); }
                 for name in self.slot_names(value)? {
-                    let stored = self.attribute(value, &name)?;
+                    let stored = if name == ".Data" { self.nil } else { self.attribute(value, &name)? };
                     members.kinds.push(self.stored_kind(stored));
                     members.names.push(name);
                 }
@@ -185,6 +206,8 @@ impl Native {
         match self.class_access(value, &classes, operator)? {
             Access::Empty => Ok(None),
             Access::Slots => {
+                // Extracting the implicit data part would require an R method.
+                if name == ".Data" { return Err(Suppression::UnsafeDispatch); }
                 if !self.slot_names(value)?.iter().any(|part| part == name) { return Ok(None); }
                 Ok(Some(self.attribute(value, name)?))
             }
