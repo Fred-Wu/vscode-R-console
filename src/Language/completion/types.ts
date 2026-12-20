@@ -11,6 +11,7 @@ export type CompletionContext = {
   replaceEnd?: number;
   triggerCharacter?: string;
   objectName?: string;
+  methodChain?: boolean;
   operator?: "$" | "@";
   bracketOperator?: "[" | "[[";
   bracketQuote?: "\"" | "'";
@@ -37,6 +38,7 @@ export type CompletionEntry = {
   label: string;
   insertText: string;
   kind?: vscode.CompletionItemKind;
+  slot?: boolean;
   detail?: string;
   source: "lsp" | "session" | "buffer";
   replaceStart?: number;
@@ -168,7 +170,7 @@ export type RuntimeFunctionArgumentsRequester = (expression: string) =>
 
 export type RuntimeMemberCompletionRequester = (
   expression: string,
-  operator: "$" | "@" | "[" | "[["
+  operator: "$" | "@" | "[" | "[[" | "method-owner"
 ) => Promise<
   MemberInspectionResult | undefined
 > | undefined;

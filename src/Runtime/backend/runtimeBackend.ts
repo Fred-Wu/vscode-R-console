@@ -380,10 +380,13 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         (query.target === "source-value" && (!state.capabilities.has("function-source-value") ||
           !state.capabilities.has("member-inspection-search-path"))) ||
         (query.target === "arguments" && !state.capabilities.has("function-arguments")) ||
+        (query.target === "method-owner" && (!state.capabilities.has("method-owner") ||
+          !state.capabilities.has("member-inspection-search-path"))) ||
         (query.target === "binding" && !state.capabilities.has("member-inspection-search-path")) ||
         (query.utf8ByteEscapes && !state.capabilities.has("member-inspection-utf8-escapes")) ||
         state.pendingMemberRequests.size >= 16) return undefined;
     const searchPath = state.capabilities.has("member-inspection-search-path");
+    const classMetadata = state.capabilities.has("member-inspection-classes");
     return new Promise<MemberInspectionResult>(resolve => {
       const requestId = ++state.nextRequestId;
       const timeout = setTimeout(() => {
@@ -394,7 +397,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       }, MEMBER_NAMES_TIMEOUT_MS);
       state.pendingMemberRequests.set(requestId, { resolve, timeout });
       try {
-        if (this.writeFrame(state, encodeMemberNamesRequestFrame(requestId, { ...query, searchPath }))) return;
+        if (this.writeFrame(state, encodeMemberNamesRequestFrame(requestId, { ...query, searchPath, classMetadata }))) return;
       } catch {
         // Invalid paths must never reach the R backend.
       }

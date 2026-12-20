@@ -62,6 +62,31 @@ test("custom top-level member metadata survives storage inspection without leaki
   assert.deepEqual(cleared, [], "fresh empty storage still clears stale ordinary names");
 });
 
+test("verified live accessors extend matching schemas and discard stale class identities", async () => {
+  const workspace = { globalenv: { obj: { type: "environment", class: ["Child", "Parent"],
+    names: ["public", "run"], slots: ["slot"] } } };
+  const collect = (operator, result) => completion.collectCompletionEntries(
+    completion.getCompletionContext("obj" + operator, 4), undefined, undefined,
+    workspace, [], [], undefined, async () => ({ status: "available", ...result }));
+  const live = { classes: ["Child", "Parent"], accessor: "$.Parent",
+    names: ["run", "prop", "reset"], kinds: [1, 2, 1] };
+  const entries = await collect("$", live);
+  assert.deepEqual(entries.map(item => [item.insertText, item.kind]), [
+    ["public", 4], ["run()", 1], ["prop", 9], ["reset()", 1],
+  ]);
+  const picks = completion.toCompletionQuickPickItems(entries, completion.getCompletionContext("obj$", 4));
+  assert.ok(picks.some(item => item.insertText === "run()" && item.isCallable && item.description === "method"));
+  for (const change of [{ classes: ["Child", "Different"] }, { accessor: "$" }, { classes: [], accessor: "$" }]) {
+    const fresh = await collect("$", { ...live, ...change });
+    assert.deepEqual(fresh.map(item => item.insertText), ["run()", "prop", "reset()"]);
+  }
+  const properties = await collect("@", { classes: live.classes, accessor: "@.Parent", names: ["value"], kinds: [2] });
+  assert.deepEqual(properties.map(item => item.insertText), ["value"]);
+  const slots = await collect("@", { classes: live.classes, accessor: "@", names: ["slot"], kinds: [0] });
+  const slotPicks = completion.toCompletionQuickPickItems(slots, completion.getCompletionContext("obj@", 4));
+  assert.ok(slotPicks.some(item => item.insertText === "slot" && item.description === "slot"));
+});
+
 test("safety refusals cannot fall back to cached receiver schemas or installed indexing methods", async () => {
   const workspace = { globalenv: { obj: {
     type: 'list', class: ['custom'], names: ['stale'], slots: ['stale'],

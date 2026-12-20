@@ -11,7 +11,7 @@ import { getCompletionSyntax } from "../context/contextParser";
 export function createCompletionParams(
   client: LanguageClient, document: vscode.TextDocument,
   serverPosition: vscode.Position, context: vscode.CompletionContext,
-  staticAnalysis = false, sourceBinding?: NativeSourceBinding
+  staticAnalysis = false, sourceBinding?: NativeSourceBinding, unmaskedInput?: string
 ) {
   const text = document.getText();
   const hasContext = !!sourceBinding || text.includes("(") || text.includes("[") || text.includes("|>") || text.includes("%>%");
@@ -20,6 +20,11 @@ export function createCompletionParams(
   const call = syntax.call;
   const pipe = syntax.pipe;
   const bracket = syntax.bracket;
+  // A block inside an argument may mask the start of a completed call in
+  // runtime mode. Recover only its stored head and names at the same offset.
+  const chain = (unmaskedInput ?? text).includes("(") && /[$@]/.test(text)
+    ? (unmaskedInput ? getCompletionSyntax(unmaskedInput, document.offsetAt(serverPosition)) : syntax).member?.chain
+    : undefined;
   // Projected package qualifications decide whether a live binding still
   // shadows this callable. All supplemental parameters use the same document.
   let opaquePosition: vscode.Position | undefined;
@@ -39,6 +44,7 @@ export function createCompletionParams(
   return {
     ...client.code2ProtocolConverter.asCompletionParams(document, serverPosition, context),
     ...(staticAnalysis ? { rConsoleStaticAnalysis: true } : {}),
+    ...(chain ? { rConsoleMethodChain: chain } : {}),
     ...(opaquePosition ? { rConsoleOpaqueFunction: sourceBinding!.name,
       rConsoleOpaqueFunctionPosition: opaquePosition } : {}),
     ...(bracket ? {

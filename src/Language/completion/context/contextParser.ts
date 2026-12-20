@@ -77,7 +77,7 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
     return token ? token.position + token.value.length : undefined;
   });
   const inLiteral = lazy(() => /["'`#]/.test(code) && isCompletionInLiteral(code, cursor, all()));
-  const member = lazy(() => /[$@]|::/.test(before) ? getQualifiedCompletionContext(before, prefix()) : undefined);
+  const member = lazy(() => /[$@]|::/.test(before) ? getQualifiedCompletionContext(before, prefix(), true) : undefined);
   const memberSuffix = lazy(() => /[$@]/.test(before) ? getMemberCompletionSuffix(before, prefix()) : undefined);
   const bracket = lazy(() => code.includes("[") ? getBracketCompletionContext(code, cursor, all()) : undefined);
   const pipe = lazy(() => before.includes("|>") || before.includes("%>%") ? getPipeCompletionContext(before, prefix()) : undefined);
@@ -277,6 +277,7 @@ export type QualifiedCompletionContext = {
   prefix: string;
   replaceStart: number;
   hasSubscript: boolean;
+  chain?: { head: string; root: string; methods: string[]; operator: "$" | "@" };
 };
 
 /** The trailing accessor/prefix is meaningful even when its receiver is an
@@ -313,11 +314,11 @@ function getMemberCompletionSuffix(code: string, sourceTokens: Token[]) {
 
 /** Inspect the source before the cursor. Walk backwards over names, accessors
  * and balanced subscripts; never evaluate an expression or accept its suffix. */
-export function getQualifiedCompletionContext(code: string, sourceTokens?: Token[]): QualifiedCompletionContext | undefined {
+export function getQualifiedCompletionContext(code: string, sourceTokens?: Token[], allowChain = false): QualifiedCompletionContext | undefined {
   if (!code.includes("$") && !code.includes("@") && !code.includes("::")) return undefined;
   const tokens: Token[] = [];
   const continuations: boolean[] = [];
-  const subscriptOpenings = new Map<number, number>();
+  const openings = new Map<number, number>();
   const stack: { opening: string; index: number }[] = [];
   let lineBreak = false;
   for (const token of sourceTokens ?? tokenize(code)) {
@@ -344,8 +345,8 @@ export function getQualifiedCompletionContext(code: string, sourceTokens?: Token
         if (frame?.opening !== expected) return undefined;
         openingIndex = frame.index;
       }
-      if (token.type === TokenType.RightBracket && stack.at(-1)?.index !== openingIndex) {
-        subscriptOpenings.set(index, openingIndex);
+      if (stack.at(-1)?.index !== openingIndex) {
+        openings.set(index, openingIndex);
       }
     }
   }
@@ -358,12 +359,28 @@ export function getQualifiedCompletionContext(code: string, sourceTokens?: Token
   if (!isNameAccessor(accessor) || !continuations[index]) return undefined;
   const namespace = accessor.value === "::" || accessor.value === ":::";
   index--;
+  // Only the stored prefix and method names are evidence. Skip entire
+  // argument lists, including nested calls, without copying them into a query.
+  const methods: string[] = [];
+  let firstMethod = "";
+  while (allowChain && !namespace && tokens[index]?.type === TokenType.RightParen) {
+    const opening = openings.get(index);
+    if (opening === undefined || methods.length >= 12 || !continuations[opening] ||
+        !continuations[opening - 1] || !continuations[opening - 2] ||
+        !isCompleteIdentifier(tokens[opening - 1]) || !isMemberAccessor(tokens[opening - 2]) ||
+        tokens[opening - 2].value !== accessor.value) return undefined;
+    firstMethod = tokens[opening - 1].value;
+    const method = decodeRArgumentName(firstMethod);
+    if (!method) return undefined;
+    methods.push(method);
+    index = opening - 3;
+  }
   const objectParts: string[] = [];
   let hasSubscript = false;
   while (index >= 0) {
     while (tokens[index]?.type === TokenType.RightBracket) {
       if (namespace) return undefined;
-      const opening = subscriptOpenings.get(index);
+      const opening = openings.get(index);
       if (opening === undefined || !continuations[opening]) return undefined;
       hasSubscript = true;
       objectParts.push(code.slice(tokens[opening].position, tokens[index].position + tokens[index].value.length));
@@ -384,10 +401,19 @@ export function getQualifiedCompletionContext(code: string, sourceTokens?: Token
       preceding.position + preceding.value.length === first.position &&
       (preceding.type === TokenType.Unknown || preceding.type === TokenType.Number ||
        preceding.type === TokenType.Identifier))) return undefined;
+  // Normalize separators that relied on line continuation in the outer call.
+  const objectName = objectParts.reverse().join("");
+  let chain: QualifiedCompletionContext["chain"];
+  if (methods.length) {
+    const operator = accessor.value as "$" | "@";
+    const head = objectName + operator + firstMethod;
+    const query = parseRuntimeMemberQuery(head, "method-owner");
+    if (!query) return undefined;
+    chain = { head, root: query.root, operator, methods: methods.reverse() };
+  }
   return {
-    // Separators outside subscripts may rely on the enclosing call for line
-    // continuation. Normalize them so the runtime can parse the object alone.
-    objectName: objectParts.reverse().join(""),
+    objectName,
+    ...(chain ? { chain } : {}),
     baseObject: first.value,
     operator: accessor.value as QualifiedCompletionContext["operator"],
     prefix,

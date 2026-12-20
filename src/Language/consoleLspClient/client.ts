@@ -27,7 +27,7 @@ import {
   StreamMessageReader,
   StreamMessageWriter,
 } from "vscode-languageclient/node";
-import type { CompletionAnalysisMode, CompletionPickItem, CompletionProvider, CompletionResult, RuntimeFunctionArgumentsRequester } from "../completion";
+import type { CompletionAnalysisMode, CompletionPickItem, CompletionProvider, CompletionResult, RuntimeFunctionArgumentsRequester, RuntimeMemberCompletionRequester } from "../completion";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import { VirtualRDocument } from "./virtualRDocument";
 import { getEnclosingCall } from "../completion/context/contextParser";
@@ -64,6 +64,7 @@ type ConsoleLspClientOptions = {
   getCachedWorkspaceData?: () => WorkspaceData | undefined;
   getStaticAnalysisEnabled?: () => boolean;
   requestRuntimeFunctionArguments?: RuntimeFunctionArgumentsRequester;
+  requestRuntimeMemberCompletions?: RuntimeMemberCompletionRequester;
 };
 
 type ConsoleLspSessionState = {
@@ -350,11 +351,11 @@ export class ConsoleLspClient implements CompletionProvider {
     sourceBinding?: NativeSourceBinding,
     signal?: AbortSignal
   ): Promise<CompletionResult | undefined> {
-    // A transport restart can retry this request only before live arguments
+    // A transport restart can retry this request only before live bindings
     // have been inspected. A changed session needs a fresh completion.
-    let inspectedArguments = false;
+    let inspectedRuntime = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (inspectedArguments || signal?.aborted) return undefined;
+      if (inspectedRuntime || signal?.aborted) return undefined;
       await this.packageRefreshPromise;
       if (signal?.aborted) return undefined;
       const revision = this.packageRevision;
@@ -385,7 +386,7 @@ export class ConsoleLspClient implements CompletionProvider {
             };
         const serverPosition = projection.toServerPosition(position);
         const params = createCompletionParams(client, projection.document, serverPosition, context,
-          staticAnalysis, sourceBinding);
+          staticAnalysis, sourceBinding, projection.unmaskedInput);
         const documentVersion = projection.document.version;
         const sessionState = this.sessionState;
         const runtimeRevision = this.runtimeRevision;
@@ -396,6 +397,13 @@ export class ConsoleLspClient implements CompletionProvider {
         // Use the already-published workspace snapshot; completion must not
         // query sess to resolve or inspect runtime objects.
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
+        const chain = params.rConsoleMethodChain;
+        if (chain && this.options.requestRuntimeMemberCompletions) {
+          inspectedRuntime = true;
+          const owner = await this.options.requestRuntimeMemberCompletions(chain.head, "method-owner");
+          if (!isCurrent()) return undefined;
+          Object.assign(params, { rConsoleMethodOwner: owner ?? { status: "unavailable" } });
+        }
         // A verified native result supplies the actual stored receiver class,
         // even without a sess workspace snapshot (including nested receivers).
         // Without it, only an existing cached top-level binding may contribute.
@@ -431,9 +439,9 @@ export class ConsoleLspClient implements CompletionProvider {
         // Source bindings take precedence and native snapshots stay request-local.
         const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, "arguments") : undefined;
         let functionInspection: MemberInspectionResult | undefined;
-        if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
+        if (!chain && functionQuery && (functionQuery.steps.length || !cachedSignature) &&
             this.options.requestRuntimeFunctionArguments) {
-          inspectedArguments = true;
+          inspectedRuntime = true;
           try {
             // An unavailable inspector cannot authorize package inference.
             functionInspection = (await this.options.requestRuntimeFunctionArguments(params.rConsoleCall!)) ??

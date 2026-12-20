@@ -235,13 +235,17 @@ impl OutputSink {
     pub(crate) fn emit_member_names_result(
         &self, request_id: u32, result: &crate::runtime::member_inspection::Inspection
     ) -> io::Result<()> {
-        use crate::runtime::member_inspection::{Inspection, Suppression};
+        use crate::runtime::member_inspection::{Accessor, Inspection, Suppression};
         let mut payload = Vec::new();
         match result {
             Inspection::Unavailable => payload.push(0),
             Inspection::NotCallable => payload.push(12),
             Inspection::PackageBinding => payload.push(13),
             Inspection::Opaque => payload.push(14),
+            Inspection::MethodOwner(identity) => {
+                payload.push(16);
+                encode_string_array(identity, &mut payload);
+            }
             Inspection::FunctionSource(source) if !source.is_empty() && source.len() <= 64 * 1024 => {
                 payload.push(10);
                 payload.extend_from_slice(source.as_bytes());
@@ -268,15 +272,30 @@ impl OutputSink {
                 members.kinds.len() == members.names.len() &&
                 members.names.iter().all(|name| name.len() <= 4096) &&
                 members.names.iter().map(|name| name.len() + 5).sum::<usize>() <= 1024 * 1024 - 5 => {
-                    // Normal names use 1; 7/8 carry the safe [ insertion
-                    // rules for nested data.frames and data.tables.
-                    payload.push(match members.bracket_kind {
-                        1 => 7,
-                        2 => 8,
-                        _ => 1,
-                    });
+                    if let Some((classes, accessor)) = &members.receiver {
+                        // Method identity is an index in the live inheritance
+                        // chain. No native addresses cross the wire.
+                        payload.push(15);
+                        match accessor {
+                            Accessor::Unknown => payload.push(0),
+                            Accessor::Dollar => payload.push(1),
+                            Accessor::Slot => payload.push(2),
+                            Accessor::Method { operator, index } => {
+                                payload.push(if *operator == "$" { 3 } else { 4 });
+                                payload.push(*index as u8);
+                            }
+                        }
+                        encode_string_array(classes, &mut payload);
+                    } else {
+                        payload.push(match members.bracket_kind {
+                            1 => 7,
+                            2 => 8,
+                            _ => 1,
+                        });
+                    }
                     encode_string_array(&members.names, &mut payload);
                     payload.extend_from_slice(&members.kinds);
+                    if payload.len() > 1024 * 1024 { payload = vec![0]; }
                 }
             Inspection::Available(_) => payload.push(0),
         }

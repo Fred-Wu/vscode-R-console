@@ -799,6 +799,7 @@ metadata generation.
 | `src/Language/packageInventory/` | Library workers, filesystem monitoring and inventory publication. |
 | `resources/r/console-language-server.R` and its adapter directory | R-side session synchronization, package refresh and completion providers. |
 | `sidecar/pty-host/src/runtime/member_inspection.rs` | Guarded live member, formal-name and stored-source inspection. |
+| `sidecar/pty-host/src/runtime/class_inspection.rs` | Live class identity, accessor selection and ordered member lookup for `$` and `@`. |
 
 #### Completion Modes And Safety
 
@@ -829,13 +830,48 @@ bounded syntax from closures enclosed by the global environment. Closures with
 captured local or namespace environments remain unavailable because the projection
 cannot preserve their scope.
 
-Live inspection runs while R is idle and reads stored names and function formals.
-It supports safe member and literal-index chains, with published workspace schemas
-where appropriate. Active bindings, unforced user promises, custom extraction
-methods and callback-bearing values stop inspection. The C error boundary catches
-R errors and interrupts before they can cross Rust frames. Function-formal queries
-read names without evaluating bodies or defaults. The resolver exposes no
-expression-evaluation operation.
+Live inspection runs while R is idle. The backend checks each operator binding
+and follows stored member and index chains. The `member-inspection-classes`
+capability adds the receiver's ordered class vector and selected accessor to
+`$` and `@` results. Older sessions retain the original member request format.
+Enumeration, traversal and formal-name lookup share the same resolution rules.
+
+- Default storage exposes named list entries and environment bindings, including
+  inherited R6 methods. Active bindings are properties and stop traversal.
+- For S3 dispatch, the backend checks the search path and method registry in
+  class order. It recognizes stored accessor syntax for exact name tests,
+  direct reads and method tables. It checks nested operations in the accessor's
+  lexical environment. Earlier matches shadow later tables, including when
+  the first value is deferred.
+  A closure binder that only changes the method environment retains its formals.
+- S4 inspection reads stored slots, including inherited slots. S7 inspection
+  verifies the property accessor and reads declarations from the instance's
+  class. Computed properties contribute names only. Class definitions expose
+  their public metadata and stored constructor signatures.
+
+The resolver never invokes accessors, methods or active bindings, forces
+promises, or evaluates defaults. Unverified dispatch prevents traversal and
+callable inference. The C error boundary catches R errors and interrupts before
+they can cross Rust frames. Verified callable names receive call edits. Their
+stored formals feed the language server's argument matching in both modes,
+including for previously executed objects whose constructor text is absent.
+
+For a chain of named calls such as `df$group_by("Species")$ag`, the console
+skips balanced argument lists and retains up to twelve method names using the
+same operator. The `method-owner` request inspects only the stored path through
+the first method name. It verifies the effective S3 accessor, checks for an
+instance override, and identifies the loaded package and its registered
+accessor classes. The language server adapter in `completion-chain.R` matches
+the package path and version against its own library search order. It uses
+installed help topics with matching usage and a single documented return class
+at each step to suggest methods such as `agg()`. Ambiguous returns, masked
+accessors and mismatched installations yield no inferred methods. In static
+mode, current source bindings retain precedence.
+
+The inspector reads the active-binding flag even when the accessor is still
+lazy. It can therefore list a property such as `df$columns` as soon as the
+object exists. Column names that require running a getter or a `names()`
+method remain unavailable unless the workspace already publishes the schema.
 
 Live results, including empty results, remain authoritative. A safety refusal
 can use optional source inference only when the provider supplies evidence for
@@ -856,8 +892,9 @@ Native syntax recovery, lexical scope, callable inference and package catalog
 limits determine which source suggestions are available. With 0.3.23, a quoted
 `[[` member can carry an edit covering the entire key, including its quotes.
 Computed multidimensional subscripts remain limited by the installed provider.
-Virtual properties require published schema or
-source evidence. Inference gaps return no receiver-specific suggestions. The
+Additional virtual names can come from a matching published schema or source
+evidence. Schema-only names remain non-callable. Inference gaps return no
+receiver-specific suggestions. The
 console retains native inference diagnostics and avoids executing a receiver to
 obtain missing information. Completion logs use fixed, concise reasons without
 including submitted code or object names.

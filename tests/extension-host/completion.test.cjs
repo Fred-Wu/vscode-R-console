@@ -151,6 +151,43 @@ suite("Completion in the VS Code extension host", () => {
     } finally { await lang.dispose(); }
   });
 
+  test("class-aware live methods reach inline, Tab and F7 through both operators", async () => {
+    const { startInspector } = require("../helpers/live-inspector.cjs");
+    let close, lang, staticMode = false;
+    let output = "";
+    try {
+      const { submit, inspect } = await startInspector({ after: fn => { close = fn; } }, text => { output += text; });
+      await submit('if (requireNamespace("polars", quietly = TRUE)) cat("HAVE_POLARS\\n")');
+      if (output.includes("HAVE_POLARS")) await submit("df <- polars::as_polars_df(iris)");
+      await submit('ops <- list(fit = function(data, weights) stop("do not call")); `$.model` <- function(x, name) if (name %in% names(x)) x[[name]] else ops[[name]]; model <- structure(list(title = "example"), class = "model")');
+      await submit('methods::setClass("ModelHolder", slots = c(model = "ANY", reset = "function")); holder <- methods::new("ModelHolder", model = model, reset = function(seed) NULL)');
+      const harness = completionHarness({
+        getStaticAnalysisEnabled: () => staticMode,
+        requestRuntimeMemberCompletions: inspect,
+        requestRuntimeFunctionArguments: expression => inspect(expression, "arguments"),
+      });
+      lang = harness.lang;
+      for (staticMode of [false, true]) {
+        for (const mode of ["inline", "Tab", "F7"]) {
+          for (const [marked, expected] of [["holder@re│", "reset()"], ["holder@model$fi│", "fit()"]]) {
+            const entries = await harness.complete(mode, marked, expected);
+            const pick = entries.find(entry => entry.insertText === expected);
+            assert.equal(pick.description, "method");
+            assert.equal(pick.isCallable, true);
+          }
+          await harness.complete(mode, "holder@model$fit(data = 1, we│)", "weights = ");
+          if (output.includes("HAVE_POLARS")) {
+            const choices = await harness.complete(mode, "df$col│", "columns");
+            assert.equal(choices.find(entry => entry.insertText === "columns").isCallable, false);
+            await harness.complete(mode, 'df$group_by("Species")$ag│', "agg()");
+          }
+        }
+      }
+    } finally {
+      try { await lang?.dispose(); } finally { await close?.(); }
+    }
+  });
+
   test("stored method argument names use the real converter and preserve source precedence", async () => {
     const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
       'vscode-languageclient/node': require('vscode-languageclient/node'),

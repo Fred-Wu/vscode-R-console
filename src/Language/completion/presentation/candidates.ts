@@ -146,6 +146,7 @@ export function getCompletionDescription(entry: CompletionEntry): string {
   if (entry.source === "buffer") {
     return "";
   }
+  if (entry.slot) return "slot";
   const kindName = getCompletionKindName(entry.kind);
   return kindName || "";
 }

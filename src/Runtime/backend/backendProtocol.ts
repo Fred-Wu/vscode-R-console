@@ -63,6 +63,8 @@ export type BackendCapability =
   | "member-inspection"
   | "member-inspection-utf8-escapes"
   | "member-inspection-search-path"
+  | "member-inspection-classes"
+  | "method-owner"
   | "function-source"
   | "function-source-value"
   | "function-arguments";
@@ -99,10 +101,17 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value";
+export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "method-owner";
+
+type ReceiverMetadata = {
+  classes: string[];
+  accessor: "$" | "@" | `${"$" | "@"}.${string}` | null;
+};
 
 export type MemberInspectionResult =
-  | { status: "available"; names: string[]; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
+  | { status: "method-owner"; packageName: string; version: string; path: string; className: string; classes: string[] }
+  | ({ status: "available"; names: string[]; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
+      & Partial<ReceiverMetadata>)
   | { status: "missing" }
   | { status: "not-callable" }
   | { status: "package" }
@@ -121,6 +130,7 @@ export type MemberInspectionQuery = {
   utf8ByteEscapes?: boolean;
   // Negotiates search-path lookup and its package/opaque response statuses.
   searchPath?: boolean;
+  classMetadata?: boolean;
 };
 
 export type BackendControlEvent =
@@ -222,6 +232,8 @@ function isBackendCapability(value: string): value is BackendCapability {
     value === "member-inspection" ||
     value === "member-inspection-utf8-escapes" ||
     value === "member-inspection-search-path" ||
+    value === "member-inspection-classes" ||
+    value === "method-owner" ||
     value === "function-source" ||
     value === "function-source-value" ||
     value === "function-arguments"
@@ -377,8 +389,19 @@ function parseControlFrame(
     case FrameKind.OutputFlush:
       return { type: "output-flush" };
     case FrameKind.MemberNamesResult: {
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 14) {
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 16 || (payload[0] === 15 && payload.length < 10)) {
         throw new Error("invalid member inspection result");
+      }
+      if (payload[0] === 16) {
+        if (parseU32(payload, 1) > 132) throw new Error("too many accessor classes");
+        const { values, offset } = parseStringArray(payload, 1, true);
+        const [packageName, version, path, className, ...classes] = values;
+        if (offset !== payload.length || !classes.includes(className) || !/^[A-Za-z][A-Za-z0-9.]*$/.test(packageName) ||
+            values.some(value => !value || value.includes("\0") || Buffer.byteLength(value, "utf8") > 4096)) {
+          throw new Error("invalid method owner");
+        }
+        return { type: "member-names-result", requestId,
+          result: { status: "method-owner", packageName, version, path, className, classes } };
       }
       if (payload[0] === 11) {
         if (parseU32(payload, 1) > 128) throw new Error("too many inspected arguments");
@@ -398,7 +421,7 @@ function parseControlFrame(
         }
         return { type: "member-names-result", requestId, result: { status: "source", text } };
       }
-      if (payload[0] !== 1 && payload[0] !== 7 && payload[0] !== 8) {
+      if (payload[0] !== 1 && payload[0] !== 7 && payload[0] !== 8 && payload[0] !== 15) {
         if (payload.length !== 1) throw new Error("invalid member inspection status");
         if (payload[0] === 9) {
           return { type: "member-names-result", requestId, result: { status: "missing" } };
@@ -418,17 +441,34 @@ function parseControlFrame(
           result: payload[0] === 0 ? { status: "unavailable" } :
             { status: "suppressed", reason: reasons[payload[0] as keyof typeof reasons] } };
       }
-      const count = parseU32(payload, 1);
+      let offset = 1;
+      let receiver: ReceiverMetadata | undefined;
+      if (payload[0] === 15) {
+        const code = payload[1];
+        const method = code === 3 || code === 4;
+        const start = method ? 3 : 2;
+        if (parseU32(payload, start) > 128) throw new Error("too many inspected classes");
+        const { values: classes, offset: next } = parseStringArray(payload, start, true);
+        if (code > 4 || (method && payload[2] >= classes.length) || classes.some(name =>
+          !name || name.includes("\0") || Buffer.byteLength(name, "utf8") > 4096)) {
+          throw new Error("invalid inspected accessor");
+        }
+        const operator = code === 1 || code === 3 ? "$" : "@";
+        receiver = { classes, accessor: method ? `${operator}.${classes[payload[2]]}` :
+          code === 0 ? null : operator };
+        offset = next;
+      }
+      const count = parseU32(payload, offset);
       if (count > 1000) throw new Error("too many inspected members");
-      const parsed = parseStringArray(payload, 1);
+      const parsed = parseStringArray(payload, offset, !!receiver);
       const trailing = payload.subarray(parsed.offset);
-      if ((trailing.length !== 0 && trailing.length !== parsed.values.length) ||
-          trailing.some(kind => kind > 3) ||
+      if (((receiver || trailing.length !== 0) && trailing.length !== parsed.values.length) ||
+          trailing.some(kind => kind > 3 || (receiver?.accessor === null && kind !== 0 && kind !== 2)) ||
           parsed.values.some(name => Buffer.byteLength(name, "utf8") > 4096)) {
         throw new Error("invalid inspected member names");
       }
       return { type: "member-names-result", requestId, result: {
-        status: "available", names: parsed.values,
+        status: "available", names: parsed.values, ...receiver,
         ...(trailing.length ? { kinds: [...trailing] } : {}),
         ...(payload[0] === 7 ? { bracketKind: "data.frame" as const } :
           payload[0] === 8 ? { bracketKind: "data.table" as const } : {}),
@@ -679,13 +719,17 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7 };
+  if (query.target === "method-owner" && (!query.searchPath || !["field", "slot"].includes(query.steps.at(-1)?.kind ?? ""))) {
+    throw new Error("method owner requires a stored member");
+  }
+  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "method-owner": 10 };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,
   } as const;
-  // Both flags are negotiated separately for persistent backends.
-  const parts: Buffer[] = [Buffer.from([targetCodes[query.target] |
+  const target = query.classMetadata && query.searchPath && (query.target === "$" || query.target === "@")
+    ? targetCodes[query.target] + 8 : targetCodes[query.target];
+  const parts: Buffer[] = [Buffer.from([target |
     (query.utf8ByteEscapes ? 0x80 : 0) | (query.searchPath ? 0x40 : 0), query.steps.length]), encodeString(query.root)];
   for (const step of query.steps) {
     if ("index" in step) {

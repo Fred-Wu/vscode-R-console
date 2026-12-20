@@ -6,65 +6,243 @@ const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
+const { startInspector } = require("./helpers/live-inspector.cjs");
 const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/backend/runtimeBackend.ts");
 const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/context/runtimeMembers.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
-  CompletionItemKind: { Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
+  CompletionItemKind: { Method: 1, Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
 } });
 
-test("real embedded R completion inspects nested storage without running user code", { timeout: 60000 }, async t => {
-  const root = path.resolve(__dirname, "..");
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-member-inspection-"));
-  const rHome = execFileSync(process.env.R_TEST_EXECUTABLE || "R", ["RHOME"], { encoding: "utf8" }).trim();
-  const rPath = path.join(rHome, "bin", process.platform === "win32" ? "R.exe" : "R");
-  const backend = new RustSidecarRuntimeBackend(getBundledRustSidecarPath(root));
-  // The direct sidecar launch bypasses the normal R Console launcher, which
-  // configures the dynamic loader path before starting embedded R.
-  const env = { ...process.env, R_HOME: rHome };
-  if (process.platform === "linux") {
-    env.LD_LIBRARY_PATH = [path.join(rHome, "lib"), env.LD_LIBRARY_PATH].filter(Boolean).join(":");
-  }
-  const session = backend.start([rPath, "--vanilla", "--quiet"], { cwd, env });
-  let mainPrompts = 0;
+test("class-aware completion follows live accessors and local overrides without evaluation", { timeout: 90000 }, async t => {
   let output = "";
-  let failure;
-  t.after(async () => {
-    const pid = backend.getPid(session);
-    backend.close(session);
-    backend.detach(session);
-    await delay(100);
-    if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
-    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    fs.rmSync(path.join(os.tmpdir(), `r-console-session-${session.sessionId}.json`), { force: true });
+  const { backend, session, submit, inspect } = await startInspector(t, text => { output += text; });
+  assert.ok(backend.hasCapability(session, "member-inspection-classes"));
+  assert.ok(backend.hasCapability(session, "method-owner"));
+  const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
+    requestRuntimeFunctionArguments: expression => inspect(expression, "arguments"),
+    requestRuntimeMemberCompletions: inspect,
   });
-  backend.attach(session, {
-    onStdout: text => { output += text; },
-    onStderr: text => { output += text; },
-    onControl: event => {
-      if (event.type === "prompt" && event.kind === "main") mainPrompts++;
-    },
-    onError: error => { failure = error; },
-  });
-  const until = async (predicate, label) => {
-    const deadline = Date.now() + 15000;
-    while (!predicate()) {
-      if (failure) throw failure;
-      assert.ok(Date.now() < deadline, label + ": " + output);
-      await delay(20, undefined, { signal: t.signal });
-    }
+  const entries = text => {
+    const context = completion.getCompletionContext(text, text.length, text);
+    const doc = context.kind === "member" && !context.methodChain ? undefined :
+      { getText: () => text, uri: client.inputDocument.uri };
+    return completion.collectCompletionEntries(context, doc, { line: 0, character: text.length },
+      undefined, [], [], doc && client, inspect);
   };
-  // Attach replays buffered prompts before announcing the command channel.
-  await until(() => mainPrompts > 0 && backend.canUseSessionCommands(session),
-    "initial R prompt and authenticated command channel");
-  assert.equal(backend.hasCapability(session, "member-inspection"), true,
-    "supported R installations must provide native guarded binding inspection");
+  const argumentsFor = async text => (await entries(text)).filter(item => item.role === "argument").map(item => item.label);
+  const item = async (expression, name, operator = "$") => {
+    const matches = (await entries(expression + operator)).filter(entry => entry.label === name);
+    assert.equal(matches.length, 1, expression + operator + name + ": " + output);
+    return matches[0];
+  };
 
-  const submit = async code => {
-    const previous = mainPrompts;
-    assert.equal(backend.sendSessionCommand(session, { type: "submit", code }), true);
-    await until(() => mainPrompts > previous, "main prompt after execution");
-  };
+  // Only the later input reaches completion. The live accessor and the table
+  // it closes over need no constructor, source document or session snapshot.
+  await submit([
+    'hits <- 0L',
+    'ops <- new.env(parent = emptyenv())',
+    'ops$filter <- function(column, value = { hits <<- hits + 1L; 1 }) { hits <<- hits + 1L }',
+    'ops$run <- function(x) NULL',
+    'ops$late <- ops$run',
+    'ops$computed <- ops$run',
+    'first <- new.env(parent = emptyenv())',
+    'first$child <- list(nested = function(alpha) NULL)',
+    'first$run <- 1L',
+    'makeActiveBinding("computed", function() { hits <<- hits + 1L; function(secret) NULL }, first)',
+    'delayedAssign("late", { hits <<- hits + 1L; function(secret) NULL }, assign.env = first)',
+    'second <- new.env(parent = emptyenv())',
+    'class(first) <- class(second) <- c("derived", "container")',
+    '`$.container` <- function(obj, key) { if (key %in% ls(obj)) get(key, obj) else if (key %in% names(ops)) ops[[key]] else { hits <<- hits + 1L; NULL } }',
+    '.DollarNames.container <- function(x, pattern) { hits <<- hits + 1L; "wrong" }',
+    'box <- list(obj = first)',
+    'unrelated <- 42',
+  ].join("; "));
+  await submit('stopifnot(identical(first$run, 1L), identical(second$run, ops$run), identical(first$filter, ops$filter)); cat("CLASS_LOOKUP_VERIFIED\\n")');
+  assert.match(output, /CLASS_LOOKUP_VERIFIED/);
+  const snapshot = await inspect("box$obj");
+  assert.deepEqual(snapshot.classes, ["derived", "container"], output);
+  assert.equal(snapshot.accessor, "$.container");
+  assert.equal((await item("box$obj", "filter")).kind, 1);
+  assert.equal((await item("first", "filter")).insertText, "filter()");
+  assert.equal((await item("first", "run")).insertText, "run");
+  assert.equal((await item("second", "run")).insertText, "run()");
+  assert.equal((await item("first", "computed")).kind, 9);
+  assert.equal((await item("first", "late")).insertText, "late");
+  assert.equal((await item("box$obj$child", "nested")).insertText, "nested()");
+  for (const [name, reason] of [["computed", "active-binding"], ["late", "deferred-binding"], ["absent", "unsafe-dispatch"]]) {
+    assert.deepEqual(await inspect("first$" + name, "arguments"), { status: "suppressed", reason });
+  }
+  for (const enabled of [false, true]) {
+    client.setStaticAnalysis(enabled);
+    assert.deepEqual(await argumentsFor("box$obj$filter(column = 1, "), ["value"]);
+    assert.deepEqual(await argumentsFor("first$run("), []);
+    assert.deepEqual(await argumentsFor("second$run("), ["x"]);
+  }
+  await submit('assign("filter", function(override) NULL, envir = first)');
+  assert.deepEqual(await argumentsFor("first$filter("), ["override"]);
+  assert.deepEqual(await argumentsFor("second$filter("), ["column", "value"]);
+  await submit('`$.derived` <- function(x, name) { hits <<- hits + 1L; function(other) NULL }');
+  assert.equal((await inspect("first")).accessor, null);
+  assert.equal((await item("first", "computed")).kind, 9, "the active flag is independent of dispatch");
+  assert.equal((await item("first", "filter")).insertText, "filter");
+  assert.deepEqual(await inspect("first$filter", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
+  await submit('rm("$.derived"); ops$filter <- function(new_arg) NULL');
+  assert.deepEqual(await argumentsFor("second$filter("), ["new_arg"]);
+  await submit('wrapped <- structure(list(method = function(input) NULL), class = "plain_list")');
+  assert.deepEqual(await inspect("wrapped$method", "arguments"), { status: "arguments", names: ["input"] });
+  await submit('catalog <- list(run = function(shared_arg) NULL, reset = function(force) NULL); `$.collection` <- function(x, key) if (key %in% names(x)) x[[key]] else catalog[[key]]; record <- structure(list(run = function(local_arg) NULL), class = "collection")');
+  assert.equal((await item("record", "reset")).insertText, "reset()");
+  assert.deepEqual(await argumentsFor("record$run("), ["local_arg"]);
+  assert.deepEqual(await argumentsFor("record$reset("), ["force"]);
+  await submit([
+    'ref <- structure(42, class = "handle")',
+    '`$.handle` <- function(x, key) catalog[[key]]',
+    '`@.collection` <- function(x, key) if (key %in% names(catalog)) catalog[[key]] else x[[key]]',
+    'stopifnot(identical(ref$run, catalog$run), identical(record@run, catalog$run), !identical(record$run, record@run))',
+    'cat("LOOKUP_ORDER_VERIFIED\\n")',
+  ].join("; "));
+  assert.match(output, /LOOKUP_ORDER_VERIFIED/);
+  assert.equal((await item("ref", "run")).insertText, "run()");
+  assert.deepEqual(await argumentsFor("ref$run("), ["shared_arg"]);
+  assert.equal((await item("record", "run", "@")).insertText, "run()");
+  assert.deepEqual(await argumentsFor("record@run("), ["shared_arg"]);
+  await submit('`[[.collection` <- function(x, ...) { hits <<- hits + 1L; NULL }');
+  assert.equal((await item("record", "run")).insertText, "run");
+  assert.deepEqual(await inspect("record$run", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
+  await submit([
+    'obj <- structure(list(foo = function(arg) NULL), class = "Special")',
+    '`$.Special` <- local({ `[[.Special` <- function(x, ...) 42; function(obj, key) obj[[key]] })',
+    'stopifnot(identical(obj$foo, 42))',
+    'cat("LOCAL_DISPATCH_VERIFIED\\n")',
+  ].join("; "));
+  assert.match(output, /LOCAL_DISPATCH_VERIFIED/);
+  assert.equal((await item("obj", "foo")).insertText, "foo");
+  assert.deepEqual(await inspect("obj$foo", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
+  await submit('`$.Special` <- local({ names.Special <- function(x) { hits <<- hits + 1L; character() }; function(x, key) if (key %in% names(x)) x[[key]] else NULL })');
+  assert.equal((await inspect("obj")).accessor, null);
+  await submit('ls <- function(...) { hits <<- hits + 1L; character() }');
+  assert.equal((await inspect("first")).accessor, null);
+  await submit('rm(ls); rm(ops); delayedAssign("ops", { hits <<- hits + 1L; new.env() })');
+  assert.deepEqual((await inspect("second")).names, []);
+  assert.deepEqual(await inspect("second$filter", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
+  await submit('rm(ops); makeActiveBinding("ops", function() { hits <<- hits + 1L; new.env() }, .GlobalEnv)');
+  assert.deepEqual((await inspect("second")).names, []);
+  await submit('rm(ops); other <- new.env(); class(other) <- ""');
+  assert.deepEqual(await inspect("other"), { status: "suppressed", reason: "unsafe-dispatch" });
+  await submit([
+    'Child <- R6::R6Class("Child", inherit = R6::R6Class("Base", public = list(run = function(data) NULL)), active = list(size = function() { hits <<- hits + 1L; 1L }))',
+    'child <- Child$new()',
+    'methods::setClass("BaseFour", slots = c(callable = "function"))',
+    'methods::setClass("ChildFour", contains = "BaseFour", slots = c(child = "ANY"))',
+    'four <- methods::new("ChildFour", callable = function(from_slot) NULL, child = child)',
+    'ParentSeven <- S7::new_class("ParentSeven", properties = list(action = S7::class_function, computed = S7::new_property(S7::class_function, getter = function(self) { hits <<- hits + 1L; function(fake) NULL })))',
+    'ChildSeven <- S7::new_class("ChildSeven", parent = ParentSeven, properties = list(child = S7::class_any, empty = S7::class_any))',
+    'seven <- ChildSeven(action = function(from_property) NULL, child = four)',
+    'rm(ParentSeven, Child)',
+    'cat("MIXED_CLASSES_READY\\n")',
+  ].join("; "));
+  assert.match(output, /MIXED_CLASSES_READY/);
+  const definition = await inspect("ChildSeven", "@");
+  assert.ok(definition.names.includes("properties"));
+  assert.ok(!definition.names.includes("S7_dispatch"));
+  assert.equal((await item("ChildSeven", "constructor", "@")).insertText, "constructor()");
+  assert.deepEqual(await argumentsFor("ChildSeven@constructor("), ["action", "child", "empty"]);
+  await submit('rm(ChildSeven)');
+  const props = await inspect("seven", "@");
+  assert.deepEqual(props.classes, ["ChildSeven", "ParentSeven", "S7_object"], output);
+  assert.equal(props.accessor, "@.S7_object");
+  assert.deepEqual(props.names.sort(), ["action", "child", "computed", "empty"]);
+  assert.equal((await item("seven", "computed", "@")).kind, 9);
+  assert.equal((await item("seven", "action", "@")).insertText, "action()");
+  assert.equal((await item("seven@child", "child", "@")).slot, true);
+  assert.equal((await item("seven@child@child", "run")).insertText, "run()");
+  assert.equal((await item("seven@child@child", "size")).kind, 9);
+  assert.deepEqual(await inspect("seven@computed", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
+  assert.deepEqual(await inspect("child$size"), { status: "suppressed", reason: "active-binding" });
+  for (const enabled of [false, true]) {
+    client.setStaticAnalysis(enabled);
+    assert.deepEqual(await argumentsFor("seven@action("), ["from_property"]);
+    assert.deepEqual(await argumentsFor("seven@child@callable("), ["from_slot"]);
+    assert.deepEqual(await argumentsFor("seven@child@child$run("), ["data"]);
+  }
+  await submit('stopifnot(identical(names(formals(seven@action)), "from_property"), is.function(seven@child@child$run)); cat("MIXED_CLASSES_VERIFIED\\n")');
+  assert.match(output, /MIXED_CLASSES_VERIFIED/);
+  await submit('`@.ChildSeven` <- function(x, name) { hits <<- hits + 1L; function(wrong) NULL }');
+  assert.deepEqual(await inspect("seven@action", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
+  await submit('rm("@.ChildSeven"); alt <- new.env(); alt$go <- function(v) NULL; class(alt) <- "alternate"; `@.alternate` <- function(x, name) if (name %in% ls(x)) get(name, x) else NULL');
+  assert.equal((await inspect("alt", "@")).accessor, "@.alternate");
+  assert.deepEqual(await argumentsFor("alt@go("), ["v"]);
+  // A class may publish names only through an active binding. Neither
+  // enumerating properties nor completing a call may request those names.
+  await submit('table_obj <- new.env(parent = emptyenv()); makeActiveBinding("columns", function() { hits <<- hits + 1L; "secret_field" }, table_obj); class(table_obj) <- "hidden_table"; names.hidden_table <- function(x) { hits <<- hits + 1L; x$columns }');
+  assert.equal((await item("table_obj", "columns")).kind, 9);
+  assert.deepEqual(await inspect("table_obj$columns", "arguments"), { status: "suppressed", reason: "active-binding" });
+  assert.equal((await entries("table_obj$secret")).length, 0);
+  assert.ok(!(await entries('table_obj[["secret')).some(x => x.label === "secret_field"));
+  await submit('cat("INSPECTION_HITS", hits, "\\n")');
+  assert.match(output, /INSPECTION_HITS\s+0/);
+
+  // Exercise the public APIs when installed, including a column that shares
+  // a method name. Package installation stays optional for contributors.
+  await submit('if (requireNamespace("polars", quietly = TRUE)) cat("HAVE_POLARS\\n"); if (requireNamespace("arrow", quietly = TRUE)) cat("HAVE_ARROW\\n")');
+  if (output.includes("HAVE_POLARS")) {
+    t.diagnostic("Checking live polars methods and delayed S3 dispatch");
+    await submit('df <- polars::as_polars_df(iris); chain_lazy <- function() rlang::env_binding_are_lazy(asNamespace("polars"), c("$.polars_data_frame", "polars_dataframe__methods", "$.polars_group_by")); cold <- chain_lazy()');
+    for (const enabled of [false, true]) {
+      client.setStaticAnalysis(enabled);
+      const property = await item("df", "columns");
+      assert.equal(property.kind, 9);
+      assert.equal(property.insertText, "columns");
+      for (const text of ['df$Sp', 'df[["Sp', 'df$group_by("Sp', 'df$filter(pl$col("Sp']) {
+        assert.ok(!(await entries(text)).some(x => x.label === "Species"), text);
+      }
+      for (const text of ['df$group_by()$ag', 'df$group_by("Species")$',
+        'df$group_by({ hits <<- hits + 1L; "Species" })$agg',
+        'df$filter(polars::pl$col("Sepal.Length") > 5)$group_by("Species")$ag']) {
+        assert.ok((await entries(text)).some(entry => entry.insertText === "agg()"), text);
+      }
+      assert.equal((await item('df$group_by("Species")$agg(n = polars::pl$len())', "sort")).insertText, "sort()");
+      assert.equal((await entries('df$unknown()$')).length, 0);
+    }
+    await submit('stopifnot(identical(cold, chain_lazy()), hits == 0L); cat("CHAIN_LAZY_VERIFIED\\n")');
+    assert.match(output, /CHAIN_LAZY_VERIFIED/);
+    await submit('frame <- polars::pl$DataFrame(a = 1:3); container <- list(frame = frame); s3 <- get(".__S3MethodsTable__.", baseenv()); lazy <- function() rlang::env_binding_are_lazy(s3, "$.polars_data_frame"); before <- lazy()');
+    assert.equal((await item("container$frame", "columns")).kind, 9);
+    assert.equal((await item("container$frame", "sort")).insertText, "sort()");
+    assert.equal((await item("frame", "height")).kind, 9);
+    assert.ok((await argumentsFor("frame$sort(descending = TRUE, ")).includes("nulls_last"));
+    await submit('stopifnot(identical(before, lazy()), is.function(frame$sort)); cat("SORT_VERIFIED\\n")');
+    assert.match(output, /SORT_VERIFIED/);
+    await submit('result <- df$group_by("Species")$agg(mean_sepal = polars::pl$col("Sepal.Length")$mean()); stopifnot(result$height == 3L); cat("IRIS_VERIFIED\\n")');
+    assert.match(output, /IRIS_VERIFIED/);
+    await submit('stopifnot(bindingIsActive("columns", df), identical(names(df), names(iris)), df[["Species"]]$len() == 150L); cat("COLUMNS_VERIFIED\\n")');
+    assert.match(output, /COLUMNS_VERIFIED/);
+    for (const object of ["df", "result"]) {
+      assert.equal((await item(object, "columns")).kind, 9);
+      assert.equal((await entries(object + "$Sp")).some(x => x.label === "Species"), false);
+    }
+    assert.equal((await item('df$group_by("Species")', "agg")).insertText, "agg()");
+    await submit('lazy_frame <- frame$lazy(); series <- polars::pl$Series("x", 1:3); invisible(series$len())');
+    assert.equal((await item("lazy_frame", "select")).insertText, "select()");
+    assert.equal((await item("series", "slice")).insertText, "slice()");
+    assert.deepEqual(await argumentsFor("series$slice("), ["offset", "length"]);
+  }
+  if (output.includes("HAVE_ARROW")) {
+    t.diagnostic("Checking live arrow methods and column precedence");
+    await submit('tab <- arrow::Table$create(Slice = 1:3)');
+    assert.equal((await item("tab", "Slice")).insertText, "Slice()");
+    assert.equal((await item("tab", "num_rows")).kind, 9);
+    assert.deepEqual(await argumentsFor("tab$Slice(offset = 1, "), ["length"]);
+    await submit('stopifnot(is.function(tab$Slice)); cat("SLICE_VERIFIED\\n")');
+    assert.match(output, /SLICE_VERIFIED/);
+  }
+});
+
+test("real embedded R completion inspects nested storage without running user code", { timeout: 60000 }, async t => {
+  let output = "";
+  const { root, cwd, rPath, env, backend, session, submit, until } =
+    await startInspector(t, text => { output += text; });
   const inspectTyped = (root, steps = [], target = "$") =>
     backend.inspectMemberNames(session, { root, steps, target });
   const inspect = async (root, steps = [], target = "$") => {
@@ -1074,7 +1252,7 @@ test("real embedded R completion inspects nested storage without running user co
   paths.push(backtickRName("line\u2028name"), "escaped_holder[[" + backtickRName("selector\u2028key") + "]]");
   for (const receiver of paths.slice(-2)) {
     assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(receiver)),
-      {status:"available",names:["child"],kinds:[0]}, receiver);
+      {status:"available",names:["child"],kinds:[0],classes:[],accessor:"$"}, receiver);
   }
   await submit('invisible(Sys.setlocale("LC_CTYPE", "C"))');
   for (const receiver of paths) {
@@ -1083,7 +1261,7 @@ test("real embedded R completion inspects nested storage without running user co
   }
   await submit('invisible(Sys.setlocale("LC_CTYPE", saved_ctype))');
   assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(paths[0])),
-    {status:"available",names:["child"],kinds:[0]});
+    {status:"available",names:["child"],kinds:[0],classes:[],accessor:"$"});
   output = "";
   await submit('cat("SAFE_HITS:", hits, "\\n")');
   await until(() => /SAFE_HITS:\s*0/.test(output), "counter output");
@@ -1157,12 +1335,38 @@ test("static routing preserves search-path identity, opaque callables and stored
     'Package: rconsolebindingtest', 'Version: 1.0', 'Title: Binding Inspection Test',
     'Description: A test package.', 'Author: Test', 'Maintainer: Test <test@example.org>', 'License: MIT', '',
   ].join('\n'));
-  fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(api)\n');
-  fs.writeFileSync(path.join(pkg, 'R', 'api.R'), 'api <- list(scan = function(path) NULL)\n');
+  fs.writeFileSync(path.join(pkg, 'NAMESPACE'), [
+    'export(api)', 'export(new_report)', 'S3method("$", rconsolebindingtest_report)',
+    'S3method("$", rconsolebindingtest_summary)', '',
+  ].join('\n'));
+  fs.writeFileSync(path.join(pkg, 'R', 'api.R'), [
+    'api <- list(scan = function(path) NULL)',
+    'new_report <- function(...) structure(list(...), class = "rconsolebindingtest_report")',
+    'report__build <- function(...) structure(list(...), class = "rconsolebindingtest_summary")',
+    'summary__save <- function(...) new_report(...)',
+    'report__maybe <- function(...) if (length(list(...))) report__build(...) else NULL',
+    '`$.rconsolebindingtest_report` <- function(x, name) {',
+    '  options(rconsole.accessed = TRUE)',
+    '  if (name %in% names(x)) x[[name]] else switch(name, build = report__build, maybe = report__maybe)',
+    '}',
+    '`$.rconsolebindingtest_summary` <- function(x, name) if (name == "save") summary__save', '',
+  ].join('\n'));
+  fs.mkdirSync(path.join(pkg, 'man'));
+  for (const [topic, value] of [
+    ['report__build', 'An object of class \\code{rconsolebindingtest_summary}'],
+    ['summary__save', 'A report'],
+    ['report__maybe', 'A summary or NULL'],
+  ]) {
+    fs.writeFileSync(path.join(pkg, 'man', topic + '.Rd'), [
+      '\\name{' + topic + '}', '\\alias{' + topic + '}', '\\title{Report method}',
+      '\\usage{' + topic + '(...)}', '\\description{Build a report.}', '\\value{' + value + '}', '',
+    ].join('\n'));
+  }
   execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
     { stdio: 'pipe', timeout: 30000 });
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     libraries: [library], requestRuntimeFunctionArguments: (e) => inspect(e, "arguments"),
+    requestRuntimeMemberCompletions: inspect,
   });
   const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => true, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
   lang.getCompletionProvider = async () => ({ provideStaticCompletion: async request => {
@@ -1254,6 +1458,17 @@ test("static routing preserves search-path identity, opaque callables and stored
     await delay(50);
   }
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['path = ']);
+  await submit('report <- new_report(); other <- new_report(build = function() NULL)');
+  assert.deepEqual((await complete('report$build(review_hits <<- 1L)$')).map(x => x.insert), ['save()']);
+  assert.deepEqual((await complete('report$build()$save()$bu')).map(x => x.insert), ['build()']);
+  assert.deepEqual((await complete('report <- list(build = function() list(draft = 1))\nreport$build()$')).map(x => x.insert),
+    ['draft'], 'an editable definition supersedes the installed return type');
+  assert.deepEqual(await complete('report$maybe()$'), [], 'an ambiguous return type is insufficient');
+  assert.deepEqual(await complete('other$build()$'), [], 'the instance supplies its own method');
+  await submit('`$.rconsolebindingtest_summary` <- function(x, name) NULL');
+  assert.deepEqual(await complete('report$build()$'), [], 'a masked result accessor changes the available methods');
+  await submit('rm("$.rconsolebindingtest_summary"); stopifnot(review_hits == 0L, is.null(getOption("rconsole.accessed")), is.function(report$build()$save)); cat("REPORT_VERIFIED\\n")');
+  assert.match(output, /REPORT_VERIFIED/);
   for (const setup of [
     'api <- list(scan = base::sum)',
     'api <- list(scan = 1)',

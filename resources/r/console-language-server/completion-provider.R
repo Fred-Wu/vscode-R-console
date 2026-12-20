@@ -83,6 +83,19 @@ console_supplement_completion <- function(reply, self, params) {
 
     point <- document$from_lsp_position(params$position)
     static_analysis <- isTRUE(params$rConsoleStaticAnalysis)
+    chain <- params$rConsoleMethodChain
+    if (!is.null(chain)) {
+        binding <- if (static_analysis) console_source_binding(chain$root, uri, workspace, document, point)
+        if (isTRUE(binding$unknown)) return(console_unverified_completion(reply, "receiver-unresolved"))
+        # Editable definitions retain the native provider's own candidates.
+        owner <- params$rConsoleMethodOwner
+        if (is.null(binding) && !(static_analysis && isTRUE(owner$status %in% c("missing", "package")))) {
+            items <- console_chain_methods(chain, owner)
+            reply$result <- list(items = items, rConsoleMemberResolved = length(items) > 0L,
+                isIncomplete = identical(owner$status, "unavailable"))
+            return(reply)
+        }
+    }
     if (static_analysis && !is.null(params$rConsoleOpaqueFunction) &&
         !isTRUE(tryCatch(console_source_overrides_opaque(params$rConsoleOpaqueFunction,
             uri, workspace, document, params$rConsoleOpaqueFunctionPosition), error = function(e) FALSE))) {
@@ -300,7 +313,7 @@ console_native_completion <- server$request_handlers[["textDocument/completion"]
 server$request_handlers[["textDocument/completion"]] <- function(self, id, params) {
     # Runtime documents already mask unsubmitted definitions. Ordinary
     # completions need no console validation, scheduling or reply proxy.
-    if (!isTRUE(params$rConsoleStaticAnalysis) && is.null(params$rConsoleCall) &&
+    if (!isTRUE(params$rConsoleStaticAnalysis) && is.null(params$rConsoleMethodChain) && is.null(params$rConsoleCall) &&
         is.null(params$rConsoleSubscriptClass) && !isTRUE(params$rConsoleEmptyPipe)) {
         return(console_native_completion(self, id, params))
     }

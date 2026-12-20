@@ -88,24 +88,27 @@ export async function collectCompletionEntries(
   // must retry instead of refining a cached empty result forever.
   const retryableRuntime = runtimeRequested &&
     runtimeResult?.status !== "available" && !runtimeSuppressed;
-  const runtimeNames = runtimeResult?.status === "available" ? runtimeResult.names : runtimeSuppressed ? [] : undefined;
-  const runtimeKinds = runtimeResult?.status === "available" ? runtimeResult.kinds : undefined;
-  const bracketKind = runtimeResult?.status === "available" ? runtimeResult.bracketKind : undefined;
+  const live = runtimeResult?.status === "available" ? runtimeResult : undefined;
+  const runtimeNames = live?.names ?? (runtimeSuppressed ? [] : undefined);
+  const bracketKind = live?.bracketKind;
   const fieldMode = bracketFieldMode(context, bracketKind);
+  const classMethod = !!live?.classes?.length && !!live.accessor;
   const runtimeMembers = runtimeNames === undefined ? undefined : fieldMode === undefined ? [] :
     runtimeNames.map((name, index) => {
-    const kind = runtimeKinds?.[index] === 1 ? vscode.CompletionItemKind.Function
-      : runtimeKinds?.[index] === 2 ? vscode.CompletionItemKind.Property
-      : vscode.CompletionItemKind.Field;
-    return {
-      label: name,
-      insertText: getFieldInsertText(name, context, fieldMode === "bare") +
-        (kind === vscode.CompletionItemKind.Function && context.kind === "member" ? "()" : ""),
-      kind,
-      detail: context.objectName,
-      source: "session" as const,
-    };
-  });
+      const callable = live?.kinds?.[index] === 1;
+      const kind = callable ? (classMethod ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Function)
+        : live?.kinds?.[index] === 2 ? vscode.CompletionItemKind.Property
+        : vscode.CompletionItemKind.Field;
+      return {
+        label: name,
+        insertText: getFieldInsertText(name, context, fieldMode === "bare") +
+          (callable && context.kind === "member" ? "()" : ""),
+        kind,
+        ...(live?.accessor === "@" && kind === vscode.CompletionItemKind.Field ? { slot: true } : {}),
+        detail: context.objectName,
+        source: "session" as const,
+      };
+    });
   // Package-specific symbols are not stored receiver columns, so their
   // presence must not suppress cached names when inspection is unavailable.
   const nativeFields = rawLspResult.entries.some(entry =>
@@ -127,14 +130,23 @@ export async function collectCompletionEntries(
     const metadata = runtimeQuery?.steps.length === 0
       ? sessionData?.globalenv?.[runtimeQuery.root] : undefined;
     const classes = workspaceStrings(metadata?.class);
-    const ordinaryClass = !classes?.length ||
+    const ordinaryClass = !classes.length ||
       (classes.length === 1 && (classes[0] === metadata?.type || classes[0] === "data.frame")) ||
       (classes.length === 2 && classes[0] === "data.table" && classes[1] === "data.frame");
-    const cachedSchema = runtimeRequested && sessionItems.length > 0 &&
-      (context.operator === "@" || (context.operator === "$" && !ordinaryClass))
-      ? sessionItems.map(item => runtimeMembers?.find(member => member.label === item.label) ?? item)
-      : undefined;
-    const entries = cachedSchema ?? runtimeMembers ?? (nativeMembers ? rawLspResult.entries : sessionItems);
+    const liveClasses = live?.classes;
+    const sameClass = !liveClasses || (liveClasses.length === classes.length &&
+      classes.every((name, index) => name === liveClasses[index]));
+    const slotSchema = context.operator === "@" && (live?.accessor === undefined || live.accessor === "@");
+    const namedSchema = context.operator === "$" && !ordinaryClass && live?.accessor !== "$";
+    let cachedSchema: CompletionEntry[] | undefined;
+    if (runtimeRequested && sameClass && sessionItems.length && (slotSchema || namedSchema)) {
+      const byName = new Map(runtimeMembers?.map(member => [member.label, member]));
+      cachedSchema = sessionItems.map(item => byName.get(item.label) ?? item);
+      // A verified custom accessor may expose methods in addition to
+      // published columns. Schema-only names remain non-callable.
+      if (live?.accessor?.startsWith("$.")) cachedSchema.push(...(runtimeMembers ?? []));
+    }
+    const entries = cachedSchema ?? runtimeMembers ?? (nativeMembers || context.methodChain ? rawLspResult.entries : sessionItems);
     return asCompletionEntries(dedupeCompletionEntries(filterCompletionEntries(entries, context.prefix)),
       rawLspResult.isIncomplete || retryableRuntime, rawLspResult.staticUnavailableReason);
   }

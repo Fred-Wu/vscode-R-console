@@ -179,7 +179,7 @@ export class RTermLang {
       let completionProvider: CompletionProvider | undefined;
       // Runtime-only member inspection is owned by the guarded native backend.
       // Do not make it wait for the separate language server to start or reply.
-      const runtimeMember = context.kind === "member" && !context.staticFallback &&
+      const runtimeMember = context.kind === "member" && !context.staticFallback && !context.methodChain &&
         this.options.requestRuntimeMemberCompletions !== undefined &&
         (!staticEnabled || !!(context.objectName && parseRuntimeMemberQuery(context.objectName)));
       const prefetchedBracketMembers = this.prefetchBracketMembers(context);
@@ -307,7 +307,7 @@ export class RTermLang {
                 lines[latestInput.cursorRow].slice(0, cursorCol)].join("\n").length));
           }
           if (nextContext.rejectionReason) return [];
-          const nextRuntimeMember = nextContext.kind === "member" && !nextContext.staticFallback &&
+          const nextRuntimeMember = nextContext.kind === "member" && !nextContext.staticFallback && !nextContext.methodChain &&
             this.options.requestRuntimeMemberCompletions !== undefined &&
             (!staticEnabled || !!(nextContext.objectName && parseRuntimeMemberQuery(nextContext.objectName)));
           const nextBracketMembers = this.prefetchBracketMembers(nextContext);
@@ -675,6 +675,7 @@ export class RTermLang {
         getCachedWorkspaceData: () => this.cachedSessionData,
         getStaticAnalysisEnabled: this.options.getStaticAnalysisEnabled,
         requestRuntimeFunctionArguments: this.options.requestRuntimeFunctionArguments,
+        requestRuntimeMemberCompletions: this.options.requestRuntimeMemberCompletions,
         onPackagesChanged: () => {
           this.cancelCompletion();
           this.options.onPackagesChanged?.();

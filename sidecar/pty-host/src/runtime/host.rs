@@ -338,7 +338,7 @@ mod unix_host {
 
         let session_transport = session_transport_config().is_some();
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "method-owner"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }
@@ -1986,10 +1986,6 @@ mod unix_host {
 
         #[test]
         fn expired_member_request_is_dropped_without_native_inspection() {
-            use super::{take_next_member_request, PendingCommand};
-            use crate::runtime::member_inspection::{MemberQuery, Target};
-            use std::time::Instant;
-
             let mut state = SharedState::default();
             state.pending_commands.push_back(PendingCommand::MemberNames {
                 request_id: 42,
@@ -2341,7 +2337,7 @@ mod windows_host {
             }
         })?;
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "method-owner"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }

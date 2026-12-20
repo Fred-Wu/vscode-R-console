@@ -88,8 +88,8 @@ export function getCompletionContext(
       replaceStart,
       ...replacement,
       triggerCharacter: prefix.length === 0 ? operator : undefined,
-      objectName: isPlaceholderMember
-        ? dataObjectName + member.objectName.slice(member.baseObject.length) : member.objectName,
+      ...(member.chain ? { methodChain: true } : { objectName: isPlaceholderMember
+        ? dataObjectName + member.objectName.slice(member.baseObject.length) : member.objectName }),
       operator,
       dataObjectName: isPlaceholderMember ? dataObjectName : undefined,
       snapshotInput,
