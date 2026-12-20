@@ -1,6 +1,10 @@
 // A workspace refresh is automatic. Build its metadata in a single guarded
 // read on the R thread, including the binding check and the value read.
 use super::*;
+use crate::protocol::MAX_FRAME_BYTES;
+
+// Whole environments have a larger enumeration budget than member completion.
+const MAX_WORKSPACE_BINDINGS: usize = 10_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Workspace {
@@ -35,10 +39,10 @@ impl Native {
             }
             env = (self.enclosing_env)(env);
         }
-        let namespaces = self.environment_names(self.namespace_registry)?;
+        let namespaces = self.environment_names_with_limit(self.namespace_registry, MAX_WORKSPACE_BINDINGS)?;
         let mut globals = Vec::new();
-        let mut budget = 1024 * 1024usize;
-        for name in self.environment_names(self.global)? {
+        let mut budget = MAX_FRAME_BYTES;
+        for name in self.environment_names_with_limit(self.global, MAX_WORKSPACE_BINDINGS)? {
             if name.starts_with('.') { continue; }
             let mut item = Global { name, ..Global::default() };
             match self.stored_binding(self.global, &item.name) {

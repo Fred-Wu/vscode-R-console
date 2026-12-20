@@ -34,9 +34,6 @@ const MAX_NAMES: usize = 1000;
 const MAX_NAME_BYTES: usize = 4096;
 // Cap native traversal before collecting names or walking indexed pairlists.
 const MAX_SCANNED_ENTRIES: usize = 4096;
-// Preflight at the same limit as the names we can return: never sort
-// thousands of entries only to discard the result.
-const MAX_ENV_BINDINGS: c_int = MAX_NAMES as c_int;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -1081,6 +1078,10 @@ impl Native {
     }
 
     unsafe fn environment_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
+        self.environment_names_with_limit(value, MAX_NAMES)
+    }
+
+    unsafe fn environment_names_with_limit(&self, value: Sexp, limit: usize) -> Result<Vec<String>, Suppression> {
         self.check_deadline()?;
         if self.custom_database(value)? { return Err(Suppression::UnsafeEnvironment); }
         // R_lsInternal allocates and sorts every binding before returning.
@@ -1088,7 +1089,7 @@ impl Native {
         // avoid full enumeration rather than guessing about its cost.
         let Some(envlength) = self.envlength else { return Err(Suppression::InspectionLimit); };
         let bindings = envlength(value);
-        if bindings < 0 || bindings > MAX_ENV_BINDINGS { return Err(Suppression::InspectionLimit); }
+        if bindings < 0 || bindings as usize > limit { return Err(Suppression::InspectionLimit); }
         self.check_deadline()?;
         // The C callback temporarily PROTECTs the allocation while adding
         // it to R's precious list; release it after converting the names.
@@ -1105,7 +1106,7 @@ impl Native {
                 if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
                 let count = (self.xlength)(names);
                 if count < 0 { return Ok(Vec::new()); }
-                if count as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
+                if count as usize > limit { return Err(Suppression::InspectionLimit); }
                 let mut members = Vec::new();
                 for index in 0..count {
                     if index % 32 == 0 { self.check_deadline()?; }

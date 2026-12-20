@@ -74,10 +74,13 @@ test("detached socket frames cannot settle a reattached session's native parse o
   await Promise.resolve();
   assert.equal(settled, false);
   assert.equal(state.hostConnected, true);
-  assert.equal(state.socketCarry.length, 0);
   assert.deepEqual(events, []);
   frame[12] = 2;
-  sockets[1].emit("data", frame);
+  sockets[1].emit("data", frame.subarray(0, 12));
+  old.emit("data", frame.subarray(12));
+  await Promise.resolve();
+  assert.equal(settled, false);
+  sockets[1].emit("data", frame.subarray(12));
   assert.equal(await pending, 2);
   assert.equal(events.length, 1);
   backend.detach(session);

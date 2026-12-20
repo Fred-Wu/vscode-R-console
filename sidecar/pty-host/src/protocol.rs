@@ -26,7 +26,7 @@ use windows_sys::Win32::{
 
 pub(crate) const FRAME_HEADER_LEN: usize = 12;
 pub(crate) const PROTOCOL_VERSION: u32 = 4;
-const MAX_INPUT_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const FRAME_SERVER_CHALLENGE: u16 = 22;
 const FRAME_CLIENT_PROOF: u16 = 23;
 const FRAME_SERVER_PROOF: u16 = 24;
@@ -257,7 +257,7 @@ impl OutputSink {
                     let dim: Vec<_> = item.dim.iter().map(usize::to_string).collect();
                     encode_string_array(&dim, &mut payload);
                 }
-                if payload.len() > 1024 * 1024 { payload = vec![0]; }
+                if payload.len() > MAX_FRAME_BYTES { payload = vec![0]; }
             }
             Inspection::FunctionSource(source) if !source.is_empty() && source.len() <= 64 * 1024 => {
                 payload.push(10);
@@ -809,7 +809,7 @@ pub(crate) fn read_next_command<R: Read>(reader: &mut R) -> io::Result<Option<In
     let kind = u16::from_le_bytes(header[4..6].try_into().expect("kind slice"));
     let request_id = u32::from_le_bytes(header[8..12].try_into().expect("request id slice"));
 
-    if payload_len > MAX_INPUT_FRAME_BYTES {
+    if payload_len > MAX_FRAME_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "backend frame exceeds size limit"));
     }
     let mut payload = vec![0_u8; payload_len];
@@ -992,7 +992,7 @@ mod tests {
             })),
             host_name: Arc::new(String::new()), capabilities: Arc::new(Vec::new()),
         };
-        let payload = "café 😀".repeat(MAX_INPUT_FRAME_BYTES / 8 + 1).into_bytes();
+        let payload = "café 😀".repeat(MAX_FRAME_BYTES / 8 + 1).into_bytes();
         for stream in [OutputStream::Stdout, OutputStream::Stderr] {
             captured.lock().unwrap().clear();
             sink.emit_output(stream, &payload).unwrap();
@@ -1001,7 +1001,7 @@ mod tests {
             let mut restored = Vec::new();
             while offset < frames.len() {
                 let length = u32::from_le_bytes(frames[offset..offset + 4].try_into().unwrap()) as usize;
-                assert!(length <= MAX_INPUT_FRAME_BYTES, "output frame exceeds the frontend limit");
+                assert!(length <= MAX_FRAME_BYTES, "output frame exceeds the frontend limit");
                 assert_eq!(u16::from_le_bytes(frames[offset + 4..offset + 6].try_into().unwrap()), FRAME_OUTPUT);
                 let start = offset + FRAME_HEADER_LEN;
                 assert_eq!(frames[start], if matches!(stream, OutputStream::Stdout) { 0 } else { 1 });
@@ -1248,7 +1248,7 @@ mod tests {
     #[test]
     fn rejects_excessive_input_before_allocating() {
         let mut header = [0_u8; FRAME_HEADER_LEN];
-        header[..4].copy_from_slice(&((MAX_INPUT_FRAME_BYTES + 1) as u32).to_le_bytes());
+        header[..4].copy_from_slice(&((MAX_FRAME_BYTES + 1) as u32).to_le_bytes());
         header[4..6].copy_from_slice(&FRAME_SUBMIT.to_le_bytes());
         let error = read_next_command(&mut Cursor::new(header)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);

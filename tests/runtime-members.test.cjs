@@ -52,6 +52,34 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
   assert.deepEqual((await inspect(".GlobalEnv", "workspace")).data.globalenv.report.names, ["id"]);
 });
 
+test("workspace snapshots accommodate wide tables and thousands of bindings without enlarging member queries", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  const snapshot = async () => {
+    const result = await inspect(".GlobalEnv", "workspace");
+    assert.equal(result?.status, "workspace", output);
+    return result.data.globalenv;
+  };
+  // Each column contributes 16 UTF-8 bytes and a four-byte length prefix.
+  await submit([
+    'hits <- 0L',
+    'delayedAssign("report", { hits <<- hits + 1L; 42 })',
+    'for (i in 1:53) assign(sprintf("batch_%02d", i), setNames(as.data.frame(matrix(0, 2, 1000)), sprintf("measurement_%04d", 1:1000)))',
+  ].join("; "));
+  const wide = await snapshot();
+  assert.equal(wide.batch_01.names[0], "measurement_0001");
+  assert.equal(wide.batch_53.names[999], "measurement_1000");
+  assert.equal(wide.report.type, "promise");
+
+  await submit('rm(list = ls(pattern = "^batch_")); for (i in 1:1000) assign(paste0("item_", i), i)');
+  const many = await snapshot();
+  assert.equal(many.item_1000.type, "integer");
+  assert.equal(many.report.type, "promise");
+  await submit('stopifnot(hits == 0L); invisible(report); stopifnot(hits == 1L); cat("LARGE_WORKSPACE_VERIFIED\\n")');
+  assert.match(output, /LARGE_WORKSPACE_VERIFIED/);
+  assert.equal((await inspect(".GlobalEnv", "$")).status, "unavailable");
+});
+
 test("class-aware completion follows live accessors and local overrides without evaluation", { timeout: 90000 }, async t => {
   let output = "";
   const { backend, session, submit, inspect } = await startInspector(t, text => { output += text; });

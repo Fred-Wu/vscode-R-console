@@ -20,6 +20,7 @@ import {
   BackendProtocolVersionError,
   assertBackendProtocolVersion,
   MAX_BACKEND_FRAME_BYTES,
+  createBackendFrameReader,
   encodeDialogResultFrame,
   encodeInterruptFrame,
   encodeParseStatusRequestFrame,
@@ -101,7 +102,6 @@ type BackendSessionState = {
   pendingConnect?: AbortController;
   reconnectInfo: Partial<RuntimeSessionReconnectInfo> & Pick<RuntimeSessionReconnectInfo, "sessionId">;
   socket?: net.Socket;
-  socketCarry: Buffer;
   explicitClose: boolean;
   attachGeneration: number;
   handlers?: RuntimeBackendHandlers;
@@ -167,7 +167,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       registerRuntime: options.registerRuntime,
       initialCredential: Buffer.from(authToken, "ascii"),
       reconnectInfo: { sessionId },
-      socketCarry: Buffer.alloc(0),
       explicitClose: false,
       attachGeneration: 0,
     };
@@ -210,7 +209,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       childListenersAttached: false,
       reconnectInfo: { sessionId: info.sessionId, pid: info.pid, port: info.port, protocolVersion: info.protocolVersion },
       preparedConnection: prepared ? { ...prepared, credential: Buffer.from(prepared.credential) } : undefined,
-      socketCarry: Buffer.alloc(0),
       explicitClose: false,
       attachGeneration: 0,
     });
@@ -297,7 +295,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     state.attachGeneration += 1;
     state.handlers = undefined;
     state.hostConnected = false;
-    state.socketCarry = Buffer.alloc(0);
     this.resolvePendingParseRequests(state, 1);
     this.resolvePendingMemberRequests(state);
     state.socket?.destroy();
@@ -575,7 +572,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       }
 
       state.socket = socket;
-      state.socketCarry = Buffer.alloc(0);
+      const readFrames = createBackendFrameReader();
       const stdoutDecoder = new StringDecoder("utf8");
       const stderrDecoder = new StringDecoder("utf8");
 
@@ -583,8 +580,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         if (state.socket !== socket || state.attachGeneration !== generation) {
           return;
         }
-        const parsed = parseBackendFrames(chunk, state.socketCarry);
-        state.socketCarry = parsed.carry;
+        const parsed = readFrames(chunk);
 
         if (parsed.error) {
           socket.destroy();
@@ -878,7 +874,6 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       pendingMemberRequests: new Map(),
       childListenersAttached: false,
       reconnectInfo: { sessionId: session.sessionId },
-      socketCarry: Buffer.alloc(0),
       explicitClose: false,
       attachGeneration: 0,
     };

@@ -280,6 +280,12 @@ test("native results distinguish silent empty from unavailable and unsafe access
   assert.match(parseBackendFrames(frame(emptyWorkspace.subarray(0, 8))).error, /truncated/);
   emptyWorkspace.writeUInt32LE(1001, 1);
   assert.match(parseBackendFrames(frame(emptyWorkspace)).error, /oversized workspace list/);
+  emptyWorkspace.writeUInt32LE(0, 1);
+  emptyWorkspace.writeUInt32LE(10001, 5);
+  assert.match(parseBackendFrames(frame(emptyWorkspace)).error, /oversized workspace list/);
+  const oversizedMembers = Buffer.alloc(1024 * 1024 + 1);
+  oversizedMembers[0] = 1;
+  assert.match(parseBackendFrames(frame(oversizedMembers)).error, /invalid member inspection result/);
   const property = classFrame(0);
   property[property.length - 2] = 2;
   assert.deepEqual(parseBackendFrames(frame(property)).events[0].result.kinds, [2, 0]);

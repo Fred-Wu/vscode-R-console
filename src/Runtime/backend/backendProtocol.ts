@@ -3,6 +3,7 @@ import type { WorkspaceData } from "../VSCR/types";
 const FRAME_HEADER_LEN = 12;
 export const BACKEND_PROTOCOL_VERSION = 4;
 export const MAX_BACKEND_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_WORKSPACE_BINDINGS = 10_000;
 
 export class BackendProtocolVersionError extends Error {
   constructor(version: unknown) {
@@ -321,9 +322,9 @@ function parseWorkspace(payload: Buffer): WorkspaceData {
     offset = item.offset;
     return item.value;
   };
-  const list = () => {
+  const list = (limit = 1000) => {
     const count = parseU32(payload, offset);
-    if (count > 1000) throw new Error("oversized workspace list");
+    if (count > limit) throw new Error("oversized workspace list");
     offset += 4;
     return Array.from({ length: count }, read);
   };
@@ -332,12 +333,12 @@ function parseWorkspace(payload: Buffer): WorkspaceData {
     return Number(text);
   };
   const search = list();
-  const loaded_namespaces = list();
+  const loaded_namespaces = list(MAX_WORKSPACE_BINDINGS);
   const globalenv: WorkspaceData["globalenv"] = Object.create(null);
   let count = 0;
   while (offset < payload.length) {
     const name = read(), type = read(), size = read(), signature = read();
-    if (++count > 1000 || !name || !type || Object.hasOwn(globalenv, name)) throw new Error("invalid workspace item");
+    if (++count > MAX_WORKSPACE_BINDINGS || !name || !type || Object.hasOwn(globalenv, name)) throw new Error("invalid workspace item");
     const classes = list(), names = list(), slots = list(), dim = list().map(number);
     const length = size ? number(size) : undefined;
     if (!classes.length) {
@@ -440,11 +441,12 @@ function parseControlFrame(
     case FrameKind.OutputFlush:
       return { type: "output-flush" };
     case FrameKind.MemberNamesResult: {
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 16 || (payload[0] === 15 && payload.length < 10)) {
-        throw new Error("invalid member inspection result");
-      }
+      // Whole-workspace snapshots use the frame limit checked by parseBackendFrames.
       if (payload[0] === 16) {
         return { type: "member-names-result", requestId, result: { status: "workspace", data: parseWorkspace(payload) } };
+      }
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 15 || (payload[0] === 15 && payload.length < 10)) {
+        throw new Error("invalid member inspection result");
       }
       if (payload[0] === 11) {
         if (parseU32(payload, 1) > 128) throw new Error("too many inspected arguments");
@@ -620,6 +622,30 @@ function createFrame(kind: number, requestId: number, payload: Buffer): Buffer {
   frame.writeUInt32LE(requestId, 8);
   payload.copy(frame, FRAME_HEADER_LEN);
   return frame;
+}
+
+// Keep fragments on the owning socket. A workspace frame can span hundreds
+// of reads. Join them once the validated frame length has arrived.
+export function createBackendFrameReader() {
+  let fragments: Buffer[] = [];
+  let received = 0;
+  let required = 0;
+  return (chunk: Buffer): Omit<BackendFrameParseResult, "carry"> => {
+    if (received) {
+      fragments.push(chunk);
+      received += chunk.length;
+      if (received < required) return { events: [], output: [] };
+      chunk = Buffer.concat(fragments, received);
+      fragments = [];
+    }
+    const { carry, ...result } = parseBackendFrames(chunk);
+    received = carry.length;
+    if (received) {
+      fragments.push(carry);
+      required = received < FRAME_HEADER_LEN ? FRAME_HEADER_LEN : FRAME_HEADER_LEN + carry.readUInt32LE(0);
+    }
+    return result;
+  };
 }
 
 export function parseBackendFrames(

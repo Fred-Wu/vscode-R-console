@@ -567,7 +567,7 @@ begins after a request is sent to a ready R session.
 | Detached backend output | 1,000,000 bytes or 4,096 frames | Retains a rolling backlog until a frontend connects. |
 | Session proxy admission | 8 pending clients; 3 seconds to send attach | Bounds incomplete attachments. Active sessions are replaced only after an attach message, independently of these resource guards. |
 | Session proxy messages | 16 MiB per JSON line | Bounds a complete message. Forwarding follows writable stream backpressure. |
-| Guarded workspace snapshot | 1 MiB per result, 1,000 bindings per environment and 1,000 names per list | Shares the native inspection deadline. Concurrent workspace reads share one request. |
+| Guarded workspace snapshot | 16 MiB per binary result, 10,000 bindings each for the global environment and namespace registry, 1,000 names per list | Shares the native inspection deadline. Concurrent workspace reads share one request. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
 | Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
 | Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |

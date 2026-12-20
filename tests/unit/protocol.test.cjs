@@ -37,6 +37,26 @@ test("backend frames survive every socket split boundary", () => {
   }
 });
 
+test("a socket reassembles large fragmented frames and preserves surrounding frames", () => {
+  const read = protocol.createBackendFrameReader();
+  const body = Buffer.alloc(2 * 1024 * 1024, 65);
+  const bytes = Buffer.concat([frame(4, Buffer.from([0])), frame(8, Buffer.concat([Buffer.from([0]), body])),
+    frame(11, Buffer.from([2, 0, 0, 0]), 42)]);
+  let offset = 17; // The prompt and four bytes of the next frame header.
+  const first = read(bytes.subarray(0, offset));
+  assert.deepEqual(first.events, [{ type: "prompt", kind: "main" }]);
+  for (; offset < bytes.length - 4096; offset += 4096) {
+    assert.deepEqual(read(bytes.subarray(offset, offset + 4096)), { events: [], output: [] });
+  }
+  const end = read(bytes.subarray(offset));
+  assert.deepEqual(end.output, [{ stream: "stdout", data: body }]);
+  assert.deepEqual(end.events, [{ type: "parse-status-result", requestId: 42, status: 2 }]);
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(protocol.MAX_BACKEND_FRAME_BYTES + 1);
+  read(header.subarray(0, 5));
+  assert.match(read(header.subarray(5)).error, /size limit/);
+});
+
 test("invalid frames report errors; incomplete frames remain buffered", () => {
   assert.match(protocol.parseBackendFrames(frame(65535, Buffer.alloc(0))).error, /Unknown/);
   assert.match(protocol.parseBackendFrames(frame(4, Buffer.alloc(0))).error, /Invalid/);
@@ -68,7 +88,7 @@ test("outbound commands enforce Rust's 16 MiB payload limit using UTF-8 bytes", 
   const fs = require("node:fs");
   const path = require("node:path");
   const rust = fs.readFileSync(path.join(__dirname, "../../sidecar/pty-host/src/protocol.rs"), "utf8");
-  const rustLimit = /const MAX_INPUT_FRAME_BYTES: usize = 16 \* 1024 \* 1024;/;
+  const rustLimit = /const MAX_FRAME_BYTES: usize = 16 \* 1024 \* 1024;/;
   assert.match(rust, rustLimit, "Rust and TypeScript must have matching frame limits");
   const max = protocol.MAX_BACKEND_FRAME_BYTES;
   assert.equal(max, 16 * 1024 * 1024);
