@@ -35,12 +35,11 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
     const snapshot = await inspect(".GlobalEnv", "workspace");
     assert.equal(snapshot.status, "workspace", output);
     assert.ok(snapshot.data.search.includes("package:base"));
-    assert.ok(snapshot.data.loaded_namespaces.includes("base"));
     const globals = snapshot.data.globalenv;
     assert.equal(globals.report.type, "promise");
     assert.equal(globals.meter.type, "active_binding");
     assert.deepEqual(globals.obj.names, ["field"]);
-    assert.deepEqual(globals.frame.dim, [3, 2]);
+    assert.deepEqual(globals.frame.class, ["data.frame"]);
     assert.deepEqual(globals.frame.names, ["x", "y"]);
     assert.match(globals.fn.str, /^function\(.*choice.*red.*green/);
     assert.equal(globals.__proto__.type, "double");
@@ -166,8 +165,12 @@ test("qualified and returned S3 fallbacks preserve dispatch, exact reads and sha
   ].join("; "));
   const snapshot = await inspect(".GlobalEnv", "workspace");
   const method = tail => '`$.view` <- function(x, name) if (name %in% names(api)) api[[name]] else ' + tail;
-  for (const tail of ["base::NextMethod()", "return(NextMethod())", '{ return(base::NextMethod("$")) }',
-    "unclass(x)[[name]]", "return(base::unclass(x)[[name]])"]) {
+  const tails = ["base::NextMethod()", "return(NextMethod())", '{ return(base::NextMethod("$")) }',
+    'NextMethod(generic = "$")', 'base::NextMethod(generic = "$")',
+    ".subset2(x, name)", "base::.subset2(x, name, exact = TRUE)", ".subset2(x, exact = TRUE, name)",
+    "x[[name, exact = TRUE]]", "unclass(x)[[exact = TRUE, name]]",
+    "unclass(x)[[name]]", "unclass(x)[[name, exact = TRUE]]", "return(base::unclass(x)[[name]])"];
+  for (const tail of tails) {
     if (tail === "return(NextMethod())") await submit("rm(NextMethod)");
     await submit(method(tail));
     for (const root of ["obj", "box$obj"]) {
@@ -179,19 +182,41 @@ test("qualified and returned S3 fallbacks preserve dispatch, exact reads and sha
       assert.deepEqual((await inspect(root + "$run", "arguments")).names, ["public"], tail);
       assert.deepEqual((await inspect(root + "$child$go", "arguments")).names, ["arg"], tail);
       assert.equal((await inspect(root + "$chi$go", "arguments")).status,
-        tail.includes("unclass") ? "suppressed" : "arguments", tail);
+        tail.includes("NextMethod") ? "arguments" : "suppressed", tail);
     }
     await submit('stopifnot(obj$public_field == 42L, obj$extra == 2, identical(obj$run, api$run), hits == 0L); cat("CHECKED\\n")');
   }
-  assert.equal(output.match(/CHECKED/g)?.length, 5, output);
+  assert.equal(output.match(/CHECKED/g)?.length, tails.length, output);
+  await submit('`[[.view` <- function(...) { hits <<- hits + 1L; NULL }');
+  for (const tail of ["x[[name, exact = TRUE]]", "unclass(x)[[name, exact = FALSE]]",
+    ".subset2(x, name, exact = { hits <<- hits + 1L; TRUE })", ".subset2(x, toupper(name))",
+    'NextMethod(generic = { hits <<- hits + 1L; "$" })', 'NextMethod(generic = "$", object = api)']) {
+    await submit(method(tail));
+    assert.deepEqual((await inspect("obj")).names, ["extra", "run"], tail);
+    assert.equal((await inspect("obj$child")).reason, "unsafe-dispatch", tail);
+  }
+  for (const tail of [".subset2(x, name)", "unclass(x)[[name, exact = TRUE]]"]) {
+    await submit(method(tail));
+    assert.deepEqual((await inspect("obj$child$go", "arguments")).names, ["arg"], tail);
+  }
+  await submit('rm("[[.view")');
   await submit('class(obj) <- c("view", "parent"); `$.parent` <- function(x, name) { hits <<- hits + 1L; NULL }');
   await submit(method("base::NextMethod()"));
   assert.deepEqual((await inspect("obj")).names, ["extra", "run"]);
   await submit(method("unclass(x)[[name]]"));
   assert.deepEqual((await inspect("obj$child$go", "arguments")).names, ["arg"]);
   await submit('rm("$.parent"); methods_env <- list2env(api, parent = emptyenv())');
+  await submit('env <- new.env(); class(env) <- "view"; env$child <- obj; ' +
+    'delayedAssign("late", { hits <<- hits + 1L; NULL }, assign.env = env); ' +
+    'makeActiveBinding("active", function() { hits <<- hits + 1L; NULL }, env)');
+  await submit(method(".subset2(x, name)"));
+  assert.deepEqual((await inspect("env")).names, ["extra", "run", "active", "child", "late"]);
+  assert.deepEqual((await inspect("env$child$run", "arguments")).names, ["public"]);
+  assert.equal((await inspect("env$active")).reason, "active-binding");
+  assert.equal((await inspect("env$late")).reason, "deferred-binding");
   for (const [masked, tail] of [["::", "base::NextMethod()"], ["return", "return(NextMethod())"],
-    ["unclass", "unclass(x)[[name]]"], ["[[", "unclass(x)[[name]]"]]) {
+    ["NextMethod", 'NextMethod(generic = "$")'], [".subset2", ".subset2(x, name)"],
+    ["unclass", "unclass(x)[[name]]"], ["[[", "unclass(x)[[name, exact = TRUE]]"]]) {
     await submit('`$.view` <- local({ `' + masked + '` <- function(...) { hits <<- hits + 1L; NULL }; ' +
       'function(x, name) if (name %in% ls(methods_env)) get(name, methods_env) else ' + tail + ' })');
     assert.deepEqual((await inspect("obj")).names, ["extra", "run"], masked);
@@ -221,7 +246,6 @@ test("oversized workspaces drop old globals and retain package metadata and dire
   const large = await snapshot();
   assert.deepEqual(Object.keys(large.globalenv), []);
   assert.deepEqual(large.search, before.search);
-  assert.ok(large.loaded_namespaces.includes("base"));
   assert.equal((await inspect("priorReport")).status, "missing");
   assert.deepEqual((await inspect("latestReport")).names, ["field"]);
   assert.equal((await inspect(".GlobalEnv")).status, "unavailable");
@@ -230,35 +254,6 @@ test("oversized workspaces drop old globals and retain package metadata and dire
   assert.deepEqual(after.globalenv.latestReport.names, ["field"]);
   assert.equal(after.globalenv.cold.type, "promise");
   assert.doesNotMatch(output, /FORCED/);
-});
-
-test("workspace lengths follow stored POSIXlt components without dispatching length methods", async t => {
-  let output = "";
-  const { submit, inspect } = await startInspector(t, text => { output += text; });
-  await submit([
-    'hits <- 0L',
-    'single <- as.POSIXlt(Sys.time())',
-    'many <- as.POSIXlt(Sys.time() + 1:25)',
-    'empty <- as.POSIXlt(character())',
-    'custom <- structure(list(first = 1, second = 2), class = "custom")',
-    'length.custom <- function(x) { hits <<- hits + 1L; 99L }',
-    'stopifnot(length(single) == 1L, length(many) == 25L, length(empty) == 0L)',
-    'cat("DATES_OK\\n")',
-  ].join("; "));
-  assert.match(output, /DATES_OK/);
-  const globals = (await inspect(".GlobalEnv", "workspace")).data.globalenv;
-  for (const [name, size] of [["single", 1], ["many", 25], ["empty", 0]]) {
-    assert.equal(globals[name].length, size);
-    assert.equal(globals[name].str, "POSIXlt, length " + size);
-    assert.ok(globals[name].names.includes("year"));
-    assert.equal(globals[name].has_children, false);
-  }
-  assert.equal(globals.custom.length, undefined);
-  assert.deepEqual(globals.custom.names, ["first", "second"]);
-  await submit('length.POSIXlt <- length.custom');
-  assert.equal((await inspect(".GlobalEnv", "workspace")).data.globalenv.single.length, undefined);
-  await submit('stopifnot(hits == 0L, length(single) == 99L, hits == 1L); cat("LENGTH_OK\\n")');
-  assert.match(output, /LENGTH_OK/);
 });
 
 test("wide workspaces publish current console symbols even when column metadata is too expensive", async t => {
@@ -294,7 +289,7 @@ test("wide workspaces publish current console symbols even when column metadata 
   const previews = Object.values(data.globalenv).filter(item => item.names);
   assert.ok(previews.length * 1000 <= 65536);
   assert.ok(previews.every(item => item.names.length === 1000));
-  assert.deepEqual(data.globalenv.tbl.dim, [2, 1000]);
+  assert.deepEqual(data.globalenv.tbl.class, ["data.frame"]);
   assert.equal(data.globalenv.tbl.names, undefined);
   assert.equal((await inspect("tbl")).names[999], "V1000");
   await submit([
@@ -585,7 +580,9 @@ test("class-aware completion follows live accessors and local overrides without 
   }
 });
 
-test("real embedded R completion inspects nested storage without running user code", { timeout: 60000 }, async t => {
+// This test starts two language servers and compiles the native callback fixture.
+// The compiler alone has a 60-second allowance. Keep individual query deadlines.
+test("real embedded R completion inspects nested storage without running user code", { timeout: 120000 }, async t => {
   let output = "";
   const { root, cwd, rPath, env, backend, session, submit, until } =
     await startInspector(t, text => { output += text; });
@@ -798,7 +795,6 @@ test("real embedded R completion inspects nested storage without running user co
     { cwd, env, encoding: "utf8", timeout: 60000 });
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);
   await submit('alt_body <- function() NULL; body(alt_body) <- substitute(list(alpha = VALUE), list(VALUE = alt_index)); alt_default <- function(x) list(alpha = 1); formals(alt_default) <- list(x = alt_index); alt_string <- function() NULL; body(alt_string) <- substitute(list(alpha = VALUE), list(VALUE = attr(native_safety$names, "names"))); .Call("member_safety_reset")');
-  await submit('alt_date <- unclass(as.POSIXlt(Sys.time())); alt_date$min <- alt_index; class(alt_date) <- c("POSIXlt", "POSIXt"); .Call("member_safety_reset")');
   for (const name of ["alt_body", "alt_default", "alt_string"]) {
     assert.deepEqual(await inspect(name, [], "source"), { status: "suppressed", reason: "unsafe-altrep" },
       "source inspection rejects embedded ALTREP before length/element callbacks");
@@ -820,9 +816,8 @@ test("real embedded R completion inspects nested storage without running user co
   }
   const snapshot = await inspectTyped(".GlobalEnv", [], "workspace");
   assert.equal(snapshot.status, "workspace");
-  assert.equal(snapshot.data.globalenv.alt_index.length, undefined);
-  assert.equal(snapshot.data.globalenv.alt_date.length, undefined);
-  assert.equal(snapshot.data.globalenv.native_database.length, undefined);
+  assert.equal(snapshot.data.globalenv.alt_index.type, "integer");
+  assert.equal(snapshot.data.globalenv.native_database.type, "environment");
   await submit('cat("NATIVE_SAFETY_COUNTS:", paste(.Call("member_safety_counts"), collapse = ","), "\\n")');
   await until(() => output.includes("NATIVE_SAFETY_COUNTS:"), "native safety counters");
   assert.match(output, /NATIVE_SAFETY_COUNTS:\s*0,0,0,0,0/,
@@ -1420,7 +1415,7 @@ test("real embedded R completion inspects nested storage without running user co
   }
   // Safe slices retain R's receiver semantics through literal, stored and
   // repeated selectors. Check the native result and the frontend merge without
-  // sess metadata, so cached top-level columns cannot conceal a regression.
+  // a workspace snapshot so cached top-level columns cannot conceal a regression.
   await submit('slice_frames <- list(frame = slice_df); slice_expr <- expression(inner = stop("must not evaluate"), other = 2); slice_expr_name <- "inner"; stopifnot(identical(class(slice_df[1][1]), "data.frame"), identical(slice_df[1][, j = "alpha"], slice_df$alpha), identical(names(slice_expr[1]), "inner"), identical(slice_expr[1]$inner, quote(stop("must not evaluate")))); cat("SLICE_SEMANTICS_VERIFIED\\n")');
   assert.match(output, /SLICE_SEMANTICS_VERIFIED/);
   for (const receiver of ["slice_df[1]", 'slice_df["alpha"]', "slice_df[slice_name]",

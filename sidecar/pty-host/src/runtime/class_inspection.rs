@@ -526,6 +526,23 @@ impl Native {
         Some((symbol, true))
     }
 
+    // Both primitives default to exact key matching. Only .subset2 bypasses
+    // dispatch on a classed table. Never evaluate an index or exact argument.
+    unsafe fn exact_index(&self, scope: Sexp, read: Sexp, key: Sexp) -> Option<(Sexp, bool)> {
+        for op in ["[[", ".subset2"] {
+            let [table, index] = if let Some(args) = self.base_call(scope, read, op, [""; 2]) {
+                args
+            } else if let Some([table, index, exact]) = self.base_call(scope, read, op, ["", "", "exact"])
+                .or_else(|| self.base_call(scope, read, op, ["", "exact", ""])
+                    .map(|[table, exact, index]| [table, index, exact])) {
+                if !self.logical_literal(exact, true) { return None; }
+                [table, index]
+            } else { continue; };
+            return (index == key).then_some((table, op == ".subset2"));
+        }
+        None
+    }
+
     unsafe fn lookup_storage(&self, value: Sexp, scope: Sexp, object: Sexp, key: Sexp,
         aliases: &[(Sexp, Sexp)], symbol: Sexp) -> Option<Sexp> {
         if symbol == key || alias_value(aliases, symbol) != symbol { return None; }
@@ -551,7 +568,9 @@ impl Native {
         for _ in sources.len()..MAX_DEPTH {
             branch = self.tail_expression(scope, branch)?;
             if self.base_call(scope, branch, "NextMethod", []).is_some() ||
-                self.base_call(scope, branch, "NextMethod", [""]).is_some_and(|[op]| self.scalar_text(op).as_deref() == Some("$")) {
+                self.base_call(scope, branch, "NextMethod", [""])
+                    .or_else(|| self.base_call(scope, branch, "NextMethod", ["generic"]))
+                    .is_some_and(|[op]| self.scalar_text(op).as_deref() == Some("$")) {
                 return Some(());
             }
             let (test, read, next) = if let Some([test, yes, no]) = self.call(branch, "if", [""; 3]) {
@@ -560,6 +579,7 @@ impl Native {
                 (Some(test), yes, None)
             } else { (None, branch, None) };
             let read = self.lookup_read(scope, object, key, read);
+            let indexed = read.and_then(|expr| self.exact_index(scope, expr, key));
             let (symbol, include_hidden, names) = if let Some(test) = test {
                 if self.base_bindings(scope, &["if", "%in%"]).is_none() { break; }
                 let Some([needle, set]) = self.call(test, "%in%", [""; 2]) else { break; };
@@ -575,7 +595,7 @@ impl Native {
                 } else { break; }
             } else {
                 let Some(read) = read else { break; };
-                if let Some([table, _]) = self.call(read, "[[", [""; 2]) {
+                if let Some((table, _)) = indexed {
                     (table, true, false)
                 } else if let Some([_, table, _]) = self.call(read, "get", ["", "envir", "inherits"]) {
                     (table, true, false)
@@ -589,7 +609,15 @@ impl Native {
                     (!unclassed && !self.ordinary_s3_dispatch(scope, storage, "names", false).ok()?) { break; }
             } else if test.is_some() && ((self.type_of)(storage) != ENV ||
                 self.base_bindings(scope, &["ls"]).is_none()) { break; }
-            let direct = read.is_some_and(|read| self.direct_read(storage, scope, read, symbol, key, test.is_some()));
+            let direct = if let Some((table, bypass)) = indexed {
+                self.table_symbol(scope, table).is_some_and(|(target, unclassed)| {
+                    if target != symbol || (self.is_s4)(storage) != 0 { return false; }
+                    if unclassed { return (self.type_of)(storage) == VECTOR; }
+                    bypass || self.ordinary_s3_dispatch(scope, storage, "[[", false).unwrap_or(false)
+                })
+            } else {
+                read.is_some_and(|read| self.direct_get(storage, scope, read, symbol, key, test.is_some()))
+            };
             if !direct && test.is_none() { break; }
             sources.push(Source::Table { storage, include_hidden, direct });
             let Some(no) = next else { break; };
@@ -598,14 +626,8 @@ impl Native {
         None
     }
 
-    unsafe fn direct_read(&self, value: Sexp, scope: Sexp, getter: Sexp, object: Sexp,
+    unsafe fn direct_get(&self, value: Sexp, scope: Sexp, getter: Sexp, object: Sexp,
         key: Sexp, known_local: bool) -> bool {
-        if let Some([table, index]) = self.call(getter, "[[", [""; 2]) {
-            let Some((symbol, unclassed)) = self.table_symbol(scope, table) else { return false; };
-            if symbol != object || index != key || self.base_bindings(scope, &["[["]).is_none() { return false; }
-            if unclassed { return (self.type_of)(value) == VECTOR && (self.is_s4)(value) == 0; }
-            return self.ordinary_s3_dispatch(scope, value, "[[", false).unwrap_or(false);
-        }
         (self.type_of)(value) == ENV &&
             ((known_local && self.call(getter, "get", [""; 2]) == Some([key, object])) ||
             self.call(getter, "get", ["", "envir", "inherits"]).is_some_and(|[name, env, inherits]|

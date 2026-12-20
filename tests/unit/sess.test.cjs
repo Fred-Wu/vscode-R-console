@@ -11,7 +11,7 @@ const { runPowerShell } = require("../helpers/run-powershell.cjs");
 const runtimeHostPath = path.resolve(__dirname, "../../bundled/bin/R_CONSOLE_HOST.exe");
 
 const windows = process.platform === "win32";
-const workspace = { revision: 1, search: [".GlobalEnv"], loaded_namespaces: ["base"], globalenv: {} };
+const workspace = { revision: 1, search: [".GlobalEnv"], globalenv: {} };
 const attach = { jsonrpc: "2.0", method: "attach", params: {
   protocol_version: 1, session_id: "stable-r-session", host: "test-host",
   sess_version: "0.1.0", pid: 123, tempdir: "/tmp/R", wd: "/workspace",
@@ -1016,38 +1016,44 @@ for (const timing of ['return while R runs', 'prompt before return', 'waiting fo
   });
 }
 
-test("proxy forwards protocol 2 attach metadata and caches workspace without inspecting members", { timeout: 10000 }, async (t) => {
+test("proxy forwards workspace RPC unchanged and refreshes console completion independently", { timeout: 10000 }, async t => {
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
-  proxy.setWorkspaceDataListener(undefined, async () => workspace);
   t.after(() => proxy.dispose());
-
-  const endpoint = await proxy.start();
-  const r = await connectR(t, endpoint);
+  let reads = 0;
+  let snapshot = workspace;
+  proxy.setWorkspaceDataListener(undefined, async () => { reads++; return snapshot; });
+  const r = await connectR(t, await proxy.start());
   send(r.socket, attachV2);
-  await waitFor(() =>
-    proxy.getSessionId() === attachV2.params.session_id &&
-    server.messages.some((message) => message.method === "attach") &&
-    proxy.getWorkspaceData()
-  );
+  await waitFor(() => proxy.getWorkspaceData() && server.messages.length);
+  assert.equal(proxy.getSessionId(), attachV2.params.session_id);
+  assert.deepEqual(server.messages, [attachV2]);
+  assert.deepEqual(proxy.getWorkspaceData(), workspace);
+  assert.deepEqual(r.messages, []);
 
-  assert.deepEqual(
-    server.messages.find((message) => message.method === "attach"),
-    attachV2
-  );
+  const request = { jsonrpc: "2.0", id: 0, method: "workspace", params: { revision: 1, extra: true } };
+  send(server.sockets[0], request);
+  await waitFor(() => r.messages.length);
+  assert.deepEqual(r.messages, [request]);
+  assert.deepEqual(server.messages, [attachV2]);
+  const reply = { jsonrpc: "2.0", id: 0, result: { revision: 7, globalenv: { remote: {} } } };
+  send(r.socket, reply);
+  await waitFor(() => server.messages.length === 2);
+  assert.deepEqual(server.messages[1], reply);
+  assert.equal(reads, 1);
   assert.deepEqual(proxy.getWorkspaceData(), workspace);
 
-  send(server.sockets[0], { jsonrpc: "2.0", id: 0, method: "workspace", params: {} });
-  await waitFor(() => server.messages.some(message => message.id === 0));
-  assert.deepEqual(server.messages.find(message => message.id === 0).result, workspace);
-  send(server.sockets[0], { jsonrpc: "2.0", id: 1, method: "workspace", params: { revision: 1 } });
-  await waitFor(() => server.messages.some(message => message.id === 1));
-  assert.deepEqual(server.messages.find(message => message.id === 1).result, { revision: 1, unchanged: true });
-  assert.ok(!r.messages.some(message =>
-    message.method === "workspace" || message.method === "hover" || message.method === "workspace_children"),
-    "completion must not initiate live sess inspection");
-
+  const update = { jsonrpc: "2.0", method: "workspace_updated" };
+  snapshot = { ...workspace, globalenv: { local: {} } };
+  send(r.socket, update);
+  await waitFor(() => server.messages.length === 3 && proxy.getWorkspaceData()?.revision === 2);
+  send(r.socket, update);
+  await waitFor(() => server.messages.length === 4);
+  assert.deepEqual(server.messages.slice(2), [update, update]);
+  assert.equal(reads, 3);
+  assert.deepEqual(proxy.getWorkspaceData(), { ...snapshot, revision: 2 });
+  assert.deepEqual(r.messages, [request]);
 });
 
 test("proxy replacement survives old socket close, forwards Unicode, and propagates upstream disconnect", { timeout: 10000 }, async (t) => {
@@ -1107,11 +1113,16 @@ test("unavailable workspace inspection never falls back to a sess read", async t
   const r = await connectR(t, await proxy.start());
   send(r.socket, attach);
   await waitFor(() => server.messages.length);
-  send(server.sockets[0], { jsonrpc: "2.0", id: "poll", method: "workspace", params: {} });
-  await waitFor(() => server.messages.some(message => message.id === "poll"));
-  assert.deepEqual(server.messages.find(message => message.id === "poll").result,
-    { search: [], loaded_namespaces: [], globalenv: {} });
   assert.deepEqual(r.messages, []);
+  const request = { jsonrpc: "2.0", id: "poll", method: "workspace", params: {} };
+  send(server.sockets[0], request);
+  await waitFor(() => r.messages.length);
+  assert.deepEqual(r.messages, [request]);
+  const reply = { jsonrpc: "2.0", id: "poll", error: { code: -32603, message: "unavailable" } };
+  send(r.socket, reply);
+  await waitFor(() => server.messages.length === 2);
+  assert.deepEqual(server.messages[1], reply);
+  assert.equal(proxy.getWorkspaceData(), undefined);
 });
 
 test("late workspace responses cannot restore a disconnected session", async () => {
@@ -1123,7 +1134,7 @@ test("late workspace responses cannot restore a disconnected session", async () 
   proxy.setWorkspaceDataListener(undefined, () => new Promise(resolve => { completeWorkspace = resolve; }));
   const pending = proxy.requestWorkspace();
   proxy.dispose();
-  completeWorkspace({ search: [".GlobalEnv"], loaded_namespaces: [], globalenv: {} });
+  completeWorkspace({ search: [".GlobalEnv"], globalenv: {} });
   await pending;
   assert.equal(proxy.getWorkspaceData(), undefined);
 });
@@ -1135,7 +1146,7 @@ test("sess proxy accepts multiple bounded JSON-RPC messages in one chunk", () =>
   const line = "x".repeat(9 * 1024 * 1024);
   let handled = 0;
   const remaining = proxy.forwardLines("", `${line}\n${line}\n`,
-    () => { handled++; return false; }, undefined);
+    { write() { handled++; return true; } }, {});
   assert.equal(remaining, "");
   assert.equal(handled, 2, "the limit must apply per message, not to the whole batch");
 });
@@ -1148,7 +1159,7 @@ test("sess proxy closes sockets before unbounded JSON lines accumulate", () => {
   proxy.rSocket = connections[0];
   proxy.upstreamSocket = connections[1];
   const remainder = proxy.forwardLines("x".repeat(16 * 1024 * 1024),
-    Buffer.from("b"), () => true, connections[1]);
+    Buffer.from("b"), connections[1], connections[0]);
   assert.equal(remainder, "");
   assert.ok(connections.every((socket) => socket.destroyed));
 });
@@ -1217,8 +1228,8 @@ test("sess proxy retains the rest of a batch when a write applies backpressure",
   const source = { pause() { pauses++; } };
   const lines = [1, 2, 3].map((index) => `${JSON.stringify({ method: "test", index })}\n`);
   const handled = [];
-  const handle = (line) => { handled.push(JSON.parse(line).index); return true; };
-  let remaining = proxy.forwardLines("", lines.join("") + '{"partial":', handle, target, source);
+  const handle = (line) => { handled.push(JSON.parse(line).index); };
+  let remaining = proxy.forwardLines("", lines.join("") + '{"partial":', target, source, handle);
   for (let index = 0; index < lines.length; index++) {
     assert.equal(target.writableLength, Buffer.byteLength(lines[index]));
     assert.deepEqual(handled, [1, 2, 3].slice(0, index + 1));
@@ -1226,7 +1237,7 @@ test("sess proxy retains the rest of a batch when a write applies backpressure",
     const drained = once(target, "drain");
     release();
     await drained;
-    remaining = proxy.forwardLines(remaining, "", handle, target, source);
+    remaining = proxy.forwardLines(remaining, "", target, source, handle);
   }
   assert.deepEqual(written, lines);
   assert.ok(pauses >= 3);

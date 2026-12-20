@@ -328,37 +328,23 @@ function parseWorkspace(payload: Buffer): WorkspaceData {
     offset += 4;
     return Array.from({ length: count }, read);
   };
-  const number = (text: string) => {
-    if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) throw new Error("invalid workspace size");
-    return Number(text);
-  };
   const search = list();
-  const loaded_namespaces = list(MAX_WORKSPACE_BINDINGS);
+  // Older protocol 4 hosts include namespaces, length and dimensions.
+  list(MAX_WORKSPACE_BINDINGS);
   const globalenv: WorkspaceData["globalenv"] = Object.create(null);
   let count = 0;
   while (offset < payload.length) {
-    const name = read(), type = read(), size = read(), signature = read();
+    const name = read(), type = read();
+    read();
     if (++count > MAX_WORKSPACE_BINDINGS || !name || !type || Object.hasOwn(globalenv, name)) throw new Error("invalid workspace item");
-    const classes = list(), names = list(), slots = list(), dim = list().map(number);
-    const length = size ? number(size) : undefined;
-    if (!classes.length) {
-      if (dim.length === 2) classes.push("matrix", "array");
-      else if (dim.length) classes.push("array");
-      else classes.push(["closure", "builtin", "special"].includes(type) ? "function" :
-        type === "double" ? "numeric" : type);
-    }
-    const label = classes[0];
-    const str = signature || (type === "active_binding" ? "(active-binding)" :
-      type === "promise" ? "(unevaluated)" : dim.length ? `${label}: ${dim.join(" x ")}` :
-      type === "environment" ? "<environment>" : length === undefined ? label : `${label}, length ${length}`);
+    const signature = read(), classes = list(), names = list(), slots = list();
+    list();
     globalenv[name] = {
-      type, class: classes, str, ...(length !== undefined ? { length } : {}),
-      ...(names.length ? { names } : {}), ...(slots.length ? { slots } : {}), ...(dim.length ? { dim } : {}),
-      has_children: slots.length > 0 || (["environment", "list", "pairlist"].includes(type) &&
-        !classes.includes("POSIXlt") && length !== 0),
+      type, class: classes, str: signature,
+      ...(names.length ? { names } : {}), ...(slots.length ? { slots } : {}),
     };
   }
-  return { search, loaded_namespaces, globalenv };
+  return { search, globalenv };
 }
 
 function parseDialogRequest(payload: Buffer): BackendDialogRequest {

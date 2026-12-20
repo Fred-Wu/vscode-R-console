@@ -593,8 +593,7 @@ export class RTermLang {
     if (this.disposed || !data) return false;
     this.cachedSessionData = data;
 
-    // The proxy keeps the revision stable across unchanged workspace polls.
-    // Avoid cancelling suggestions on every ordinary completion-time poll.
+    // The proxy keeps the revision stable across unchanged completion snapshots.
     if (typeof data.revision === "number" && data.revision !== this.workspaceRevision) {
       this.workspaceRevision = data.revision;
       this.cancelCompletion();

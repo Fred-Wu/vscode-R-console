@@ -29,7 +29,7 @@ export async function collectCompletionEntries(
   const memberArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
   // The bracket inspector starts independently of LSP startup. Its confirmed
-  // receiver class is authoritative when sess workspace metadata is missing;
+  // receiver class is authoritative when cached workspace metadata is missing;
   // only await the bounded prefetched result on the final LSP-enriched pass.
   const prefetchedResult = context.kind === "bracket" && prefetchedBracketMembers
     ? await Promise.resolve(prefetchedBracketMembers).catch(() => undefined)

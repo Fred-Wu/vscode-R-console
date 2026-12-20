@@ -797,7 +797,7 @@ mod unix_host {
     fn queue_member_names(request_id: u32, query: MemberQuery) {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
-        // Background watcher polls must never displace an interactive request.
+        // Background workspace refreshes must never displace an interactive request.
         let background = query.target == member_inspection::Target::Workspace;
         let occupied = background && state.pending_commands.iter()
             .any(|command| matches!(command, PendingCommand::MemberNames { .. }));
@@ -2802,7 +2802,7 @@ mod windows_host {
     fn queue_member_names(request_id: u32, query: MemberQuery) {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
-        // Background watcher polls must never displace an interactive request.
+        // Background workspace refreshes must never displace an interactive request.
         let background = query.target == member_inspection::Target::Workspace;
         let occupied = background && state.pending_commands.iter()
             .any(|command| matches!(command, PendingCommand::MemberNames { .. }));

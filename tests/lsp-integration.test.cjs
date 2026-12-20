@@ -262,7 +262,7 @@ test("typing and accepting package functions opens real argument suggestions wit
     delete terminal.applyCompletion;
     terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
     const handle = terminal.lang.handleAutocomplete.bind(terminal.lang);
-    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], loaded_namespaces: [], globalenv: {
+    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], globalenv: {
       df: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.frame'], type: 'list' },
       dt: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.table', 'data.frame'], type: 'list' },
     } }) });
@@ -374,7 +374,7 @@ test("typing and accepting package functions opens real argument suggestions wit
     delete terminal.applyCompletion;
     terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
     const handle = terminal.lang.handleAutocomplete.bind(terminal.lang);
-    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], loaded_namespaces: [], globalenv: {
+    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], globalenv: {
       df: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.frame'], type: 'list' },
       dt: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.table', 'data.frame'], type: 'list' },
     } }) });
@@ -765,7 +765,7 @@ test("accepting a console-defined function opens its live arguments and values",
     f: 'function(`a b`, normal = c("first", "second"), lazy = stop("default evaluated"))',
     my_function: 'function(method = c("fast", "accurate"))',
   });
-  const session = runRJson(setup + 'cat(jsonlite::toJSON(list(search = search(), loaded_namespaces = loadedNamespaces(), globalenv = lapply(mget(c("f", "my_function")), function(fn) list(type = typeof(fn), str = paste(capture.output(str(fn)), collapse="\\n")))), auto_unbox = TRUE))');
+  const session = runRJson(setup + 'cat(jsonlite::toJSON(list(search = search(), globalenv = lapply(mget(c("f", "my_function")), function(fn) list(type = typeof(fn), str = paste(capture.output(str(fn)), collapse="\\n")))), auto_unbox = TRUE))');
   const lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
   lang.updateSessionData(session);
   t.after(() => lang.dispose());

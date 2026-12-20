@@ -123,9 +123,7 @@ export class SessProxy {
     if (directory) void fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
   }
 
-  // Both the watcher and the console refresh automatically. The sess
-  // workspace handler reads env[[name]], which forces delayed bindings.
-  // Use only the guarded reader, including for upstream polling requests.
+  // The console's completion cache is independent of the session RPC stream.
   requestWorkspace(): Promise<WorkspaceData | undefined> {
     if (this.refresh) return this.refresh;
     const socket = this.rSocket;
@@ -134,8 +132,7 @@ export class SessProxy {
     const refresh = read().catch(() => undefined).then(data => {
       if (socket !== this.rSocket || socket.destroyed || this.refresh !== refresh) return undefined;
       if (data) {
-        // Stable revisions let the watcher skip unchanged polls and keep
-        // an open completion list valid while the user is typing.
+        // An unchanged snapshot keeps the user's open completion list valid.
         const next = { ...data, revision: this.revision };
         if (!this.workspaceData || !isDeepStrictEqual(this.workspaceData, next)) {
           next.revision = ++this.revision;
@@ -276,9 +273,9 @@ export class SessProxy {
       this.rBuffer = this.forwardLines(
         this.rBuffer,
         chunk,
-        (line) => this.handleRLine(line),
         upstream,
-        socket
+        socket,
+        (line) => this.handleRLine(line)
       );
     });
     upstream.on("data", (chunk) => {
@@ -288,19 +285,18 @@ export class SessProxy {
       this.upstreamBuffer = this.forwardLines(
         this.upstreamBuffer,
         chunk,
-        (line) => this.handleUpstreamLine(line),
         socket,
         upstream
       );
     });
     upstream.on("drain", () => {
       if (this.rSocket !== socket || socket.destroyed || upstream.destroyed) return;
-      this.rBuffer = this.forwardLines(this.rBuffer, "", (line) => this.handleRLine(line), upstream, socket);
+      this.rBuffer = this.forwardLines(this.rBuffer, "", upstream, socket, (line) => this.handleRLine(line));
       if (!upstream.writableNeedDrain && !upstream.destroyed) socket.resume();
     });
     socket.on("drain", () => {
       if (this.rSocket !== socket || socket.destroyed || upstream.destroyed) return;
-      this.upstreamBuffer = this.forwardLines(this.upstreamBuffer, "", (line) => this.handleUpstreamLine(line), socket, upstream);
+      this.upstreamBuffer = this.forwardLines(this.upstreamBuffer, "", socket, upstream);
       if (!socket.writableNeedDrain && !socket.destroyed) upstream.resume();
     });
 
@@ -324,15 +320,15 @@ export class SessProxy {
     socket.on("error", close);
     upstream.on("close", close);
     upstream.on("error", close);
-    this.rBuffer = this.forwardLines("", initialData, (line) => this.handleRLine(line), upstream, socket);
+    this.rBuffer = this.forwardLines("", initialData, upstream, socket, (line) => this.handleRLine(line));
   }
 
   private forwardLines(
     buffer: string,
     chunk: string | Buffer,
-    handleLine: (line: string) => boolean,
-    target: net.Socket | undefined,
-    source?: net.Socket
+    target: net.Socket,
+    source: net.Socket,
+    observe?: (line: string) => void
   ): string {
     const combined = buffer + chunk.toString();
     const lines = combined.split("\n");
@@ -348,39 +344,28 @@ export class SessProxy {
     for (const rawLine of lines) {
       // Stop processing this batch as well as pausing future data events.
       // The drain handler forwards the untouched remainder before resuming reads.
-      if (target?.writableNeedDrain) {
-        source?.pause();
+      if (target.writableNeedDrain) {
+        source.pause();
         return combined.slice(offset);
       }
       offset += rawLine.length + 1;
-      const line = rawLine.trim();
-      if (!line) {
-        continue;
-      }
-      if (handleLine(line)) {
-        if (!this.writeToSocket(target, `${line}\n`, source)) return "";
+      if (!rawLine.trim()) continue;
+      observe?.(rawLine);
+      if (target.destroyed) return "";
+      try {
+        if (!target.write(`${rawLine}\n`)) source.pause();
+      } catch {
+        this.rSocket?.destroy();
+        this.upstreamSocket?.destroy();
+        return "";
       }
     }
     return carry;
   }
 
-  private writeToSocket(target: net.Socket | undefined, data: string, source?: net.Socket): boolean {
-    if (!target || target.destroyed || target.writableNeedDrain) return false;
-    try {
-      if (!target.write(data)) source?.pause();
-      return true;
-    } catch {
-      this.rSocket?.destroy();
-      this.upstreamSocket?.destroy();
-      return false;
-    }
-  }
-
-  private handleRLine(line: string): boolean {
+  private handleRLine(line: string): void {
     const message = parseJsonObject(line);
-    if (!message) {
-      return true;
-    }
+    if (!message) return;
 
     if (message.method === "attach") {
       const params = message.params;
@@ -395,32 +380,6 @@ export class SessProxy {
     if (message.method === "attach" || message.method === "workspace_updated") {
       void this.requestWorkspace();
     }
-    return true;
-  }
-
-  private handleUpstreamLine(line: string): boolean {
-    const message = parseJsonObject(line);
-    if (message?.method !== "workspace") return true;
-    const upstream = this.upstreamSocket;
-    const id = message.id;
-    if (upstream && (typeof id === "string" || typeof id === "number")) {
-      void this.requestWorkspace().then(snapshot => {
-        const send = () => {
-          if (this.upstreamSocket !== upstream || upstream.destroyed) return;
-          if (upstream.writableNeedDrain) {
-            upstream.once("drain", send);
-            return;
-          }
-          const revision = (message.params as { revision?: unknown } | undefined)?.revision;
-          const result = snapshot && snapshot.revision === revision
-            ? { revision, unchanged: true }
-            : snapshot ?? { search: [], loaded_namespaces: [], globalenv: {} };
-          this.writeToSocket(upstream, `${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`, this.rSocket);
-        };
-        send();
-      });
-    }
-    return false;
   }
 }
 

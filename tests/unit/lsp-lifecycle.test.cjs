@@ -780,7 +780,7 @@ test("cached session state reaches the LSP before its first launch", async () =>
     "../../Language/consoleLspClient": { ConsoleLspClient },
   });
   const lang = new RTermLang({ extensionPath: "", rPath: "R", env: {} });
-  const data = { search: ["package:stats"], globalenv: { f: { type: "closure", str: "function(first)" } }, loaded_namespaces: [] };
+  const data = { search: ["package:stats"], globalenv: { f: { type: "closure", str: "function(first)" } } };
   lang.updateSessionData(data);
   await lang.getCompletionProvider();
   assert.deepEqual(calls, [{ attachedPackages: ["stats"] }],

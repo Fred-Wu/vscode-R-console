@@ -620,7 +620,7 @@ test("completion recognizes member, namespace, argument, and bracket contexts", 
 });
 
 test("cached column completions work without LSP and quote non-syntactic names", async () => {
-  const workspace = { search: [], loaded_namespaces: [], globalenv: { df: { names: ["a b", "alpha"] } } };
+  const workspace = { search: [], globalenv: { df: { names: ["a b", "alpha"] } } };
   for (const [input, expected] of [["df[", '"a b"'], ["df[[", '"a b"'], ['df[["', "a b"]]) {
     const context = completion.getCompletionContext(input, input.length);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined, workspace, []);
@@ -1132,7 +1132,7 @@ test("failed session state sync does not immediately retry the same state", asyn
 });
 
 
-test("namespace-only session changes do not resync the language server", () => {
+test("global-only session changes do not resync the language server", () => {
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
     vscode: {},
     "../../Language/completion": {
@@ -1156,7 +1156,6 @@ test("namespace-only session changes do not resync the language server", () => {
 
   assert.equal(lang.updateSessionData({
     search: [".GlobalEnv", "package:stats", "package:base"],
-    loaded_namespaces: ["base", "stats"],
     globalenv: {},
   }), true);
   assert.deepEqual(states, [{
@@ -1165,14 +1164,12 @@ test("namespace-only session changes do not resync the language server", () => {
 
   assert.equal(lang.updateSessionData({
     search: [".GlobalEnv", "package:stats", "package:base"],
-    loaded_namespaces: ["base", "stats", "methods"],
-    globalenv: {},
+    globalenv: { report: { type: "integer" } },
   }), false);
   assert.equal(states.length, 1);
 
   assert.equal(lang.updateSessionData({
     search: [".GlobalEnv", "package:dplyr", "package:stats", "package:base"],
-    loaded_namespaces: ["base", "stats", "methods", "dplyr"],
     globalenv: {},
   }), true);
   assert.deepEqual(states[1], {
@@ -1622,7 +1619,7 @@ test("session updates synchronize attached packages without supplying library pa
   const lang = new RTermLang({ extensionPath: "", rPath: "R", env: {} });
   const states = [];
   lang.consoleLsp = { syncSessionState: async state => { states.push(state); } };
-  const data = { search: ["package:stats"], loaded_namespaces: [], globalenv: {} };
+  const data = { search: ["package:stats"], globalenv: {} };
   assert.equal(lang.updateSessionData(data), true);
   assert.deepEqual(states, [{ attachedPackages: ["stats"] }]);
   assert.equal(lang.updateSessionData({ ...data }), false);
@@ -1670,7 +1667,7 @@ test("language-server state sync failures do not reject terminal workspace updat
   });
   lang.consoleLsp = { syncSessionState: async () => { throw Error("restart failed"); } };
   assert.equal(lang.updateSessionData({
-    search: [], loaded_namespaces: [], globalenv: {},
+    search: [], globalenv: {},
   }), true);
   await new Promise((resolve) => setImmediate(resolve));
 });

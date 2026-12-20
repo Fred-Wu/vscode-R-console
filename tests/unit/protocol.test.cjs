@@ -57,6 +57,25 @@ test("a socket reassembles large fragmented frames and preserves surrounding fra
   assert.match(read(header.subarray(5)).error, /size limit/);
 });
 
+test("workspace decoding keeps completion data from protocol 4 hosts with extra metadata", () => {
+  const count = n => Buffer.from([n, 0, 0, 0]);
+  const text = s => Buffer.concat([count(s.length), Buffer.from(s)]);
+  const list = (...items) => Buffer.concat([count(items.length), ...items.map(text)]);
+  const payload = Buffer.concat([
+    Buffer.from([16]), list("package:base"), list("base", "stats"),
+    text("df"), text("list"), text("1"), text(""), list("data.frame"), list("field"), list(), list("2", "1"),
+    text("fn"), text("closure"), text("1"), text("function(x)"), list(), list(), list(), list(),
+  ]);
+  const parsed = protocol.parseBackendFrames(frame(26, payload, 12));
+  assert.equal(parsed.error, undefined);
+  const { result } = parsed.events[0];
+  assert.equal(result.status, "workspace");
+  assert.deepEqual(Object.keys(result.data).sort(), ["globalenv", "search"]);
+  assert.deepEqual(result.data.search, ["package:base"]);
+  assert.deepEqual(result.data.globalenv.df, { type: "list", class: ["data.frame"], names: ["field"], str: "" });
+  assert.deepEqual(result.data.globalenv.fn, { type: "closure", class: [], str: "function(x)" });
+});
+
 test("invalid frames report errors; incomplete frames remain buffered", () => {
   assert.match(protocol.parseBackendFrames(frame(65535, Buffer.alloc(0))).error, /Unknown/);
   assert.match(protocol.parseBackendFrames(frame(4, Buffer.alloc(0))).error, /Invalid/);

@@ -119,7 +119,7 @@ test("guarded bracket names merge verified package symbols and method formals wi
   assert.ok(unavailable.some(item => item.label === ".SD" && item.bracketSpecial));
 });
 
-test("bracket metadata comes from guarded inspection even when sess workspace state is unavailable", async () => {
+test("bracket metadata comes from guarded inspection even when the workspace cache is unavailable", async () => {
   const observed = [];
   for (const [input, nativeKind] of [
     ['test[, xtest, key', 'data.table'],

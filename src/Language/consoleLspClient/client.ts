@@ -393,11 +393,10 @@ export class ConsoleLspClient implements CompletionProvider {
           revision === this.packageRevision && runtimeRevision === this.runtimeRevision &&
           this.sessionState === sessionState &&
           this.syncedDocuments.get(projection.document.uri.toString())?.version === documentVersion;
-        // Use the already-published workspace snapshot; completion must not
-        // query sess to resolve or inspect runtime objects.
+        // Completion uses the console's cached snapshot without querying sess.
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
         // A verified native result supplies the actual stored receiver class,
-        // even without a sess workspace snapshot (including nested receivers).
+        // including nested receivers with no cached workspace entry.
         // Without it, only an existing cached top-level binding may contribute.
         // The receiver grammar never evaluates calls, indices or assignments.
         const bracketReceiver = !staticAnalysis && params.rConsoleSubscriptOperator === "[" &&

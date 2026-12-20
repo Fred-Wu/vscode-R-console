@@ -177,10 +177,7 @@ export type RuntimeMemberCompletionRequester = (
 export type GlobalEnvItem = {
   class?: WorkspaceStrings;
   type?: string;
-  length?: number;
   str?: string;
-  size?: number;
-  dim?: number[];
   names?: WorkspaceStrings;
   slots?: WorkspaceStrings;
 };

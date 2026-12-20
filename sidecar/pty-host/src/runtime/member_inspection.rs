@@ -864,7 +864,7 @@ impl Native {
     // search path or S3 registry is not evidence of the installed implementation.
     unsafe fn installed_accessor(&self, class: &str, accessor: &str) -> Result<Option<Sexp>, Suppression> {
         let namespace = match (class, accessor) {
-            ("data.frame", "[" | "[[") | ("POSIXlt", "length") => self.base_namespace,
+            ("data.frame", "[" | "[[") => self.base_namespace,
             ("data.table", "[") => {
                 let Some(value) = self.stored_binding(self.namespace_registry, "data.table")? else {
                     return Ok(None);
