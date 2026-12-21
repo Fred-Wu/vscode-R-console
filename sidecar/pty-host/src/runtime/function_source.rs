@@ -9,7 +9,11 @@ const SOURCE_BYTES: usize = 64 * 1024;
 struct Source {
     text: String,
     remaining: usize,
+    purpose: Purpose,
 }
+
+#[derive(PartialEq)]
+enum Purpose { Projection, Signature }
 
 impl Source {
     fn push(&mut self, text: &str) -> Result<(), Suppression> {
@@ -77,7 +81,7 @@ impl Native {
         let formals = self.formals.ok_or(Suppression::InspectionLimit)?;
         let body = self.body.ok_or(Suppression::InspectionLimit)?;
         (self.protect)(root);
-        let mut source = Source { text: String::new(), remaining: MAX_SCANNED_ENTRIES };
+        let mut source = Source { text: String::new(), remaining: MAX_SCANNED_ENTRIES, purpose: Purpose::Projection };
         self.source_function(formals(root), body(root), 0, &mut source)?;
         (self.unprotect)(1);
         Ok(Inspection::FunctionSource(source.text))
@@ -96,10 +100,42 @@ impl Native {
     }
 
     pub(super) unsafe fn workspace_signature(&self, value: Sexp) -> Option<String> {
-        let mut source = Source { text: String::from("function("), remaining: 256 };
-        self.source_arguments(self.stored_formals(value).ok()?, true, 1, &mut source).ok()?;
-        source.push(")").ok()?;
-        Some(source.text)
+        // Reserve every name before spending any space on optional defaults.
+        // The cells remain reachable through the stored closure or prototype
+        // for this guarded request. Only the finished string leaves R.
+        let mut names = Source { text: String::from("function("), remaining: 0, purpose: Purpose::Signature };
+        let mut cells = Vec::new();
+        self.visit_formals(value, MAX_SCANNED_ENTRIES, |name, cell| {
+            if !cells.is_empty() { names.push(", ")?; }
+            names.quote(&name, '`')?;
+            cells.push((names.text.len(), cell));
+            Ok(())
+        }).ok()?;
+        names.push(")").ok()?;
+        let mut signature = String::with_capacity(names.text.len());
+        let mut default = Source { text: String::new(), remaining: 0, purpose: Purpose::Signature };
+        let mut bytes = SOURCE_BYTES - names.text.len();
+        let mut nodes = MAX_SCANNED_ENTRIES;
+        let mut offset = 0;
+        for (end, cell) in cells {
+            if bytes <= 3 || nodes == 0 || self.check_deadline().is_err() { break; }
+            let value = self.car?(cell);
+            if (self.type_of)(value) == SYMBOL && self.source_symbol(value).is_ok_and(|s| s.is_empty()) { continue; }
+            default.text.clear();
+            let limit = nodes.min(MAX_NAMES);
+            default.remaining = limit;
+            let result = self.source_node(value, 1, &mut default);
+            nodes -= limit - default.remaining;
+            let cost = 3 + default.text.len();
+            if result.is_err() || cost > bytes { continue; }
+            signature.push_str(&names.text[offset..end]);
+            signature.push_str(" = ");
+            signature.push_str(&default.text);
+            offset = end;
+            bytes -= cost;
+        }
+        signature.push_str(&names.text[offset..]);
+        Some(signature)
     }
 
     unsafe fn source_function(&self, formals: Sexp, body: Sexp, depth: usize, source: &mut Source)
@@ -131,7 +167,17 @@ impl Native {
                 source.quote(&self.source_symbol(tag)?, '`')?;
                 if !formals || !missing { source.push(" = ")?; }
             } else if formals { return Err(Suppression::InspectionLimit); }
-            if !missing { self.source_node(value, depth + 1, source)?; }
+            if !missing {
+                let start = source.text.len();
+                if let Err(reason) = self.source_node(value, depth + 1, source) {
+                    if source.purpose == Purpose::Projection { return Err(reason); }
+                    // In a call such as c("red", opaque, "blue"), preserve
+                    // literal siblings and the argument positions for the parser.
+                    self.check_deadline()?;
+                    source.text.truncate(start);
+                    source.push("NULL")?;
+                }
+            }
             args = (self.cdr)(args);
         }
         Ok(())
@@ -150,6 +196,8 @@ impl Native {
             let args = (self.cdr)(value);
             let head_name = if (self.type_of)(head) == SYMBOL { Some(self.source_symbol(head)?) } else { None };
             if head_name.as_deref() == Some("function") {
+                // A function body contributes no literal choices to a default.
+                if source.purpose == Purpose::Signature { return Err(Suppression::InspectionLimit); }
                 if (self.type_of)(args) != LIST { return Err(Suppression::InspectionLimit); }
                 let tail = (self.cdr)(args);
                 if (self.type_of)(tail) != LIST { return Err(Suppression::InspectionLimit); }
@@ -161,6 +209,11 @@ impl Native {
                 // Reuse the decoded head while retaining its node/depth budget.
                 self.source_step(depth + 1, source)?;
                 source.quote(&name, '`')?;
+                source.push("(")?;
+            } else if source.purpose == Purpose::Signature && (self.type_of)(head) == LANGUAGE {
+                // Preserve the call head of e.g. base::c(...). An extra pair of
+                // parentheses introduces a distinct node in the parsed signature.
+                self.source_node(head, depth + 1, source)?;
                 source.push("(")?;
             } else {
                 source.push("(")?;
@@ -176,6 +229,23 @@ impl Native {
         // as calls whose meaning might differ from the original stored value.
         if !matches!(kind, LOGICAL | INTEGER | REAL | STRING) { return Err(Suppression::InspectionLimit); }
         if (self.altrep)(value) != 0 { return Err(Suppression::UnsafeAltRep); }
+        if source.purpose == Purpose::Signature && kind == STRING {
+            // Programmatically created formals can contain a stored character
+            // vector. Encode its elements as inert literal choices for the
+            // signature parser only. Never project a vector as a call in source.
+            let size = usize::try_from((self.xlength)(value)).map_err(|_| Suppression::InspectionLimit)?;
+            if size == 0 || size > MAX_NAMES { return Err(Suppression::InspectionLimit); }
+            if size > 1 { source.push("c(")?; }
+            for i in 0..size {
+                if i % 32 == 0 { self.check_deadline()?; }
+                if i > 0 { source.push(", ")?; }
+                let item = (self.string_elt)(value, i as isize);
+                if item == self.na_string { source.push("NA_character_")?; }
+                else { source.quote(&self.text(item).ok_or(Suppression::InspectionLimit)?, '"')?; }
+            }
+            if size > 1 { source.push(")")?; }
+            return Ok(());
+        }
         if (self.attrib)(value) != self.nil { return Err(Suppression::UnsafeDispatch); }
         if (self.xlength)(value) != 1 { return Err(Suppression::InspectionLimit); }
         match kind {
@@ -211,7 +281,7 @@ mod tests {
 
     #[test]
     fn source_quotes_escape_names_and_enforce_utf8_byte_budget() {
-        let mut source = Source { text: String::new(), remaining: 1 };
+        let mut source = Source { text: String::new(), remaining: 1, purpose: Purpose::Projection };
         source.quote("é`\\\n\u{7f}", '`').unwrap();
         assert_eq!(source.text, "`é\\`\\\\\\n\\177`");
 

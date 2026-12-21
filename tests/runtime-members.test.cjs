@@ -56,6 +56,40 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
   assert.match(output, /CACHED_ONLY/);
 });
 
+test("workspace completion agrees with R and installed sess across exported functions and stored objects", async t => {
+  let output = "";
+  const { cwd, submit, inspect } = await startInspector(t, text => { output += text; });
+  fs.copyFileSync(path.join(__dirname, "fixtures", "workspace-parity.R"), path.join(cwd, "parity.R"));
+  await submit('{ source("parity.R"); cat("PARITY_READY\\n") }');
+  assert.match(output, /PARITY_READY/);
+  const initial = (await inspect(".GlobalEnv", "workspace")).data.globalenv;
+  assert.deepEqual(initial.showImpl.slots, (await inspect("showImpl", "@")).names);
+  assert.ok(initial.showImpl.slots.includes("signature"));
+  assert.equal(initial.pairs.names.length, 1000);
+  assert.deepEqual(await inspect("generated", "source"), { status: "suppressed", reason: "unsafe-dispatch" },
+    "metadata for vector choices must never be substituted into static source");
+  let signatures = 0, choices = 0, reference;
+  const packages = fs.readFileSync(path.join(cwd, "packages.txt"), "utf8").trim().split(/\r?\n/);
+  for (const pkg of [null, ...packages]) {
+    output = "";
+    if (pkg) {
+      await submit(`{ .load_aliases("${pkg}"); cat("ALIASES_READY\\n") }`);
+      assert.match(output, /ALIASES_READY/, pkg + ": " + output);
+    }
+    const snapshot = await inspect(".GlobalEnv", "workspace");
+    assert.equal(snapshot.status, "workspace", pkg);
+    fs.writeFileSync(path.join(cwd, "native.json"), JSON.stringify(snapshot.data));
+    await submit('.compare_workspace("native.json")');
+    const result = output.match(/COMPARED (sess|R) (\d+) (\d+)/);
+    assert.ok(result, pkg + ": " + output);
+    reference = result[1];
+    signatures += Number(result[2]);
+    choices += Number(result[3]);
+  }
+  assert.ok(signatures > 1000 && choices > 100);
+  t.diagnostic(`Compared fixtures and ${packages.length} packages with ${reference} (${signatures} signatures, ${choices} choice sets)`);
+});
+
 test("primitive aliases use stored R prototypes without running user code", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });
@@ -868,6 +902,7 @@ test("real embedded R completion inspects nested storage without running user co
     { cwd, env, encoding: "utf8", timeout: 60000 });
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);
   await submit('alt_body <- function() NULL; body(alt_body) <- substitute(list(alpha = VALUE), list(VALUE = alt_index)); alt_default <- function(x) list(alpha = 1); formals(alt_default) <- list(x = alt_index); alt_string <- function() NULL; body(alt_string) <- substitute(list(alpha = VALUE), list(VALUE = attr(native_safety$names, "names"))); .Call("member_safety_reset")');
+  await submit('mixed_default <- function(choice = c("red", "blue")) NULL; formals(mixed_default)$other <- attr(native_safety$names, "names"); .Call("member_safety_reset")');
   for (const name of ["alt_body", "alt_default", "alt_string"]) {
     assert.deepEqual(await inspect(name, [], "source"), { status: "suppressed", reason: "unsafe-altrep" },
       "source inspection rejects embedded ALTREP before length/element callbacks");
@@ -890,6 +925,8 @@ test("real embedded R completion inspects nested storage without running user co
   const snapshot = await inspectTyped(".GlobalEnv", [], "workspace");
   assert.equal(snapshot.status, "workspace");
   assert.equal(snapshot.data.globalenv.alt_index.type, "integer");
+  assert.match(snapshot.data.globalenv.mixed_default.str, /choice.*red.*blue.*other/);
+  assert.deepEqual(await inspect("mixed_default", [], "source"), { status: "suppressed", reason: "unsafe-altrep" });
   assert.equal(snapshot.data.globalenv.native_database.type, "environment");
   await submit('cat("NATIVE_SAFETY_COUNTS:", paste(.Call("member_safety_counts"), collapse = ","), "\\n")');
   await until(() => output.includes("NATIVE_SAFETY_COUNTS:"), "native safety counters");

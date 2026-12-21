@@ -119,18 +119,37 @@ impl Native {
         self.text((self.string_elt)(value, 0)).filter(|name| !name.is_empty())
     }
 
+    // R's methods package can already have a class definition in .classTable
+    // while its namespace binding is still lazy. Match both name and package,
+    // including when several packages define classes with the same name.
+    unsafe fn cached_class(&self, name: &str, package: &str) -> Option<Sexp> {
+        let methods = self.binding(self.namespace_registry, "methods").ok()??;
+        if (self.type_of)(methods) != ENV { return None; }
+        let table = self.binding(methods, ".classTable").ok()??;
+        if (self.type_of)(table) != ENV { return None; }
+        let mut def = self.binding(table, name).ok()??;
+        if (self.type_of)(def) == VECTOR {
+            self.list_size(def).ok()?;
+            let index = self.index_of(def, package, false).ok()??;
+            def = self.item(def, index).ok()??;
+        }
+        ((self.type_of)(def) == S4 &&
+            self.scalar_text(self.attribute(def, "package").ok()?).as_deref() == Some(package)).then_some(def)
+    }
+
     // Basic S4 extensions store their data in the object itself. Attributes
     // omit .Data and may include storage details such as a matrix's dim.
-    // Read the slot declaration only from the class's existing definition.
-    pub(super) unsafe fn data_slot_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
+    pub(super) unsafe fn declared_slots(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
         let class = (self.get_attrib)(value, self.class);
         let name = self.scalar_text(class).ok_or(Suppression::InspectionLimit)?;
         let package = self.scalar_text(self.attribute(class, "package")?).ok_or(Suppression::InspectionLimit)?;
-        let env = if package == ".GlobalEnv" { self.global } else {
-            self.binding(self.namespace_registry, &package)?
-                .filter(|env| (self.type_of)(*env) == ENV).ok_or(Suppression::InspectionLimit)?
+        let definition = if let Some(def) = self.cached_class(&name, &package) { def } else {
+            let env = if package == ".GlobalEnv" { self.global } else {
+                self.binding(self.namespace_registry, &package)?
+                    .filter(|env| (self.type_of)(*env) == ENV).ok_or(Suppression::InspectionLimit)?
+            };
+            self.binding(env, &format!(".__C__{name}"))?.ok_or(Suppression::InspectionLimit)?
         };
-        let definition = self.binding(env, &format!(".__C__{name}"))?.ok_or(Suppression::InspectionLimit)?;
         if (self.type_of)(definition) != S4 ||
             self.scalar_text(self.attribute(definition, "className")?) != Some(name) ||
             self.scalar_text(self.attribute(definition, "package")?) != Some(package) {

@@ -64,7 +64,12 @@ impl Native {
                     Some(value) => {
                         self.workspace_item(value, item);
                         // Never ask an ALTREP object for its length or elements.
-                        if (self.type_of)(value) == VECTOR && (self.altrep)(value) == 0 {
+                        let kind = (self.type_of)(value);
+                        if kind == LIST {
+                            // Pairlists have no constant-time length. Defer
+                            // their bounded walk until after smaller vectors.
+                            lists.push((MAX_NAMES, index));
+                        } else if kind == VECTOR && (self.altrep)(value) == 0 {
                             if let Ok(size) = usize::try_from((self.xlength)(value)) {
                                 lists.push((size.min(MAX_NAMES), index));
                             }
@@ -94,40 +99,60 @@ impl Native {
         lists.sort_unstable();
         let mut remaining = MAX_WORKSPACE_LIST_NAMES;
         for (count, index) in lists {
-            if count > remaining || count * 4 > budget || self.check_deadline().is_err() { break; }
+            if remaining == 0 || budget < 4 || self.check_deadline().is_err() { break; }
             let item = &mut globals[index];
             let Ok(Some(value)) = self.binding(self.global, &item.name) else { continue; };
-            if (self.type_of)(value) != VECTOR || (self.altrep)(value) != 0 { continue; }
-            let names = (self.get_attrib)(value, self.names);
-            if (self.type_of)(names) != STRING || (self.altrep)(names) != 0 ||
-                (self.xlength)(names) < count as isize { continue; }
-            let mut preview = Vec::with_capacity(count);
+            let mut cursor = value;
+            let names = if (self.type_of)(value) == LIST {
+                None
+            } else {
+                if count > remaining || count * 4 > budget { continue; }
+                if (self.type_of)(value) != VECTOR || (self.altrep)(value) != 0 { continue; }
+                let names = (self.get_attrib)(value, self.names);
+                if (self.type_of)(names) != STRING || (self.altrep)(names) != 0 ||
+                    (self.xlength)(names) < count as isize { continue; }
+                Some(names)
+            };
+            let mut preview = if names.is_some() { Vec::with_capacity(count) } else { Vec::new() };
             let mut bytes = 0;
             for i in 0..count {
-                if i % 32 == 0 && self.check_deadline().is_err() { break; }
-                let name = self.text((self.string_elt)(names, i as isize)).unwrap_or_default();
+                if i % 32 == 0 && self.check_deadline().is_err() { return; }
+                let name = if let Some(names) = names {
+                    self.text((self.string_elt)(names, i as isize))
+                } else {
+                    // Read tags directly. Asking R for the names attribute of
+                    // a pairlist would allocate names for the entire chain.
+                    if cursor == self.nil { break; }
+                    if (self.type_of)(cursor) != LIST { return; }
+                    let tag = (self.tag)(cursor);
+                    cursor = (self.cdr)(cursor);
+                    if tag == self.nil { None } else { self.text((self.printname)(tag)) }
+                }.unwrap_or_default();
                 bytes += 4 + name.len();
-                if bytes > budget { break; }
+                if bytes > budget || i >= remaining { return; }
                 preview.push(name);
             }
-            if preview.len() != count { break; }
+            if preview.iter().all(String::is_empty) { continue; }
             budget -= bytes;
-            remaining -= count;
+            remaining -= preview.len();
             item.names = preview;
         }
     }
 
     unsafe fn workspace_item(&self, value: Sexp, item: &mut Global) {
         let kind = (self.type_of)(value);
+        let is_s4 = (self.is_s4)(value) != 0;
         item.kind = match kind {
             0 => "NULL", 1 => "symbol", LIST => "pairlist", CLOSURE => "closure",
             ENV => "environment", LANGUAGE => "language", SPECIAL => "special",
             BUILTIN => "builtin", LOGICAL => "logical", INTEGER => "integer", REAL => "double",
             COMPLEX => "complex", STRING => "character", VECTOR => "list", EXPRESSION => "expression",
-            22 => "externalptr", RAW => "raw", S4 => "S4", _ => "unknown",
+            // R uses the same storage code for S4 and ordinary OBJSXP
+            // instances (including S7). typeof() distinguishes the S4 flag.
+            22 => "externalptr", RAW => "raw", S4 if is_s4 => "S4", S4 => "object", _ => "unknown",
         };
         item.classes = self.classes(value).unwrap_or_default();
-        if (self.is_s4)(value) != 0 { item.slots = self.slot_names(value).unwrap_or_default(); }
+        if is_s4 { item.slots = self.slot_names(value).unwrap_or_default(); }
         if matches!(kind, CLOSURE | BUILTIN | SPECIAL) {
             item.signature = self.workspace_signature(value).unwrap_or_default();
         }

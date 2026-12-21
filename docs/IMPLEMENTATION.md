@@ -771,6 +771,9 @@ method dispatch or ALTREP callbacks.
 
 The snapshot reserves space for all visible binding names before collecting
 metadata. It reads list and column names last, starting with shorter lists.
+Pairlist previews walk the stored tags up to the same name limit. This keeps
+the preview bounded even when the complete pairlist exceeds the direct
+member inspection limit.
 If preview collection reaches a limit, the snapshot keeps the current symbols
 and completed previews. If the global environment exceeds 10,000 bindings
 or its names exceed the frame budget, the snapshot clears the global section
@@ -864,6 +867,16 @@ primitive. Aliases retain the prototype's arguments even when a local name
 shadows the base function. A primitive without a readable prototype has
 no inferred signature.
 
+The workspace signature reserves space for every formal name first. It
+encodes each readable default independently within the time, syntax and
+byte budgets. The language server parses this metadata for argument matching
+and literal choices. Stored character vectors use literal `c(...)` syntax
+and qualified calls retain their original call heads. An unreadable default
+leaves its formal name available. Inside a call an opaque argument occupies
+its original position with an inert `NULL` so the server can still extract
+neighboring literals. Static source projection requires complete stored
+syntax and rejects unsupported embedded values.
+
 - Default storage exposes named list entries and environment bindings, including
   inherited R6 methods. Active bindings are properties and stop traversal.
 - For S3 dispatch, the backend checks the search path and method registry in
@@ -883,10 +896,13 @@ no inferred signature.
   the first value is deferred. A verified accessor determines the entire
   member list, including when a workspace snapshot contains private fields.
   A closure binder that only changes the method environment retains its formals.
-- S4 inspection reads stored slots, including inherited slots. For extensions
-  of basic R types it reads the slot declarations in the loaded class definition
-  for both completion and workspace snapshots. This includes the implicit
-  `.Data` slot. Traversal stops before extracting the data part.
+- S4 completion and workspace snapshots read declared slots, including
+  inherited slots. The inspector matches class name and package in the
+  loaded `methods` class cache or an already available class definition.
+  Ordinary S4 objects also carry stored slots when the declaration is
+  unavailable. Extensions of basic R types require a declaration, which
+  includes the implicit `.Data` slot. Traversal stops before extracting
+  the data part.
 - S7 inspection verifies the property accessor and reads declarations from
   the instance's class. Computed properties contribute names only. Class
   definitions expose their public metadata and stored constructor signatures.

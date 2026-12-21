@@ -270,6 +270,39 @@ suite("Completion in the VS Code extension host", () => {
     }
   });
 
+  test("native workspace choices, S4 slots and wide pairlists reach inline, Tab and F7", async () => {
+    const { startInspector } = require("../helpers/live-inspector.cjs");
+    let close, lang, staticMode = false;
+    try {
+      const { submit, inspect } = await startInspector({ after: fn => { close = fn; } });
+      await submit([
+        'wave <- function(mode = c("real", "imaginary"), z = 1i) mode',
+        'chooseFormat <- as.function(list(format = c("json", "csv"), quote(format)))',
+        'line <- function(style = base::c("solid", base::I("dotted"))) style',
+        'showImpl <- methods::show',
+        'pairs <- as.pairlist(c(list(measuredRate = 47L), setNames(as.list(1:1000), paste0("x", 1:1000))))',
+      ].join("; "));
+      const harness = completionHarness({
+        getStaticAnalysisEnabled: () => staticMode,
+        requestRuntimeMemberCompletions: inspect,
+        requestRuntimeFunctionArguments: expression => inspect(expression, "arguments"),
+      });
+      lang = harness.lang;
+      lang.updateSessionData((await inspect(".GlobalEnv", "workspace")).data);
+      for (staticMode of [false, true]) {
+        for (const mode of ["inline", "Tab", "F7"]) {
+          await harness.complete(mode, 'wave(mode = "ima│', "imaginary");
+          await harness.complete(mode, 'chooseFormat(format = "jso│', "json");
+          await harness.complete(mode, 'line(style = "dot│', "dotted");
+          await harness.complete(mode, "showImpl@signat│", "signature");
+          await harness.complete(mode, "pairs$measuredR│", "measuredRate");
+        }
+      }
+    } finally {
+      try { await lang?.dispose(); } finally { await close?.(); }
+    }
+  });
+
   test("stored method argument names use the real converter and preserve source precedence", async () => {
     const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
       'vscode-languageclient/node': require('vscode-languageclient/node'),

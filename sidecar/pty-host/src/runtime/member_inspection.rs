@@ -1057,7 +1057,10 @@ impl Native {
     }
 
     unsafe fn slot_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
-        if (self.type_of)(value) != S4 { return self.data_slot_names(value); }
+        let declared = self.declared_slots(value);
+        if declared.is_ok() || (self.type_of)(value) != S4 { return declared; }
+        // Plain S4 objects still carry their stored slots if the defining
+        // package is absent. Basic extensions require the declaration above.
         let mut cursor = (self.attrib)(value);
         let mut names = Vec::new();
         let mut scanned = 0;
@@ -1182,24 +1185,33 @@ impl Native {
         Ok(formals(closure))
     }
 
-    unsafe fn function_arguments(&self, value: Sexp) -> Result<Members, Suppression> {
+    // Both consumers need the complete ordered names. Pass the pairlist cell
+    // through without reading CAR: a names-only request never touches defaults.
+    unsafe fn visit_formals(&self, value: Sexp, limit: usize,
+        mut visit: impl FnMut(String, Sexp) -> Result<(), Suppression>) -> Result<(), Suppression> {
         let mut cursor = self.stored_formals(value)?;
-        let mut members = Members::empty();
         let mut seen = HashSet::new();
         while cursor != self.nil {
             self.check_deadline()?;
-            if cursor.is_null() || (self.type_of)(cursor) != LIST || members.names.len() >= 128 {
+            if cursor.is_null() || (self.type_of)(cursor) != LIST || seen.len() >= limit {
                 return Err(Suppression::InspectionLimit);
             }
             let tag = (self.tag)(cursor);
             if tag.is_null() || (self.type_of)(tag) != 1 { return Err(Suppression::InspectionLimit); }
             let name = self.text((self.printname)(tag)).ok_or(Suppression::InspectionLimit)?;
             if name.is_empty() || !seen.insert(name.clone()) { return Err(Suppression::InspectionLimit); }
-            members.names.push(name);
-            // Do not read CAR: defaults may contain arbitrary callback-bearing
-            // objects. Only the argument names are needed for matching.
+            visit(name, cursor)?;
             cursor = (self.cdr)(cursor);
         }
+        Ok(())
+    }
+
+    unsafe fn function_arguments(&self, value: Sexp) -> Result<Members, Suppression> {
+        let mut members = Members::empty();
+        self.visit_formals(value, 128, |name, _| {
+            members.names.push(name);
+            Ok(())
+        })?;
         Ok(members)
     }
 
