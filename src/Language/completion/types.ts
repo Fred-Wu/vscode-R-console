@@ -25,7 +25,7 @@ export type CompletionContext = {
   // Parser-rejected receiver selected for source-only LSP fallback.
   staticFallback?: boolean;
   functionName?: string;
-  functionOperator?: "$" | "@" | "::" | ":::";
+  functionOperator?: CallCompletionContext["operator"];
   // Source tags from the lexer, available only at an argument-name position.
   argumentTags?: CallCompletionContext["argumentTags"];
   dataObjectName?: string;

@@ -15,6 +15,11 @@ console_call_identity <- function(source) {
         (identical(head[[1L]], quote(`$`)) || identical(head[[1L]], quote(`@`))) && is.symbol(head[[3L]])) {
         return(list(token = as.character(head[[3L]]), package = NULL, accessor = as.character(head[[1L]])))
     }
+    if (is.call(head) && length(head) == 3L && identical(head[[1L]], quote(`[[`))) {
+        # A selector can be a number or a binding. Keep the entire call head
+        # as its identity without looking up the index in this process.
+        return(list(token = source, package = NULL, accessor = "[["))
+    }
     NULL
 }
 

@@ -1,5 +1,6 @@
 import { pickCompletion } from "../completion/completionPicker";
 import { refineCompletionEntries } from "../../Language/completion/presentation/refinement";
+import { isMemberCallOperator } from "../../Language/completion/policy";
 import * as vscode from "vscode";
 import {
   type CompletionEntries,
@@ -468,7 +469,7 @@ export class RTermLang {
         ? "runtime" : staticEnabled ? "static" : "runtime", staticEnabled ? access : undefined);
     if (!isCurrent()) return undefined;
     if (logOutcome && context.kind === "argument" && context.argumentTags &&
-        (context.functionOperator === "$" || context.functionOperator === "@") &&
+        isMemberCallOperator(context.functionOperator) &&
         entries.argumentsResolved === false && !entries.length) {
       const decision = staticEnabled ? { kind: "StaticUnavailable" as const,
         reason: entries.staticUnavailableReason, runtimeReason: entries.argumentSuppressionReason }

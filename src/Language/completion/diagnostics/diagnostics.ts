@@ -1,5 +1,6 @@
 import type { MemberInspectionResult } from "../../../Runtime/backend/backendProtocol";
 import type { CompletionContext } from "../types";
+import { isMemberCallOperator } from "../policy";
 
 export type CompletionSuppressionReason = Extract<MemberInspectionResult, { status: "suppressed" }>["reason"];
 
@@ -87,8 +88,7 @@ export function formatCompletionDecision(decision: CompletionDecision): string {
 export function completionDecisionContext(text: string, context?: CompletionContext): string {
   // Scheduling and result delivery share the same target identity. Lexical
   // prefixes may grow without changing the call, literal or expression slot.
-  if (context?.kind === "argument" &&
-      (context.functionOperator === "$" || context.functionOperator === "@")) return context.functionName + "(";
+  if (context?.kind === "argument" && isMemberCallOperator(context.functionOperator)) return context.functionName + "(";
   if (context && (context.kind === "static" || context.kind === "default" || context.kind === "argument")) {
     return text.slice(0, text.length - context.snapshotCursor + context.replaceStart);
   }

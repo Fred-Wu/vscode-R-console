@@ -175,6 +175,54 @@ test("stored argument values use the same guarded formals through direct and wor
   assert.deepEqual(await inspect("items$data$run", "signature"), { status: "signature", text: globalenv.generated.str });
 });
 
+test("indexed calls complete verified live formals and literal choices in both modes", { timeout: 90000 }, async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'hits <- 0L',
+    'obj <- list(run = function(arg, mode = c("fast", "slow")) { hits <<- hits + 1L })',
+    'jobs <- structure(obj, class = "job_table")',
+    'box <- list(jobs = jobs)',
+    'key <- "run"',
+    'makeActiveBinding("active_key", function() { hits <<- hits + 1L; "run" }, .GlobalEnv)',
+    'delayedAssign("lazy_key", { hits <<- hits + 1L; "run" })',
+    '`obj[[1]]` <- function(unrelated) NULL',
+  ].join("; "));
+  const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
+    requestRuntimeFunctionArguments: inspect,
+  });
+  const snapshot = (await inspect(".GlobalEnv", "workspace")).data;
+  client.setRuntimeSignatures({ "obj[[1]]": snapshot.globalenv["obj[[1]]"].str });
+  const complete = async (text, enabled) => {
+    const context = (enabled ? completion.getStaticCompletionContext : completion.getCompletionContext)(text, text.length);
+    assert.equal(context?.functionOperator, "[[", text);
+    return completion.collectCompletionEntries(context, { getText: () => text, uri: client.inputDocument.uri },
+      { line: 0, character: text.length }, snapshot, [], [], client, inspect, text, undefined, enabled ? "static" : "runtime");
+  };
+  const args = async (text, enabled) => (await complete(text, enabled))
+    .filter(item => item.role === "argument").map(item => item.label);
+  for (const enabled of [false, true]) {
+    for (const head of ['obj[["run"]]', 'obj[[1]]', 'jobs[[1L]]', 'box$jobs[[key]]', 'box[[1]][["run"]]']) {
+      assert.deepEqual(await args(head + "(", enabled), ["arg", "mode"], head);
+    }
+    assert.deepEqual(await args('obj[[1]](arg = 1, ', enabled), ["mode"]);
+    assert.deepEqual(await args('obj[[1]](arg = 1, mode = "fast", ', enabled), []);
+    assert.deepEqual((await complete('obj[[1]](mode = ', enabled)).map(item => item.insertText), ['"fast"', '"slow"']);
+    assert.deepEqual((await complete('obj[["run"]](1, "fa', enabled)).map(item => item.insertText), ["fast"]);
+    for (const key of ["active_key", "lazy_key"]) {
+      assert.deepEqual(await args('obj[[' + key + ']](', enabled), []);
+    }
+    const draft = 'obj <- list(run = function(draft) NULL); obj[["run"]](';
+    assert.deepEqual(await args(draft, enabled), enabled ? ["draft"] : ["arg", "mode"]);
+  }
+  await submit('`[[.job_table` <- function(x, ...) { hits <<- hits + 1L; x }');
+  for (const enabled of [false, true]) {
+    assert.deepEqual(await args('jobs[[1]](', enabled), []);
+  }
+  await submit('cat("INDEXED_HITS", hits, "\\n")');
+  assert.match(output, /INDEXED_HITS 0/);
+});
+
 test("primitive aliases use stored R prototypes without running user code", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });

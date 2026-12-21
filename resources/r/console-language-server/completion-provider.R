@@ -129,7 +129,7 @@ console_supplement_completion <- function(reply, self, params) {
     member_arguments <- any(vapply(reply$result$items, console_is_member_argument, logical(1)))
     native_arguments <- member_arguments || any(vapply(reply$result$items, function(item)
         isTRUE(item$data$type %in% c("s3_parameter", "s3_argument_value")), logical(1)))
-    member_call <- !is.null(call) && call$accessor %in% c("$", "@")
+    member_call <- !is.null(call) && call$accessor %in% c("$", "@", "[[")
     method_root <- if (member_call) console_call_root(params$rConsoleCall, include_calls = TRUE) else NULL
     source_root <- if (static_analysis && member_call && !is.null(method_root))
         console_call_binding(document, point, method_root, uri, workspace) else NULL

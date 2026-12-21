@@ -1,6 +1,7 @@
 import { TokenType, continuesExpressionLine, isAccessorNamePrefix, isNameAccessor } from "../../syntax/lexer";
 import { getCompletionSyntax, type CompletionSyntax } from "../context/contextParser";
 import { decodeRArgumentName } from "../context/runtimeMembers";
+import { isMemberCallOperator } from "../policy";
 import type { CompletionContext, RuntimeFunctionSourceTarget } from "../types";
 
 // One delimiter scan and one backwards walk classify the receiver's root.
@@ -10,8 +11,7 @@ export function storedCompletionReceiver(
   context: CompletionContext, input: string, cursor: number,
   syntax: CompletionSyntax = getCompletionSyntax(input, cursor)
 ): { name: string; start: number; target: RuntimeFunctionSourceTarget } | undefined {
-  const methodArguments = context.kind === "argument" &&
-    (context.functionOperator === "$" || context.functionOperator === "@");
+  const methodArguments = context.kind === "argument" && isMemberCallOperator(context.functionOperator);
   if (!methodArguments && (!context.staticFallback || (context.kind !== "member" && context.kind !== "bracket"))) {
     return undefined;
   }

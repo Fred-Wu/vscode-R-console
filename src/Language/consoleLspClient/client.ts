@@ -412,9 +412,10 @@ export class ConsoleLspClient implements CompletionProvider {
               .rConsoleSubscriptClass = frameKind;
           }
         }
+        const target = params.rConsoleArgument === undefined ? "arguments" : "signature";
+        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, target) : undefined;
         let cachedSignature: string | undefined;
-        if (params.rConsoleCall && globals && !params.rConsoleCall.includes("$") &&
-            !params.rConsoleCall.includes("@") && !params.rConsoleCall.includes("::")) {
+        if (params.rConsoleCall && globals && functionQuery?.steps.length === 0) {
           const name = Object.hasOwn(globals, params.rConsoleCall)
             ? params.rConsoleCall
             : Object.keys(globals).find(key => backtickRName(key) === params.rConsoleCall);
@@ -429,8 +430,6 @@ export class ConsoleLspClient implements CompletionProvider {
         // Retain ordinary cached signatures (including literal default choices),
         // but never parse class-specific display text to recover a signature.
         // Source bindings take precedence and native snapshots stay request-local.
-        const target = params.rConsoleArgument === undefined ? "arguments" : "signature";
-        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, target) : undefined;
         let functionInspection: MemberInspectionResult | undefined;
         if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
             this.options.requestRuntimeFunctionArguments) {

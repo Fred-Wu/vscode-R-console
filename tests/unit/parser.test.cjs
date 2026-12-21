@@ -108,6 +108,29 @@ test("call context suppresses argument names in values, literals, comments and e
   }
 });
 
+test("indexed calls retain the guarded selector, argument positions and statement boundaries", () => {
+  for (const [marked, name, tags] of [
+    ['obj[["run"]](│)', 'obj[["run"]]', [null]],
+    ['obj[[1L]](arg = 1, mo│)', 'obj[[1L]]', ["arg", null]],
+    ['holder@jobs[[key]](│, mode = "fast")', 'holder@jobs[[key]]', [null, "mode"]],
+    ['outer(box$jobs [[1]]\n [["run"]] (1, │))', 'box$jobs[[1]][["run"]]', ["", null]],
+    ['x |> jobs[[1]](│)', 'jobs[[1]]', ["", null]],
+  ]) {
+    const call = parser.getEnclosingCall(marked.replace("│", ""), marked.indexOf("│"));
+    assert.equal(call?.operator, "[[", marked);
+    assert.equal(call.name, name, marked);
+    assert.deepEqual(call.argumentTags, tags, marked);
+  }
+  const quoted = parser.getEnclosingCall('obj[["library"]](1, "fa');
+  assert.equal(quoted.packageLoader, undefined);
+  assert.equal(quoted.argumentValue.prefix, "fa");
+  assert.deepEqual(quoted.argumentValue.argumentTags, ["", null]);
+  for (const code of ["obj[1](", "obj[[1]]\n(", "obj\n[[1]](", "obj[[key()]](",
+    "obj[[key <- 1]](", "obj[[1, 2]](", "obj[[0]](", "obj[[1]]()(", "make()[[1]]("]) {
+    assert.equal(parser.getEnclosingCall(code), undefined, code);
+  }
+});
+
 test("chained method arguments retain the complete receiver without evaluating it", () => {
   for (const [marked, name, tags] of [
     ['pl$scan_csv()$collect(│)', 'pl$scan_csv()$collect', [null]],

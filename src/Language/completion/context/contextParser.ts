@@ -1,6 +1,7 @@
 import { TokenType, tokenize, continuesExpressionLine, isMemberAccessor, isNameAccessor, isAccessorNamePrefix, isCompleteIdentifier, type Token } from "../../syntax/lexer";
 import { getDataCompletionObject } from "./dataScope";
 import { decodeRArgumentName, parseRuntimeMemberQuery } from "./runtimeMembers";
+import { isMemberCallOperator } from "../policy";
 
 // Retain only the latest completion input. Adjacent tokens can merge after an
 // edit (notably r + a quote + a raw-string delimiter, or an exponent's sign).
@@ -102,7 +103,7 @@ export type CallCompletionContext = {
   // or comments between selectors. Balanced receiver expressions retain their
   // original source, including statement boundaries inside blocks.
   name: string;
-  operator?: "$" | "@" | "::" | ":::";
+  operator?: "$" | "@" | "[[" | "::" | ":::";
   packageLoader?: boolean;
   // R source tags; "" is positional, "..." is unknown forwarded dots, null is the cursor. Undefined
   // means the cursor is in a value, comment, or another non-name position.
@@ -470,8 +471,9 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
   const continuesLine = (index: number): boolean => continuations[index];
   let start = frame.index - 1;
   const last = tokens[start];
-  if (!isCompleteIdentifier(last) || !continuesLine(frame.index)) return undefined;
-  let operator: CallCompletionContext["operator"];
+  const indexed = last?.type === TokenType.RightBracket && last.value === "]]";
+  if ((!indexed && !isCompleteIdentifier(last)) || !continuesLine(frame.index)) return undefined;
+  let operator: CallCompletionContext["operator"] = indexed ? "[[" : undefined;
   const parts: string[] = [];
   // Find the complete receiver of a named method, including calls, grouping
   // and subscripts. This is syntax for source inference, not authorization to
@@ -519,7 +521,11 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
   const packageLoader = ((parts.length === 1 || namespace === "base") &&
     ["library", "require", "loadNamespace", "requireNamespace"].includes(head(parts[0]) ?? "")) ||
     (namespace === "pacman" && head(parts[0]) === "p_load");
-  const acceptsPositionalString = packageLoader || operator === "$" || operator === "@";
+  const name = parts.reverse().join("");
+  // A call through [[ must select a stored value. Keep computed indices,
+  // calls and arbitrary expressions outside the live selector grammar.
+  if (indexed && !parseRuntimeMemberQuery(name, "arguments")) return undefined;
+  const acceptsPositionalString = packageLoader || isMemberCallOperator(operator);
   // Inspect only this call's top-level arguments, including those after the
   // cursor. Nested commas and equals signs belong to their own expressions.
   const argumentTags: (string | null)[] = [];
@@ -587,7 +593,7 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
   }
   if (piped && !hasPipePlaceholder) argumentTags.unshift("");
   return {
-    name: parts.reverse().join(""),
+    name,
     operator,
     ...(packageLoader ? { packageLoader } : {}),
     argumentTags: namePosition && !inComment ? argumentTags : undefined,

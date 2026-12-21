@@ -4,6 +4,7 @@ import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions 
 import { getConsoleBufferCompletions } from "./sources/buffer";
 import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
+import { isMemberCallOperator } from "./policy";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import { workspaceFrameKind, workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import {
@@ -30,8 +31,7 @@ export async function collectCompletionEntries(
   const sessionItems = getSessionCompletions(context, sessionData);
   const sessionArguments = context.kind === "argument" && isSessionFunctionCall(context, sessionData) &&
     !(doc && position && completionProvider?.getCallContext?.(doc, position)?.operator);
-  const memberArguments = context.kind === "argument" &&
-    (context.functionOperator === "$" || context.functionOperator === "@");
+  const memberArguments = context.kind === "argument" && isMemberCallOperator(context.functionOperator);
   // The bracket inspector starts independently of LSP startup. Its confirmed
   // receiver class is authoritative when cached workspace metadata is missing;
   // only await the bounded prefetched result on the final LSP-enriched pass.

@@ -1,5 +1,9 @@
 import type { CompletionContext } from "./types";
 
+export function isMemberCallOperator(operator: CompletionContext["functionOperator"]): boolean {
+  return operator === "$" || operator === "@" || operator === "[[";
+}
+
 /** Ambient names require a typed token inside contextual expressions.
  * R utils::rcompgen suppresses basic name completion for an empty token.
  * Explicit top-level browsing and pipe callable discovery remain supported.

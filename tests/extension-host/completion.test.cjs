@@ -331,6 +331,8 @@ suite("Completion in the VS Code extension host", () => {
             await harness.complete(mode, 'line(style = "dot│', "dotted");
             await harness.complete(mode, '.pick(mode = "rea│', "real");
             await harness.complete(mode, 'holder$nested$choose(format = "cs│', "csv");
+            await harness.complete(mode, 'holder[["run"]](│)', "flavor = ");
+            await harness.complete(mode, 'holder[[1]][[1]](format = "cs│', "csv");
             await harness.complete(mode, 'holder$draw("dot│', "dotted");
             await harness.complete(mode, 'picker@run(mode = "ima│', "imaginary");
             const values = await harness.complete(mode,
