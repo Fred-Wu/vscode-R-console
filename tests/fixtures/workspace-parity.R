@@ -79,8 +79,12 @@ writeLines(.packages_to_test, "packages.txt")
         compare("type", typeof(obj), item$type)
         if (is.object(obj)) compare("class", strings(class(obj)), strings(item$class))
         if (typeof(obj) %in% c("list", "pairlist")) {
-            expected <- if (is.null(prior)) head(attr(obj, "names", exact = TRUE), 1000L) else prior$names
-            compare("names", strings(expected), strings(item$names))
+            # The snapshot reads stored names. For classed objects sess uses
+            # .DollarNames(), which can dispatch to a different schema.
+            stored <- head(attr(obj, "names", exact = TRUE), 1000L)
+            compare("names", strings(stored), strings(item$names))
+            if (!is.object(obj) && !is.null(prior))
+                compare("sess names", strings(prior$names), strings(item$names))
         }
         if (isS4(obj)) {
             expected <- if (is.null(prior)) methods::slotNames(obj) else prior$slots
