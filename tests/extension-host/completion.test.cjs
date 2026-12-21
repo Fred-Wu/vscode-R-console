@@ -239,6 +239,37 @@ suite("Completion in the VS Code extension host", () => {
     }
   });
 
+  test("primitive aliases complete named arguments from live and cached signatures", async () => {
+    const { startInspector } = require("../helpers/live-inspector.cjs");
+    let close, lang, staticMode = false;
+    try {
+      const { submit, inspect } = await startInspector({ after: fn => { close = fn; } });
+      await submit('test <- sum; makeSeq <- seq.int');
+      const requests = new Set();
+      const harness = completionHarness({
+        getStaticAnalysisEnabled: () => staticMode,
+        requestRuntimeFunctionArguments: expression => {
+          requests.add(expression);
+          return inspect(expression, "arguments");
+        },
+      });
+      lang = harness.lang;
+      for (const cached of [false, true]) {
+        requests.clear();
+        if (cached) lang.updateSessionData((await inspect(".GlobalEnv", "workspace")).data);
+        for (staticMode of [false, true]) {
+          for (const mode of ["inline", "Tab", "F7"]) {
+            await harness.complete(mode, "makeSeq(1, 4, length.ou│", "length.out = ");
+            await harness.complete(mode, "test(c(1, NA), na.r│", "na.rm = ");
+          }
+        }
+        assert.deepEqual([...requests].sort(), cached ? [] : ["makeSeq", "test"]);
+      }
+    } finally {
+      try { await lang?.dispose(); } finally { await close?.(); }
+    }
+  });
+
   test("stored method argument names use the real converter and preserve source precedence", async () => {
     const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
       'vscode-languageclient/node': require('vscode-languageclient/node'),

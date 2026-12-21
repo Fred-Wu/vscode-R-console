@@ -56,6 +56,79 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
   assert.match(output, /CACHED_ONLY/);
 });
 
+test("primitive aliases use stored R prototypes without running user code", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'test <- sum', 'makeSeq <- seq.int', 'roundIt <- round', 'syntax <- `if`',
+    'ops <- list(total = test, silent = invisible)',
+    'hits <- character()',
+    'record <- function(tag) { hits <<- c(hits, tag); base::sum }',
+    'makeActiveBinding("active", function() record("active"), .GlobalEnv)',
+    'delayedAssign("pending", record("promise"))',
+    'args <- str <- function(...) record("display")',
+    'sum <- function(masked) record("mask")',
+    'stopifnot(identical(class(test), "function"), typeof(test) == "builtin", is.null(formals(test)))',
+  ].join("; "));
+  const snapshot = await inspect(".GlobalEnv", "workspace");
+  assert.equal(snapshot.status, "workspace", output);
+  const globals = snapshot.data.globalenv;
+  assert.equal(globals.test.str, "function(`...`, `na.rm` = FALSE)");
+  assert.match(globals.makeSeq.str, /length\.out/);
+  assert.match(globals.roundIt.str, /digits/);
+  assert.equal(globals.syntax.str, "");
+  for (const [name, names] of [
+    ["test", ["...", "na.rm"]], ["makeSeq", ["from", "to", "by", "length.out", "along.with", "..."]],
+    ["roundIt", ["x", "digits", "..."]], ["ops$total", ["...", "na.rm"]],
+    ["ops$silent", ["x"]], ["sum", ["masked"]],
+  ]) {
+    assert.deepEqual(await inspect(name, "arguments"), { status: "arguments", names }, name);
+  }
+  assert.equal((await inspect("syntax", "arguments")).status, "opaque");
+  assert.equal((await inspect("pending", "arguments")).reason, "deferred-binding");
+  assert.equal((await inspect("active", "arguments")).reason, "active-binding");
+  await submit('test <- function(replacement) NULL');
+  assert.deepEqual(await inspect("test", "arguments"), { status: "arguments", names: ["replacement"] });
+  assert.match((await inspect(".GlobalEnv", "workspace")).data.globalenv.test.str, /replacement/);
+  await submit([
+    '{ stopifnot(!length(hits))',
+    'invisible(active); invisible(pending); invisible(args(test)); invisible(sum(1))',
+    'stopifnot(identical(hits, c("active", "promise", "display", "mask")))',
+    'cat("PRIMITIVE_GUARDS_OK\\n") }',
+  ].join("; "));
+  assert.match(output, /PRIMITIVE_GUARDS_OK/);
+});
+
+test("native signatures agree with args() for all base primitives in this R version", async t => {
+  let output = "";
+  const { cwd, submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'keys <- Filter(function(k) !bindingIsActive(k, baseenv()) && is.primitive(get(k, baseenv())), ls(baseenv(), all.names = TRUE))',
+    'for (i in seq_along(keys)) assign(paste0("alias", i), get(keys[i], baseenv(), inherits = FALSE))',
+    'writeLines(keys, "primitives.txt")',
+  ].join("; "));
+  const keys = fs.readFileSync(path.join(cwd, "primitives.txt"), "utf8").trimEnd().split(/\r?\n/);
+  assert.ok(keys.includes("sum") && keys.includes("seq.int") && keys.includes("invisible"), output);
+  const { globalenv } = (await inspect(".GlobalEnv", "workspace")).data;
+  const signatures = keys.map((key, i) => {
+    const item = globalenv["alias" + (i + 1)];
+    assert.equal(typeof item.str, "string", key);
+    return item.str;
+  });
+  // Only the explicit R control calls args(). Compare syntax including defaults.
+  fs.writeFileSync(path.join(cwd, "signatures.txt"), signatures.join("\n") + "\n");
+  await submit([
+    '{ sigs <- readLines("signatures.txt")',
+    'for (i in seq_along(keys)) { expected <- args(get(keys[i], baseenv()))',
+    'if (is.null(expected)) { if (nzchar(sigs[i])) stop(keys[i]); next }',
+    'if (!nzchar(sigs[i]) || !identical(str2lang(paste(sigs[i], "NULL"))[[2L]], formals(expected))) stop(keys[i]) }',
+    'cat("PROTOTYPES_OK", length(keys), "\\n") }',
+  ].join("; "));
+  assert.ok(output.includes("PROTOTYPES_OK " + keys.length), output);
+  t.diagnostic("Compared " + keys.length + " primitives, including " +
+    signatures.filter(Boolean).length + " signatures with their defaults");
+});
+
 test("verified accessors and S4 declarations agree with the live workspace and nested receivers", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });
@@ -1803,8 +1876,13 @@ test("static routing preserves search-path identity, opaque callables and stored
   assert.deepEqual(await complete('report$build()$'), [], 'a masked accessor cannot prove a return type');
   await submit('rm("$.rconsolebindingtest_summary"); stopifnot(review_hits == 0L, is.null(getOption("rconsole.accessed")), is.function(report$build()$save)); cat("REPORT_VERIFIED\\n")');
   assert.match(output, /REPORT_VERIFIED/);
+  await submit('api <- list(scan = base::sum)');
+  assert.deepEqual(await inspect('api$scan', 'arguments'), { status: 'arguments', names: ['...', 'na.rm'] });
+  assert.deepEqual((await complete('api$scan(na.r')).map(x => x.insert), ['na.rm = ']);
+  assert.deepEqual((await complete('api <- list(scan=function(draft) NULL)\napi$scan(')).map(x => x.insert), ['draft = ']);
+  assert.deepEqual((await complete('rconsolebindingtest::api$scan(')).map(x => x.insert), ['path = ']);
   for (const setup of [
-    'api <- list(scan = base::sum)',
+    'api <- list(scan = base::`[`)',
     'api <- list(scan = 1)',
     'api <- list()',
     'api <- list(scan = function() NULL); formals(api$scan) <- as.pairlist(setNames(rep(list(NULL),129L),paste0("arg",seq_len(129L))))',

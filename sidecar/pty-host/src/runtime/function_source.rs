@@ -97,7 +97,7 @@ impl Native {
 
     pub(super) unsafe fn workspace_signature(&self, value: Sexp) -> Option<String> {
         let mut source = Source { text: String::from("function("), remaining: 256 };
-        self.source_arguments(self.formals?(value), true, 1, &mut source).ok()?;
+        self.source_arguments(self.stored_formals(value).ok()?, true, 1, &mut source).ok()?;
         source.push(")").ok()?;
         Some(source.text)
     }

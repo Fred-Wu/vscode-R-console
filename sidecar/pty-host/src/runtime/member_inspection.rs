@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::Instant;
 
@@ -588,6 +589,7 @@ struct Native {
     names: Sexp,
     class: Sexp,
     deadline: Instant,
+    primitive_prototypes: OnceCell<HashMap<Sexp, Sexp>>,
     formals: Option<Unary>,
     body: Option<Unary>,
     closure_env: Option<Unary>,
@@ -651,6 +653,7 @@ impl Native {
             names: *(api.names as *const Sexp),
             class: *(api.class_symbol as *const Sexp),
             deadline,
+            primitive_prototypes: OnceCell::new(),
             formals: api.formals.map(|_| guard_formals as _),
             body: api.body.map(|_| guard_body as _),
             closure_env: api.closure_env.map(|_| guard_closure_env as _),
@@ -1145,10 +1148,42 @@ impl Native {
         })
     }
 
-    unsafe fn function_arguments(&self, value: Sexp) -> Result<Members, Suppression> {
-        if (self.type_of)(value) != CLOSURE { return Err(Suppression::InspectionLimit); }
+    // R Internals, "Prototypes for primitives": base stores the signatures
+    // used by args() in separate closures. Index by the base primitive's
+    // identity so that aliases and shadowed names resolve to the right one.
+    // Both objects remain rooted in base for this single guarded request.
+    unsafe fn primitive_prototypes(&self) -> HashMap<Sexp, Sexp> {
+        let mut prototypes = HashMap::new();
+        for table in [".ArgsEnv", ".GenericArgsEnv"] {
+            let Ok(Some(env)) = self.binding(self.base_namespace, table) else { continue; };
+            if (self.type_of)(env) != ENV { continue; }
+            let Ok(names) = self.environment_names(env) else { continue; };
+            for name in names {
+                if self.check_deadline().is_err() { return prototypes; }
+                let Ok(Some(primitive)) = self.binding(self.base_namespace, &name) else { continue; };
+                if !matches!((self.type_of)(primitive), BUILTIN | SPECIAL) { continue; }
+                let Ok(Some(prototype)) = self.binding(env, &name) else { continue; };
+                if (self.type_of)(prototype) == CLOSURE {
+                    prototypes.insert(primitive, prototype);
+                }
+            }
+        }
+        prototypes
+    }
+
+    unsafe fn stored_formals(&self, value: Sexp) -> Result<Sexp, Suppression> {
         let formals = self.formals.ok_or(Suppression::InspectionLimit)?;
-        let mut cursor = formals(value);
+        let closure = match (self.type_of)(value) {
+            CLOSURE => value,
+            BUILTIN | SPECIAL => *self.primitive_prototypes.get_or_init(|| self.primitive_prototypes())
+                .get(&value).ok_or(Suppression::InspectionLimit)?,
+            _ => return Err(Suppression::InspectionLimit),
+        };
+        Ok(formals(closure))
+    }
+
+    unsafe fn function_arguments(&self, value: Sexp) -> Result<Members, Suppression> {
+        let mut cursor = self.stored_formals(value)?;
         let mut members = Members::empty();
         let mut seen = HashSet::new();
         while cursor != self.nil {

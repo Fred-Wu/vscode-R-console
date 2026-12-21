@@ -424,7 +424,7 @@ export class ConsoleLspClient implements CompletionProvider {
             (params as typeof params & { rConsoleRuntimeSignature?: string }).rConsoleRuntimeSignature = cachedSignature;
           }
         }
-        // Stored functions share one argument-name reader regardless of class.
+        // Stored closures and primitive prototypes share the same formal lookup.
         // Retain ordinary cached signatures (including literal default choices),
         // but never parse class-specific display text to recover a signature.
         // Source bindings take precedence and native snapshots stay request-local.
@@ -445,9 +445,9 @@ export class ConsoleLspClient implements CompletionProvider {
           } else if (functionInspection?.status === "suppressed" ||
               functionInspection?.status === "opaque" || functionInspection?.status === "unavailable" ||
               functionInspection?.status === "not-callable") {
-            // Preserve unknown live callable identity, including unsupported
-            // primitives and inspection limits. Only verified package/missing
-            // outcomes authorize package inference without a source override.
+            // A primitive without a prototype still shadows package namesakes.
+            // Only verified package/missing outcomes authorize package inference
+            // without a source override.
             Object.assign(params, { rConsoleRuntimeArgumentsRefused: true });
           }
         }

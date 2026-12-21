@@ -765,7 +765,7 @@ of the requests and responses exchanged between vscode-R and `sess`.
 The `workspace-inspection` capability reads the search path and visible global
 bindings at an idle main prompt. The backend checks for active bindings before
 lookup, reads only cached promise values and labels unevaluated promises.
-Stored types, classes, slots, field names and bounded closure signatures
+Stored types, classes, slots, field names and bounded function signatures
 support console completion. The inspector skips metadata that would require
 method dispatch or ALTREP callbacks.
 
@@ -854,6 +854,15 @@ capability adds the receiver's ordered class vector and selected accessor to
 `$` and `@` results. Older sessions retain the original member request format.
 Enumeration, traversal and formal-name lookup share the same resolution rules.
 They can reuse the cached value of a promise after R has evaluated it.
+
+Workspace signatures and direct argument queries share the same formal
+parameter lookup. Closures store their own formals. For primitive functions,
+the inspector matches the stored value by identity against base bindings
+and reads the corresponding prototype closure in base's `.ArgsEnv` or
+`.GenericArgsEnv`. The index is built once per request that encounters a
+primitive. Aliases retain the prototype's arguments even when a local name
+shadows the base function. A primitive without a readable prototype has
+no inferred signature.
 
 - Default storage exposes named list entries and environment bindings, including
   inherited R6 methods. Active bindings are properties and stop traversal.

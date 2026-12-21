@@ -128,6 +128,8 @@ impl Native {
         };
         item.classes = self.classes(value).unwrap_or_default();
         if (self.is_s4)(value) != 0 { item.slots = self.slot_names(value).unwrap_or_default(); }
-        if kind == CLOSURE { item.signature = self.workspace_signature(value).unwrap_or_default(); }
+        if matches!(kind, CLOSURE | BUILTIN | SPECIAL) {
+            item.signature = self.workspace_signature(value).unwrap_or_default();
+        }
     }
 }

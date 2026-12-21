@@ -157,7 +157,7 @@ console_supplement_completion <- function(reply, self, params) {
     # must not borrow arguments from an older, same-named live object.
     source_method_root <- static_analysis && (native_member || !is.null(member_source) || !is.null(source_root))
     if (source_method_root) reply$result$rConsoleRuntimeArgumentsIgnored <- TRUE
-    # Static source inference is explicitly opt-in. Live sess signatures take
+    # Static source inference is explicitly opt-in. Live console signatures take
     # precedence in normal console mode regardless of native package inference.
     source <- if (is.null(call) || !is.null(call$package) || !static_analysis) NULL else if (member_call) {
         if (native_arguments && !isTRUE(member_source$unknown)) NULL else member_source
