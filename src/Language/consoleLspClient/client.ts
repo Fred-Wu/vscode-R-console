@@ -394,7 +394,8 @@ export class ConsoleLspClient implements CompletionProvider {
           this.sessionState === sessionState &&
           this.syncedDocuments.get(projection.document.uri.toString())?.version === documentVersion;
         // Completion uses the console's cached snapshot without querying sess.
-        const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
+        const workspace = this.options.getCachedWorkspaceData?.();
+        const globals = workspace?.stale ? undefined : workspace?.globalenv;
         // A verified native result supplies the actual stored receiver class,
         // including nested receivers with no cached workspace entry.
         // Without it, only an existing cached top-level binding may contribute.

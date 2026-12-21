@@ -79,6 +79,17 @@ static void *counted_string_data(SEXP value, Rboolean writable) {
     return (void *)DATAPTR_RO(R_altrep_data1(value));
 }
 
+static void *counted_integer_data(SEXP value, Rboolean writable) {
+    (void)writable;
+    ++element_calls;
+    if (R_altrep_data1(value) == R_NilValue) {
+        SEXP data = PROTECT(Rf_ScalarInteger(1));
+        R_set_altrep_data1(value, data);
+        UNPROTECT(1);
+    }
+    return (void *)DATAPTR_RO(R_altrep_data1(value));
+}
+
 static int counted_integer(SEXP value, R_xlen_t index) {
     (void)value; (void)index;
     ++element_calls;
@@ -176,6 +187,7 @@ void R_init_member_safety(DllInfo *dll) {
     R_set_altrep_Length_method(list_class, counted_length);
     R_set_altstring_Elt_method(string_class, counted_string);
     R_set_altinteger_Elt_method(integer_class, counted_integer);
+    R_set_altvec_Dataptr_method(integer_class, counted_integer_data);
     R_set_altlist_Elt_method(list_class, counted_list);
     static const R_CallMethodDef methods[] = {
         {"member_safety_objects", (DL_FUNC)&member_safety_objects, 0},

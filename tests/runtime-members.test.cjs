@@ -66,7 +66,7 @@ test("standalone console follows attached packages through the native search pat
   const { submit, backend, session, until } = await startInspector(t);
   let snapshot;
   const integration = new DisabledVscodeRIntegration({
-    runtimeBackend: backend, rProcess: session, mode: "ready",
+    runtimeBackend: backend, rProcess: session, mode: "ready", promptReady: true, promptKind: "main",
     onSessionDataChanged: data => { snapshot = data; },
   });
   const packages = async () => {
@@ -284,6 +284,48 @@ test("verified accessors and S4 declarations agree with the live workspace and n
     }
   }
   assert.equal((await inspect("grid@.Data")).reason, "unsafe-dispatch");
+});
+
+test("S3 accessor lookup prefers the effective method in class order without forcing overrides", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'hits <- 0L',
+    'registered <- list(fromRegistry = function(regArg) NULL)',
+    'overrides <- list(local = function(localArg) NULL)',
+    'obj <- structure(list(secret = 1), class = c("lookup", "parent"))',
+    'box <- list(obj = obj)',
+    'registerS3method("$", "lookup", function(x, name) registered[[name]], envir = baseenv())',
+    '`$.parent` <- function(x, name) overrides[[name]]',
+    'stopifnot(identical(obj$fromRegistry, registered$fromRegistry))',
+    '`$.lookup` <- function(x, name) overrides[[name]]',
+    'stopifnot(identical(obj$local, overrides$local), is.null(obj$secret), is.null(obj$fromRegistry))',
+    'cat("OVERRIDE_VERIFIED\\n")',
+  ].join("; "));
+  assert.match(output, /OVERRIDE_VERIFIED/);
+  const snapshot = (await inspect(".GlobalEnv", "workspace")).data;
+  for (const root of ["obj", "box$obj"]) {
+    const input = root + "$";
+    const entries = await completion.collectCompletionEntries(completion.getCompletionContext(input, input.length),
+      undefined, undefined, snapshot, [], [], undefined, inspect);
+    assert.deepEqual(entries.map(item => item.insertText), ["local()"]);
+    assert.deepEqual((await inspect(root + "$local", "arguments")).names, ["localArg"]);
+    assert.match((await inspect(root + "$local", "signature")).text, /localArg/);
+  }
+  for (const change of ['rm("$.lookup")', '`$.lookup` <- 42']) {
+    await submit(change);
+    assert.deepEqual((await inspect("obj")).names, ["fromRegistry"]);
+    assert.deepEqual((await inspect("obj$fromRegistry", "arguments")).names, ["regArg"]);
+  }
+  for (const setup of [
+    'delayedAssign("$.lookup", { hits <<- hits + 1L; function(x, name) NULL })',
+    'makeActiveBinding("$.lookup", function() { hits <<- hits + 1L; function(x, name) NULL }, .GlobalEnv)',
+  ]) {
+    await submit('rm("$.lookup"); ' + setup);
+    assert.equal((await inspect("obj$fromRegistry", "arguments")).reason, "unsafe-dispatch");
+  }
+  await submit('cat("OVERRIDE_HITS", hits, "\\n")');
+  assert.match(output, /OVERRIDE_HITS 0/);
 });
 
 test("NextMethod follows verified dollar fallbacks in class order without calling them", async t => {
@@ -1072,6 +1114,13 @@ test("real embedded R completion inspects nested storage without running user co
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);
   await submit('alt_body <- function() NULL; body(alt_body) <- substitute(list(alpha = VALUE), list(VALUE = alt_index)); alt_default <- function(x) list(alpha = 1); formals(alt_default) <- list(x = alt_index); alt_string <- function() NULL; body(alt_string) <- substitute(list(alpha = VALUE), list(VALUE = attr(native_safety$names, "names"))); .Call("member_safety_reset")');
   await submit('mixed_default <- function(choice = c("red", "blue")) NULL; formals(mixed_default)$other <- attr(native_safety$names, "names"); .Call("member_safety_reset")');
+  await submit('alt_dim <- list(list(inner = 1)); dim(alt_dim) <- alt_index; plain_dim <- array(list(list(inner = 1)), dim = 1L, dimnames = list("entry")); .Call("member_safety_reset")');
+  for (const expression of ["alt_dim", "alt_dim$entry", 'alt_dim[["entry"]]', "alt_dim[1]"]) {
+    assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression)),
+      { status: "suppressed", reason: "unsafe-altrep" }, expression);
+  }
+  assert.deepEqual((await inspectTyped("plain_dim")).names, ["entry"]);
+  assert.deepEqual((await inspectTyped("plain_dim", [{ kind: "field", name: "entry" }])).names, ["inner"]);
   for (const name of ["alt_body", "alt_default", "alt_string"]) {
     assert.deepEqual(await inspect(name, [], "source"), { status: "suppressed", reason: "unsafe-altrep" },
       "source inspection rejects embedded ALTREP before length/element callbacks");
@@ -1094,6 +1143,9 @@ test("real embedded R completion inspects nested storage without running user co
   const snapshot = await inspectTyped(".GlobalEnv", [], "workspace");
   assert.equal(snapshot.status, "workspace");
   assert.equal(snapshot.data.globalenv.alt_index.type, "integer");
+  assert.equal(snapshot.data.globalenv.alt_dim.type, "list");
+  assert.equal(snapshot.data.globalenv.alt_dim.names, undefined);
+  assert.deepEqual(snapshot.data.globalenv.plain_dim.names, ["entry"]);
   assert.match(snapshot.data.globalenv.mixed_default.str, /choice.*red.*blue.*other/);
   assert.deepEqual(await inspectTyped("mixed_default", [], "signature"),
     { status: "signature", text: snapshot.data.globalenv.mixed_default.str });
@@ -1103,6 +1155,8 @@ test("real embedded R completion inspects nested storage without running user co
   await until(() => output.includes("NATIVE_SAFETY_COUNTS:"), "native safety counters");
   assert.match(output, /NATIVE_SAFETY_COUNTS:\s*0,0,0,0,0/,
     "inspection must not run ALTREP length/element or database exists/get/objects callbacks");
+  await submit('invisible(length(dim(alt_dim))); cat("DIM_CALLBACK_LIVE:", .Call("member_safety_counts")[1] > 0L, "\\n"); .Call("member_safety_reset")');
+  assert.match(output, /DIM_CALLBACK_LIVE:\s*TRUE/);
   await submit('invisible(deparse(alt_string)); cat("DEPARSE_CALLBACKS_LIVE:", any(.Call("member_safety_counts")[1:2] > 0L), "\\n")');
   assert.match(output, /DEPARSE_CALLBACKS_LIVE:\s*TRUE/,
     "the original general-deparser path would invoke callbacks in stored function syntax");

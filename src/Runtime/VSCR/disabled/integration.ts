@@ -1,19 +1,21 @@
 import { BaseVscodeRSessionIntegration } from "../integration";
+import { readWorkspace, WorkspaceRefresh } from "../workspaceRefresh";
 
 export class DisabledVscodeRIntegration extends BaseVscodeRSessionIntegration {
   // Keep the language server's package order current without subscribing to
   // sess or enumerating global bindings when session integration is disabled.
-  override handleMainPrompt(): void {
-    const { host } = this;
-    const session = host.rProcess;
-    if (!session || host.attachment?.closing || host.attachment?.runtimeReady === false) return;
-    const pending = host.runtimeBackend?.inspectMemberNames?.(session,
-      { target: "search-path", root: ".GlobalEnv", steps: [] });
-    void pending?.then(result => {
-      if (result.status === "workspace" && host.rProcess === session && host.mode !== "closed" &&
-          !host.attachment?.closing) host.onSessionDataChanged(result.data);
-    }, () => undefined);
-  }
+  private readonly refresh = new WorkspaceRefresh(
+    () => readWorkspace(this.host, "search-path"),
+    data => {
+      if (data) this.host.onSessionDataChanged(data);
+      return data;
+    }
+  );
+
+  override handleMainPrompt(): void { void this.refresh.request(true); }
+  override handleRuntimeExit(): void { this.refresh.reset(); }
+  override disposeUi(): void { this.refresh.reset(); }
+  override resetForStart(): void { this.refresh.reset(); }
 
   override async prepareStart(env: NodeJS.ProcessEnv): Promise<void> {
     delete env.R_CONSOLE_SESSION_BOOTSTRAP;

@@ -109,8 +109,8 @@ impl Native {
             } else {
                 if count > remaining || count * 4 > budget { continue; }
                 if (self.type_of)(value) != VECTOR || (self.altrep)(value) != 0 { continue; }
-                let names = (self.get_attrib)(value, self.names);
-                if (self.type_of)(names) != STRING || (self.altrep)(names) != 0 ||
+                let Ok(names) = self.vector_names(value) else { continue; };
+                if (self.type_of)(names) != STRING ||
                     (self.xlength)(names) < count as isize { continue; }
                 Some(names)
             };

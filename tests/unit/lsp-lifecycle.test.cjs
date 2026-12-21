@@ -604,6 +604,38 @@ test("cached workspace functions use one LSP request without sess inspection", a
   assert.equal(instances[0].requests.filter(request => request.method === "completion").length, 2);
 });
 
+test("a missed workspace update uses live arguments until the cache recovers", async t => {
+  const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
+  const proxy = new SessProxy({ upstreamPipePath: "unused" });
+  proxy.rSocket = { destroy() {} };
+  t.after(() => proxy.dispose());
+  const snapshot = str => ({ search: [], globalenv: { f: { type: "closure", str } } });
+  let result = snapshot("function(oldArg)");
+  proxy.setWorkspaceDataListener(undefined, async () => result);
+  const live = [];
+  const { client } = createClient(t, {
+    getCachedWorkspaceData: () => proxy.getWorkspaceData(),
+    requestRuntimeFunctionArguments: async (name, target) => {
+      live.push([name, target]);
+      return { status: "arguments", names: ["newArg"] };
+    },
+    completion: (_client, params) => ({ items: [], signature: params.rConsoleRuntimeSignature,
+      names: params.rConsoleRuntimeArgumentNames }),
+  });
+  const complete = () => client.provideCompletionItems({ getText: () => "f(" }, new Position(0, 2));
+  await proxy.requestWorkspace();
+  assert.equal((await complete()).signature, "function(oldArg)");
+  result = undefined;
+  await proxy.requestWorkspace();
+  const uncached = await complete();
+  assert.equal(uncached.signature, undefined);
+  assert.deepEqual(uncached.names, ["newArg"]);
+  result = snapshot("function(newArg)");
+  await proxy.requestWorkspace();
+  assert.equal((await complete()).signature, "function(newArg)");
+  assert.deepEqual(live, [["f", "arguments"]]);
+});
+
 test("first session snapshot keeps the running server", async (t) => {
   const { client, instances } = createClient(t);
   await client.start();

@@ -30,3 +30,35 @@ test("disabled integration removes inherited sess discovery settings", async () 
   assert.equal(env.SESS_PLOT_BACKEND, undefined);
   assert.equal(env.PATH, "keep");
 });
+
+test("standalone package order recovers from displacement and stops on detach", async t => {
+  const { DisabledVscodeRIntegration } = loadSource("src/Runtime/VSCR/disabled/integration.ts");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tick = async () => {
+    t.mock.timers.tick(1000);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const seen = [], reads = [];
+  const host = {
+    mode: "ready", promptReady: true, promptKind: "main", rProcess: {},
+    onSessionDataChanged: data => seen.push(data.search),
+    runtimeBackend: {
+      inspectMemberNames: async (_session, query) => {
+        reads.push(query.target);
+        return reads.length === 2
+          ? { status: "workspace", data: { search: ["package:splines", "package:base"], globalenv: {} } }
+          : { status: "unavailable" };
+      },
+    },
+  };
+  const integration = new DisabledVscodeRIntegration(host);
+  integration.handleMainPrompt();
+  await tick();
+  await tick();
+  assert.deepEqual(seen, [["package:splines", "package:base"]]);
+  integration.handleMainPrompt();
+  await tick();
+  integration.disposeUi();
+  await tick();
+  assert.deepEqual(reads, ["search-path", "search-path", "search-path"]);
+});

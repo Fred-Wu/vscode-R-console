@@ -20,6 +20,9 @@ test("workspace members and slots retain cached fallback when native inspection 
       workspace, [], [], undefined);
     assert.deepEqual(entries.filter(item => item.detail === "obj").map(item => item.label),
       expected, input);
+    const stale = await completion.collectCompletionEntries(context, undefined, undefined,
+      { ...workspace, stale: true }, [], [], undefined);
+    assert.deepEqual(stale.filter(item => item.detail === "obj"), [], input);
   }
 });
 

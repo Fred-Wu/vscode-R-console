@@ -91,30 +91,39 @@ impl Native {
         } else { Access::Unknown })
     }
 
-    // Follow a delayed registration only to an already stored closure.
+    // At a console call site R checks the global method before the base
+    // registry for each class. A child registration beats a global parent.
+    // Resolve only the winning binding, leaving masked promises untouched.
     unsafe fn s3_method(&self, classes: &[String], operator: &str) -> Result<Option<S3Method>, Suppression> {
-        let mut selected: Option<S3Method> = None;
-        let verified = self.check_s3_methods(self.global, classes, operator, |index, env, symbol| {
-            if selected.as_ref().is_some_and(|prior| index > prior.index) { return Ok(true); }
-            if index == classes.len() || (self.active)(symbol, env) != 0 { return Ok(false); }
-            let raw = (self.find)(env, symbol);
-            let value = match self.cached_value(raw) {
-                Some(value) if (self.type_of)(value) == CLOSURE => value,
-                None => {
-                    let Some(method) = self.registered_target(raw)? else { return Ok(false); };
-                    if (self.type_of)(method) != CLOSURE { return Ok(false); }
-                    method
-                }
-                _ => return Ok(false),
-            };
-            if selected.as_ref().is_some_and(|prior| index == prior.index && prior.value != value) {
-                return Ok(false);
+        let mut selected = None;
+        let mut attached = false;
+        self.check_s3_methods(self.global, classes, operator, |index, env, symbol, registered| {
+            if selected.is_some_and(|(prior, _, _)| index >= prior) { return Ok(true); }
+            if env != self.global && !registered {
+                // An attached namesake alone cannot prove dispatch or storage.
+                attached = true;
+                return Ok(true);
             }
-            selected = Some(S3Method { index, value });
+            if !registered && (self.active)(symbol, env) == 0 {
+                if let Some(value) = self.cached_value((self.find)(env, symbol)) {
+                    if !matches!((self.type_of)(value), CLOSURE | SPECIAL | BUILTIN) { return Ok(true); }
+                }
+            }
+            selected = Some((index, env, symbol));
             Ok(true)
         })?;
-        if !verified { return Err(Suppression::UnsafeDispatch); }
-        Ok(selected)
+        let Some((index, env, symbol)) = selected else {
+            return if attached { Err(Suppression::UnsafeDispatch) } else { Ok(None) };
+        };
+        if index == classes.len() || (self.active)(symbol, env) != 0 { return Err(Suppression::UnsafeDispatch); }
+        let raw = (self.find)(env, symbol);
+        let value = match self.cached_value(raw) {
+            Some(value) => value,
+            None if env != self.global => self.registered_target(raw)?.ok_or(Suppression::UnsafeDispatch)?,
+            None => return Err(Suppression::UnsafeDispatch),
+        };
+        if (self.type_of)(value) != CLOSURE { return Err(Suppression::UnsafeDispatch); }
+        Ok(Some(S3Method { index, value }))
     }
 
     pub(super) unsafe fn scalar_text(&self, value: Sexp) -> Option<String> {
@@ -309,6 +318,7 @@ impl Native {
 
     pub(super) unsafe fn attribute(&self, value: Sexp, name: &str) -> Result<Sexp, Suppression> {
         let symbol = self.symbol(name).ok_or(Suppression::UnsafeDispatch)?;
+        if symbol == self.names { return self.vector_names(value); }
         Ok((self.get_attrib)(value, symbol))
     }
 

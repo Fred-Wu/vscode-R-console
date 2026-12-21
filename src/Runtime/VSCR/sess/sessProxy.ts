@@ -5,11 +5,8 @@ import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
 import * as os from "os";
-import type {
-  WorkspaceData,
-} from "../types";
-
-type WorkspaceReader = () => Promise<WorkspaceData | undefined>;
+import type { WorkspaceData } from "../types";
+import { WorkspaceRefresh, type WorkspaceReader } from "../workspaceRefresh";
 
 type SessProxyOptions = {
   upstreamPipePath: string;
@@ -42,7 +39,10 @@ export class SessProxy {
   private rBuffer = "";
   private upstreamBuffer = "";
   private readWorkspace: WorkspaceReader | undefined;
-  private refresh: Promise<WorkspaceData | undefined> | undefined;
+  private readonly refresh = new WorkspaceRefresh(
+    () => this.rSocket && !this.rSocket.destroyed ? this.readWorkspace?.() : undefined,
+    data => this.publishWorkspace(data)
+  );
   private revision = 0;
   private workspaceData: WorkspaceData | undefined;
   private sessionId: string | undefined;
@@ -96,7 +96,7 @@ export class SessProxy {
   }
 
   dispose(): void {
-    this.refresh = undefined;
+    this.refresh.reset();
     for (const socket of this.pendingRSockets) socket.destroy();
     this.pendingRSockets.clear();
     this.rSocket?.destroy();
@@ -125,27 +125,36 @@ export class SessProxy {
 
   // The console's completion cache is independent of the session RPC stream.
   requestWorkspace(): Promise<WorkspaceData | undefined> {
-    if (this.refresh) return this.refresh;
-    const socket = this.rSocket;
-    const read = this.readWorkspace;
-    if (!socket || socket.destroyed || !read) return Promise.resolve(this.workspaceData);
-    const refresh = read().catch(() => undefined).then(data => {
-      if (socket !== this.rSocket || socket.destroyed || this.refresh !== refresh) return undefined;
-      if (data) {
-        // An unchanged snapshot keeps the user's open completion list valid.
-        const next = { ...data, revision: this.revision };
-        if (!this.workspaceData || !isDeepStrictEqual(this.workspaceData, next)) {
-          next.revision = ++this.revision;
-          this.workspaceData = next;
-        }
-        this.onWorkspaceData?.(this.workspaceData);
-      }
+    return this.refresh.request();
+  }
+
+  resumeWorkspace(): void {
+    void this.refresh.resume();
+  }
+
+  private publishWorkspace(data: WorkspaceData | undefined): WorkspaceData | undefined {
+    if (!this.rSocket || this.rSocket.destroyed || !this.readWorkspace) return this.workspaceData;
+    if (!data) {
+      // Keep the last symbol list, but a missed update invalidates cached
+      // signatures and receiver metadata until a fresh snapshot arrives.
+      if (!this.workspaceData || this.workspaceData.stale) return this.workspaceData;
+      // Keep the revision so the lookup that displaced us can finish.
+      this.workspaceData = { ...this.workspaceData, stale: true };
+      this.onWorkspaceData?.(this.workspaceData);
       return this.workspaceData;
-    }).finally(() => {
-      if (this.refresh === refresh) this.refresh = undefined;
-    });
-    this.refresh = refresh;
-    return refresh;
+    }
+    // Recovery alone must not invalidate an open completion list.
+    if (this.workspaceData?.stale) {
+      const { stale, ...snapshot } = this.workspaceData;
+      this.workspaceData = snapshot;
+    }
+    const next = { ...data, revision: this.revision };
+    if (!this.workspaceData || !isDeepStrictEqual(this.workspaceData, next)) {
+      next.revision = ++this.revision;
+      this.workspaceData = next;
+    }
+    this.onWorkspaceData?.(this.workspaceData);
+    return this.workspaceData;
   }
 
   getWorkspaceData(): WorkspaceData | undefined {
@@ -154,7 +163,7 @@ export class SessProxy {
 
   setWorkspaceDataListener(listener: ((data: WorkspaceData) => void) | undefined, reader?: WorkspaceReader): void {
     this.readWorkspace = reader;
-    this.refresh = undefined;
+    this.refresh.reset();
     this.onWorkspaceData = listener;
     if (listener && this.workspaceData) {
       listener(this.workspaceData);
@@ -253,7 +262,7 @@ export class SessProxy {
   private attachRSocket(socket: net.Socket, initialData: string): void {
     this.rSocket?.destroy();
     this.upstreamSocket?.destroy();
-    this.refresh = undefined;
+    this.refresh.reset();
     // A new attach can replace an old R socket during sess recovery.
     this.sessionId = undefined;
     this.workspaceData = undefined;
@@ -314,7 +323,7 @@ export class SessProxy {
       this.sessionId = undefined;
       this.workspaceData = undefined;
       if (wasAttached) { this.onConnectionChange?.("disconnected"); }
-      this.refresh = undefined;
+      this.refresh.reset();
     };
     socket.on("close", close);
     socket.on("error", close);
@@ -378,7 +387,7 @@ export class SessProxy {
       }
     }
     if (message.method === "attach" || message.method === "workspace_updated") {
-      void this.requestWorkspace();
+      void this.refresh.request(true);
     }
   }
 }

@@ -423,9 +423,10 @@ test('declined protocol 2 session survives new-console saves and reload independ
 
 test('a missing or different runtime version keeps compatible sessions and replay available', async t => {
   const f = fixture(t), registry = f.create();
-  const unversioned = session(), different = session({ runtimeVersion: '0.2.12' });
-  const current = session({ runtimeVersion: '0.2.13' }), incompatible = session({ protocolVersion: 2 });
-  f.store.runtimeVersion = '0.2.13';
+  const versions = require('../../sidecar/pty-host/runtime-versions.json');
+  f.store.runtimeVersion = versions[`${process.platform}-${process.arch}`];
+  const unversioned = session(), different = session({ runtimeVersion: '0.2.14' });
+  const current = session({ runtimeVersion: f.store.runtimeVersion }), incompatible = session({ protocolVersion: 2 });
   f.store.load = async () => ({ complete: true, records: [unversioned, different, current, incompatible] });
   const discovered = await registry.discover();
   assert.deepEqual(discovered.map(entry => entry.terminal.runtime.sessionId),

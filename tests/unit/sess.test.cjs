@@ -737,6 +737,8 @@ test("activation rejected before upstream attach completes retries on workspace 
   const integration = fixture.create();
   const env = {};
   await integration.prepareStart(env);
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  integration.afterRuntimeStarted();
   integration.setActive(true, { name: "R Console focused" });
   const r = await connectR(t, integration.connection.pipePath);
   send(r.socket, attach);
@@ -1303,6 +1305,94 @@ test("sess proxy retains the rest of a batch when a write applies backpressure",
   assert.equal(target.destroyed, false);
 });
 
+test("a busy workspace update waits for a live main prompt and then stops refreshing", async t => {
+  const server = await upstream(t);
+  const fixture = integrationFixture(t, { endpoint: server.endpoint });
+  const integration = fixture.create();
+  await integration.prepareStart({});
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  integration.afterRuntimeStarted();
+  let reads = 0;
+  fixture.host.runtimeBackend.inspectMemberNames = async () => {
+    const str = ++reads === 1 ? "function(oldArg)" : "function(newArg)";
+    return { status: "workspace", data: { search: [], globalenv: { f: { type: "closure", str } } } };
+  };
+  const r = await connectR(t, integration.connection.pipePath);
+  send(r.socket, attach);
+  await waitFor(() => integration.getCachedWorkspaceData()?.revision === 1);
+  fixture.host.mode = "executing";
+  fixture.host.promptReady = false;
+  send(r.socket, { method: "workspace_updated" });
+  await waitFor(() => integration.getCachedWorkspaceData()?.stale);
+  assert.equal(reads, 1);
+  fixture.host.mode = "ready";
+  fixture.host.promptReady = true;
+  integration.handleMainPrompt();
+  await waitFor(() => !integration.getCachedWorkspaceData()?.stale);
+  assert.equal(integration.getCachedWorkspaceData().globalenv.f.str, "function(newArg)");
+  integration.handleMainPrompt();
+  assert.equal(reads, 2);
+  assert.deepEqual(r.messages, []);
+});
+
+test("workspace notifications during a read coalesce into one fresh snapshot", async t => {
+  const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
+  const proxy = new SessProxy({ upstreamPipePath: "unused" });
+  proxy.rSocket = { destroy() {} };
+  t.after(() => proxy.dispose());
+  let release, reads = 0;
+  const seen = [];
+  proxy.setWorkspaceDataListener(data => seen.push(data), () =>
+    ++reads === 1 ? new Promise(resolve => { release = resolve; }) : Promise.resolve(workspace));
+  const first = proxy.requestWorkspace();
+  proxy.handleRLine('{"method":"workspace_updated"}');
+  proxy.handleRLine('{"method":"workspace_updated"}');
+  assert.equal(reads, 1);
+  release({ ...workspace, globalenv: { old: {} } });
+  assert.deepEqual(await first, workspace);
+  assert.deepEqual(seen, [workspace]);
+  assert.equal(reads, 2);
+});
+
+test("a displaced workspace read retries at idle with a bounded budget and cancels on detach", async t => {
+  const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
+  const proxy = new SessProxy({ upstreamPipePath: "unused" });
+  proxy.rSocket = { destroy() {} };
+  t.after(() => proxy.dispose());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tick = async () => {
+    t.mock.timers.tick(1000);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  let reads = 0, result = workspace;
+  proxy.setWorkspaceDataListener(undefined, async () => { reads++; return result; });
+  await proxy.requestWorkspace();
+  result = undefined;
+  const missed = await proxy.requestWorkspace();
+  assert.equal(missed.stale, true);
+  assert.equal(missed.revision, 1, "a missed snapshot cannot cancel the interactive request");
+  result = { ...workspace, globalenv: { changed: {} } };
+  await tick();
+  assert.deepEqual(proxy.getWorkspaceData().globalenv, result.globalenv);
+  assert.equal(proxy.getWorkspaceData().stale, undefined);
+  assert.equal(reads, 3);
+  const recovered = proxy.getWorkspaceData();
+  result = undefined;
+  await proxy.requestWorkspace();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(reads, 6, "only two idle retries before waiting for a new prompt");
+  result = { ...workspace, globalenv: { changed: {} } };
+  proxy.resumeWorkspace();
+  await tick();
+  assert.equal(reads, 7);
+  assert.deepEqual(proxy.getWorkspaceData(), recovered, "identical data keeps the active completion valid");
+  result = undefined;
+  await proxy.requestWorkspace();
+  proxy.setWorkspaceDataListener(undefined);
+  await tick();
+  assert.equal(reads, 8, "no more reads after the listener detaches");
+});
+
 test("concurrent workspace reads share one native request without writing to R", async () => {
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: "unused" });
@@ -1833,9 +1923,8 @@ for (const deferred of ['busy', 'typed input', 'typed input with refocus', 'busy
   const { SessionAttachment } = loadSource('src/Runtime/sessions/sessionAttachment.ts');
   const fixture = integrationFixture(t, { endpoint: 'upstream' }, {}, {
     '../../sessions/sessionFailure': native,
-    './sessProxy': { SessProxy: class {
+    './sessProxy': { SessProxy: class extends loadSource("src/Runtime/VSCR/sess/sessProxy.ts").SessProxy {
       async start() { await secure(); return 'private-pipe'; }
-      dispose() {} setWorkspaceDataListener() {} setConnectionListener() {} getSessionId() {} isConnected() { return false; }
     } },
   });
   fixture.host.rProcess = { sessionId: randomUUID() };

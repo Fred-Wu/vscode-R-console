@@ -183,6 +183,7 @@ suite("Completion in the VS Code extension host", () => {
       if (output.includes("HAVE_POLARS")) {
         await submit('df <- polars::as_polars_df(iris); lazy_methods <- function() rlang::env_binding_are_lazy(asNamespace("polars"), c("$.polars_data_frame", "polars_dataframe__methods", "$.polars_group_by")); before <- lazy_methods()');
       }
+      await submit('registered <- list(other = function(wrong) NULL); registerS3method("$", "model", function(x, name) registered[[name]], envir = baseenv())');
       await submit('ops <- list(fit = function(data, weights) stop("do not call")); `$.model` <- function(x, name) if (name %in% names(x)) x[[name]] else ops[[name]]; model <- structure(list(title = "example"), class = "model")');
       await submit('`$.view` <- function(x, name) if (name %in% names(ops)) ops[[name]] else NextMethod(generic = "$"); obj <- structure(list(public_field = 42L), class = "view")');
       await submit('methods::setClass("ModelHolder", slots = c(model = "ANY", reset = "function")); holder <- methods::new("ModelHolder", model = model, reset = function(seed) NULL)');
@@ -232,6 +233,33 @@ suite("Completion in the VS Code extension host", () => {
             await harness.complete(mode, "grouped$ag│", "agg()");
             await harness.complete(mode, "result$sort(descend│)", "descending = ");
           }
+        }
+      }
+    } finally {
+      try { await lang?.dispose(); } finally { await close?.(); }
+    }
+  });
+
+  test("inline, Tab and F7 use the current function while a workspace update is pending", async () => {
+    const { startInspector } = require("../helpers/live-inspector.cjs");
+    let close, lang, staticMode = false;
+    try {
+      const { submit, inspect } = await startInspector({ after: fn => { close = fn; } });
+      await submit("probe <- function(oldArg) NULL");
+      const prior = (await inspect(".GlobalEnv", "workspace")).data;
+      const harness = completionHarness({
+        getStaticAnalysisEnabled: () => staticMode,
+        requestRuntimeFunctionArguments: inspect,
+      });
+      lang = harness.lang;
+      lang.updateSessionData({ ...prior, revision: 1 });
+      await harness.complete("inline", "probe(ol│", "oldArg = ");
+      await submit("probe <- function(newArg) NULL");
+      lang.updateSessionData({ ...prior, revision: 1, stale: true });
+      for (staticMode of [false, true]) {
+        for (const mode of ["inline", "Tab", "F7"]) {
+          const items = await harness.complete(mode, "probe(│", "newArg = ");
+          assert.ok(!items.some(item => item.insertText === "oldArg = "), mode);
         }
       }
     } finally {

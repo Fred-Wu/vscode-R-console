@@ -357,7 +357,7 @@ The Rust host binds a TCP listener on `127.0.0.1:0` and publishes its connection
 information in the protected runtime broker. The `RCI1` request returns:
 
 ```json
-{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","pid":67890,"port":12345,"protocolVersion":4,"runtimeVersion":"0.2.14"}
+{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","pid":67890,"port":12345,"protocolVersion":4,"runtimeVersion":"0.2.15"}
 ```
 
 A bounded anonymous pipe reports startup identity and whether persistence is
@@ -767,7 +767,9 @@ bindings at an idle main prompt. The backend checks for active bindings before
 lookup, reads only cached promise values and labels unevaluated promises.
 Stored types, classes, slots, field names and bounded function signatures
 support console completion. The inspector skips metadata that would require
-method dispatch or ALTREP callbacks.
+method dispatch or ALTREP callbacks. Before requesting names, the inspector
+checks the dimension vector and dimension labels for ALTREP storage. R can
+consult both when deriving names for a one-dimensional array.
 
 With session integration disabled, the console requests only the search path
 at live main prompts using `search-path-inspection`. This keeps the language
@@ -786,8 +788,14 @@ or its names exceed the frame budget, the snapshot clears the global section
 and retains the search path. Direct completion on a receiver has its own budget.
 
 Background refreshes yield to interactive inspection and code submission.
-The proxy keeps a stable revision across identical snapshots and retains
-the last snapshot for the connection while inspection is unavailable.
+A notification during a read schedules one follow-up read. A busy session
+resumes pending work at its next live main prompt. A displaced read can retry
+after 50 ms and 200 ms while the session remains idle. After those attempts,
+the next live main prompt or update resumes the pending refresh.
+The proxy keeps the last symbol list while a refresh is unavailable. During
+recovery the console reads argument signatures and receiver metadata directly
+from the live runtime. The revision changes only when the snapshot contents
+change, so a missed read and an identical retry preserve an open completion list.
 Older hosts without this capability provide no automatic workspace metadata.
 Disconnecting clears the cached identity and workspace data.
 
@@ -903,8 +911,10 @@ syntax and rejects unsupported embedded values.
   before listing binding names or following an exact key. Cached and live
   `[` completion use the full class sequence for `data.frame` and `data.table`
   method metadata.
-- For S3 dispatch, the backend checks the search path and method registry in
-  class order. It recognizes stored accessor syntax for exact name tests,
+- For S3 dispatch, the backend examines classes in inheritance order. Within
+  each class, a global method takes precedence over the registered method.
+  A registered child method takes precedence over a global parent method.
+  The inspector recognizes stored accessor syntax for exact name tests,
   direct reads and method tables. Direct tables can be lists, pairlists,
   expressions, calls or environments. Inline and locally assigned name sets
   use the same checks for `names()` and `ls()`, including base-qualified calls.

@@ -6,6 +6,7 @@ import type {
   WorkspaceData,
 } from "../types";
 import { SessProxy } from "./sessProxy";
+import { readWorkspace } from "../workspaceRefresh";
 import { PipeSecuritySelection, type PipeMember } from "../../sessions/windowsHelper";
 import { SessionFailure, sessionFailure, captureNativeHostRetry, retryNativeHost } from "../../sessions/sessionFailure";
 
@@ -417,6 +418,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     if (!this.mainPromptObserved && this.host.attachment?.runtimeReady !== false) {
       this.mainPromptObserved = true;
       void this.proxy?.requestWorkspace();
+    } else if (this.host.attachment?.runtimeReady !== false) {
+      this.proxy?.resumeWorkspace();
     }
     if (this.initialBootstrapPending) {
       this.initialBootstrapPending = false;
@@ -553,12 +556,8 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private bindProxyListeners(proxy: SessProxy): void {
-    proxy.setWorkspaceDataListener((data) => this.handleWorkspaceData(data), async () => {
-      if (this.disposed || this.proxy !== proxy || this.host.attachment?.closing) return undefined;
-      const result = await this.host.runtimeBackend?.inspectMemberNames?.(this.host.rProcess,
-        { target: "workspace", root: ".GlobalEnv", steps: [] });
-      return result?.status === "workspace" ? result.data : undefined;
-    });
+    proxy.setWorkspaceDataListener(data => this.handleWorkspaceData(data), () =>
+      this.disposed || this.proxy !== proxy ? undefined : readWorkspace(this.host, "workspace"));
     proxy.setConnectionListener((state) => {
       if (this.proxy !== proxy || this.disposed || this.host.attachment?.closing) { return; }
       if (state === "attached") {

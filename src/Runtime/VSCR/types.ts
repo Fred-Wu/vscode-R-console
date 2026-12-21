@@ -10,6 +10,7 @@ type GlobalEnvItem = {
 
 export type WorkspaceData = {
   revision?: number;
+  stale?: boolean;
   search: string[];
   globalenv: Record<string, GlobalEnvItem>;
 };

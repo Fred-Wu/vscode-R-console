@@ -591,6 +591,7 @@ export class RTermLang {
 
   updateSessionData(data: WorkspaceData | undefined): boolean {
     if (this.disposed || !data) return false;
+    if (data.stale !== this.cachedSessionData?.stale) this.inlineCache = undefined;
     this.cachedSessionData = data;
 
     // The proxy keeps the revision stable across unchanged completion snapshots.

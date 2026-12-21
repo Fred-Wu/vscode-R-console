@@ -12,7 +12,7 @@ function isSessionFunction(item: GlobalEnvItem): boolean {
 }
 
 export function isSessionFunctionCall(context: CompletionContext, data: WorkspaceData | undefined): boolean {
-  if (context.functionOperator || !context.functionName) return false;
+  if (data?.stale || context.functionOperator || !context.functionName) return false;
   const globals = data?.globalenv;
   if (!globals) return false;
   if (Object.hasOwn(globals, context.functionName)) return isSessionFunction(globals[context.functionName]);
@@ -30,6 +30,7 @@ export function getSessionCompletions(
   }
 
   if (context.kind === "member" && context.objectName) {
+    if (data.stale) return [];
     const receiver = parseRuntimeMemberQuery(context.objectName);
     // Workspace snapshots cannot establish R's current locale for byte escapes.
     if (!receiver || receiver.utf8ByteEscapes || receiver.steps.length || !Object.hasOwn(data.globalenv, receiver.root)) {
@@ -74,7 +75,7 @@ export function getDataColumnCompletions(
   context: CompletionContext,
   data: WorkspaceData | undefined
 ): CompletionEntry[] {
-  if (!context.dataObjectName || !data?.globalenv) {
+  if (!context.dataObjectName || !data?.globalenv || data.stale) {
     return [];
   }
 

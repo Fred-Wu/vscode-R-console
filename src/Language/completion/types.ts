@@ -183,5 +183,6 @@ export type GlobalEnvItem = {
 };
 
 export type WorkspaceData = {
+  stale?: boolean;
   globalenv?: Record<string, GlobalEnvItem>;
 };

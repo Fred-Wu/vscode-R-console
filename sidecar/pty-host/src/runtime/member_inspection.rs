@@ -959,13 +959,13 @@ impl Native {
         if (self.is_object)(value) == 0 { return Ok(true); }
         let classes = self.classes(value)?;
         if !storage {
-            return self.check_s3_methods(scope, &classes, accessor, |_, _, _| Ok(false));
+            return self.check_s3_methods(scope, &classes, accessor, |_, _, _, _| Ok(false));
         }
         let mut installed = Vec::new();
         for class in classes.iter().map(String::as_str).chain(["default"]) {
             installed.push(self.installed_accessor(class, accessor)?);
         }
-        self.check_s3_methods(scope, &classes, accessor, |index, env, symbol| {
+        self.check_s3_methods(scope, &classes, accessor, |index, env, symbol, _| {
             let Some(expected) = installed[index] else { return Ok(false); };
             if (self.active)(symbol, env) != 0 { return Ok(false); }
             let raw = (self.find)(env, symbol);
@@ -977,7 +977,7 @@ impl Native {
     // A call inside a stored accessor can also see methods in its lexical
     // scope. Check that chain and the internal generic's S3 registry.
     unsafe fn check_s3_methods(&self, mut env: Sexp, classes: &[String], accessor: &str,
-        mut check: impl FnMut(usize, Sexp, Sexp) -> Result<bool, Suppression>)
+        mut check: impl FnMut(usize, Sexp, Sexp, bool) -> Result<bool, Suppression>)
         -> Result<bool, Suppression> {
         let mut symbols = Vec::with_capacity(classes.len() + 1);
         for class in classes.iter().map(String::as_str).chain(["default"]) {
@@ -986,13 +986,13 @@ impl Native {
             if method.len() > MAX_NAME_BYTES { return Err(Suppression::InspectionLimit); }
             symbols.push(self.symbol(&method).ok_or(Suppression::UnsafeDispatch)?);
         }
-        let mut safe_methods = |env: Sexp| -> Result<bool, Suppression> {
+        let mut safe_methods = |env: Sexp, registered: bool| -> Result<bool, Suppression> {
             if env.is_null() || (self.type_of)(env) != ENV || self.custom_database(env)? {
                 return Err(Suppression::UnsafeEnvironment);
             }
             for (index, symbol) in symbols.iter().copied().enumerate() {
                 self.check_deadline()?;
-                if (self.exists)(env, symbol) != 0 && !check(index, env, symbol)? {
+                if (self.exists)(env, symbol) != 0 && !check(index, env, symbol, registered)? {
                     return Ok(false);
                 }
             }
@@ -1001,15 +1001,30 @@ impl Native {
         let mut depth = 0;
         while env != self.empty_env {
             if depth >= 128 { return Err(Suppression::InspectionLimit); }
-            if !safe_methods(env)? { return Ok(false); }
+            if !safe_methods(env, false)? { return Ok(false); }
             env = (self.enclosing_env)(env);
             depth += 1;
         }
         if let Some(table) = self.stored_binding(self.base_namespace, ".__S3MethodsTable__.")? {
             let table = self.cached_value(table).ok_or(Suppression::DeferredBinding)?;
-            if !safe_methods(table)? { return Ok(false); }
+            if !safe_methods(table, true)? { return Ok(false); }
         }
         Ok(true)
+    }
+
+    // R derives names for one-dimensional arrays. getAttrib(names) can
+    // ask dim for its length and dimnames for its first element before
+    // returning the names vector. Guard all three before their first use.
+    unsafe fn vector_names(&self, value: Sexp) -> Result<Sexp, Suppression> {
+        let dim = (self.get_attrib)(value, self.symbol("dim").ok_or(Suppression::InspectionLimit)?);
+        if dim != self.nil {
+            if (self.altrep)(dim) != 0 { return Err(Suppression::UnsafeAltRep); }
+            let labels = (self.get_attrib)(value, self.symbol("dimnames").ok_or(Suppression::InspectionLimit)?);
+            if (self.altrep)(labels) != 0 { return Err(Suppression::UnsafeAltRep); }
+        }
+        let names = (self.get_attrib)(value, self.names);
+        if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
+        Ok(names)
     }
 
     // Collect names and stored-member kinds in the same linear pass. Looking
@@ -1025,9 +1040,8 @@ impl Native {
 
     unsafe fn vector_members(&self, value: Sexp, direct: bool) -> Result<Members, Suppression> {
         self.check_deadline()?;
-        let names = (self.get_attrib)(value, self.names);
+        let names = self.vector_names(value)?;
         if names == self.nil || (self.type_of)(names) != STRING { return Ok(Members::empty()); }
-        if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
         let length = (self.xlength)(names);
         if length < 0 { return Ok(Members::empty()); }
         if length as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
@@ -1051,9 +1065,8 @@ impl Native {
 
     unsafe fn name_at(&self, value: Sexp, index: usize) -> Result<Option<String>, Suppression> {
         self.check_deadline()?;
-        let names = (self.get_attrib)(value, self.names);
+        let names = self.vector_names(value)?;
         if names == self.nil || (self.type_of)(names) != STRING { return Ok(None); }
-        if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
         let len = (self.xlength)(names);
         if len < 0 || index >= len as usize { return Ok(None); }
         Ok(self.text((self.string_elt)(names, index as isize)))
@@ -1311,9 +1324,8 @@ impl Native {
             }
             exhausted = cursor == self.nil;
         } else {
-            let names = (self.get_attrib)(value, self.names);
+            let names = self.vector_names(value)?;
             if names == self.nil || (self.type_of)(names) != STRING { return Ok(None); }
-            if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
             let len = (self.xlength)(names);
             if len < 0 { return Ok(None); }
             for index in 0..len.min(MAX_SCANNED_ENTRIES as isize) {
