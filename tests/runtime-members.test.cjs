@@ -418,6 +418,89 @@ test("qualified and returned S3 fallbacks preserve dispatch, exact reads and sha
   assert.match(output, /GUARDS_OK/);
 });
 
+test("stored accessor tables share native member lookup while keeping exact keys", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'api <- list(start = function(topic) NULL, branch = list(child = 1))',
+    'handle <- structure(1L, class = "catalog")',
+    '`$.catalog` <- function(x, key) ops[[key]]',
+    '`@.catalog` <- function(x, key) if (key %in% base::names(ops)) ops[[key]] else NULL',
+  ].join("; "));
+  for (const expression of ["api", "as.pairlist(api)", "as.expression(api)", "as.call(c(list(quote(f)), api))"]) {
+    await submit('ops <- ' + expression + '; stopifnot(identical(ops$sta, api$start), is.null(handle$sta), ' +
+      'identical(handle$start, api$start), identical(handle@branch, api$branch)); cat("EXACT_KEYS_OK\\n")');
+    assert.deepEqual((await inspect("ops$sta", "arguments")).names, ["topic"], expression);
+    for (const op of ["$", "@"]) {
+      assert.deepEqual((await inspect("handle", op)).names, ["start", "branch"], expression);
+      assert.deepEqual((await inspect("handle" + op + "start", "arguments")).names, ["topic"]);
+      assert.deepEqual((await inspect("handle" + op + "branch")).names, ["child"]);
+      assert.equal((await inspect("handle" + op + "sta", "arguments")).status, "suppressed");
+    }
+  }
+  assert.equal(output.match(/EXACT_KEYS_OK/g)?.length, 4, output);
+  await submit('task <- structure(list(step = api), class = "work_item"); stopifnot(identical(task[["step"]], task$step), is.null(task[["ste"]])); cat("STORED_STEP_OK\\n")');
+  assert.match(output, /STORED_STEP_OK/, output);
+  for (const path of ["task$ste", 'task[["step"]]', "task[[1]]"]) {
+    assert.deepEqual((await inspect(path)).names, ["start", "branch"], path);
+    assert.deepEqual((await inspect(path + "$start", "arguments")).names, ["topic"], path);
+  }
+  assert.deepEqual((await inspect('task[["ste"]]')).names, []);
+  await submit('hits <- 0L; `[[.work_item` <- function(x, i, ...) { hits <<- hits + 1L; list(other = 1) }');
+  assert.equal((await inspect('task[["step"]]')).reason, "unsafe-dispatch");
+  assert.equal((await inspect("task[[1]]$start", "arguments")).reason, "unsafe-dispatch");
+  await submit('stopifnot(hits == 0L, identical(names(task[["step"]]), "other"), hits == 1L); cat("CUSTOM_INDEX_OK\\n")');
+  assert.match(output, /CUSTOM_INDEX_OK/, output);
+  await submit([
+    'hits <- 0L',
+    'ops <- list2env(api, parent = emptyenv())',
+    'ops$.hidden <- 1',
+    'delayedAssign("later", { hits <<- hits + 1L; 1 }, assign.env = ops)',
+    'makeActiveBinding("active", function() { hits <<- hits + 1L; 1 }, ops)',
+    '`$.catalog` <- function(x, key) { fields <- base::ls(envir = ops); if (key %in% fields) base::get(key, envir = ops, inherits = FALSE) else NULL }',
+    '`@.catalog` <- function(x, key) if (key %in% ls(envir = ops, all.names = TRUE)) get(key, envir = ops) else NULL',
+    'stopifnot(is.null(handle$.hidden), handle@.hidden == 1, identical(handle$start, api$start))',
+    'cat("LOCAL_KEYS_OK\\n")',
+  ].join("; "));
+  assert.match(output, /LOCAL_KEYS_OK/);
+  for (const op of ["$", "@"]) {
+    assert.equal((await inspect("handle", op)).names.includes(".hidden"), op === "@");
+    assert.deepEqual((await inspect("handle" + op + "start", "arguments")).names, ["topic"]);
+    assert.equal((await inspect("handle" + op + "later")).reason, "deferred-binding");
+    assert.equal((await inspect("handle" + op + "active")).reason, "active-binding");
+  }
+  await submit('stopifnot(hits == 0L, handle$active == 1, handle@later == 1, hits == 2L); cat("READS_VERIFIED\\n")');
+  assert.match(output, /READS_VERIFIED/, output);
+});
+
+test("S7 property storage respects reserved names, unrelated attributes and getters", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  const reserved = ["names", "dim", "dimnames", "class", "tsp", "comment", "row.names"];
+  await submit([
+    'hits <- 0L',
+    'keys <- c(' + reserved.map(name => JSON.stringify(name)).join(", ") + ')',
+    'fields <- setNames(rep(list(S7::class_function), length(keys)), keys)',
+    'Widget <- S7::new_class("Widget", properties = c(fields, list(run = S7::class_function, info = S7::class_list, note = S7::class_any, computed = S7::new_property(S7::class_function, getter = function(self) { hits <<- hits + 1L; function(actual) NULL }))))',
+    'w <- do.call(Widget, c(setNames(rep(list(function(input) NULL), length(keys)), keys), list(run = function(public_arg) NULL, info = list(public_name = 1), note = NULL)))',
+    'attr(w, "_run") <- attr(w, "_note") <- attr(w, "computed") <- function(unrelated) NULL',
+    'attr(w, "_info") <- list(extra_name = 1)',
+    'stopifnot(identical(names(w@info), "public_name"), identical(names(formals(w@run)), "public_arg"), is.null(w@note), is.function(w@names))',
+    'cat("PROPERTY_NAMES_OK\\n")',
+  ].join("; "));
+  assert.match(output, /PROPERTY_NAMES_OK/, output);
+  const members = await inspect("w", "@");
+  for (const name of reserved) {
+    assert.deepEqual((await inspect("w@" + name, "arguments")).names, ["input"], name);
+  }
+  assert.deepEqual((await inspect("w@run", "arguments")).names, ["public_arg"]);
+  assert.deepEqual((await inspect("w@info")).names, ["public_name"]);
+  assert.equal(members.kinds[members.names.indexOf("note")], 2);
+  assert.equal((await inspect("w@computed", "arguments")).reason, "unsafe-dispatch");
+  await submit('stopifnot(hits == 0L, is.function(w@computed), hits == 1L); cat("GETTER_VERIFIED\\n")');
+  assert.match(output, /GETTER_VERIFIED/, output);
+});
+
 test("oversized workspaces drop old globals and retain package metadata and direct inspection", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });
@@ -747,6 +830,7 @@ test("class-aware completion follows live accessors and local overrides without 
     assert.match(output, /IRIS_VERIFIED/);
     await submit('stopifnot(bindingIsActive("columns", df), identical(names(df), names(iris)), df[["Species"]]$len() == 150L); cat("COLUMNS_VERIFIED\\n")');
     assert.match(output, /COLUMNS_VERIFIED/);
+    assert.ok(!(await entries('df[["col')).some(entry => entry.label === "columns"));
     for (const object of ["df", "result"]) {
       assert.equal((await item(object, "columns")).kind, 9);
       assert.equal((await entries(object + "$Sp")).some(x => x.label === "Species"), false);
@@ -1222,6 +1306,8 @@ test("real embedded R completion inspects nested storage without running user co
   await submit('`$.completion_custom_env` <- function(x, name) { dispatch_hits <<- dispatch_hits + 1L; list(actual = 2) }; registerS3method("[[", "completion_custom_env", function(x, ...) { dispatch_hits <<- dispatch_hits + 1L; list(actual_index = 3) }, envir = asNamespace("base"))');
   assert.deepEqual(await inspect("custom_env", fieldStep), unsafeDispatch);
   assert.deepEqual(await inspect("custom_env", indexStep), unsafeDispatch);
+  assert.deepEqual(await inspectTyped("custom_env", [], "[["), unsafeDispatch,
+    "a custom [[ can expose keys unrelated to the stored bindings");
   await submit('assign("callable", function() NULL, envir = custom_env)');
   const customEnvNames = await inspectTyped("custom_env");
   assert.equal(customEnvNames.status, "available");

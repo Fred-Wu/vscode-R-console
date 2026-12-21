@@ -36,7 +36,7 @@ import { backtickRName } from "../completion/context/rText";
 import { parseRuntimeMemberQuery } from "../completion/context/runtimeMembers";
 import { PackageInventoryCoordinator, LibraryMonitoringNotices, type PackageInventoryChange } from "../packageInventory";
 import type { WorkspaceData } from "../../Runtime/VSCR/types";
-import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
+import { workspaceFrameKind, workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import { lifecycleOutputChannel } from "../completion/diagnostics/outputChannel";
 import { staticCompletionUnavailableReason } from "../completion/diagnostics/diagnostics";
 import { provideNativeStaticCompletion, type NativeSourceBinding } from "../completion/static/nativeStaticProvider";
@@ -402,13 +402,13 @@ export class ConsoleLspClient implements CompletionProvider {
         const bracketReceiver = !staticAnalysis && params.rConsoleSubscriptOperator === "[" &&
           params.rConsoleDataObject ? parseRuntimeMemberQuery(params.rConsoleDataObject) : undefined;
         if (bracketReceiver) {
-          const primaryClass = runtimeBracketKind !== undefined ? runtimeBracketKind :
+          const frameKind = runtimeBracketKind !== undefined ? runtimeBracketKind :
             bracketReceiver.steps.length === 0 && globals &&
               Object.hasOwn(globals, bracketReceiver.root)
-              ? workspaceStrings(globals[bracketReceiver.root].class)[0] : undefined;
-          if (primaryClass === "data.table" || primaryClass === "data.frame") {
+              ? workspaceFrameKind(workspaceStrings(globals[bracketReceiver.root].class)) : undefined;
+          if (frameKind) {
             (params as typeof params & { rConsoleSubscriptClass?: "data.table" | "data.frame" })
-              .rConsoleSubscriptClass = primaryClass;
+              .rConsoleSubscriptClass = frameKind;
           }
         }
         let cachedSignature: string | undefined;

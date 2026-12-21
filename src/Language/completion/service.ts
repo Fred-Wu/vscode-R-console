@@ -5,7 +5,7 @@ import { getConsoleBufferCompletions } from "./sources/buffer";
 import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
-import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
+import { workspaceFrameKind, workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import { bracketFieldMode, getFieldInsertText, filterCompletionEntries, filterShadowedBufferEntries, filterShadowedWorkspaceEntries, dedupeCompletionEntries, isGlobalSymbolContext, isArgumentCompletionEntry } from "./presentation/candidates";
 
 export async function collectCompletionEntries(
@@ -130,9 +130,8 @@ export async function collectCompletionEntries(
     const metadata = runtimeQuery?.steps.length === 0
       ? sessionData?.globalenv?.[runtimeQuery.root] : undefined;
     const classes = workspaceStrings(metadata?.class);
-    const ordinaryClass = !classes.length ||
-      (classes.length === 1 && (classes[0] === metadata?.type || classes[0] === "data.frame")) ||
-      (classes.length === 2 && classes[0] === "data.table" && classes[1] === "data.frame");
+    const ordinaryClass = !classes.length || (classes.length === 1 && classes[0] === metadata?.type) ||
+      workspaceFrameKind(classes) !== undefined;
     const liveClasses = live?.classes;
     const sameClass = !liveClasses || (liveClasses.length === classes.length &&
       classes.every((name, index) => name === liveClasses[index]));

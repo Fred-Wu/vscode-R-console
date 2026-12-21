@@ -2100,6 +2100,7 @@ test("safe runtime bracket completion retains installed method arguments and spe
     test: { type: "list", class: ["data.table", "data.frame"], names: ["xtest"] },
     df: { type: "list", class: "data.frame", names: "xtest" },
     custom: { type: "list", class: ["custom", "data.table"], names: ["xtest"] },
+    other: { type: "list", class: ["data.table", "custom", "data.frame"], names: ["xtest"] },
   } };
   client.options.getCachedWorkspaceData = () => workspace;
   await client.syncSessionState({ attachedPackages: ["stats", "base"] });
@@ -2144,14 +2145,16 @@ test("safe runtime bracket completion retains installed method arguments and spe
     "base data.frame indexing must not receive data.table symbols");
   assert.ok(!(await collect("custom[, key│]")).some(item => item.label === "keyby"),
     "do not infer data.table method metadata through a custom leading class");
+  assert.ok(!(await collect("other[, key│]")).some(item => item.label === "keyby"),
+    "cached bracket metadata requires the complete data.table class sequence");
   assert.deepEqual(inspected, [
     ["test", "["], ["test", "["], ["test", "["], ["test", "["],
-    ["df", "["], ["df", "["], ["custom", "["],
+    ["df", "["], ["df", "["], ["custom", "["], ["other", "["],
   ]);
   const requests = instances.flatMap(instance => instance.requests)
     .filter(entry => entry.method?.method === "textDocument/completion" ||
       entry.method === "textDocument/completion");
-  assert.ok(requests.length >= 7, "all cases must exercise the real language server");
+  assert.ok(requests.length >= 8, "all cases must exercise the real language server");
   for (const request of requests) {
     assert.equal(request.params.rConsoleStaticAnalysis, undefined,
       "runtime completion must never activate source inference");

@@ -4,7 +4,7 @@ import { getFieldInsertText, bracketFieldMode } from "../presentation/candidates
 import { backtickRName, quoteRNameIfNeeded } from "../context/rText";
 import { allowsSymbolCompletions } from "../policy";
 import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
-import { workspaceStrings } from "../../../Runtime/VSCR/workspaceMetadata";
+import { workspaceFrameKind, workspaceStrings } from "../../../Runtime/VSCR/workspaceMetadata";
 
 function isSessionFunction(item: GlobalEnvItem): boolean {
   return item.type === "closure" || item.type === "builtin" || item.type === "special" ||
@@ -80,9 +80,7 @@ export function getDataColumnCompletions(
 
   const obj = data.globalenv[context.dataObjectName];
   const classes = workspaceStrings(obj?.class);
-  const kind = classes?.length === 2 && classes[0] === "data.table" && classes[1] === "data.frame"
-    ? "data.table" : classes?.length === 1 && classes[0] === "data.frame" ? "data.frame" : undefined;
-  const mode = bracketFieldMode(context, kind);
+  const mode = bracketFieldMode(context, workspaceFrameKind(classes));
   if (mode === undefined) return [];
   const bare = context.kind === "bracket" ? mode === "bare" : classes.includes("data.table");
   const names = workspaceStrings(obj?.names);

@@ -31,6 +31,11 @@ enum Source {
     Dollar,
 }
 
+enum NameSet {
+    Names(Sexp),
+    Bindings { table: Sexp, include_hidden: bool },
+}
+
 fn alias_value(aliases: &[(Sexp, Sexp)], symbol: Sexp) -> Sexp {
     aliases.iter().find(|(var, _)| *var == symbol).map_or(symbol, |(_, value)| *value)
 }
@@ -215,17 +220,17 @@ impl Native {
                 Accessor::Unknown
             }
             Access::Storage => {
-                members = self.dollar_members(value)?;
+                members = self.stored_members(value, true, true)?;
                 Accessor::Dollar
             }
             Access::Lookup { index, sources } => {
                 let mut seen = HashSet::new();
                 for source in sources {
-                    let found = match source {
-                        Source::Dollar => self.dollar_members(value)?,
-                        Source::Table { storage, include_hidden, direct } =>
-                            self.exact_members(storage, include_hidden, direct)?,
+                    let (storage, include_hidden, direct) = match source {
+                        Source::Dollar => (value, true, true),
+                        Source::Table { storage, include_hidden, direct } => (storage, include_hidden, direct),
                     };
+                    let found = self.stored_members(storage, include_hidden, direct)?;
                     for (name, kind) in found.names.into_iter().zip(found.kinds) {
                         if !seen.insert(name.clone()) { continue; }
                         if members.names.len() >= MAX_NAMES { return Err(Suppression::InspectionLimit); }
@@ -261,15 +266,15 @@ impl Native {
                 self.stored_property(value, declarations, index, name)?
                     .map(Some).ok_or(Suppression::UnsafeDispatch)
             }
-            Access::Storage => self.dollar_member(value, name),
+            Access::Storage => self.stored_member(value, name, true),
             Access::Unknown => Err(Suppression::UnsafeDispatch),
             Access::Lookup { sources, .. } => {
                 for source in sources {
                     let Source::Table { storage, include_hidden, direct } = source else {
-                        return self.dollar_member(value, name);
+                        return self.stored_member(value, name, true);
                     };
                     if !include_hidden && name.starts_with('.') { continue; }
-                    if let Some(member) = self.exact_member(storage, name)? {
+                    if let Some(member) = self.stored_member(storage, name, false)? {
                         return if direct { Ok(Some(member)) } else { Err(Suppression::UnsafeDispatch) };
                     }
                 }
@@ -279,38 +284,27 @@ impl Native {
         }
     }
 
-    unsafe fn dollar_members(&self, value: Sexp) -> Result<Members, Suppression> {
-        if (self.type_of)(value) == ENV {
-            self.environment_members(value, self.environment_names(value)?)
-        } else {
-            self.storage_members(value, Target::Dollar, true)
-        }
-    }
-
-    unsafe fn dollar_member(&self, value: Sexp, name: &str) -> Result<Option<Sexp>, Suppression> {
-        match (self.type_of)(value) {
-            ENV => self.binding(value, name),
-            VECTOR | EXPRESSION | LIST | LANGUAGE => {
-                let Some(index) = self.index_of(value, name, true)? else { return Ok(None); };
-                self.item(value, index)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    // Explicit name tests and [[ use exact keys, even for list receivers.
-    unsafe fn exact_members(&self, value: Sexp, include_hidden: bool, direct: bool) -> Result<Members, Suppression> {
-        if (self.type_of)(value) == VECTOR { return self.vector_members(value, direct); }
+    pub(super) unsafe fn stored_members(&self, value: Sexp, include_hidden: bool, direct: bool)
+        -> Result<Members, Suppression> {
+        if (self.type_of)(value) != ENV { return self.storage_members(value, Target::Dollar, direct); }
         let mut names = self.environment_names(value)?;
         if !include_hidden { names.retain(|name| !name.starts_with('.')); }
         if direct { return self.environment_members(value, names); }
         Ok(Members { kinds: vec![0; names.len()], names, ..Members::empty() })
     }
 
-    unsafe fn exact_member(&self, value: Sexp, name: &str) -> Result<Option<Sexp>, Suppression> {
-        if (self.type_of)(value) == ENV { return self.binding(value, name); }
-        let Some(index) = self.index_of(value, name, false)? else { return Ok(None); };
-        self.item(value, index)
+    // Only primitive $ permits unique partial matches. Environment bindings,
+    // explicit name tests and [[ always use exact keys.
+    pub(super) unsafe fn stored_member(&self, value: Sexp, name: &str, partial: bool)
+        -> Result<Option<Sexp>, Suppression> {
+        match (self.type_of)(value) {
+            ENV => self.binding(value, name),
+            VECTOR | EXPRESSION | LIST | LANGUAGE => {
+                let Some(index) = self.index_of(value, name, partial)? else { return Ok(None); };
+                self.item(value, index)
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) unsafe fn attribute(&self, value: Sexp, name: &str) -> Result<Sexp, Suppression> {
@@ -353,10 +347,13 @@ impl Native {
     unsafe fn stored_property(&self, value: Sexp, declarations: Sexp, index: usize, name: &str)
         -> Result<Option<Sexp>, Suppression> {
         let property = self.item(declarations, index)?.ok_or(Suppression::UnsafeDispatch)?;
-        // A getter can replace even a stored callable. Check the descriptor
-        // layout before reading the corresponding attribute.
-        if self.list_size(property)? < 3 || self.name_at(property, 2)?.as_deref() != Some("getter") ||
-            self.item(property, 2)? != Some(self.nil) { return Ok(None); }
+        // A getter can replace even a stored callable. Require an explicit
+        // NULL getter in the descriptor before inspecting any storage.
+        self.list_size(property)?;
+        let Some(getter) = self.index_of(property, "getter", false)? else { return Ok(None); };
+        if self.item(property, getter)? != Some(self.nil) { return Ok(None); }
+        // S7 escapes only R's special attributes. An unrelated _name
+        // attribute cannot override the declared property name.
         let stored = match name {
             "names" | "dim" | "dimnames" | "class" | "tsp" | "comment" | "row.names" => format!("_{name}"),
             _ => name.to_owned(),
@@ -473,6 +470,25 @@ impl Native {
         self.base_bindings(self.closure_env?(f), &["{", "<-", "new.env", "environment", "$<-", "environment<-"])
     }
 
+    // A local alias and an inline membership test must describe the same
+    // set of names. Only ls() filters hidden environment bindings.
+    unsafe fn name_set(&self, scope: Sexp, expr: Sexp) -> Option<NameSet> {
+        if let Some([table]) = self.base_call(scope, expr, "names", [""]) {
+            return Some(NameSet::Names(table));
+        }
+        for tag in ["", "envir"] {
+            if let Some([table]) = self.base_call(scope, expr, "ls", [tag]) {
+                return Some(NameSet::Bindings { table, include_hidden: false });
+            }
+            if let Some([table, all]) = self.base_call(scope, expr, "ls", [tag, "all.names"]) {
+                let include_hidden = self.logical_literal(all, true);
+                if !include_hidden && !self.logical_literal(all, false) { return None; }
+                return Some(NameSet::Bindings { table, include_hidden });
+            }
+        }
+        None
+    }
+
     // Local aliases are useful only for a membership test. Recognize
     // assignments to name sets, rejecting writes to either input.
     unsafe fn lookup_body(&self, body: Sexp, scope: Sexp, object: Sexp, key: Sexp)
@@ -512,10 +528,10 @@ impl Native {
                 self.base_bindings(scope, &["setdiff"])?;
                 source
             } else { expr };
-            if let Some([table]) = self.call(source, "names", [""]) {
-                self.symbol_name(table)?;
-            } else if self.call(source, "ls", [""]).is_none() &&
-                self.call(source, "ls", ["", "all.names"]).is_none() { return None; }
+            let table = match self.name_set(scope, source)? {
+                NameSet::Names(table) | NameSet::Bindings { table, .. } => table,
+            };
+            self.symbol_name(table)?;
             aliases.push((var, expr));
         }
         None
@@ -570,7 +586,7 @@ impl Native {
         };
         match (self.type_of)(storage) {
             ENV if !self.custom_database(storage).ok()? => Some(storage),
-            VECTOR if (self.altrep)(storage) == 0 => Some(storage),
+            VECTOR | EXPRESSION | LIST | LANGUAGE if (self.altrep)(storage) == 0 => Some(storage),
             _ => None,
         }
     }
@@ -599,35 +615,24 @@ impl Native {
             } else { (None, branch, None) };
             let read = self.lookup_read(scope, object, key, read);
             let indexed = read.and_then(|expr| self.exact_index(scope, expr, key));
+            let get = read.and_then(|expr| self.get_table(scope, expr, key, test.is_some()));
             let (symbol, include_hidden, names) = if let Some(test) = test {
                 if self.base_bindings(scope, &["if", "%in%"]).is_none() { break; }
                 let Some([needle, set]) = self.call(test, "%in%", [""; 2]) else { break; };
                 if needle != key { break; }
-                let fields = alias_value(&aliases, set);
-                if let Some([table]) = self.call(fields, "names", [""]) {
-                    (table, true, true)
-                } else if let Some([table, all]) = self.call(fields, "ls", ["", "all.names"]) {
-                    if !self.logical_literal(all, true) { break; }
-                    (table, true, false)
-                } else if let Some([table]) = self.call(fields, "ls", [""]).or_else(|| self.call(fields, "ls", ["envir"])) {
-                    (table, false, false)
-                } else { break; }
+                match self.name_set(scope, alias_value(&aliases, set))? {
+                    NameSet::Names(table) => (table, true, true),
+                    NameSet::Bindings { table, include_hidden } => (table, include_hidden, false),
+                }
             } else {
-                let Some(read) = read else { break; };
-                if let Some((table, _)) = indexed {
-                    (table, true, false)
-                } else if let Some([_, table, _]) = self.call(read, "get", ["", "envir", "inherits"]) {
-                    (table, true, false)
-                } else { break; }
+                (indexed.map(|(table, _)| table).or(get)?, true, false)
             };
             let (symbol, unclassed) = self.table_symbol(scope, symbol)?;
             let Some(storage) = self.lookup_storage(value, scope, object, key, &aliases, symbol) else { break; };
             if unclassed && ((self.type_of)(storage) != VECTOR || (self.is_s4)(storage) != 0) { break; }
             if names {
-                if self.base_bindings(scope, &["names"]).is_none() ||
-                    (!unclassed && !self.ordinary_s3_dispatch(scope, storage, "names", false).ok()?) { break; }
-            } else if test.is_some() && ((self.type_of)(storage) != ENV ||
-                self.base_bindings(scope, &["ls"]).is_none()) { break; }
+                if !unclassed && !self.ordinary_s3_dispatch(scope, storage, "names", false).ok()? { break; }
+            } else if test.is_some() && (self.type_of)(storage) != ENV { break; }
             let direct = if let Some((table, bypass)) = indexed {
                 self.table_symbol(scope, table).is_some_and(|(target, unclassed)| {
                     if target != symbol || (self.is_s4)(storage) != 0 { return false; }
@@ -635,7 +640,7 @@ impl Native {
                     bypass || self.ordinary_s3_dispatch(scope, storage, "[[", false).unwrap_or(false)
                 })
             } else {
-                read.is_some_and(|read| self.direct_get(storage, scope, read, symbol, key, test.is_some()))
+                (self.type_of)(storage) == ENV && get == Some(symbol)
             };
             if !direct && test.is_none() { break; }
             sources.push(Source::Table { storage, include_hidden, direct });
@@ -645,13 +650,19 @@ impl Native {
         None
     }
 
-    unsafe fn direct_get(&self, value: Sexp, scope: Sexp, getter: Sexp, object: Sexp,
-        key: Sexp, known_local: bool) -> bool {
-        (self.type_of)(value) == ENV &&
-            ((known_local && self.call(getter, "get", [""; 2]) == Some([key, object])) ||
-            self.call(getter, "get", ["", "envir", "inherits"]).is_some_and(|[name, env, inherits]|
-                name == key && env == object && self.logical_literal(inherits, false))) &&
-            self.base_bindings(scope, &["get"]).is_some()
+    // With inherited lookup, the membership test must prove the key is local.
+    unsafe fn get_table(&self, scope: Sexp, expr: Sexp, key: Sexp, known_local: bool) -> Option<Sexp> {
+        for tag in ["", "envir"] {
+            if known_local {
+                if let Some([name, table]) = self.base_call(scope, expr, "get", ["", tag]) {
+                    return (name == key).then_some(table);
+                }
+            }
+            if let Some([name, table, inherits]) = self.base_call(scope, expr, "get", ["", tag, "inherits"]) {
+                return (name == key && self.logical_literal(inherits, false)).then_some(table);
+            }
+        }
+        None
     }
 
     unsafe fn namespace_info(&self, scope: Sexp) -> Option<()> {

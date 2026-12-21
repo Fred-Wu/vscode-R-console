@@ -892,10 +892,19 @@ syntax and rejects unsupported embedded values.
 
 - Default storage exposes named list entries and environment bindings, including
   inherited R6 methods. Active bindings are properties and stop traversal.
+  Primitive `[[` traversal uses exact keys on classed lists after checking for
+  method overrides. Environment `[[` completion requires ordinary dispatch
+  before listing binding names or following an exact key. Cached and live
+  `[` completion use the full class sequence for `data.frame` and `data.table`
+  method metadata.
 - For S3 dispatch, the backend checks the search path and method registry in
   class order. It recognizes stored accessor syntax for exact name tests,
-  direct reads and method tables. It checks nested operations in the accessor's
-  lexical environment. A tail call to base `NextMethod()`, `NextMethod("$")`
+  direct reads and method tables. Direct tables can be lists, pairlists,
+  expressions, calls or environments. Inline and locally assigned name sets
+  use the same checks for `names()` and `ls()`, including base-qualified calls.
+  When `get()` allows inheritance, the inspector requires evidence that the
+  key is local. It checks nested operations in the accessor's lexical
+  environment. A tail call to base `NextMethod()`, `NextMethod("$")`
   or `NextMethod(generic = "$")` continues through the remaining `$` methods in
   class order. The inspector recognizes base-qualified calls and explicit
   `return()` wrappers when their operators resolve to base. The primitive `$`
@@ -917,8 +926,10 @@ syntax and rejects unsupported embedded values.
   includes the implicit `.Data` slot. Traversal stops before extracting
   the data part.
 - S7 inspection verifies the property accessor and reads declarations from
-  the instance's class. Computed properties contribute names only. Class
-  definitions expose their public metadata and stored constructor signatures.
+  the instance's class. The named `getter` field must be `NULL` for traversal.
+  Only S7's reserved R attributes use a prefixed storage name.
+  Computed properties contribute names only. Class definitions expose their
+  public metadata and stored constructor signatures.
 
 The resolver never invokes accessors, methods or active bindings, forces
 promises, or evaluates defaults. Unverified dispatch prevents traversal and

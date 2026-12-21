@@ -335,6 +335,19 @@ pub(crate) enum Accessor {
     Method { operator: &'static str, index: usize },
 }
 
+// Only exact class sequences have known [ semantics. The discriminants
+// match the bracket kind in the member response.
+#[derive(PartialEq, Eq)]
+enum FrameKind { DataFrame = 1, DataTable = 2 }
+
+fn frame_kind(classes: &[String]) -> Option<FrameKind> {
+    match classes {
+        [frame] if frame == "data.frame" => Some(FrameKind::DataFrame),
+        [table, frame] if table == "data.table" && frame == "data.frame" => Some(FrameKind::DataTable),
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Members {
     pub(crate) receiver: Option<(Vec<String>, Accessor)>,
@@ -731,13 +744,13 @@ impl Native {
     unsafe fn ordinary_dispatch(&self, value: Sexp, accessor: &str) -> Result<bool, Suppression> {
         if (self.is_s4)(value) != 0 { return Ok(false); }
         if (self.is_object)(value) == 0 { return Ok(true); }
-        // Plain $ uses the same storage lookup on classed lists when no
-        // method can dispatch. Indexing also needs a known storage layout.
-        if accessor == "$" { return self.ordinary_s3_dispatch(self.global, value, accessor, false); }
-        let classes = self.classes(value)?;
-        let supported = (classes.len() == 1 && classes[0] == "data.frame") ||
-            (classes.len() == 2 && classes[0] == "data.table" && classes[1] == "data.frame");
-        Ok(supported && self.ordinary_s3_dispatch(self.global, value, accessor, true)?)
+        // Primitive $ and [[ read stored elements when no method can
+        // dispatch. A [ slice additionally needs a known result class.
+        if accessor == "$" || (self.type_of)(value) == ENV {
+            return self.ordinary_s3_dispatch(self.global, value, accessor, false);
+        }
+        let frame = frame_kind(&self.classes(value)?).is_some();
+        Ok((frame || accessor == "[[") && self.ordinary_s3_dispatch(self.global, value, accessor, frame)?)
     }
 
     unsafe fn stored_binding(&self, env: Sexp, name: &str) -> Result<Option<Sexp>, Suppression> {
@@ -1156,16 +1169,7 @@ impl Native {
 
     unsafe fn bracket_kind(&self, value: Sexp) -> Result<u8, Suppression> {
         if !self.ordinary_dispatch(value, "[")? { return Ok(0); }
-        let classes = self.classes(value)?;
-        // Custom subclasses can override bracket semantics. Only exact
-        // built-in class sequences supply installed method metadata.
-        Ok(if classes.len() == 2 && classes[0] == "data.table" && classes[1] == "data.frame" {
-            2
-        } else if classes.len() == 1 && classes[0] == "data.frame" {
-            1
-        } else {
-            0
-        })
+        Ok(frame_kind(&self.classes(value)?).map_or(0, |kind| kind as u8))
     }
 
     // R Internals, "Prototypes for primitives": base stores the signatures
@@ -1247,12 +1251,10 @@ impl Native {
         }
         if (self.type_of)(value) == ENV {
             if target != Target::DoubleBracket { return Ok(Members::empty()); }
-            let names = self.environment_names(value)?;
-            if !self.ordinary_s3_dispatch(self.global, value, "[[", false)? {
-                let kinds = vec![0; names.len()];
-                return Ok(Members { names, kinds, ..Members::empty() });
-            }
-            return self.environment_members(value, names);
+            // A custom [[ may address keys entirely unrelated to the
+            // environment's bindings. Use the same guard as traversal.
+            if !self.ordinary_dispatch(value, "[[")? { return Err(Suppression::UnsafeDispatch); }
+            return self.stored_members(value, true, true);
         }
         self.storage_members(value, target, self.ordinary_dispatch(value, target.accessor())?)
     }
@@ -1429,15 +1431,8 @@ impl Native {
                 if let Step::Field(name) | Step::Slot(name) = &step {
                     return Ok(self.class_member(value, step.accessor(), name)?.map(View::Object));
                 }
-                if kind == ENV {
-                    return match step {
-                        Step::NamedIndex(name) if self.ordinary_s3_dispatch(self.global, value, "[[", false)? =>
-                            Ok(self.binding(value, &name)?.map(View::Object)),
-                        Step::NamedIndex(_) => Err(Suppression::UnsafeDispatch),
-                        _ => Ok(None),
-                    };
-                }
-                if !matches!(kind, VECTOR | EXPRESSION | LIST | LANGUAGE) {
+                if !matches!(kind, ENV | VECTOR | EXPRESSION | LIST | LANGUAGE) ||
+                    (kind == ENV && !matches!(step, Step::NamedIndex(_))) {
                     return Ok(None);
                 }
                 if !self.ordinary_dispatch(value, step.accessor())? {
@@ -1447,14 +1442,11 @@ impl Native {
                 // and data.frame column slices. Do not invent a storage view
                 // of that result or execute its indexing method to obtain one.
                 if matches!(step, Step::SliceIndex(_) | Step::SliceName(_)) &&
-                    self.classes(value)?.iter().any(|class| class == "data.table") {
+                    frame_kind(&self.classes(value)?) == Some(FrameKind::DataTable) {
                     return Err(Suppression::UnsafeDispatch);
                 }
                 match step {
-                    Step::NamedIndex(ref name) => {
-                        let Some(index) = self.index_of(value, name, false)? else { return Ok(None); };
-                        Ok(self.item(value, index)?.map(View::Object))
-                    }
+                    Step::NamedIndex(ref name) => Ok(self.stored_member(value, name, false)?.map(View::Object)),
                     Step::Index(index) => {
                         Ok(self.item(value, index as usize - 1)?.map(View::Object))
                     }
