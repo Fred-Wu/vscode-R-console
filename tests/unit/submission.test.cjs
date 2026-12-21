@@ -39,6 +39,26 @@ test("package batching follows main prompts and busy reconnects, including neste
   assert.equal(terminal.lang.runtimeBusy, false);
 });
 
+test("standalone main prompts and restored sessions refresh the terminal's attached packages", async () => {
+  const { terminal } = createTerminal();
+  let search = ["package:stats", "package:base"];
+  terminal.runtimeBackend.inspectMemberNames = (session, query) => {
+    assert.equal(session, terminal.rProcess);
+    assert.equal(query.target, "search-path");
+    return Promise.resolve({ status: "workspace", data: { search, globalenv: {} } });
+  };
+  runtime.handleRuntimeControl(terminal.runtimeHostAdapter, { type: "prompt", kind: "main" });
+  await settle();
+  assert.deepEqual(terminal.lang.sessionState.attachedPackages, ["stats", "base"]);
+
+  search = ["package:splines", ...search];
+  runtime.handleRuntimeControl(terminal.runtimeHostAdapter, {
+    type: "session-state", busy: false, wait: { kind: "top-level", prompt: "main" },
+  });
+  await settle();
+  assert.deepEqual(terminal.lang.sessionState.attachedPackages, ["splines", "stats", "base"]);
+});
+
 for (const source of ["# comment", "# first\n# second"]) {
   test(`comment-only console Enter restores the visible prompt: ${source}`, async t => {
     const { terminal, commands, history, screenLines } = createTerminalWithScreen(t);

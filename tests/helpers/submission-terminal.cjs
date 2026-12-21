@@ -1,8 +1,12 @@
 const loadSource = require("./load-source.cjs");
 const parser = loadSource("src/Language/syntax/parser.ts");
 const runtime = loadSource("src/Terminal/rTerminal/runtime.ts", { vscode: { window: { showErrorMessage() {} } }, "../../Language/syntax/parser": parser });
+// Exercise the terminal's session updates without starting a language server.
+const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
+  vscode: {}, "../../Language/consoleLspClient": {},
+});
 const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
-  "./rTerminal/lang": {},
+  "./rTerminal/lang": { RTermLang },
   "./rTerminal/runtime": runtime,
   vscode: {
     EventEmitter: class {}, window: {},
@@ -35,9 +39,7 @@ function createTerminal() {
     nameEmitter: { fire() {} }, closeEmitter: { fire() {} }, notifyDisplayPidChanged() {},
     inputState: new InputState(() => terminal.onInputChanged()), keyProcessor: new KeyProcessor(),
     dimensions: { columns: 80, rows: 24 }, lastWriteEndedWithNewline: true,
-    lang: { refreshCompletionContextDocument: async () => {}, updateInput() {}, clearSessionState() {},
-      updateRuntimeBusy(busy) { this.runtimeBusy = busy; },
-      updateLibraryPaths(paths) { this.libraryPaths = [...paths]; } },
+    lang: new RTermLang({ extensionPath: "", rPath: "", env: {} }),
     rHistory: { resetIndex() {}, push(code) { history.push(code); } },
     renderer: new Renderer(() => {}),
     syntax: { setSource() {}, highlightLines(lines) { return lines; } },
@@ -73,7 +75,6 @@ function createTerminalWithScreen(t) {
   const screen = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
   terminal.inlineCompletion = new InlineCompletion(screen._core.unicodeService);
   terminal.inlineSuggestionRowCount = 0;
-  terminal.lang.cancelCompletion = () => {};
   terminal.pendingPromptToken = false;
   terminal.writeEmitter.fire = text => {
     output.push(text);

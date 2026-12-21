@@ -387,7 +387,7 @@ test("two real R consoles parse and execute independently across busy, reply, de
     fixtures.push(f);
     attachConsole(f, session);
     await waitFor(() => idle(f) && backend.hasCapability(session, "parse-status"), `${name} startup`);
-    assert.ok(f.terminal.lang.libraryPaths?.length, `${name}: library paths reach the console handler`);
+    assert.ok(f.terminal.lang.runtimeLibraryPaths?.length, `${name}: library paths reach the console handler`);
   }
   const [a, b] = fixtures;
   let value = 8100;
