@@ -408,10 +408,15 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   override handleMainPrompt(): void {
-    this.mainPromptObserved = true;
     if (this.host.attachment?.closing) {
       this.reconnectCommandRunning = false;
       return;
+    }
+    // A restored runtime can replay old prompts before reporting its live
+    // state. Refresh a reused proxy only on the first live main prompt.
+    if (!this.mainPromptObserved && this.host.attachment?.runtimeReady !== false) {
+      this.mainPromptObserved = true;
+      void this.proxy?.requestWorkspace();
     }
     if (this.initialBootstrapPending) {
       this.initialBootstrapPending = false;
@@ -661,6 +666,9 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
       this.proxyWasAttached = true;
       this.connection = { ...upstreamConnection, pipePath };
       this.bindProxyListeners(proxy);
+      // The prompt can also precede proxy reuse. No new sess attach event
+      // will announce changes made while the terminal had no reader.
+      if (this.mainPromptObserved) void proxy.requestWorkspace();
       return this.connection;
     }
     if (proxy && sessionId) {

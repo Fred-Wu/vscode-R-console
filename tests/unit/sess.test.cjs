@@ -597,6 +597,65 @@ test("focus before attach activates the stable identity and a detached UI reuses
   assert.deepEqual(fixture.commands, []);
 });
 
+for (const busy of [false, true]) {
+test(`reused proxy refreshes completion on the first live main prompt (busy on return: ${busy})`, async t => {
+  const { SessionAttachment } = loadSource("src/Runtime/sessions/sessionAttachment.ts");
+  const server = await upstream(t);
+  const fixture = integrationFixture(t, { endpoint: server.endpoint });
+  const reads = [];
+  let globalenv = { priorWorkspaceToken: { type: "integer" } };
+  fixture.host.runtimeBackend.inspectMemberNames = async (session, query) => {
+    reads.push({ session, query });
+    return { status: "workspace", data: { search: ["package:base"], globalenv } };
+  };
+  const original = fixture.create();
+  await original.prepareStart({});
+  const sessionId = randomUUID();
+  fixture.host.rProcess = { sessionId };
+  original.afterRuntimeStarted();
+  const r = await connectR(t, original.connection.pipePath);
+  send(r.socket, attach);
+  await waitFor(() => original.getCachedWorkspaceData()?.revision === 1);
+  original.disposeUi();
+
+  globalenv = { freshWorkspaceToken: { type: "integer" } };
+  const update = { jsonrpc: "2.0", method: "workspace_updated" };
+  send(r.socket, update);
+  await waitFor(() => server.messages.length === 2);
+  assert.equal(reads.length, 1, "the detached UI no longer owns a reader");
+
+  const host = { ...fixture.host, rProcess: { sessionId }, attachment: new SessionAttachment(true) };
+  const restored = fixture.create(host);
+  restored.attachRuntime();
+  // Include a manager restore without focus. On Unix the main prompt can
+  // then arrive before the integration has rebound the existing proxy.
+  if (busy) restored.setActive(true, { name: "Restored R Console" });
+  restored.handleMainPrompt(); // A buffered prompt precedes the authenticated session state.
+  restored.handleHostConnected();
+  assert.equal(reads.length, 1);
+  host.attachment.runtimeReady = true;
+  restored.handleRuntimeState();
+  if (busy) {
+    host.mode = "executing";
+    host.promptReady = false;
+    await waitFor(() => restored.getCachedWorkspaceData() !== undefined);
+    assert.equal(reads.length, 1, "a busy reattachment must wait for the live main prompt");
+    host.mode = "ready";
+    host.promptReady = true;
+  }
+  restored.handleMainPrompt();
+  await waitFor(() => restored.getCachedWorkspaceData()?.revision === 2);
+  assert.deepEqual(restored.getCachedWorkspaceData().globalenv, globalenv);
+  restored.handleMainPrompt();
+  assert.equal(reads.length, 2, "ordinary prompts do not poll the workspace");
+  assert.equal(reads[1].session, host.rProcess);
+  assert.deepEqual(reads[1].query, { root: ".GlobalEnv", target: "workspace", steps: [] });
+  assert.deepEqual(fixture.commands, []);
+  assert.deepEqual(r.messages, []);
+  assert.deepEqual(server.messages, [attach, update]);
+});
+}
+
 test("restored runtime uses new preparation and waits for confirmed attach", async (t) => {
   const fixture = integrationFixture(t, {
     protocolVersion: 2, endpoint: "upstream", plotBackend: "jgd",

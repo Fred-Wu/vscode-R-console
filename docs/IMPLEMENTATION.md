@@ -783,8 +783,10 @@ Older hosts without this capability provide no automatic workspace metadata.
 Disconnecting clears the cached identity and workspace data.
 
 After a window reload, the console obtains a new endpoint through vscode-R's
-public session API and reconnects at an empty main prompt. A console detached
-within the same window reuses its proxy connection.
+public session API and reconnects at an empty main prompt. A console reopened
+in the same window reuses its live proxy. Once the proxy is bound to the new
+terminal and the runtime has reached its first live main prompt, R Console
+requests a guarded snapshot to capture changes made while detached.
 
 ### 3.4 Metadata Consumers
 
