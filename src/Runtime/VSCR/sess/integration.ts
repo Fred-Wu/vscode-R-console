@@ -702,10 +702,10 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     return this.connection;
   }
 
-  private handleWorkspaceData(data: WorkspaceData): void {
+  private handleWorkspaceData(data: WorkspaceData | undefined): void {
     this.host.onSessionDataChanged(data);
     // Workspace data can precede acceptance of the attach handshake.
-    this.flushActivation();
+    if (data && !data.stale) this.flushActivation();
   }
 
   private canSubmitHiddenCommand(): boolean {

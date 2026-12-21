@@ -802,6 +802,45 @@ test("disconnect invalidates cached connection and reconnects through a new prox
   assert.equal(integration.reconnectPending, false);
 });
 
+test("a lost or replaced sess connection retires the terminal's old signatures while R stays live", async t => {
+  const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
+    vscode: {}, "../../Language/completion": {},
+    "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
+    "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
+  });
+  const lang = new RTermLang({ extensionPath: "", rPath: "R", env: {} });
+  const server = await upstream(t);
+  const fixture = integrationFixture(t, { endpoint: server.endpoint });
+  fixture.host.onSessionDataChanged = data => lang.updateSessionData(data);
+  let str = "function(oldArg)";
+  fixture.host.runtimeBackend.inspectMemberNames = async () => ({
+    status: "workspace", data: { search: ["package:stats"], globalenv: { f: { type: "closure", str } } },
+  });
+  const integration = fixture.create();
+  await integration.prepareStart({});
+  fixture.host.rProcess = { sessionId: randomUUID() };
+  integration.afterRuntimeStarted();
+  const endpoint = integration.connection.pipePath;
+  const first = await connectR(t, endpoint);
+  send(first.socket, attach);
+  await waitFor(() => lang.cachedSessionData?.globalenv.f.str === str);
+  fixture.host.mode = "executing";
+  fixture.host.promptReady = false;
+  const second = await connectR(t, endpoint);
+  send(second.socket, { ...attach, params: { ...attach.params, session_id: "replacement" } });
+  await waitFor(() => integration.proxy?.getSessionId() === "replacement");
+  assert.equal(lang.cachedSessionData, undefined, "a replacement can start while R is busy");
+  str = "function(newArg)";
+  fixture.host.mode = "ready";
+  fixture.host.promptReady = true;
+  integration.handleMainPrompt();
+  await waitFor(() => lang.cachedSessionData?.globalenv.f.str === str);
+  second.socket.destroy();
+  await waitFor(() => !integration.getCachedWorkspaceData());
+  assert.equal(lang.cachedSessionData, undefined, "the terminal must also discard the proxy's snapshot");
+  assert.deepEqual(lang.sessionState.attachedPackages, ["stats"]);
+});
+
 test("cached proxy connection is not reused after transport loss before disconnect callback", { timeout: 10000 }, async (t) => {
   const server = await upstream(t);
   const fixture = integrationFixture(t, { protocolVersion: 2, endpoint: server.endpoint });

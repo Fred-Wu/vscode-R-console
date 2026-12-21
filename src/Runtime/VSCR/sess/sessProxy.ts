@@ -46,7 +46,7 @@ export class SessProxy {
   private revision = 0;
   private workspaceData: WorkspaceData | undefined;
   private sessionId: string | undefined;
-  private onWorkspaceData: ((data: WorkspaceData) => void) | undefined;
+  private onWorkspaceData: ((data: WorkspaceData | undefined) => void) | undefined;
   private onConnectionChange: ((state: "attached" | "disconnected") => void) | undefined;
 
   constructor(private readonly options: SessProxyOptions) {}
@@ -96,7 +96,7 @@ export class SessProxy {
   }
 
   dispose(): void {
-    this.refresh.reset();
+    this.clearWorkspace();
     for (const socket of this.pendingRSockets) socket.destroy();
     this.pendingRSockets.clear();
     this.rSocket?.destroy();
@@ -105,7 +105,6 @@ export class SessProxy {
     this.upstreamSocket = undefined;
     this.rBuffer = "";
     this.upstreamBuffer = "";
-    this.workspaceData = undefined;
     this.sessionId = undefined;
 
     const server = this.server;
@@ -130,6 +129,13 @@ export class SessProxy {
 
   resumeWorkspace(): void {
     void this.refresh.resume();
+  }
+
+  private clearWorkspace(): void {
+    this.refresh.reset();
+    if (!this.workspaceData) return;
+    this.workspaceData = undefined;
+    this.onWorkspaceData?.(undefined);
   }
 
   private publishWorkspace(data: WorkspaceData | undefined): WorkspaceData | undefined {
@@ -161,7 +167,7 @@ export class SessProxy {
     return this.workspaceData;
   }
 
-  setWorkspaceDataListener(listener: ((data: WorkspaceData) => void) | undefined, reader?: WorkspaceReader): void {
+  setWorkspaceDataListener(listener: ((data: WorkspaceData | undefined) => void) | undefined, reader?: WorkspaceReader): void {
     this.readWorkspace = reader;
     this.refresh.reset();
     this.onWorkspaceData = listener;
@@ -262,10 +268,9 @@ export class SessProxy {
   private attachRSocket(socket: net.Socket, initialData: string): void {
     this.rSocket?.destroy();
     this.upstreamSocket?.destroy();
-    this.refresh.reset();
     // A new attach can replace an old R socket during sess recovery.
     this.sessionId = undefined;
-    this.workspaceData = undefined;
+    this.clearWorkspace();
     this.rSocket = socket;
     const upstream = net.createConnection({ path: this.options.upstreamPipePath });
     this.upstreamSocket = upstream;
@@ -321,9 +326,8 @@ export class SessProxy {
       upstream.destroy();
       const wasAttached = Boolean(this.sessionId);
       this.sessionId = undefined;
-      this.workspaceData = undefined;
+      this.clearWorkspace();
       if (wasAttached) { this.onConnectionChange?.("disconnected"); }
-      this.refresh.reset();
     };
     socket.on("close", close);
     socket.on("error", close);

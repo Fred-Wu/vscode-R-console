@@ -540,15 +540,19 @@ export class RTermLang {
     return this.disposePromise;
   }
 
-  clearSessionState(): void {
+  private clearWorkspaceData(): void {
     this.cancelCompletion();
+    this.workspaceRevision = undefined;
+    this.cachedSessionData = undefined;
+    this.consoleLsp?.invalidateRuntimeCompletion?.();
+  }
+
+  clearSessionState(): void {
+    this.clearWorkspaceData();
     this.updateRuntimeBusy(false);
     this.sessionState = { attachedPackages: [] };
     this.runtimeLibraryPaths = undefined;
     this.consoleLsp?.resetRuntimeLibraryPaths?.();
-    this.workspaceRevision = undefined;
-    this.cachedSessionData = undefined;
-    this.consoleLsp?.invalidateRuntimeCompletion?.();
     void this.consoleLsp?.syncSessionState(this.sessionState).catch(() => undefined);
     this.consoleLsp?.updateInput("");
   }
@@ -590,7 +594,12 @@ export class RTermLang {
   }
 
   updateSessionData(data: WorkspaceData | undefined): boolean {
-    if (this.disposed || !data) return false;
+    if (this.disposed) return false;
+    if (!data) {
+      // The sess transport can disappear while the same R process continues.
+      this.clearWorkspaceData();
+      return false;
+    }
     if (data.stale !== this.cachedSessionData?.stale) this.inlineCache = undefined;
     this.cachedSessionData = data;
 

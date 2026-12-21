@@ -797,7 +797,9 @@ recovery the console reads argument signatures and receiver metadata directly
 from the live runtime. The revision changes only when the snapshot contents
 change, so a missed read and an identical retry preserve an open completion list.
 Older hosts without this capability provide no automatic workspace metadata.
-Disconnecting clears the cached identity and workspace data.
+When the sess connection closes or is replaced, both the proxy and the
+terminal discard its workspace snapshot. The live R process keeps its
+attached package order and library paths across a sess reconnect.
 
 After a window reload, the console obtains a new endpoint through vscode-R's
 public session API and reconnects at an empty main prompt. A console reopened
