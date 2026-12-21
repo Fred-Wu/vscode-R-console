@@ -857,6 +857,12 @@ bounded syntax from closures enclosed by the global environment. Closures with
 captured local or namespace environments remain unavailable because the projection
 cannot preserve their scope.
 
+For a table defined in editable input, a typed, unquoted prefix inside `[...]`
+can match both inferred columns and standalone functions such as `fcase()`.
+Function suggestions come from the language server and leave the receiver's
+inference status unchanged. Executable receivers and explicit inspection
+refusals retain the member-only filter.
+
 Live inspection runs while R is idle. The backend checks each operator binding
 and follows stored member and index chains. The `member-inspection-classes`
 capability adds the receiver's ordered class vector and selected accessor to

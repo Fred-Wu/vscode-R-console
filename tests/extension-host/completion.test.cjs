@@ -603,6 +603,35 @@ suite("Completion in the VS Code extension host", () => {
 });
 
 suite("Subscript completion in the VS Code extension host", () => {
+  test("draft bracket expressions retain standalone functions through inline, Tab and F7", async () => {
+    const { startInspector } = require("../helpers/live-inspector.cjs");
+    let close, lang;
+    let output = "";
+    try {
+      const { submit, inspect } = await startInspector({ after: fn => { close = fn; } }, text => { output += text; });
+      await submit("library(data.table)");
+      const harness = completionHarness({
+        getStaticAnalysisEnabled: () => true,
+        requestRuntimeMemberCompletions: inspect,
+        requestRuntimeFunctionSource: inspect,
+      });
+      lang = harness.lang;
+      lang.updateSessionData((await inspect(".GlobalEnv", "search-path")).data);
+      await lang.start();
+      // Attached package metadata loads asynchronously in the language server.
+      await harness.complete("inline", "data.table::fca│", "fcase()");
+      const draft = "DT <- data.table::data.table(alpha = 1, beta = 2); df <- as.data.frame(DT); result <- ";
+      for (const mode of ["inline", "Tab", "F7"]) {
+        await harness.complete(mode, draft + "df[, mea│]", "mean()");
+        await harness.complete(mode, draft + "DT[, fca│", "fcase()");
+      }
+      await submit('if (!exists("DT", inherits = FALSE) && !exists("df", inherits = FALSE)) cat("DRAFT_UNSUBMITTED\\n")');
+      assert.match(output, /DRAFT_UNSUBMITTED/);
+    } finally {
+      try { await lang?.dispose(); } finally { await close?.(); }
+    }
+  });
+
   test("live bracket arguments reach inline, Tab and F7 through the real language client", async () => {
     const { lang, complete } = completionHarness({
       getStaticAnalysisEnabled: () => false,

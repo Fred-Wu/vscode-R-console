@@ -6,7 +6,11 @@ import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import { workspaceFrameKind, workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
-import { bracketFieldMode, getFieldInsertText, filterCompletionEntries, filterShadowedBufferEntries, filterShadowedWorkspaceEntries, dedupeCompletionEntries, isGlobalSymbolContext, isArgumentCompletionEntry } from "./presentation/candidates";
+import {
+  bracketFieldMode, getFieldInsertText, filterCompletionEntries, filterShadowedBufferEntries,
+  filterShadowedWorkspaceEntries, dedupeCompletionEntries, isGlobalSymbolContext,
+  isArgumentCompletionEntry, isCallableCompletionKind,
+} from "./presentation/candidates";
 
 export async function collectCompletionEntries(
   context: CompletionContext,
@@ -246,9 +250,8 @@ function asCompletionEntries(
 }
 
 
-// Static fallback is an isolated source of receiver members. Do not merge
-// unverified session names, global symbols, or buffered text after a native
-// safety refusal; those could masquerade as members of an unsafe receiver.
+// Keep static fallback isolated from session names and buffered text. Only
+// the provider can identify members of a receiver that cannot be inspected.
 export async function collectStaticFallbackEntries(
   context: CompletionContext,
   doc: vscode.TextDocument,
@@ -263,12 +266,16 @@ export async function collectStaticFallbackEntries(
   const result = await getLanguageServerCompletions(
     context, doc, position, multilineBuffer, completionProvider, undefined, "static", staticAccess
   );
-  // Only a receiver-specific member has sufficiently strong provenance.
-  // Lexical scope fields and indexing parameters are not verified receiver
-  // members, even when they are labeled as fields by the language server.
   const memberItems = result.entries.filter(entry => context.kind === "static" || entry.role === "member");
+  // A draft subscript can call standalone functions. The provider adapter
+  // already excludes symbols in empty, quoted and double-bracket positions.
+  // Keep executable receivers and explicit inspection refusals member-only.
+  const draftBracket = context.kind === "bracket" && !context.staticFallback && !staticAccess?.runtimeRefusal;
+  const candidates = draftBracket
+    ? memberItems.concat(result.entries.filter(entry => entry.role === "symbol" && isCallableCompletionKind(entry.kind)))
+    : memberItems;
   const entries = asCompletionEntries(
-    dedupeCompletionEntries(filterCompletionEntries(memberItems, context.prefix)),
+    dedupeCompletionEntries(filterCompletionEntries(candidates, context.prefix)),
     result.isIncomplete
   );
   // An authoritative empty receiver is still a successful resolution. A

@@ -355,6 +355,35 @@ test("suppressed bracket completion keeps only receiver-specific source members"
   assert.deepEqual(h.requests.map(r => r.mode), ["static"]);
 });
 
+test("only typed single-bracket expressions admit independent callable symbols alongside members", async () => {
+  const h = harness({ inspected: { status: "missing" },
+    lspItems: { rConsoleMemberResolved: true, items: [
+      { label: "measurement", kind: 4, data: { type: "member" } },
+      { label: "mean", kind: 2, insertText: "mean()", data: { package: "base" } },
+      { label: "mean_value", kind: 5 },
+      { label: "mean_field", kind: 4, data: { type: "scope" } },
+      { label: "mean_parameter", kind: 5, data: { type: "subscript_parameter" } },
+      { label: "mean_external", kind: 2, detail: "[workspace]", data: { uri: "file:///other.R" } },
+    ] } });
+  const items = labels(await h.complete("tbl[, mea"));
+  assert.deepEqual(items.sort(), ['"measurement"', "mean()"]);
+  for (const text of ["tbl[, ", 'tbl[, "mea', "tbl[[mea", 'tbl[["mea', "tbl$mea", "tbl@mea"]) {
+    assert.ok(!labels(await h.complete(text)).includes("mean()"), text);
+  }
+});
+
+test("executable and refused bracket receivers keep unrelated functions out of static fallback", async () => {
+  const h = harness({ inspected: { status: "suppressed", reason: "active-binding" },
+    sessionData: { globalenv: { obj: { names: ["mean_stale"] } } },
+    lspItems: { rConsoleStaticUnavailableReason: "receiver-unresolved",
+      items: [{ label: "mean", kind: 2, insertText: "mean()" }] } });
+  assert.deepEqual(labels(await h.complete("obj[, mea")), []);
+  assert.deepEqual(h.native, [["obj", "["]]);
+  assert.deepEqual(h.requests.map(r => r.sourceDefinition), [{ name: "obj", opaqueReceiver: true }]);
+  assert.deepEqual(labels(await h.complete("factory()[, mea")), []);
+  assert.deepEqual(h.native, [["obj", "["]]);
+});
+
 test("unsupported unquoted bracket positions do not borrow method arguments or lexical fields", async () => {
   const h = harness({ lspItems: { items: [
     { label: "drop", kind: 5, data: { type: "subscript_parameter" } },
