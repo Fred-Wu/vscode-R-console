@@ -99,7 +99,7 @@ impl Native {
         self.text((self.printname)(value)).ok_or(Suppression::InspectionLimit)
     }
 
-    pub(super) unsafe fn workspace_signature(&self, value: Sexp) -> Option<String> {
+    pub(super) unsafe fn function_signature(&self, value: Sexp) -> Option<String> {
         // Reserve every name before spending any space on optional defaults.
         // The cells remain reachable through the stored closure or prototype
         // for this guarded request. Only the finished string leaves R.

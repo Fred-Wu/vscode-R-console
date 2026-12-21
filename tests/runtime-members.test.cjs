@@ -18,6 +18,7 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
   let output = "";
   const { backend, session, submit, inspect } = await startInspector(t, text => { output += text; });
   assert.ok(backend.hasCapability(session, "workspace-inspection"));
+  assert.ok(backend.hasCapability(session, "search-path-inspection"));
   await submit([
     'flag <- tempfile()',
     'delayedAssign("report", {file.create(flag); list(id=1)})',
@@ -35,6 +36,10 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
     const snapshot = await inspect(".GlobalEnv", "workspace");
     assert.equal(snapshot.status, "workspace", output);
     assert.ok(snapshot.data.search.includes("package:base"));
+    const packages = await inspect(".GlobalEnv", "search-path");
+    assert.equal(packages.status, "workspace");
+    assert.deepEqual(packages.data.search, snapshot.data.search);
+    assert.deepEqual(Object.keys(packages.data.globalenv), []);
     const globals = snapshot.data.globalenv;
     assert.equal(globals.report.type, "promise");
     assert.equal(globals.meter.type, "active_binding");
@@ -56,9 +61,32 @@ test("automatic workspace metadata leaves active bindings, promises and accessor
   assert.match(output, /CACHED_ONLY/);
 });
 
+test("standalone console follows attached packages through the native search path", async t => {
+  const { DisabledVscodeRIntegration } = loadSource("src/Runtime/VSCR/disabled/integration.ts");
+  const { submit, backend, session, until } = await startInspector(t);
+  let snapshot;
+  const integration = new DisabledVscodeRIntegration({
+    runtimeBackend: backend, rProcess: session, mode: "ready",
+    onSessionDataChanged: data => { snapshot = data; },
+  });
+  const packages = async () => {
+    snapshot = undefined;
+    integration.handleMainPrompt();
+    await until(() => snapshot, "attached package list after a live main prompt");
+    assert.deepEqual(Object.keys(snapshot.globalenv), []);
+    return snapshot.search;
+  };
+  await submit("example <- function(x) x");
+  const initial = await packages();
+  await submit('library(splines)');
+  assert.deepEqual(await packages(), ["package:splines", ...initial]);
+  await submit('detach("package:splines")');
+  assert.deepEqual(await packages(), initial);
+});
+
 test("workspace completion agrees with R and installed sess across exported functions and stored objects", async t => {
   let output = "";
-  const { cwd, submit, inspect } = await startInspector(t, text => { output += text; });
+  const { cwd, submit, inspect, backend, session } = await startInspector(t, text => { output += text; });
   fs.copyFileSync(path.join(__dirname, "fixtures", "workspace-parity.R"), path.join(cwd, "parity.R"));
   await submit('{ source("parity.R"); cat("PARITY_READY\\n") }');
   assert.match(output, /PARITY_READY/);
@@ -68,7 +96,7 @@ test("workspace completion agrees with R and installed sess across exported func
   assert.equal(initial.pairs.names.length, 1000);
   assert.deepEqual(await inspect("generated", "source"), { status: "suppressed", reason: "unsafe-dispatch" },
     "metadata for vector choices must never be substituted into static source");
-  let signatures = 0, choices = 0, reference;
+  let signatures = 0, choices = 0, direct = 0, opaque = 0, reference;
   const packages = fs.readFileSync(path.join(cwd, "packages.txt"), "utf8").trim().split(/\r?\n/);
   for (const pkg of [null, ...packages]) {
     output = "";
@@ -78,6 +106,19 @@ test("workspace completion agrees with R and installed sess across exported func
     }
     const snapshot = await inspect(".GlobalEnv", "workspace");
     assert.equal(snapshot.status, "workspace", pkg);
+    // Compare all stored callables, including ones whose sess display cannot
+    // be parsed. Use the exact binding name for operators and other aliases.
+    for (const [root, item] of Object.entries(snapshot.data.globalenv)) {
+      if (!["closure", "builtin", "special"].includes(item.type)) continue;
+      const result = await backend.inspectMemberNames(session, { root, target: "signature", steps: [] });
+      if (item.str) {
+        assert.deepEqual(result, { status: "signature", text: item.str }, `${pkg} ${root}`);
+        direct++;
+      } else {
+        assert.equal(result.status, "opaque", `${pkg} ${root}`);
+        opaque++;
+      }
+    }
     fs.writeFileSync(path.join(cwd, "native.json"), JSON.stringify(snapshot.data));
     await submit('.compare_workspace("native.json")');
     const result = output.match(/COMPARED (sess|R) (\d+) (\d+)/);
@@ -88,6 +129,50 @@ test("workspace completion agrees with R and installed sess across exported func
   }
   assert.ok(signatures > 1000 && choices > 100);
   t.diagnostic(`Compared fixtures and ${packages.length} packages with ${reference} (${signatures} signatures, ${choices} choice sets)`);
+  t.diagnostic(`Compared direct and cached inspection of ${direct} signatures and ${opaque} opaque callables`);
+});
+
+test("stored argument values use the same guarded formals through direct and workspace lookup", async t => {
+  let output = "";
+  const { submit, inspect, backend, session } = await startInspector(t, text => { output += text; });
+  assert.ok(backend.hasCapability(session, "function-signature"));
+  await submit([
+    'hits <- character()',
+    'record <- function(tag) { hits <<- c(hits, tag); "executed" }',
+    'readout <- function(mode = c("discrete", record("default"), "continuous"), z = 1i) { force(mode); record("body") }',
+    'generated <- as.function(list(style = c("striped", "dashed"), quote(style)))',
+    'store <- new.env(parent = emptyenv())',
+    'store$run <- readout',
+    'store$draw <- generated',
+    'delayedAssign("pending", { record("promise"); readout }, assign.env = store)',
+    'makeActiveBinding("property", function() { record("active"); generated }, store)',
+    'items <- list(data = store)',
+    'wrapper <- structure(list(run = readout), class = "opaque")',
+    '`$.opaque` <- function(x, name) { record("getter"); readout }',
+    'alias <- sum',
+    'str <- args <- deparse <- function(...) record("display")',
+  ].join("; "));
+  const { globalenv } = (await inspect(".GlobalEnv", "workspace")).data;
+  for (const [path, name] of [["readout", "readout"], ["alias", "alias"],
+    ["store$run", "readout"], ['items[["data"]]$draw', "generated"], ["items$data$run", "readout"]]) {
+    assert.deepEqual(await inspect(path, "signature"), { status: "signature", text: globalenv[name].str }, path);
+  }
+  assert.match(globalenv.readout.str, /discrete.*continuous/);
+  assert.doesNotMatch(globalenv.readout.str, /body/);
+  for (const [path, reason] of [["store$pending", "deferred-binding"], ["store$property", "active-binding"],
+    ["wrapper$run", "unsafe-dispatch"]]) {
+    assert.deepEqual(await inspect(path, "signature"), { status: "suppressed", reason }, path);
+  }
+  await submit([
+    '{ stopifnot(!length(hits))',
+    'invisible(store$pending); invisible(store$property); invisible(wrapper$run()); invisible(str(alias))',
+    'stopifnot(identical(hits, c("promise", "active", "getter", "default", "body", "display")))',
+    'cat("GUARDED_VALUES_OK\\n") }',
+  ].join("; "));
+  assert.match(output, /GUARDED_VALUES_OK/);
+  assert.deepEqual(await inspect("store$pending", "signature"), { status: "signature", text: globalenv.readout.str });
+  await submit('store$run <- generated');
+  assert.deepEqual(await inspect("items$data$run", "signature"), { status: "signature", text: globalenv.generated.str });
 });
 
 test("primitive aliases use stored R prototypes without running user code", async t => {
@@ -448,7 +533,7 @@ test("class-aware completion follows live accessors and local overrides without 
   const { backend, session, submit, inspect } = await startInspector(t, text => { output += text; });
   assert.ok(backend.hasCapability(session, "member-inspection-classes"));
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
-    requestRuntimeFunctionArguments: expression => inspect(expression, "arguments"),
+    requestRuntimeFunctionArguments: inspect,
   });
   const entries = text => {
     const context = completion.getCompletionContext(text, text.length, text);
@@ -926,6 +1011,8 @@ test("real embedded R completion inspects nested storage without running user co
   assert.equal(snapshot.status, "workspace");
   assert.equal(snapshot.data.globalenv.alt_index.type, "integer");
   assert.match(snapshot.data.globalenv.mixed_default.str, /choice.*red.*blue.*other/);
+  assert.deepEqual(await inspectTyped("mixed_default", [], "signature"),
+    { status: "signature", text: snapshot.data.globalenv.mixed_default.str });
   assert.deepEqual(await inspect("mixed_default", [], "source"), { status: "suppressed", reason: "unsafe-altrep" });
   assert.equal(snapshot.data.globalenv.native_database.type, "environment");
   await submit('cat("NATIVE_SAFETY_COUNTS:", paste(.Call("member_safety_counts"), collapse = ","), "\\n")');
@@ -1180,7 +1267,7 @@ test("real embedded R completion inspects nested storage without running user co
     { status: "suppressed", reason: "deferred-binding" });
   await submit('R6Foo <- R6::R6Class("R6Foo", public = list(inner = list(item = 1), method = function() stop("must not call")), active = list(active = function(value) { hits <<- hits + 1L; 1L })); r6 <- R6Foo$new()');
   assert.equal(backend.hasCapability(session, "function-arguments"), true);
-  const argumentsFor = expression => backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, "arguments"));
+  const argumentsFor = (expression, target = "arguments") => backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
   const { client: methodClient } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     requestRuntimeFunctionArguments: argumentsFor,
   });
@@ -1804,7 +1891,7 @@ test("static routing preserves search-path identity, opaque callables and stored
   execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
     { stdio: 'pipe', timeout: 30000 });
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
-    libraries: [library], requestRuntimeFunctionArguments: (e) => inspect(e, "arguments"),
+    libraries: [library], requestRuntimeFunctionArguments: inspect,
   });
   const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => true, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
   lang.getCompletionProvider = async () => ({ provideStaticCompletion: async request => {

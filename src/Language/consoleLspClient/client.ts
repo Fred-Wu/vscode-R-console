@@ -428,18 +428,22 @@ export class ConsoleLspClient implements CompletionProvider {
         // Retain ordinary cached signatures (including literal default choices),
         // but never parse class-specific display text to recover a signature.
         // Source bindings take precedence and native snapshots stay request-local.
-        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, "arguments") : undefined;
+        const target = params.rConsoleArgument === undefined ? "arguments" : "signature";
+        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, target) : undefined;
         let functionInspection: MemberInspectionResult | undefined;
         if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
             this.options.requestRuntimeFunctionArguments) {
           inspectedArguments = true;
           try {
             // An unavailable inspector cannot authorize package inference.
-            functionInspection = (await this.options.requestRuntimeFunctionArguments(params.rConsoleCall!)) ??
+            functionInspection = (await this.options.requestRuntimeFunctionArguments(params.rConsoleCall!, target)) ??
               { status: "unavailable" };
           } catch { functionInspection = { status: "unavailable" }; }
           if (!isCurrent()) return undefined;
-          if (functionInspection?.status === "arguments") {
+          if (functionInspection?.status === "signature") {
+            Object.assign(params, { rConsoleRuntimeSignature: functionInspection.text,
+              rConsoleRuntimeArgumentRoot: functionQuery.root });
+          } else if (functionInspection?.status === "arguments") {
             Object.assign(params, { rConsoleRuntimeArgumentNames: functionInspection.names,
               rConsoleRuntimeArgumentRoot: functionQuery.root });
           } else if (functionInspection?.status === "suppressed" ||

@@ -372,16 +372,23 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
   ): Promise<MemberInspectionResult> | undefined {
     if (!session) return undefined;
     const state = this.sessionStates.get(session);
+    // Reattached hosts may support only the original names-only request.
+    if (query.target === "signature" && (!state?.capabilities.has("function-signature") ||
+        !state.capabilities.has("member-inspection-search-path"))) {
+      query = { ...query, target: "arguments" };
+    }
     if (!state?.hostConnected || !state.capabilities.has("member-inspection") ||
         (query.target === "source" && !state.capabilities.has("function-source")) ||
         (query.target === "source-value" && (!state.capabilities.has("function-source-value") ||
           !state.capabilities.has("member-inspection-search-path"))) ||
         (query.target === "arguments" && !state.capabilities.has("function-arguments")) ||
         (query.target === "workspace" && !state.capabilities.has("workspace-inspection")) ||
+        (query.target === "search-path" && !state.capabilities.has("search-path-inspection")) ||
         (query.target === "binding" && !state.capabilities.has("member-inspection-search-path")) ||
         (query.utf8ByteEscapes && !state.capabilities.has("member-inspection-utf8-escapes")) ||
         state.pendingMemberRequests.size >= 16) return undefined;
-    const searchPath = query.target !== "workspace" && state.capabilities.has("member-inspection-search-path");
+    const searchPath = query.target !== "workspace" && query.target !== "search-path" &&
+      state.capabilities.has("member-inspection-search-path");
     const classMetadata = state.capabilities.has("member-inspection-classes");
     return new Promise<MemberInspectionResult>(resolve => {
       const requestId = ++state.nextRequestId;

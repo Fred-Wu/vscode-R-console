@@ -376,8 +376,8 @@ test("stored method arguments are fetched afresh and never borrowed from global 
   let names = ['cols'];
   const { client, instances } = createClient(t, {
     getCachedWorkspaceData: () => ({ globalenv: { levels: { type: 'closure', str: 'function(wrong)' } } }),
-    requestRuntimeFunctionArguments: expression => {
-      inspected.push(expression); return { status: 'arguments', names };
+    requestRuntimeFunctionArguments: (expression, target) => {
+      inspected.push([expression, target]); return { status: 'arguments', names };
     },
   });
   const text = 'task$levels(';
@@ -389,7 +389,7 @@ test("stored method arguments are fetched afresh and never borrowed from global 
     assert.equal(params.rConsoleRuntimeArgumentRoot, 'task');
     assert.equal(params.rConsoleRuntimeSignature, undefined);
   }
-  assert.deepEqual(inspected, ['task$levels', 'task$levels']);
+  assert.deepEqual(inspected, [['task$levels', 'arguments'], ['task$levels', 'arguments']]);
   for (const source of ['levels(', 'factory()$levels(', 'task[[side_effect()]]$levels(']) {
     await client.provideCompletionItems({ getText: () => source }, new Position(0, source.length));
   }
@@ -408,9 +408,11 @@ test("unmatched values issue one completion and one native argument inspection p
     argumentValue: { quote: '"', name: 'alpha_beta', prefix: 'zzz', replaceStart: text.length - 3 } };
   for (const mode of ['runtime', 'static']) {
     let inspections = 0;
+    const signature = 'function(alpha_beta = c("one", "two"))';
     const { client, instances } = createClient(t, {
-      requestRuntimeFunctionArguments: () => {
-        inspections++; return { status: 'arguments', names: ['alpha_beta'] };
+      requestRuntimeFunctionArguments: (expression, target) => {
+        assert.deepEqual([expression, target], ['obj$fun', 'signature']);
+        inspections++; return { status: 'signature', text: signature };
       },
       completion: () => ({ items: [], rConsoleWorkspaceFunction: true, rConsoleArgumentsResolved: true }),
     });
@@ -420,6 +422,8 @@ test("unmatched values issue one completion and one native argument inspection p
       const queries = instances[0].requests.filter(item => item.method === 'completion');
       assert.equal(queries.length, request);
       assert.deepEqual(queries.at(-1).params.position, position);
+      assert.equal(queries.at(-1).params.rConsoleRuntimeArgumentRoot, 'obj');
+      assert.equal(queries.at(-1).params.rConsoleRuntimeSignature, signature);
       assert.equal(queries.at(-1).params.rConsolePrefix, 'zzz');
     }
   }

@@ -338,14 +338,7 @@ mod unix_host {
 
         let session_transport = session_transport_config().is_some();
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "workspace-inspection"]); }
-        if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
-            capabilities.push("function-arguments");
-        }
-        if api.inspector_api.is_some_and(|inspector| inspector.supports_function_source()) {
-            capabilities.push("function-source");
-            capabilities.push("function-source-value");
-        }
+        if let Some(inspector) = api.inspector_api { inspector.add_capabilities(&mut capabilities); }
         let registry_key = if session_transport {
             Some(std::env::var("VSC_R_BACKEND_SESSION_ID").map_err(io::Error::other)
                 .and_then(|id| crate::sessions::registry_key::start(&id)))
@@ -798,7 +791,7 @@ mod unix_host {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
         // Background workspace refreshes must never displace an interactive request.
-        let background = query.target == member_inspection::Target::Workspace;
+        let background = matches!(query.target, member_inspection::Target::Workspace { .. });
         let occupied = background && state.pending_commands.iter()
             .any(|command| matches!(command, PendingCommand::MemberNames { .. }));
         let cancelled = if background { Vec::new() } else { discard_queued_member_requests(&mut state) };
@@ -2341,14 +2334,7 @@ mod windows_host {
             }
         })?;
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-classes", "workspace-inspection"]); }
-        if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
-            capabilities.push("function-arguments");
-        }
-        if api.inspector_api.is_some_and(|inspector| inspector.supports_function_source()) {
-            capabilities.push("function-source");
-            capabilities.push("function-source-value");
-        }
+        if let Some(inspector) = api.inspector_api { inspector.add_capabilities(&mut capabilities); }
         let registry_key = if session_transport {
             Some(std::env::var("VSC_R_BACKEND_SESSION_ID").map_err(io::Error::other)
                 .and_then(|id| crate::sessions::registry_key::start(&id)))
@@ -2803,7 +2789,7 @@ mod windows_host {
         let Some(runtime) = host_runtime() else { return };
         let mut state = runtime.state.lock().expect("host state lock poisoned");
         // Background workspace refreshes must never displace an interactive request.
-        let background = query.target == member_inspection::Target::Workspace;
+        let background = matches!(query.target, member_inspection::Target::Workspace { .. });
         let occupied = background && state.pending_commands.iter()
             .any(|command| matches!(command, PendingCommand::MemberNames { .. }));
         let cancelled = if background { Vec::new() } else { discard_queued_member_requests(&mut state) };

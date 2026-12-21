@@ -769,6 +769,12 @@ Stored types, classes, slots, field names and bounded function signatures
 support console completion. The inspector skips metadata that would require
 method dispatch or ALTREP callbacks.
 
+With session integration disabled, the console requests only the search path
+at live main prompts using `search-path-inspection`. This keeps the language
+server's package order current across attachment and detachment of packages.
+The native read stops before enumerating global bindings. Older hosts without
+this capability skip the request.
+
 The snapshot reserves space for all visible binding names before collecting
 metadata. It reads list and column names last, starting with shorter lists.
 Pairlist previews walk the stored tags up to the same name limit. This keeps
@@ -867,7 +873,14 @@ primitive. Aliases retain the prototype's arguments even when a local name
 shadows the base function. A primitive without a readable prototype has
 no inferred signature.
 
-The workspace signature reserves space for every formal name first. It
+For argument names the direct inspector reads just the tags of the formal
+list. For argument values the `function-signature` capability returns the same
+bounded signature as a workspace entry. This also covers hidden functions and
+callables reached through stored members, slots and indices. The adapter
+checks the root of the inspected path before using the formals. Reattached
+hosts with only `function-arguments` support retain name completion.
+
+The signature reserves space for every formal name first. It
 encodes each readable default independently within the time, syntax and
 byte budgets. The language server parses this metadata for argument matching
 and literal choices. Stored character vectors use literal `c(...)` syntax

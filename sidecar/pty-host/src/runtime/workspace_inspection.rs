@@ -26,7 +26,7 @@ pub(crate) struct Global {
 }
 
 impl Native {
-    pub(super) unsafe fn workspace(&self) -> Result<Workspace, Suppression> {
+    pub(super) unsafe fn workspace(&self, search_only: bool) -> Result<Workspace, Suppression> {
         let mut search = Vec::new();
         let mut env = (self.enclosing_env)(self.global);
         while env != self.empty_env {
@@ -39,6 +39,7 @@ impl Native {
             }
             env = (self.enclosing_env)(env);
         }
+        if search_only { return Ok(Workspace { search, globals: Vec::new() }); }
         // A known capacity limit must replace the old snapshot even if the
         // affected section cannot be published. Busy sessions and deadlines
         // still return unavailable, so the proxy can keep a valid snapshot.
@@ -154,7 +155,7 @@ impl Native {
         item.classes = self.classes(value).unwrap_or_default();
         if is_s4 { item.slots = self.slot_names(value).unwrap_or_default(); }
         if matches!(kind, CLOSURE | BUILTIN | SPECIAL) {
-            item.signature = self.workspace_signature(value).unwrap_or_default();
+            item.signature = self.function_signature(value).unwrap_or_default();
         }
     }
 }

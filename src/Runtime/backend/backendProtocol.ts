@@ -68,9 +68,11 @@ export type BackendCapability =
   | "member-inspection-search-path"
   | "member-inspection-classes"
   | "workspace-inspection"
+  | "search-path-inspection"
   | "function-source"
   | "function-source-value"
-  | "function-arguments";
+  | "function-arguments"
+  | "function-signature";
 
 export type BackendDialogRequest =
   | {
@@ -104,7 +106,8 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "workspace";
+export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "signature" |
+  "binding" | "source-value" | "workspace" | "search-path";
 
 type ReceiverMetadata = {
   classes: string[];
@@ -120,6 +123,7 @@ export type MemberInspectionResult =
   | { status: "package" }
   | { status: "opaque" }
   | { status: "source"; text: string }
+  | { status: "signature"; text: string }
   | { status: "arguments"; names: string[] }
   | { status: "suppressed"; reason: "active-binding" | "deferred-binding" |
       "unsafe-dispatch" | "unsafe-altrep" | "unsafe-environment" }
@@ -237,9 +241,11 @@ function isBackendCapability(value: string): value is BackendCapability {
     value === "member-inspection-search-path" ||
     value === "member-inspection-classes" ||
     value === "workspace-inspection" ||
+    value === "search-path-inspection" ||
     value === "function-source" ||
     value === "function-source-value" ||
-    value === "function-arguments"
+    value === "function-arguments" ||
+    value === "function-signature"
   );
 }
 
@@ -431,7 +437,7 @@ function parseControlFrame(
       if (payload[0] === 16) {
         return { type: "member-names-result", requestId, result: { status: "workspace", data: parseWorkspace(payload) } };
       }
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 15 || (payload[0] === 15 && payload.length < 10)) {
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 17 || (payload[0] === 15 && payload.length < 10)) {
         throw new Error("invalid member inspection result");
       }
       if (payload[0] === 11) {
@@ -443,14 +449,15 @@ function parseControlFrame(
         }
         return { type: "member-names-result", requestId, result: { status: "arguments", names: parsed.values } };
       }
-      if (payload[0] === 10) {
+      if (payload[0] === 10 || payload[0] === 17) {
         const bytes = payload.subarray(1);
         if (!bytes.length || bytes.length > 64 * 1024) throw new Error("invalid function source length");
         const text = bytes.toString("utf8");
         if (text.includes("\0") || !Buffer.from(text, "utf8").equals(bytes)) {
           throw new Error("invalid function source encoding");
         }
-        return { type: "member-names-result", requestId, result: { status: "source", text } };
+        return { type: "member-names-result", requestId,
+          result: { status: payload[0] === 17 ? "signature" : "source", text } };
       }
       if (payload[0] !== 1 && payload[0] !== 7 && payload[0] !== 8 && payload[0] !== 15) {
         if (payload.length !== 1) throw new Error("invalid member inspection status");
@@ -774,10 +781,17 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  if (query.target === "workspace" && (query.root !== ".GlobalEnv" || query.steps.length || query.utf8ByteEscapes || query.searchPath)) {
+  if ((query.target === "workspace" || query.target === "search-path") &&
+      (query.root !== ".GlobalEnv" || query.steps.length || query.utf8ByteEscapes || query.searchPath)) {
     throw new Error("workspace inspection only supports the global environment");
   }
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, workspace: 10 };
+  if (query.target === "signature" && !query.searchPath) {
+    throw new Error("function signatures require search-path inspection");
+  }
+  const targetCodes: Record<MemberInspectionTarget, number> = {
+    "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7,
+    workspace: 10, signature: 11, "search-path": 12,
+  };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,

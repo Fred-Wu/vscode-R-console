@@ -133,7 +133,7 @@ console_supplement_completion <- function(reply, self, params) {
     method_root <- if (member_call) console_call_root(params$rConsoleCall, include_calls = TRUE) else NULL
     source_root <- if (static_analysis && member_call && !is.null(method_root))
         console_call_binding(document, point, method_root, uri, workspace) else NULL
-    runtime_method <- if (member_call) console_runtime_arguments(params) else NULL
+    runtime_method <- if (member_call) console_runtime_arguments(params, member_call = TRUE) else NULL
     # A definition in the current input describes a different binding.
     # Otherwise an inferred signature cannot replace stored formals.
     if (!is.null(runtime_method) && !isTRUE(source_root$source_binding)) source_root <- NULL
@@ -167,18 +167,16 @@ console_supplement_completion <- function(reply, self, params) {
     runtime <- if (is.null(source) && !is.null(call) && is.null(call$package)) {
         if (member_call) {
             if (!source_method_root) runtime_method else NULL
-        } else {
-            parsed <- console_parse_signature(params$rConsoleRuntimeSignature)
-            if (!is.null(parsed)) list(formals = parsed[[2L]]) else console_runtime_arguments(params)
-        }
+        } else console_runtime_arguments(params)
     } else NULL
     if (is.null(source) && is.null(runtime) && !source_method_root &&
         isTRUE(params$rConsoleRuntimeArgumentsRefused)) runtime <- list(unknown = TRUE)
     if (!is.null(runtime)) {
         source <- runtime
         reply$result$rConsoleWorkspaceFunction <- TRUE
-    } else if (is.null(source) && !is.null(params$rConsoleRuntimeSignature)) {
-        # A truncated workspace signature still identifies a live binding.
+    } else if (is.null(source) && !source_method_root && !is.null(params$rConsoleRuntimeSignature)) {
+        # A truncated signature identifies a live binding only when the
+        # current input has not supplied its own receiver.
         source <- list(unknown = TRUE)
     }
     # Cached workspace signatures override package inference; unsubmitted source

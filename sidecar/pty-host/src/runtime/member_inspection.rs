@@ -42,7 +42,7 @@ pub(crate) enum Target {
     Slot,
     ClassDollar,
     ClassSlot,
-    Workspace,
+    Workspace { search_only: bool },
     Bracket,
     DoubleBracket,
     // Inspect a stored closure's syntax without invoking it.
@@ -51,6 +51,8 @@ pub(crate) enum Target {
     FunctionSourceValue,
     // Read only the tags of a stored closure's formals, never defaults/body.
     FunctionArguments,
+    // Read the same bounded formal syntax as a workspace snapshot.
+    FunctionSignature,
     // Check a computed receiver's root identity without traversing its value.
     Binding,
 }
@@ -68,8 +70,16 @@ pub(crate) enum Step {
 }
 
 impl Target {
+    fn is_arguments(self) -> bool {
+        matches!(self, Self::FunctionArguments | Self::FunctionSignature)
+    }
+
     fn accessor(self) -> &'static str {
-        match self { Self::Dollar | Self::ClassDollar => "$", Self::Slot | Self::ClassSlot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::Workspace => "" }
+        match self {
+            Self::Dollar | Self::ClassDollar => "$", Self::Slot | Self::ClassSlot => "@",
+            Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(",
+            Self::FunctionSource | Self::FunctionArguments | Self::FunctionSignature | Self::Binding | Self::Workspace { .. } => "",
+        }
     }
 }
 
@@ -108,13 +118,14 @@ impl MemberQuery {
             7 if depth == 0 && bytes[0] & 0xc0 == 0x40 => Target::FunctionSourceValue,
             8 if bytes[0] & 0x40 != 0 => Target::ClassDollar,
             9 if bytes[0] & 0x40 != 0 => Target::ClassSlot,
-            10 if depth == 0 && bytes[0] == 10 => Target::Workspace,
+            10 | 12 if depth == 0 && bytes[0] & 0xc0 == 0 => Target::Workspace { search_only: bytes[0] == 12 },
+            11 if bytes[0] & 0x40 != 0 => Target::FunctionSignature,
             _ => return None,
         };
         if depth > MAX_DEPTH { return None; }
         let mut at = 2;
         let root = read_name(bytes, &mut at)?;
-        if target == Target::Workspace && root != ".GlobalEnv" { return None; }
+        if matches!(target, Target::Workspace { .. }) && root != ".GlobalEnv" { return None; }
         let mut steps = Vec::with_capacity(depth);
         for _ in 0..depth {
             let kind = *bytes.get(at)?;
@@ -218,13 +229,18 @@ pub(crate) struct InspectorApi {
 }
 
 impl InspectorApi {
-    pub(crate) fn supports_function_arguments(&self) -> bool {
-        self.formals.is_some()
-    }
-
-    pub(crate) fn supports_function_source(&self) -> bool {
-        self.formals.is_some() && self.body.is_some() && self.closure_env.is_some() && self.car.is_some() &&
-            self.logical_elt.is_some() && self.integer_elt.is_some() && self.real_elt.is_some() && self.is_na.is_some()
+    pub(crate) fn add_capabilities(&self, capabilities: &mut Vec<&'static str>) {
+        capabilities.extend(["member-inspection", "member-inspection-utf8-escapes",
+            "member-inspection-search-path", "member-inspection-classes",
+            "workspace-inspection", "search-path-inspection"]);
+        if self.formals.is_none() { return; }
+        capabilities.push("function-arguments");
+        if self.car.is_none() { return; }
+        capabilities.push("function-signature");
+        if self.body.is_some() && self.closure_env.is_some() && self.logical_elt.is_some() &&
+            self.integer_elt.is_some() && self.real_elt.is_some() && self.is_na.is_some() {
+            capabilities.extend(["function-source", "function-source-value"]);
+        }
     }
 
     pub(crate) unsafe fn load(mut symbol: impl FnMut(&[u8]) -> Option<usize>) -> Option<Self> {
@@ -297,6 +313,7 @@ pub(crate) enum Inspection {
     PackageBinding,
     Opaque,
     FunctionSource(String),
+    FunctionSignature(String),
     FunctionArguments(Vec<String>),
     Workspace(Workspace),
     Suppressed(Suppression),
@@ -792,7 +809,7 @@ impl Native {
                 .unwrap_or(RootBinding::Missing));
         }
         let function_lookup = query.target == Target::FunctionSource ||
-            (query.target == Target::FunctionArguments && query.steps.is_empty());
+            (query.target.is_arguments() && query.steps.is_empty());
         let mut env = self.global;
         let mut skipped = false;
         for _ in 0..128 {
@@ -1471,7 +1488,7 @@ impl Native {
             RootBinding::Missing => return Ok(Inspection::Available(Members::missing())),
             RootBinding::NotCallable => return Ok(Inspection::NotCallable),
             RootBinding::Package(raw) => {
-                if query.target == Target::Binding || (query.target == Target::FunctionArguments && query.steps.is_empty()) {
+                if query.target == Target::Binding || (query.target.is_arguments() && query.steps.is_empty()) {
                     return Ok(Inspection::PackageBinding);
                 }
                 // Already materialized package receivers have ordinary live
@@ -1489,7 +1506,7 @@ impl Native {
                 let mut current = View::Object(root);
                 for step in &query.steps {
                     let Some(next) = self.step(current, step)? else {
-                        return if query.target == Target::FunctionArguments { Err(Suppression::InspectionLimit) }
+                        return if query.target.is_arguments() { Err(Suppression::InspectionLimit) }
                             else { Ok(Inspection::Available(Members::empty())) };
                     };
                     if let View::Object(value) = next {
@@ -1503,10 +1520,14 @@ impl Native {
                 match current {
                     View::Object(value) => {
                         if (self.type_of)(value) == PROMISE { return Err(Suppression::DeferredBinding); }
+                        if query.target == Target::FunctionSignature {
+                            return self.function_signature(value).map(Inspection::FunctionSignature)
+                                .ok_or(Suppression::InspectionLimit);
+                        }
                         self.names_for(value, query.target).map(Inspection::Available)
                     }
                     View::Slice { source, index } => {
-                        if query.target == Target::FunctionArguments { return Err(Suppression::InspectionLimit); }
+                        if query.target.is_arguments() { return Err(Suppression::InspectionLimit); }
                         if matches!(query.target, Target::Slot | Target::ClassSlot) { return Ok(Inspection::Available(Members::empty())); }
                         let names: Vec<String> = self.name_at(source, index)?.into_iter().collect();
                         let kind = if self.ordinary_dispatch(source, query.target.accessor())? {
@@ -1529,7 +1550,7 @@ impl Native {
         match outcome {
             Ok(Inspection::Available(members)) if query.target == Target::FunctionArguments => Ok(Inspection::FunctionArguments(members.names)),
             Ok(result) => Ok(result),
-            Err(Suppression::InspectionLimit) if query.search_path && query.target == Target::FunctionArguments => Ok(Inspection::Opaque),
+            Err(Suppression::InspectionLimit) if query.search_path && query.target.is_arguments() => Ok(Inspection::Opaque),
             Err(reason) => Err(reason),
         }
     }
@@ -1547,8 +1568,8 @@ pub(crate) fn inspect(api: InspectorApi, query: MemberQuery, deadline: Instant) 
         }
         begin_inspection_guard(api);
         let result = Native::new(api, deadline).map(|native| {
-            if query.target == Target::Workspace {
-                native.workspace().map(Inspection::Workspace)
+            if let Target::Workspace { search_only } = query.target {
+                native.workspace(search_only).map(Inspection::Workspace)
             } else if matches!(query.target, Target::FunctionSource | Target::FunctionSourceValue) {
                 native.inspect_function_source(&query)
             } else {
@@ -1646,10 +1667,13 @@ mod tests {
         assert_eq!(MemberQuery::decode(&root), None);
         let mut workspace = vec![10, 0];
         name(".GlobalEnv", &mut workspace);
-        assert_eq!(MemberQuery::decode(&workspace).unwrap().target, Target::Workspace);
-        workspace[0] |= 0x40;
-        assert_eq!(MemberQuery::decode(&workspace), None);
-        for (code, target) in [(8, Target::ClassDollar), (9, Target::ClassSlot)] {
+        for code in [10, 12] {
+            workspace[0] = code;
+            assert_eq!(MemberQuery::decode(&workspace).unwrap().target, Target::Workspace { search_only: code == 12 });
+            workspace[0] |= 0x40;
+            assert_eq!(MemberQuery::decode(&workspace), None);
+        }
+        for (code, target) in [(8, Target::ClassDollar), (9, Target::ClassSlot), (11, Target::FunctionSignature)] {
             root[0] = code;
             assert_eq!(MemberQuery::decode(&root), None);
             root[0] |= 0x40;

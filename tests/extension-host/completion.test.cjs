@@ -189,7 +189,7 @@ suite("Completion in the VS Code extension host", () => {
       const harness = completionHarness({
         getStaticAnalysisEnabled: () => staticMode,
         requestRuntimeMemberCompletions: inspect,
-        requestRuntimeFunctionArguments: expression => inspect(expression, "arguments"),
+        requestRuntimeFunctionArguments: inspect,
       });
       lang = harness.lang;
       for (staticMode of [false, true]) {
@@ -248,9 +248,9 @@ suite("Completion in the VS Code extension host", () => {
       const requests = new Set();
       const harness = completionHarness({
         getStaticAnalysisEnabled: () => staticMode,
-        requestRuntimeFunctionArguments: expression => {
+        requestRuntimeFunctionArguments: (expression, target) => {
           requests.add(expression);
-          return inspect(expression, "arguments");
+          return inspect(expression, target);
         },
       });
       lang = harness.lang;
@@ -276,26 +276,44 @@ suite("Completion in the VS Code extension host", () => {
     try {
       const { submit, inspect } = await startInspector({ after: fn => { close = fn; } });
       await submit([
+        'plain <- function(mode = c("real", "imaginary"), z = 1) mode',
         'wave <- function(mode = c("real", "imaginary"), z = 1i) mode',
         'chooseFormat <- as.function(list(format = c("json", "csv"), quote(format)))',
         'line <- function(style = base::c("solid", base::I("dotted"))) style',
+        'holder <- list(nested = list(choose = chooseFormat), draw = line, run = function(flavor = c("cranberry", "pear")) flavor)',
+        '.pick <- wave',
+        'methods::setClass("Chooser", slots = c(run = "function"))',
+        'picker <- methods::new("Chooser", run = plain)',
         'showImpl <- methods::show',
         'pairs <- as.pairlist(c(list(measuredRate = 47L), setNames(as.list(1:1000), paste0("x", 1:1000))))',
       ].join("; "));
       const harness = completionHarness({
         getStaticAnalysisEnabled: () => staticMode,
         requestRuntimeMemberCompletions: inspect,
-        requestRuntimeFunctionArguments: expression => inspect(expression, "arguments"),
+        requestRuntimeFunctionArguments: inspect,
       });
       lang = harness.lang;
-      lang.updateSessionData((await inspect(".GlobalEnv", "workspace")).data);
-      for (staticMode of [false, true]) {
-        for (const mode of ["inline", "Tab", "F7"]) {
-          await harness.complete(mode, 'wave(mode = "ima│', "imaginary");
-          await harness.complete(mode, 'chooseFormat(format = "jso│', "json");
-          await harness.complete(mode, 'line(style = "dot│', "dotted");
-          await harness.complete(mode, "showImpl@signat│", "signature");
-          await harness.complete(mode, "pairs$measuredR│", "measuredRate");
+      for (const cached of [false, true]) {
+        if (cached) lang.updateSessionData((await inspect(".GlobalEnv", "workspace")).data);
+        for (staticMode of [false, true]) {
+          for (const mode of ["inline", "Tab", "F7"]) {
+            await harness.complete(mode, 'plain(mode = "ima│', "imaginary");
+            await harness.complete(mode, 'wave(mode = "ima│', "imaginary");
+            await harness.complete(mode, 'chooseFormat(format = "jso│', "json");
+            await harness.complete(mode, 'line(style = "dot│', "dotted");
+            await harness.complete(mode, '.pick(mode = "rea│', "real");
+            await harness.complete(mode, 'holder$nested$choose(format = "cs│', "csv");
+            await harness.complete(mode, 'holder$draw("dot│', "dotted");
+            await harness.complete(mode, 'picker@run(mode = "ima│', "imaginary");
+            const values = await harness.complete(mode,
+              'holder <- list(run = function(flavor = c("crab", "cod")) flavor); holder$run(flavor = "cra│',
+              staticMode ? "crab" : "cranberry");
+            assert.ok(!values.some(item => item.insertText === (staticMode ? "cranberry" : "crab")));
+            if (cached) {
+              await harness.complete(mode, "showImpl@signat│", "signature");
+              await harness.complete(mode, "pairs$measuredR│", "measuredRate");
+            }
+          }
         }
       }
     } finally {

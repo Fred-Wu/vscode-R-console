@@ -164,7 +164,7 @@ export type RuntimeFunctionSourceTarget = "source" | "source-value" | "binding";
 export type RuntimeFunctionSourceRequester = (name: string, target?: RuntimeFunctionSourceTarget) =>
   Promise<MemberInspectionResult | undefined> | undefined;
 
-export type RuntimeFunctionArgumentsRequester = (expression: string) =>
+export type RuntimeFunctionArgumentsRequester = (expression: string, target: "arguments" | "signature") =>
   Promise<MemberInspectionResult | undefined> | undefined;
 
 export type RuntimeMemberCompletionRequester = (

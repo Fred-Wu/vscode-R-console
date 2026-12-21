@@ -259,11 +259,12 @@ impl OutputSink {
                 }
                 if payload.len() > MAX_FRAME_BYTES { payload = vec![0]; }
             }
-            Inspection::FunctionSource(source) if !source.is_empty() && source.len() <= 64 * 1024 => {
-                payload.push(10);
+            Inspection::FunctionSource(source) | Inspection::FunctionSignature(source)
+                if !source.is_empty() && source.len() <= 64 * 1024 => {
+                payload.push(if matches!(result, Inspection::FunctionSignature(_)) { 17 } else { 10 });
                 payload.extend_from_slice(source.as_bytes());
             }
-            Inspection::FunctionSource(_) => payload.push(0),
+            Inspection::FunctionSource(_) | Inspection::FunctionSignature(_) => payload.push(0),
             Inspection::FunctionArguments(names) if names.len() <= 128 &&
                 names.iter().all(|name| !name.is_empty() && name.len() <= 4096) => {
                 payload.push(11);

@@ -103,6 +103,12 @@ test("stored argument snapshots validate bounded names and preserve zero-argumen
   }
   const query = parseRuntimeMemberQuery('task$levels', 'arguments');
   assert.equal(encodeMemberNamesRequestFrame(1, query)[12], 5);
+  const text = 'function(colour = c("red", "blue"))';
+  const signature = value => Buffer.concat([Buffer.from([17]), Buffer.from(value)]);
+  assert.deepEqual(parse(signature(text)).events[0].result, { status: 'signature', text });
+  for (const value of ['', 'x\0y', [255], 'a'.repeat(65537)]) {
+    assert.ok(parse(signature(value)).error);
+  }
 });
 
 test("stored argument requests require the negotiated capability on persistent backends", async () => {
@@ -122,6 +128,17 @@ test("stored argument requests require the negotiated capability on persistent b
   backend.handleSessionControlEvent(state, { type: 'member-names-result', requestId: 1,
     result: { status: 'arguments', names: ['cols'] } });
   assert.deepEqual(await pending, { status: 'arguments', names: ['cols'] });
+  const signature = parseRuntimeMemberQuery('task$levels', 'signature');
+  state.capabilities.add('member-inspection-search-path');
+  for (const supported of [false, true]) {
+    if (supported) state.capabilities.add('function-signature');
+    const request = backend.inspectMemberNames(session, signature);
+    assert.equal(frames.at(-1)[12], supported ? 0x4b : 0x45);
+    const result = supported ? { status: 'signature', text: 'function(cols = "x")' }
+      : { status: 'arguments', names: ['cols'] };
+    backend.handleSessionControlEvent(state, { type: 'member-names-result', requestId: state.nextRequestId, result });
+    assert.deepEqual(await request, result);
+  }
 });
 
 test("search-path outcomes are negotiated and older absence results remain unknown", async () => {
@@ -152,6 +169,15 @@ test("search-path outcomes are negotiated and older absence results remain unkno
   backend.handleSessionControlEvent(state, { type: "member-names-result", requestId: state.nextRequestId,
     result: { status: "unavailable" } });
   assert.deepEqual(await inspection, { status: "unavailable" });
+  const search = { ...workspace, target: "search-path" };
+  assert.equal(backend.inspectMemberNames(session, search), undefined,
+    "a host without search-only support must never receive a full workspace request instead");
+  state.capabilities.add("search-path-inspection");
+  const searchRequest = backend.inspectMemberNames(session, search);
+  assert.equal(frames.at(-1)[12], 12);
+  backend.handleSessionControlEvent(state, { type: "member-names-result", requestId: state.nextRequestId,
+    result: { status: "unavailable" } });
+  assert.deepEqual(await searchRequest, { status: "unavailable" });
   for (const typed of [false, true]) {
     if (typed) state.capabilities.add('member-inspection-classes');
     for (const [operator, code] of [["$", 0], ["@", 1], ["[[", 3], ["arguments", 5]]) {
