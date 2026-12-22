@@ -185,7 +185,7 @@ suite("Completion in the VS Code extension host", () => {
       }
       await submit('registered <- list(other = function(wrong) NULL); registerS3method("$", "model", function(x, name) registered[[name]], envir = baseenv())');
       await submit('ops <- list(fit = function(data, weights) stop("do not call")); `$.model` <- function(x, name) if (name %in% names(x)) x[[name]] else ops[[name]]; model <- structure(list(title = "example"), class = "model")');
-      await submit('`$.view` <- function(x, name) if (name %in% names(ops)) ops[[name]] else NextMethod(generic = "$"); obj <- structure(list(public_field = 42L), class = "view")');
+      await submit('blocked <- list(secret = TRUE, private_field = TRUE); `$.view` <- function(x, name) if (name %in% names(blocked)) stop("private") else if (name %in% names(ops)) ops[[name]] else NextMethod(generic = "$"); obj <- structure(list(public_field = 42L, private_field = 1), class = "view")');
       await submit('methods::setClass("ModelHolder", slots = c(model = "ANY", reset = "function")); holder <- methods::new("ModelHolder", model = model, reset = function(seed) NULL)');
       const harness = completionHarness({
         getStaticAnalysisEnabled: () => staticMode,
@@ -193,6 +193,7 @@ suite("Completion in the VS Code extension host", () => {
         requestRuntimeFunctionArguments: inspect,
       });
       lang = harness.lang;
+      lang.updateSessionData((await inspect(".GlobalEnv", "workspace")).data);
       for (staticMode of [false, true]) {
         if (output.includes("HAVE_POLARS")) {
           for (const text of ['df$unpivot(index = "Species")$coll',
@@ -214,12 +215,10 @@ suite("Completion in the VS Code extension host", () => {
             assert.equal(pick.isCallable, true);
           }
           await harness.complete(mode, "holder@model$fit(data = 1, we│)", "weights = ");
+          const fields = await harness.complete(mode, "obj$│", "public_field");
+          assert.deepEqual(fields.map(item => item.insertText).sort(), ["fit()", "public_field"]);
           await harness.complete(mode, "obj$pub│", "public_field");
           await harness.complete(mode, "obj$fi│", "fit()");
-          if (output.includes("HAVE_POLARS")) {
-            const choices = await harness.complete(mode, "df$col│", "columns");
-            assert.equal(choices.find(entry => entry.insertText === "columns").isCallable, false);
-          }
         }
       }
       if (output.includes("HAVE_POLARS")) {
@@ -228,6 +227,8 @@ suite("Completion in the VS Code extension host", () => {
         await submit('grouped <- df$group_by("Species"); result <- grouped$agg(n = polars::pl$len())');
         for (staticMode of [false, true]) {
           for (const mode of ["inline", "Tab", "F7"]) {
+            const choices = await harness.complete(mode, "df$col│", "columns");
+            assert.equal(choices.find(entry => entry.insertText === "columns").isCallable, false);
             await harness.complete(mode, "df$gro│", "group_by()");
             await harness.complete(mode, "df$group_by(.main│)", ".maintain_order = ");
             await harness.complete(mode, "grouped$ag│", "agg()");

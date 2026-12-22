@@ -934,9 +934,11 @@ syntax and rejects unsupported embedded values.
   bypass class dispatch and use exact keys. An explicit
   `exact` argument must be literal `TRUE`. A direct `x[[name]]` also requires
   verified ordinary dispatch.
-  Earlier matches shadow later sources, including when
-  the first value is deferred. A verified accessor determines the entire
-  member list, including when a workspace snapshot contains private fields.
+  An exact membership test reserves its keys before later tables and
+  `NextMethod()` are considered. Only branches with a verified read contribute
+  suggestions. Rejected, computed and deferred keys still shadow later matches.
+  A verified accessor determines the entire member list, including when a
+  workspace snapshot contains private fields.
   A closure binder that only changes the method environment retains its formals.
 - S4 completion and workspace snapshots read declared slots, including
   inherited slots. The inspector matches class name and package in the
@@ -967,10 +969,13 @@ becomes eligible for live inspection under its own binding. For example,
 after `grouped <- df$group_by("Species")`, completion on `grouped$` uses the
 actual result and any safely readable method table.
 
-The inspector reads the active-binding flag even when the accessor is still
-lazy. It can therefore list a property such as `df$columns` as soon as the
-object exists. Column names that require running a getter or a `names()`
-method remain unavailable unless the workspace already publishes the schema.
+Workspace names describe stored keys. The snapshot omits those keys when it
+cannot include the object's class. For classed receivers, `$` completion
+requires a verified accessor or ordinary dispatch, including on data frame
+slices. If the accessor is still lazy, completion can identify its properties
+once normal R use makes the method available. The inspector then uses the
+active-binding flag to label properties such as `df$columns` without reading
+their values.
 
 Live results, including empty results, remain authoritative. A safety refusal
 can use optional source inference only when the provider supplies evidence for
@@ -991,8 +996,8 @@ Native syntax recovery, lexical scope, callable inference and package catalog
 limits determine which source suggestions are available. With 0.3.23, a quoted
 `[[` member can carry an edit covering the entire key, including its quotes.
 Computed multidimensional subscripts remain limited by the installed provider.
-Additional virtual names can come from a matching published schema or source
-evidence. Schema-only names remain non-callable. Inference gaps return no
+Declared slots can supplement older hosts' attribute lists. A distinct draft
+binding can supply members through static analysis. Inference gaps return no
 receiver-specific suggestions. The
 console retains native inference diagnostics and avoids executing a receiver to
 obtain missing information. Completion logs use fixed, concise reasons without

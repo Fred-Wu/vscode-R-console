@@ -37,27 +37,28 @@ test("cached S4 slot schemas survive incomplete native attributes and retain gua
   }
 });
 
-test("custom top-level member metadata survives storage inspection without leaking into nested objects", async () => {
-  for (const [type, classes, expected] of [
-    ["list", ["custom"], ["public"]],
-    ["environment", ["R6Thing", "R6"], ["public"]],
-    ["environment", ["python.builtin.object"], ["public"]],
-    ["list", ["list"], ["storage"]],
-    ["list", ["data.frame"], ["storage"]],
-    ["list", ["data.table", "data.frame"], ["storage"]],
-    ["list", ["custom", "data.frame"], ["public"]],
-  ]) {
-    const data = { globalenv: { obj: { type, class: classes, names: ["public"] } } };
-    for (const [input, labels] of [["obj$", expected], ["obj$child$", ["storage"]]]) {
-      const entries = await completion.collectCompletionEntries(
-        completion.getCompletionContext(input, input.length), undefined, undefined,
-        data, [], [], undefined, async () => ({ status: "available", names: ["storage"] }));
-      assert.deepEqual(entries.map(entry => entry.label), labels, classes.join("/") + input);
+test("dollar completion requires verified dispatch for classed receivers, including reattached hosts", async () => {
+  const data = { globalenv: { obj: { type: "list", class: ["custom"], names: ["cached"] } } };
+  for (const input of ["obj$", "obj$child$"]) {
+    const collect = (result, snapshot) => completion.collectCompletionEntries(
+      completion.getCompletionContext(input, input.length), undefined, undefined,
+      snapshot, [], [], undefined, async () => result);
+    const raw = { status: "available", names: ["storage", "active"], kinds: [0, 2] };
+    for (const snapshot of [undefined, data]) {
+      const opaque = await collect({ ...raw, classes: ["custom"], accessor: null }, snapshot);
+      assert.deepEqual(opaque.map(entry => entry.label), [], input);
     }
+    const plain = await collect({ ...raw, classes: ["custom"], accessor: "$" }, data);
+    assert.deepEqual(plain.map(entry => entry.label), raw.names);
+    const legacy = await collect(raw, data);
+    assert.deepEqual(legacy.map(entry => entry.label), input === "obj$" ? [] : raw.names);
+    const unavailable = await collect({ status: "unavailable" }, data);
+    assert.deepEqual(unavailable.map(entry => entry.label), []);
+    assert.equal(unavailable.isIncomplete, true);
   }
   const cleared = await completion.collectCompletionEntries(
     completion.getCompletionContext("obj$", 4), undefined, undefined,
-    { globalenv: { obj: { type: "list", class: ["list"], names: ["stale"] } } },
+    { globalenv: { obj: { type: "list", class: [], names: ["stale"] } } },
     [], [], undefined, async () => ({ status: "available", names: [] }));
   assert.deepEqual(cleared, [], "fresh empty storage still clears stale ordinary names");
 });

@@ -1533,8 +1533,14 @@ impl Native {
                     View::Slice { source, index } => {
                         if query.target.is_arguments() { return Err(Suppression::InspectionLimit); }
                         if matches!(query.target, Target::Slot | Target::ClassSlot) { return Ok(Inspection::Available(Members::empty())); }
+                        let ordinary = self.ordinary_dispatch(source, query.target.accessor())?;
+                        // A data.frame slice retains its class. Its column
+                        // name is a $ candidate only under ordinary dispatch.
+                        if !ordinary && matches!(query.target, Target::Dollar | Target::ClassDollar) {
+                            return Err(Suppression::UnsafeDispatch);
+                        }
                         let names: Vec<String> = self.name_at(source, index)?.into_iter().collect();
-                        let kind = if self.ordinary_dispatch(source, query.target.accessor())? {
+                        let kind = if ordinary {
                             self.item(source, index)?.map(|stored| self.stored_kind(stored)).unwrap_or(0)
                         } else { 0 };
                         let kinds = names.iter().map(|_| kind).collect();

@@ -6,7 +6,7 @@ import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
 import { isMemberCallOperator } from "./policy";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
-import { workspaceFrameKind, workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
+import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import {
   bracketFieldMode, getFieldInsertText, filterCompletionEntries, filterShadowedBufferEntries,
   filterShadowedWorkspaceEntries, dedupeCompletionEntries, isGlobalSymbolContext,
@@ -129,19 +129,20 @@ export async function collectCompletionEntries(
     !includeColumns || nativeFields ||
     (context.kind === "bracket" && rawLspResult.memberResolved) ? [] : cachedColumnItems;
   if (context.kind === "member") {
-    // Class-aware results describe the selected accessor. A snapshot's raw
-    // list names can include private storage that the accessor never exposes.
-    // Keep matching published schemas for older hosts and unresolved dispatch.
+    // Workspace names describe storage. A classed receiver needs positive
+    // evidence for $ even if a reattached host also sends those stored names.
     const classes = workspaceStrings(metadata?.class);
-    const ordinaryClass = !classes.length || (classes.length === 1 && classes[0] === metadata?.type) ||
-      workspaceFrameKind(classes) !== undefined;
+    const unverifiedDollar = live?.accessor === null || (live?.accessor === undefined && classes.length > 0);
+    if (context.operator === "$" && !nativeMembers && unverifiedDollar) {
+      return asCompletionEntries([], retryableRuntime);
+    }
+    // A declared S4 slot schema can complete an older host's attribute list.
     const liveClasses = live?.classes;
     const sameClass = !liveClasses || (liveClasses.length === classes.length &&
       classes.every((name, index) => name === liveClasses[index]));
     const slotSchema = context.operator === "@" && live?.accessor === undefined;
-    const namedSchema = context.operator === "$" && !ordinaryClass && !live?.accessor;
     let cachedSchema: CompletionEntry[] | undefined;
-    if (runtimeRequested && sameClass && sessionItems.length && (slotSchema || namedSchema)) {
+    if (runtimeRequested && sameClass && sessionItems.length && slotSchema) {
       const byName = new Map(runtimeMembers?.map(member => [member.label, member]));
       cachedSchema = sessionItems.map(item => byName.get(item.label) ?? item);
     }

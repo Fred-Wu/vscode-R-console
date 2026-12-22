@@ -8,7 +8,7 @@ const completion = loadSource("src/Language/completion.ts", { vscode: {
 
 test("workspace members and slots retain cached fallback when native inspection is unavailable", async () => {
   const workspace = { globalenv: { obj: {
-    type: "list", class: ["tracked", "list"], names: ["inner", "field"], slots: ["slot"], length: 2,
+    type: "list", class: [], names: ["inner", "field"], slots: ["slot"], length: 2,
   } } };
   for (const [input, expected] of [
     ["obj$", ["inner", "field"]],
@@ -63,15 +63,15 @@ test("missing cached member names cannot abort member or global index completion
   }
 });
 
-test("unboxed workspace classes preserve native freshness and custom member schemas", async () => {
-  for (const [klass, expected] of [["list", ["fresh"]], ["data.frame", ["fresh"]],
-    ["custom", ["public"]]]) {
+test("unboxed workspace classes respect the live accessor and missing names stay harmless", async () => {
+  for (const klass of ["list", "data.frame", "custom"]) {
     const input = "x$";
     const entries = await completion.collectCompletionEntries(
       completion.getCompletionContext(input, input.length), undefined, undefined,
       { globalenv: { x: { type: "list", class: klass, names: [null, "public"] } } },
-      [], [], undefined, async () => ({ status: "available", names: ["fresh"], kinds: [0] }));
-    assert.deepEqual(entries.map(item => item.label), expected, klass);
+      [], [], undefined, async () => ({ status: "available", names: ["fresh"], kinds: [0],
+        classes: [klass], accessor: "$" }));
+    assert.deepEqual(entries.map(item => item.label), ["fresh"], klass);
   }
   for (const names of [null, [null], "", [null, ""], [null, 3, false, {}]]) {
     const input = "x[[id";
@@ -307,12 +307,12 @@ test("unsubmitted object declarations are not a runtime source with static analy
   assert.equal(entries.isIncomplete, true, "unavailable live inspection may be retried");
 });
 
-test("custom class cached names are inert while active bindings have no cached members", async () => {
+test("cached storage cannot authorize classed dollar access or active bindings", async () => {
   const workspace = { globalenv: {
     custom_obj: { class: ["dangerous"], type: "list", names: ["inner"] },
     active_obj: { class: ["active_binding"], type: "active_binding" },
   } };
-  for (const [input, expected] of [["custom_obj$", ["inner"]], ["active_obj$", []]]) {
+  for (const [input, expected] of [["custom_obj$", []], ["custom_obj[[", ["inner"]], ["active_obj$", []]]) {
     const context = completion.getCompletionContext(input, input.length);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
       workspace, [], [], undefined);

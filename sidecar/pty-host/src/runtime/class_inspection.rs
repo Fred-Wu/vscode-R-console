@@ -23,8 +23,8 @@ const CLASS_PROPERTIES: &[&str] = &[
     "name", "parent", "package", "properties", "abstract", "constructor", "validator",
 ];
 
-// Each source represents one name test and the corresponding read. A
-// computed branch still shadows later sources for every name it accepts.
+// A test can prove that a branch claims a key without proving that it
+// returns a member. Only direct reads can supply candidates.
 enum Source {
     Table { storage: Sexp, include_hidden: bool, direct: bool },
     // The primitive $ fallback also allows unique partial matches on lists.
@@ -183,7 +183,10 @@ impl Native {
         let access = self.class_access(value, &classes, operator)?;
         let mut members = Members::empty();
         let accessor = match access {
-            Access::Empty => Accessor::Unknown,
+            Access::Unknown if target == Target::Slot => return Err(Suppression::UnsafeDispatch),
+            // The class is known, but storage alone cannot establish which
+            // names the selected accessor accepts, even for active bindings.
+            Access::Unknown | Access::Empty => Accessor::Unknown,
             Access::Slots => {
                 for name in self.slot_names(value)? {
                     let stored = if name == ".Data" { self.nil } else { self.attribute(value, &name)? };
@@ -211,23 +214,6 @@ impl Native {
                 }
                 Accessor::Method { operator, index }
             }
-            Access::Unknown if target == Target::Slot => return Err(Suppression::UnsafeDispatch),
-            Access::Unknown if (self.type_of)(value) != ENV => {
-                members = self.storage_members(value, target, false)?;
-                Accessor::Unknown
-            }
-            Access::Unknown => {
-                members.names = self.environment_names(value)?;
-                // Even if dispatch is still lazy, R exposes the active flag
-                // without reading a binding. No callable is inferred here.
-                for name in &members.names {
-                    self.check_deadline()?;
-                    let active = self.symbol(name).is_some_and(|symbol|
-                        (self.exists)(value, symbol) != 0 && (self.active)(symbol, value) != 0);
-                    members.kinds.push(if active { 2 } else { 0 });
-                }
-                Accessor::Unknown
-            }
             Access::Storage => {
                 members = self.stored_members(value, true, true)?;
                 Accessor::Dollar
@@ -242,8 +228,10 @@ impl Native {
                     let found = self.stored_members(storage, include_hidden, direct)?;
                     for (name, kind) in found.names.into_iter().zip(found.kinds) {
                         if !seen.insert(name.clone()) { continue; }
-                        if members.names.len() >= MAX_NAMES { return Err(Suppression::InspectionLimit); }
+                        if seen.len() > MAX_NAMES { return Err(Suppression::InspectionLimit); }
                         self.check_deadline()?;
+                        // Rejected or computed keys still shadow later tables and NextMethod.
+                        if !direct { continue; }
                         members.kinds.push(kind);
                         members.names.push(name);
                     }

@@ -402,6 +402,77 @@ test("S3 accessor lookup prefers the effective method in class order without for
   assert.match(output, /OVERRIDE_HITS 0/);
 });
 
+test("opaque dollar methods cannot expose raw storage through live or cached completion", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'hits <- 0L',
+    'obj <- structure(list(secret = 42), class = "view")',
+    'long_class <- structure(list(secret = 42), class = c("view", rep("other", 128L)))',
+    'env <- list2env(list(secret = 42), parent = emptyenv())',
+    'makeActiveBinding("hidden", function() { hits <<- hits + 1L; 42 }, env)',
+    'class(env) <- "view"',
+    'box <- list(obj = obj, env = env)',
+    '.DollarNames.view <- function(x, pattern) { hits <<- hits + 1L; "public" }',
+    '`$.view` <- function(x, name) { if (name == "public") return(42); stop("Unknown property") }',
+    'stopifnot(obj$public == 42, inherits(try(obj$secret, silent = TRUE), "try-error"))',
+    'cat("VIEW_READY\\n")',
+  ].join("; "));
+  assert.match(output, /VIEW_READY/);
+  const snapshot = (await inspect(".GlobalEnv", "workspace")).data;
+  assert.deepEqual(snapshot.globalenv.obj.names, ["secret"]);
+  assert.deepEqual(snapshot.globalenv.long_class.class, []);
+  const cached = await completion.collectCompletionEntries(completion.getCompletionContext("long_class$", 11),
+    undefined, undefined, snapshot, [], [], undefined, async () => ({ status: "unavailable" }));
+  assert.deepEqual(cached.map(entry => entry.label), [], "a class beyond the inspection limit is not an ordinary list");
+  for (const root of ["obj", "env", "box$obj", "box$env"]) {
+    const text = root + "$";
+    const context = completion.getCompletionContext(text, text.length);
+    for (const workspace of [undefined, snapshot]) {
+      const entries = await completion.collectCompletionEntries(context, undefined, undefined,
+        workspace, [], [], undefined, inspect);
+      assert.deepEqual(entries.map(entry => entry.label), [], text);
+    }
+    assert.deepEqual((await inspect(root)).names, [], root);
+  }
+  assert.deepEqual((await inspect("obj", "[[")).names, ["secret"], "ordinary indexing is independent of $");
+  await submit('stopifnot(hits == 0L); rm("$.view"); cat("VIEW_CHECKED\\n")');
+  assert.match(output, /VIEW_CHECKED/);
+  assert.deepEqual((await inspect("obj")).names, ["secret"]);
+});
+
+test("unverified S3 branches shadow matching keys without contributing candidates", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'blocked <- list(secret = TRUE, overlap = TRUE)',
+    'obj <- structure(list(public = 1, overlap = function(hidden) NULL), class = "view")',
+    '`$.view` <- function(x, name) if (name %in% names(blocked)) stop("Private property") else NextMethod()',
+    'stopifnot(obj$public == 1, inherits(try(obj$secret, silent = TRUE), "try-error"), inherits(try(obj$overlap, silent = TRUE), "try-error"))',
+    'cat("REJECTION_VERIFIED\\n")',
+  ].join("; "));
+  assert.match(output, /REJECTION_VERIFIED/);
+  const snapshot = (await inspect(".GlobalEnv", "workspace")).data;
+  const entries = await completion.collectCompletionEntries(completion.getCompletionContext("obj$", 4),
+    undefined, undefined, snapshot, [], [], undefined, inspect);
+  assert.deepEqual(entries.map(entry => entry.insertText), ["public"]);
+  assert.equal((await inspect("obj$overlap", "arguments")).reason, "unsafe-dispatch");
+  await submit([
+    'hits <- 0L',
+    'denied <- list2env(blocked, parent = emptyenv())',
+    'api <- list(overlap = function(hidden) NULL, run = function(visible) NULL)',
+    '`$.view` <- function(x, name) if (name %in% ls(denied)) { hits <<- hits + 1L; NULL } else api[[name]]',
+  ].join("; "));
+  assert.deepEqual((await inspect("obj")).names, ["run"]);
+  assert.deepEqual((await inspect("obj$run", "arguments")).names, ["visible"]);
+  assert.equal((await inspect("obj$overlap", "arguments")).reason, "unsafe-dispatch");
+  await submit('cat("BRANCH_HITS", hits, "\\n")');
+  assert.match(output, /BRANCH_HITS 0/);
+  await submit('api <- setNames(rep(list(1L), 1000L), paste0("key", 1:1000))');
+  assert.equal((await inspect("obj")).status, "unavailable",
+    "shadowed keys share the inspection limit with public names");
+});
+
 test("NextMethod follows verified dollar fallbacks in class order without calling them", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });
@@ -795,8 +866,7 @@ test("class-aware completion follows live accessors and local overrides without 
   assert.deepEqual(await argumentsFor("second$filter("), ["column", "value"]);
   await submit('`$.derived` <- function(x, name) { hits <<- hits + 1L; function(other) NULL }');
   assert.equal((await inspect("first")).accessor, null);
-  assert.equal((await item("first", "computed")).kind, 9, "the active flag is independent of dispatch");
-  assert.equal((await item("first", "filter")).insertText, "filter");
+  assert.deepEqual((await entries("first$")).map(entry => entry.label), []);
   assert.deepEqual(await inspect("first$filter", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
   await submit('rm("$.derived"); ops$filter <- function(new_arg) NULL');
   assert.deepEqual(await argumentsFor("second$filter("), ["new_arg"]);
@@ -819,7 +889,7 @@ test("class-aware completion follows live accessors and local overrides without 
   assert.equal((await item("record", "run", "@")).insertText, "run()");
   assert.deepEqual(await argumentsFor("record@run("), ["shared_arg"]);
   await submit('`[[.collection` <- function(x, ...) { hits <<- hits + 1L; NULL }');
-  assert.equal((await item("record", "run")).insertText, "run");
+  assert.deepEqual((await entries("record$")).map(entry => entry.label), ["reset"]);
   assert.deepEqual(await inspect("record$run", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
   await submit([
     'obj <- structure(list(foo = function(arg) NULL), class = "Special")',
@@ -828,7 +898,7 @@ test("class-aware completion follows live accessors and local overrides without 
     'cat("LOCAL_DISPATCH_VERIFIED\\n")',
   ].join("; "));
   assert.match(output, /LOCAL_DISPATCH_VERIFIED/);
-  assert.equal((await item("obj", "foo")).insertText, "foo");
+  assert.deepEqual((await entries("obj$")).map(entry => entry.label), []);
   assert.deepEqual(await inspect("obj$foo", "arguments"), { status: "suppressed", reason: "unsafe-dispatch" });
   await submit('`$.Special` <- local({ names.Special <- function(x) { hits <<- hits + 1L; character() }; function(x, key) if (key %in% names(x)) x[[key]] else NULL })');
   assert.equal((await inspect("obj")).accessor, null);
@@ -907,12 +977,12 @@ test("class-aware completion follows live accessors and local overrides without 
       if ((await inspect("df")).accessor === null) {
         assert.deepEqual(await argumentsFor("df$group_by("), []);
         assert.equal((await entries("df$gro")).length, 0);
+        assert.equal((await entries("df$col")).length, 0);
+      } else {
+        assert.equal((await item("df", "columns")).kind, 9);
       }
       assert.deepEqual(await argumentsFor('df$group_by("Species")$agg(n = polars::pl$len())$sort(descend'), []);
       assert.deepEqual(await entries('df$unpivot(index="Species")$coll'), []);
-      const property = await item("df", "columns");
-      assert.equal(property.kind, 9);
-      assert.equal(property.insertText, "columns");
       for (const text of ['df$Sp', 'df[["Sp', 'df$group_by("Sp', 'df$filter(pl$col("Sp']) {
         assert.ok(!(await entries(text)).some(x => x.label === "Species"), text);
       }
@@ -1437,10 +1507,7 @@ test("real embedded R completion inspects nested storage without running user co
   assert.deepEqual(await inspectTyped("custom_env", [], "[["), unsafeDispatch,
     "a custom [[ can expose keys unrelated to the stored bindings");
   await submit('assign("callable", function() NULL, envir = custom_env)');
-  const customEnvNames = await inspectTyped("custom_env");
-  assert.equal(customEnvNames.status, "available");
-  assert.equal(customEnvNames.kinds[customEnvNames.names.indexOf("callable")], 0,
-    "custom accessors cannot promise the callable kind of a stored binding");
+  assert.deepEqual((await inspectTyped("custom_env")).names, []);
   await submit('stopifnot(dispatch_hits == 0L, identical(names(custom_env$inner), "actual"), identical(names(custom_env[["inner"]]), "actual_index"), dispatch_hits == 2L); dispatch_hits <- 0L; rm("$.completion_custom_env"); rm(list = "[[.completion_custom_env", envir = get(".__S3MethodsTable__.", asNamespace("base"))); cat("ENV_DISPATCH_VERIFIED\\n")');
   assert.match(output, /ENV_DISPATCH_VERIFIED/);
   await submit('attach(setNames(list(function(x, name) { dispatch_hits <<- dispatch_hits + 1L; list(attached = 1) }), "$.completion_custom_env"), name = "completion_method_fixture")');
@@ -1583,17 +1650,7 @@ test("real embedded R completion inspects nested storage without running user co
   assert.deepEqual(await inspect("r6", [{ kind: "field", name: "active" }]),
     { status: "suppressed", reason: "active-binding" });
   assert.deepEqual(await inspect("r6", [{ kind: "field", name: "method" }]), available([]));
-  assert.deepEqual(await inspect("classed", [], "$"), available(["inner"]));
-  await submit('virtual_hits <- 0L; virtual_obj <- structure(list(storage = 1), class = "completion_virtual"); .DollarNames.completion_virtual <- function(x, pattern) { virtual_hits <<- virtual_hits + 1L; "public" }; `$.completion_virtual` <- function(x, name) { stop("must not execute") }; stopifnot(identical(utils::.DollarNames(virtual_obj), "public")); virtual_hits <- 0L');
-  const virtualInput = "virtual_obj$";
-  const virtualEntries = await completion.collectCompletionEntries(
-    completion.getCompletionContext(virtualInput, virtualInput.length), undefined, undefined,
-    { globalenv: { virtual_obj: { type: "list", class: ["completion_virtual"], names: ["public"] } } },
-    [], [], undefined, (expression, target) =>
-      backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
-  assert.deepEqual(virtualEntries.map(entry => entry.label), ["public"]);
-  await submit('cat("VIRTUAL_HITS:", virtual_hits, "\\n")');
-  assert.match(output, /VIRTUAL_HITS:\s*0/);
+  assert.deepEqual(await inspect("classed", [], "$"), available([]));
   await submit('typed <- list(method = function() { hits <<- hits + 1L }, value = list(child = 1), constant = TRUE); env$method <- function() { hits <<- hits + 1L }; env$pending <- 1L; s4function <- "CompletionInspectFunction"; methods::setClass(s4function, slots = c(method = "function", value = "numeric")); sf <- methods::new(s4function, method = function() { hits <<- hits + 1L }, value = 1)');
   const classify = result => Object.fromEntries(result.names.map((name, index) => [name, result.kinds[index]]));
   const listMembers = await inspectTyped("typed");
@@ -1884,6 +1941,10 @@ test("real embedded R completion inspects nested storage without running user co
         assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(root + suffix)),
           {status: "suppressed", reason: "unsafe-dispatch"}, location + " " + name);
         if (accessor === "$") {
+          if (klass === "data.frame") {
+            assert.deepEqual(await inspectTyped("override_df", [{kind:"slice-index", index:1}], "$"),
+              unsafeDispatch, location + " " + name);
+          }
           assert.deepEqual(await inspect("override_df", [{kind:"slice-index", index:1}, {kind:"field", name:"inner"}]),
             klass === "data.frame" ? {status:"suppressed",reason:"unsafe-dispatch"} : available(["storage"]));
         }

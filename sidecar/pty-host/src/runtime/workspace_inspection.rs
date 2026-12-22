@@ -103,6 +103,9 @@ impl Native {
             if remaining == 0 || budget < 4 || self.check_deadline().is_err() { break; }
             let item = &mut globals[index];
             let Ok(Some(value)) = self.binding(self.global, &item.name) else { continue; };
+            // If the class could not be read or fit in the snapshot, stored
+            // names would be indistinguishable from ordinary list fields.
+            if item.classes.is_empty() && (self.is_object)(value) != 0 { continue; }
             let mut cursor = value;
             let names = if (self.type_of)(value) == LIST {
                 None

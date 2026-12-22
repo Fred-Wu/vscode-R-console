@@ -443,17 +443,13 @@ export class RTermLang {
       if (!isCurrent()) return undefined;
       if (result?.status === "suppressed") return fallback(true, result.reason);
       if (result?.status === "missing" || result?.status === "package") return fallback(false);
-      const live = await collectCompletionEntries(context, undefined, undefined, sessionData,
-        linesBefore, recentEntries, undefined, () => Promise.resolve(result), inputText);
-      if (!isCurrent()) return undefined;
-      // Unknown dispatch can expose stored properties while the method
-      // table is still lazy. Only a distinct editable definition can fill a
-      // gap here. Never supplement a verified lookup, even if it was empty.
-      if (!live.length && result?.status === "available" && result.accessor === null &&
-          result.classes?.length && context.operator === "$") {
+      // Unknown dispatch permits only an independently verified draft binding.
+      if (result?.status === "available" && result.accessor === null && context.operator === "$") {
         return fallback(false, "unsafe-dispatch");
       }
-      return live;
+      const live = await collectCompletionEntries(context, undefined, undefined, sessionData,
+        linesBefore, recentEntries, undefined, () => Promise.resolve(result), inputText);
+      return isCurrent() ? live : undefined;
     }
     if (staticEnabled && context.kind === "bracket" && bracketInspection) {
       const result = await bracketInspection.catch(() => undefined);
