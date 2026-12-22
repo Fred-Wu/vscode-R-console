@@ -299,33 +299,41 @@ suite("Completion in the VS Code extension host", () => {
     }
   });
 
-  test("native workspace choices, S4 slots and wide pairlists reach inline, Tab and F7", async () => {
-    const { startInspector } = require("../helpers/live-inspector.cjs");
-    let close, lang, staticMode = false;
-    try {
-      const { submit, inspect } = await startInspector({ after: fn => { close = fn; } });
-      await submit([
-        'plain <- function(mode = c("real", "imaginary"), z = 1) mode',
-        'assign("x$y", function(correct, mode = c("apple", "pear")) NULL)',
-        'assign("`x$y`", function(literal, mode = c("lemon", "lime")) NULL)',
-        'wave <- function(mode = c("real", "imaginary"), z = 1i) mode',
-        'chooseFormat <- as.function(list(format = c("json", "csv"), quote(format)))',
-        'line <- function(style = base::c("solid", base::I("dotted"))) style',
-        'holder <- list(nested = list(choose = chooseFormat), draw = line, run = function(flavor = c("cranberry", "pear")) flavor)',
-        '.pick <- wave',
-        'methods::setClass("Chooser", slots = c(run = "function"))',
-        'picker <- methods::new("Chooser", run = plain)',
-        'showImpl <- methods::show',
-        'pairs <- as.pairlist(c(list(measuredRate = 47L), setNames(as.list(1:1000), paste0("x", 1:1000))))',
-      ].join("; "));
-      const harness = completionHarness({
-        getStaticAnalysisEnabled: () => staticMode,
-        requestRuntimeMemberCompletions: inspect,
-        requestRuntimeFunctionArguments: inspect,
-      });
-      lang = harness.lang;
-      for (const cached of [false, true]) {
-        if (cached) lang.updateSessionData((await inspect(".GlobalEnv", "workspace")).data);
+  // Give direct and cached lookup independent sessions and timeout budgets.
+  for (const cached of [false, true]) {
+    const scenario = cached
+      ? "native workspace choices, S4 slots and wide pairlists"
+      : "native workspace choices without a cached snapshot";
+    test(`${scenario} reach inline, Tab and F7`, async () => {
+      const { startInspector } = require("../helpers/live-inspector.cjs");
+      let close, lang, staticMode = false;
+      try {
+        const { submit, inspect } = await startInspector({ after: fn => { close = fn; } });
+        await submit([
+          'plain <- function(mode = c("real", "imaginary"), z = 1) mode',
+          'assign("x$y", function(correct, mode = c("apple", "pear")) NULL)',
+          'assign("`x$y`", function(literal, mode = c("lemon", "lime")) NULL)',
+          'wave <- function(mode = c("real", "imaginary"), z = 1i) mode',
+          'chooseFormat <- as.function(list(format = c("json", "csv"), quote(format)))',
+          'line <- function(style = base::c("solid", base::I("dotted"))) style',
+          'holder <- list(nested = list(choose = chooseFormat), draw = line, run = function(flavor = c("cranberry", "pear")) flavor)',
+          '.pick <- wave',
+          'methods::setClass("Chooser", slots = c(run = "function"))',
+          'picker <- methods::new("Chooser", run = plain)',
+          'showImpl <- methods::show',
+          'pairs <- as.pairlist(c(list(measuredRate = 47L), setNames(as.list(1:1000), paste0("x", 1:1000))))',
+        ].join("; "));
+        const harness = completionHarness({
+          getStaticAnalysisEnabled: () => staticMode,
+          requestRuntimeMemberCompletions: inspect,
+          requestRuntimeFunctionArguments: inspect,
+        });
+        lang = harness.lang;
+        if (cached) {
+          const snapshot = await inspect(".GlobalEnv", "workspace");
+          assert.equal(snapshot.status, "workspace");
+          lang.updateSessionData(snapshot.data);
+        }
         for (staticMode of [false, true]) {
           for (const mode of ["inline", "Tab", "F7"]) {
             await harness.complete(mode, 'plain(mode = "ima│', "imaginary");
@@ -352,11 +360,11 @@ suite("Completion in the VS Code extension host", () => {
             }
           }
         }
+      } finally {
+        try { await lang?.dispose(); } finally { await close?.(); }
       }
-    } finally {
-      try { await lang?.dispose(); } finally { await close?.(); }
-    }
-  });
+    });
+  }
 
   test("stored method argument names use the real converter and preserve source precedence", async () => {
     const { RTermLang } = loadSource('src/Terminal/rTerminal/lang.ts', {
