@@ -604,6 +604,39 @@ test("cached workspace functions use one LSP request without sess inspection", a
   assert.equal(instances[0].requests.filter(request => request.method === "completion").length, 2);
 });
 
+test("cached calls use the decoded binding and defer locale-dependent escapes to R", async t => {
+  const inspected = [];
+  const { client, instances } = createClient(t, {
+    getCachedWorkspaceData: () => ({ globalenv: {
+      "x$y": { type: "closure", str: "function(correct)" },
+      "`x$y`": { type: "closure", str: "function(literal)" },
+      "line\u2028break": { type: "closure", str: "function(unverified)" },
+      "dát": { type: "list", class: "data.frame" },
+    } }),
+    requestRuntimeFunctionArguments: (name, target) => {
+      inspected.push([name, target]);
+      return { status: "unavailable" };
+    },
+  });
+  const complete = async text => {
+    await client.provideCompletionItems({ getText: () => text }, new Position(0, text.length));
+    return instances[0].requests.filter(item => item.method === "completion").at(-1).params;
+  };
+  for (const [text, expected] of [
+    ["`x$y`(", "function(correct)"], ["`x\\x24y`(", "function(correct)"],
+    ["`\\`x$y\\``(", "function(literal)"],
+  ]) {
+    assert.equal((await complete(text)).rConsoleRuntimeSignature, expected, text);
+  }
+  const escaped = "`line\\xe2\\x80\\xa8break`";
+  const params = await complete(escaped + "(");
+  assert.equal(params.rConsoleRuntimeSignature, undefined);
+  assert.equal(params.rConsoleRuntimeArgumentsRefused, true);
+  assert.deepEqual(inspected, [[escaped, "arguments"]]);
+  assert.equal((await complete("`d\\xc3\\xa1t`[, ")).rConsoleSubscriptClass, undefined);
+  assert.equal((await complete("`dát`[, ")).rConsoleSubscriptClass, "data.frame");
+});
+
 test("a missed workspace update uses live arguments until the cache recovers", async t => {
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ upstreamPipePath: "unused" });

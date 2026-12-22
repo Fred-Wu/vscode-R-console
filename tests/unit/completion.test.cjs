@@ -450,6 +450,22 @@ test("bare session functions supply their own arguments, including quoted callab
   }
 });
 
+test("only the selected binding can shadow a package signature", async () => {
+  const input = "`mean`(";
+  const fn = { type: "closure" };
+  for (const [globalenv, expected] of [
+    [{ "`mean`": fn }, ["x"]],
+    [{ mean: fn, "`mean`": { type: "double" } }, []],
+  ]) {
+    const entries = await completion.collectCompletionEntries(
+      completion.getCompletionContext(input, input.length), { getText: () => input },
+      { line: 0, character: input.length }, { globalenv }, [], [], {
+        provideCompletionItems: async () => [{ label: "x", detail: "parameter", kind: 5 }],
+      });
+    assert.deepEqual(entries.map(item => item.label), expected);
+  }
+});
+
 test("unknown session signatures never borrow inferred package arguments", async () => {
   const input = "print(df, ";
   const methodArgument = { label: "digits", insertText: "digits = ", kind: 5,

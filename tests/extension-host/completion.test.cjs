@@ -305,6 +305,8 @@ suite("Completion in the VS Code extension host", () => {
       const { submit, inspect } = await startInspector({ after: fn => { close = fn; } });
       await submit([
         'plain <- function(mode = c("real", "imaginary"), z = 1) mode',
+        'assign("x$y", function(correct, mode = c("apple", "pear")) NULL)',
+        'assign("`x$y`", function(literal, mode = c("lemon", "lime")) NULL)',
         'wave <- function(mode = c("real", "imaginary"), z = 1i) mode',
         'chooseFormat <- as.function(list(format = c("json", "csv"), quote(format)))',
         'line <- function(style = base::c("solid", base::I("dotted"))) style',
@@ -326,6 +328,10 @@ suite("Completion in the VS Code extension host", () => {
         for (staticMode of [false, true]) {
           for (const mode of ["inline", "Tab", "F7"]) {
             await harness.complete(mode, 'plain(mode = "ima│', "imaginary");
+            const args = await harness.complete(mode, "`x$y`(│)", "correct = ");
+            assert.ok(!args.some(item => item.insertText === "literal = "));
+            await harness.complete(mode, "`\\`x$y\\``(│)", "literal = ");
+            await harness.complete(mode, '`x$y`(mode = "app│', "apple");
             await harness.complete(mode, 'wave(mode = "ima│', "imaginary");
             await harness.complete(mode, 'chooseFormat(format = "jso│', "json");
             await harness.complete(mode, 'line(style = "dot│', "dotted");

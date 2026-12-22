@@ -1,10 +1,20 @@
 import * as vscode from "vscode";
 import type { CompletionContext, CompletionEntry, WorkspaceData, GlobalEnvItem } from "../types";
 import { getFieldInsertText, bracketFieldMode } from "../presentation/candidates";
-import { backtickRName, quoteRNameIfNeeded } from "../context/rText";
+import { quoteRNameIfNeeded } from "../context/rText";
 import { allowsSymbolCompletions } from "../policy";
 import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
+import type { MemberInspectionQuery } from "../../../Runtime/backend/backendProtocol";
 import { workspaceFrameKind, workspaceStrings } from "../../../Runtime/VSCR/workspaceMetadata";
+
+// Snapshot keys are R binding names. Only native inspection can resolve a
+// selector path or verify the session locale for non-ASCII byte escapes.
+export function cachedWorkspaceBinding(
+  data: WorkspaceData | undefined, query: MemberInspectionQuery | undefined
+): GlobalEnvItem | undefined {
+  if (!data?.globalenv || data.stale || !query || query.steps.length || query.utf8ByteEscapes) return undefined;
+  return Object.hasOwn(data.globalenv, query.root) ? data.globalenv[query.root] : undefined;
+}
 
 function isSessionFunction(item: GlobalEnvItem): boolean {
   return item.type === "closure" || item.type === "builtin" || item.type === "special" ||
@@ -12,37 +22,25 @@ function isSessionFunction(item: GlobalEnvItem): boolean {
 }
 
 export function isSessionFunctionCall(context: CompletionContext, data: WorkspaceData | undefined): boolean {
-  if (data?.stale || context.functionOperator || !context.functionName) return false;
-  const globals = data?.globalenv;
-  if (!globals) return false;
-  if (Object.hasOwn(globals, context.functionName)) return isSessionFunction(globals[context.functionName]);
-  if (!context.functionName.startsWith("`")) return false;
-  return Object.entries(globals).some(([name, item]) =>
-    isSessionFunction(item) && context.functionName === backtickRName(name));
+  if (context.functionOperator || !context.functionName) return false;
+  const item = cachedWorkspaceBinding(data, parseRuntimeMemberQuery(context.functionName, "arguments"));
+  return !!item && isSessionFunction(item);
 }
 
 export function getSessionCompletions(
   context: CompletionContext,
-  data: WorkspaceData | undefined
+  data: WorkspaceData | undefined,
+  receiver: GlobalEnvItem | undefined
 ): CompletionEntry[] {
   if (!data || !data.globalenv) {
     return [];
   }
 
   if (context.kind === "member" && context.objectName) {
-    if (data.stale) return [];
-    const receiver = parseRuntimeMemberQuery(context.objectName);
-    // Workspace snapshots cannot establish R's current locale for byte escapes.
-    if (!receiver || receiver.utf8ByteEscapes || receiver.steps.length || !Object.hasOwn(data.globalenv, receiver.root)) {
-      return [];
-    }
-    const obj = data.globalenv[receiver.root];
-    if (!obj) {
-      return [];
-    }
+    if (!receiver) return [];
     const members = context.operator === "@"
-      ? workspaceStrings(obj.slots)
-      : workspaceStrings(obj.names);
+      ? workspaceStrings(receiver.slots)
+      : workspaceStrings(receiver.names);
     return members.map((name) => ({
       label: name,
       insertText: getFieldInsertText(name, context),
@@ -75,16 +73,14 @@ export function getDataColumnCompletions(
   context: CompletionContext,
   data: WorkspaceData | undefined
 ): CompletionEntry[] {
-  if (!context.dataObjectName || !data?.globalenv || data.stale) {
-    return [];
-  }
-
-  const obj = data.globalenv[context.dataObjectName];
-  const classes = workspaceStrings(obj?.class);
+  if (!context.dataObjectName) return [];
+  const obj = cachedWorkspaceBinding(data, parseRuntimeMemberQuery(context.dataObjectName));
+  if (!obj) return [];
+  const classes = workspaceStrings(obj.class);
   const mode = bracketFieldMode(context, workspaceFrameKind(classes));
   if (mode === undefined) return [];
   const bare = context.kind === "bracket" ? mode === "bare" : classes.includes("data.table");
-  const names = workspaceStrings(obj?.names);
+  const names = workspaceStrings(obj.names);
   if (names.length === 0) {
     return [];
   }

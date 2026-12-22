@@ -1357,6 +1357,9 @@ test("partial argument values follow R matching in source and workspace signatur
     client.setRuntimeSignatures(runtime ? { f: 'function(method = c("spearman", "pearson"), metric = "other")' } : {});
     for (const [call, expected] of [
       ['f(meth = sp│)', ['spearman']], ['f(meth = "sp│")', ['spearman']],
+      ['`f`(meth = "sp│', ['spearman']],
+      ['`f` <- function(method = "spring") NULL; `f` (method = "sp│', ['spring']],
+      ['g <- function(f) { `f`(method = "sp│', []],
       ['f(met = sp│)', []], ['f(metric = stop("argument evaluated"), met = sp│)', ['spearman']],
       ['f(method = "pearson", meth = sp│)', []],
     ]) {

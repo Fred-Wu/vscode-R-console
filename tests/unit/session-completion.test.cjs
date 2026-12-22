@@ -26,6 +26,22 @@ test("workspace members and slots retain cached fallback when native inspection 
   }
 });
 
+test("cached data columns belong to the decoded top-level receiver", async () => {
+  const workspace = { globalenv: {
+    "d f": { class: "data.frame", names: ["right"] },
+    "`d f`": { class: "data.frame", names: ["literal"] },
+    "obj$df": { class: "data.frame", names: ["unrelated"] },
+  } };
+  for (const [input, expected] of [
+    ["with(`d f`, ", ["right"]], ["`d f`[, ", ["right"]],
+    ["`\\`d f\\``[[", ["literal"]], ["obj$df[[", []], ["`obj$df`[[", ["unrelated"]],
+  ]) {
+    const entries = await completion.collectCompletionEntries(
+      completion.getCompletionContext(input, input.length), undefined, undefined, workspace, []);
+    assert.deepEqual(entries.map(item => item.label), expected, input);
+  }
+});
+
 test("missing cached member names cannot abort member or global index completions", async () => {
   const workspace = { globalenv: {
     x: { type: "list", names: [null, "NA"], slots: [null, "slot"] },

@@ -32,7 +32,7 @@ import type { MemberInspectionResult } from "../../Runtime/backend/backendProtoc
 import { VirtualRDocument } from "./virtualRDocument";
 import { getEnclosingCall } from "../completion/context/contextParser";
 import { createCompletionParams } from "../completion/sources/protocol";
-import { backtickRName } from "../completion/context/rText";
+import { cachedWorkspaceBinding } from "../completion/sources/runtime";
 import { parseRuntimeMemberQuery } from "../completion/context/runtimeMembers";
 import { PackageInventoryCoordinator, LibraryMonitoringNotices, type PackageInventoryChange } from "../packageInventory";
 import type { WorkspaceData } from "../../Runtime/VSCR/types";
@@ -395,7 +395,6 @@ export class ConsoleLspClient implements CompletionProvider {
           this.syncedDocuments.get(projection.document.uri.toString())?.version === documentVersion;
         // Completion uses the console's cached snapshot without querying sess.
         const workspace = this.options.getCachedWorkspaceData?.();
-        const globals = workspace?.stale ? undefined : workspace?.globalenv;
         // A verified native result supplies the actual stored receiver class,
         // including nested receivers with no cached workspace entry.
         // Without it, only an existing cached top-level binding may contribute.
@@ -404,9 +403,7 @@ export class ConsoleLspClient implements CompletionProvider {
           params.rConsoleDataObject ? parseRuntimeMemberQuery(params.rConsoleDataObject) : undefined;
         if (bracketReceiver) {
           const frameKind = runtimeBracketKind !== undefined ? runtimeBracketKind :
-            bracketReceiver.steps.length === 0 && globals &&
-              Object.hasOwn(globals, bracketReceiver.root)
-              ? workspaceFrameKind(workspaceStrings(globals[bracketReceiver.root].class)) : undefined;
+            workspaceFrameKind(workspaceStrings(cachedWorkspaceBinding(workspace, bracketReceiver)?.class));
           if (frameKind) {
             (params as typeof params & { rConsoleSubscriptClass?: "data.table" | "data.frame" })
               .rConsoleSubscriptClass = frameKind;
@@ -414,25 +411,16 @@ export class ConsoleLspClient implements CompletionProvider {
         }
         const target = params.rConsoleArgument === undefined ? "arguments" : "signature";
         const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, target) : undefined;
-        let cachedSignature: string | undefined;
-        if (params.rConsoleCall && globals && functionQuery?.steps.length === 0) {
-          const name = Object.hasOwn(globals, params.rConsoleCall)
-            ? params.rConsoleCall
-            : Object.keys(globals).find(key => backtickRName(key) === params.rConsoleCall);
-          const item = name === undefined ? undefined : globals[name];
-          if (item && ["closure", "builtin", "special"].includes(item.type) &&
-              typeof item.str === "string" && /^\s*function\s*\(/.test(item.str)) {
-            cachedSignature = item.str;
-            (params as typeof params & { rConsoleRuntimeSignature?: string }).rConsoleRuntimeSignature = cachedSignature;
-          }
-        }
+        const item = cachedWorkspaceBinding(workspace, functionQuery);
+        const cachedSignature = item?.type && ["closure", "builtin", "special"].includes(item.type) &&
+          typeof item.str === "string" && /^\s*function\s*\(/.test(item.str) ? item.str : undefined;
+        if (cachedSignature) Object.assign(params, { rConsoleRuntimeSignature: cachedSignature });
         // Stored closures and primitive prototypes share the same formal lookup.
         // Retain ordinary cached signatures (including literal default choices),
         // but never parse class-specific display text to recover a signature.
         // Source bindings take precedence and native snapshots stay request-local.
         let functionInspection: MemberInspectionResult | undefined;
-        if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
-            this.options.requestRuntimeFunctionArguments) {
+        if (functionQuery && !cachedSignature && this.options.requestRuntimeFunctionArguments) {
           inspectedArguments = true;
           try {
             // An unavailable inspector cannot authorize package inference.

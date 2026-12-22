@@ -161,7 +161,7 @@ console_supplement_completion <- function(reply, self, params) {
     # precedence in normal console mode regardless of native package inference.
     source <- if (is.null(call) || !is.null(call$package) || !static_analysis) NULL else if (member_call) {
         if (native_arguments && !isTRUE(member_source$unknown)) NULL else member_source
-    } else console_source_function(document, point, call$token, uri, workspace)
+    } else console_source_function(document, point, call$token, uri, workspace, params$rConsoleCall)
     source_is_static <- !is.null(source)
     if (source_is_static) reply$result$rConsoleRuntimeArgumentsIgnored <- TRUE
     runtime <- if (is.null(source) && !is.null(call) && is.null(call$package)) {

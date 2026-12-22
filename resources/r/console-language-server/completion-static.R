@@ -112,16 +112,25 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
             (!length(value$type) && is.null(value$function_expr) && is.null(value$function_key)))
 }
 
-console_call_binding <- function(document, point, name, uri, workspace) {
+console_call_binding <- function(document, point, name, uri, workspace, spelling = NULL) {
     # Resolve a binding in the call site's lexical scope, including quoted
     # arguments. Native call detection owns the position and token boundaries.
+    call <- document$detect_call(point)
     location <- if (exists("member_call_location", asNamespace("languageserver"), inherits = FALSE))
-        languageserver:::member_call_location(document, point, symbols = TRUE)
+        languageserver:::member_call_location(document, point, call, symbols = TRUE)
+    # A backticked symbol can have a native callee position but no symbol
+    # location. Recover scope at its verified start, outside any open string.
+    if (is.null(location) && !is.null(call$callee) && !is.null(spelling) && startsWith(spelling, "`")) {
+        end <- call$callee$col
+        start <- end - nchar(spelling)
+        if (start >= 0L && identical(substr(document$line0(call$callee$row), start + 1L, end), spelling))
+            point <- list(row = call$callee$row, col = start)
+    }
     console_source_binding(name, uri, workspace, document, point, location)
 }
 
-console_source_function <- function(document, point, name, uri, workspace) {
-    binding <- console_call_binding(document, point, name, uri, workspace)
+console_source_function <- function(document, point, name, uri, workspace, spelling = NULL) {
+    binding <- console_call_binding(document, point, name, uri, workspace, spelling)
     if (is.null(binding) || isTRUE(binding$unknown)) return(binding)
     # The provider owns aliases, closures, return shapes and catalog signatures.
     # A non-callable draft binding still shadows an older live/package function.

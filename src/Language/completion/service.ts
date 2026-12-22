@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import type { CompletionAnalysisMode, CompletionContext, CompletionEntry, CompletionEntries, CompletionProvider, StaticCompletionAccess, RuntimeMemberCompletionRequester, WorkspaceData } from "./types";
-import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions } from "./sources/runtime";
+import { cachedWorkspaceBinding, isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions } from "./sources/runtime";
 import { getConsoleBufferCompletions } from "./sources/buffer";
 import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
@@ -28,7 +28,9 @@ export async function collectCompletionEntries(
   staticAccess?: StaticCompletionAccess
 ): Promise<CompletionEntries> {
   if (context.rejectionReason || context.suppressAutomatic) return [];
-  const sessionItems = getSessionCompletions(context, sessionData);
+  const runtimeQuery = context.objectName ? parseRuntimeMemberQuery(context.objectName) : undefined;
+  const metadata = cachedWorkspaceBinding(sessionData, runtimeQuery);
+  const sessionItems = getSessionCompletions(context, sessionData, metadata);
   const sessionArguments = context.kind === "argument" && isSessionFunctionCall(context, sessionData) &&
     !(doc && position && completionProvider?.getCallContext?.(doc, position)?.operator);
   const memberArguments = context.kind === "argument" && isMemberCallOperator(context.functionOperator);
@@ -62,7 +64,6 @@ export async function collectCompletionEntries(
   // cannot contribute here and may wait on an unrelated busy R session.
   const includeColumns = context.kind !== "member" && !context.argumentValue?.quote;
   const cachedColumnItems = includeColumns ? getDataColumnCompletions(context, sessionData) : [];
-  const runtimeQuery = context.objectName ? parseRuntimeMemberQuery(context.objectName) : undefined;
   const runtimeReceiver = runtimeQuery !== undefined;
   const rawLspResult = await rawLspItemsRequest;
   const runtimeOnly = rawLspResult.runtimeOnly === true;
@@ -131,8 +132,6 @@ export async function collectCompletionEntries(
     // Class-aware results describe the selected accessor. A snapshot's raw
     // list names can include private storage that the accessor never exposes.
     // Keep matching published schemas for older hosts and unresolved dispatch.
-    const metadata = runtimeQuery?.steps.length === 0
-      ? sessionData?.globalenv?.[runtimeQuery.root] : undefined;
     const classes = workspaceStrings(metadata?.class);
     const ordinaryClass = !classes.length || (classes.length === 1 && classes[0] === metadata?.type) ||
       workspaceFrameKind(classes) !== undefined;
