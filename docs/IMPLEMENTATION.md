@@ -893,7 +893,9 @@ For argument names the direct inspector reads just the tags of the formal
 list. For argument values the `function-signature` capability returns the same
 bounded signature as a workspace entry. This also covers hidden functions and
 callables reached through stored members, slots and indices. The adapter
-checks the root of the inspected path before using the formals. Reattached
+checks the root of the inspected path before using the formals. With static
+analysis enabled, it also checks the call's lexical scope. A draft binding
+for the root or a variable subscript supersedes the live selection. Reattached
 hosts with only `function-arguments` support retain name completion.
 
 The signature reserves space for every formal name first. It

@@ -7,6 +7,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { startInspector } = require("./helpers/live-inspector.cjs");
+const { nativeStaticEvidence } = require("./helpers/native-static-evidence.cjs");
 const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 const { RustSidecarRuntimeBackend, getBundledRustSidecarPath } = loadSource("src/Runtime/backend/runtimeBackend.ts");
 const { parseRuntimeMemberQuery } = loadSource("src/Language/completion/context/runtimeMembers.ts");
@@ -184,6 +185,8 @@ test("indexed calls complete verified live formals and literal choices in both m
     'jobs <- structure(obj, class = "job_table")',
     'box <- list(jobs = jobs)',
     'key <- "run"',
+    'nested <- list(run = obj)',
+    'other <- "run"',
     'makeActiveBinding("active_key", function() { hits <<- hits + 1L; "run" }, .GlobalEnv)',
     'delayedAssign("lazy_key", { hits <<- hits + 1L; "run" })',
     '`obj[[1]]` <- function(unrelated) NULL',
@@ -193,14 +196,18 @@ test("indexed calls complete verified live formals and literal choices in both m
   });
   const snapshot = (await inspect(".GlobalEnv", "workspace")).data;
   client.setRuntimeSignatures({ "obj[[1]]": snapshot.globalenv["obj[[1]]"].str });
-  const complete = async (text, enabled) => {
+  const complete = async (text, enabled, operator = "[[") => {
     const context = (enabled ? completion.getStaticCompletionContext : completion.getCompletionContext)(text, text.length);
-    assert.equal(context?.functionOperator, "[[", text);
+    assert.equal(context?.functionOperator, operator, text);
     return completion.collectCompletionEntries(context, { getText: () => text, uri: client.inputDocument.uri },
       { line: 0, character: text.length }, snapshot, [], [], client, inspect, text, undefined, enabled ? "static" : "runtime");
   };
-  const args = async (text, enabled) => (await complete(text, enabled))
+  const args = async (text, enabled, operator) => (await complete(text, enabled, operator))
     .filter(item => item.role === "argument").map(item => item.label);
+  const draft = 'obj <- list(run = function(draft) NULL); obj[["run"]](';
+  // Older providers cannot locate an indexed draft callee. In either case
+  // the draft binding shadows the live signature in static mode.
+  const draftArgs = nativeStaticEvidence(draft + "│").signature === null ? [] : ["draft"];
   for (const enabled of [false, true]) {
     for (const head of ['obj[["run"]]', 'obj[[1]]', 'jobs[[1L]]', 'box$jobs[[key]]', 'box[[1]][["run"]]']) {
       assert.deepEqual(await args(head + "(", enabled), ["arg", "mode"], head);
@@ -212,8 +219,27 @@ test("indexed calls complete verified live formals and literal choices in both m
     for (const key of ["active_key", "lazy_key"]) {
       assert.deepEqual(await args('obj[[' + key + ']](', enabled), []);
     }
-    const draft = 'obj <- list(run = function(draft) NULL); obj[["run"]](';
-    assert.deepEqual(await args(draft, enabled), enabled ? ["draft"] : ["arg", "mode"]);
+    assert.deepEqual(await args(draft, enabled), enabled ? draftArgs : ["arg", "mode"]);
+    assert.deepEqual(await args('key <- "other"; nested[[key]]$run(', enabled, "$"), enabled ? [] : ["arg", "mode"]);
+    for (const text of [
+      'key <- "other"; obj[[key]](',
+      'other <- "other"; nested[[key]][[other]](',
+      'key <- "other"; obj[key][[1]](',
+      'wrapper <- function(key) { obj[[key]](',
+    ]) {
+      assert.deepEqual(await args(text, enabled), enabled ? [] : ["arg", "mode"], text);
+    }
+    for (const text of [
+      'key <- "other"; obj[[key]](mode = "fa',
+      'wrapper <- function(key) { obj[[key]](mode = "fa',
+      'wrapper <- function(obj) { obj[[1]](mode = "fa',
+    ]) {
+      assert.deepEqual((await complete(text, enabled)).filter(item => item.role === "value")
+        .map(item => item.label), enabled ? [] : ["fast"], text);
+    }
+    for (const text of ['key <- "other"; obj[["run"]](', 'wrapper <- function(key) NULL; obj[[key]](']) {
+      assert.deepEqual(await args(text, enabled), ["arg", "mode"], text);
+    }
   }
   await submit('`[[.job_table` <- function(x, ...) { hits <<- hits + 1L; x }');
   for (const enabled of [false, true]) {

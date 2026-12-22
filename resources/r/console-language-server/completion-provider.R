@@ -130,10 +130,11 @@ console_supplement_completion <- function(reply, self, params) {
     native_arguments <- member_arguments || any(vapply(reply$result$items, function(item)
         isTRUE(item$data$type %in% c("s3_parameter", "s3_argument_value")), logical(1)))
     member_call <- !is.null(call) && call$accessor %in% c("$", "@", "[[")
-    method_root <- if (member_call) console_call_root(params$rConsoleCall, include_calls = TRUE) else NULL
-    source_root <- if (static_analysis && member_call && !is.null(method_root))
-        console_call_binding(document, point, method_root, uri, workspace) else NULL
     runtime_method <- if (member_call) console_runtime_arguments(params, member_call = TRUE) else NULL
+    method_path <- if (static_analysis && member_call) console_call_path(params$rConsoleCall, include_calls = TRUE)
+    method_root <- method_path$root
+    source_root <- if (!is.null(method_root)) console_call_binding(document, point, method_root,
+        uri, workspace, indices = if (!is.null(runtime_method)) method_path$indices)
     # A definition in the current input describes a different binding.
     # Otherwise an inferred signature cannot replace stored formals.
     if (!is.null(runtime_method) && !isTRUE(source_root$source_binding)) source_root <- NULL
@@ -161,7 +162,7 @@ console_supplement_completion <- function(reply, self, params) {
     # precedence in normal console mode regardless of native package inference.
     source <- if (is.null(call) || !is.null(call$package) || !static_analysis) NULL else if (member_call) {
         if (native_arguments && !isTRUE(member_source$unknown)) NULL else member_source
-    } else console_source_function(document, point, call$token, uri, workspace, params$rConsoleCall)
+    } else console_source_function(document, point, call$token, uri, workspace)
     source_is_static <- !is.null(source)
     if (source_is_static) reply$result$rConsoleRuntimeArgumentsIgnored <- TRUE
     runtime <- if (is.null(source) && !is.null(call) && is.null(call$package)) {

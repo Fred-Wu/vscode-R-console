@@ -38,7 +38,7 @@ console_enclosing_source_function <- function(document, point, name) {
     tail(declarations[after_start & before_end], 1L)
 }
 
-console_source_binding <- function(name, uri, workspace, document, point, location = NULL) {
+console_source_binding <- function(name, uri, workspace, document, point, location = NULL, indices = NULL) {
     if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) ||
         !exists("member_resolve_cursor", asNamespace("languageserver"), inherits = FALSE) ||
         !exists("member_infer", asNamespace("languageserver"), inherits = FALSE))
@@ -69,10 +69,18 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
         return(list(unknown = TRUE, source_binding = length(declaration) > 0L))
     }
     fields <- resolved$value$fields
-    history <- resolved$index$document_bindings[[name]]
     at <- resolved$bindings$.__member_position__
-    has_binding <- name %in% names(fields) || name %in% names(resolved$bindings) ||
-        (length(history) && (is.null(at) || languageserver:::member_history_position(history, at) > 0L))
+    bound <- function(symbol) {
+        history <- resolved$index$document_bindings[[symbol]]
+        symbol %in% names(fields) || symbol %in% names(resolved$bindings) ||
+            (length(history) && (is.null(at) || languageserver:::member_history_position(history, at) > 0L))
+    }
+    has_binding <- bound(name)
+    # A live selection depends on every variable subscript. A visible draft
+    # index can select a different callable even when the root is unchanged.
+    if (!has_binding && length(indices) && any(vapply(indices, bound, logical(1))))
+        return(list(unknown = TRUE, source_binding = TRUE))
+    history <- resolved$index$document_bindings[[name]]
     declaration <- console_enclosing_source_function(document, point, name)
     # A declaration currently being edited can be indexed before its binding
     # takes effect. Preserve that uncertainty using the provider's ranges.
@@ -112,25 +120,21 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
             (!length(value$type) && is.null(value$function_expr) && is.null(value$function_key)))
 }
 
-console_call_binding <- function(document, point, name, uri, workspace, spelling = NULL) {
+console_call_binding <- function(document, point, name, uri, workspace, indices = NULL) {
     # Resolve a binding in the call site's lexical scope, including quoted
     # arguments. Native call detection owns the position and token boundaries.
     call <- document$detect_call(point)
     location <- if (exists("member_call_location", asNamespace("languageserver"), inherits = FALSE))
         languageserver:::member_call_location(document, point, call, symbols = TRUE)
-    # A backticked symbol can have a native callee position but no symbol
-    # location. Recover scope at its verified start, outside any open string.
-    if (is.null(location) && !is.null(call$callee) && !is.null(spelling) && startsWith(spelling, "`")) {
-        end <- call$callee$col
-        start <- end - nchar(spelling)
-        if (start >= 0L && identical(substr(document$line0(call$callee$row), start + 1L, end), spelling))
-            point <- list(row = call$callee$row, col = start)
-    }
-    console_source_binding(name, uri, workspace, document, point, location)
+    # Backticked and indexed callees can lack a symbol location. Recover the
+    # call scope just inside the native opening delimiter, before any literal.
+    if (is.null(location) && !is.null(call$opening))
+        point <- list(row = call$opening$row, col = call$opening$col + 1L)
+    console_source_binding(name, uri, workspace, document, point, location, indices)
 }
 
-console_source_function <- function(document, point, name, uri, workspace, spelling = NULL) {
-    binding <- console_call_binding(document, point, name, uri, workspace, spelling)
+console_source_function <- function(document, point, name, uri, workspace) {
+    binding <- console_call_binding(document, point, name, uri, workspace)
     if (is.null(binding) || isTRUE(binding$unknown)) return(binding)
     # The provider owns aliases, closures, return shapes and catalog signatures.
     # A non-callable draft binding still shadows an older live/package function.

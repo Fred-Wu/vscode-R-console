@@ -380,6 +380,8 @@ suite("Completion in the VS Code extension host", () => {
           ['task <- list(levels = function(source_arg) NULL)\ntask$levels(│)', mode ? ['source_arg = '] : ['cols = ']],
           ['task <- unknown_factory()\ntask$levels(│)', mode ? [] : ['cols = ']],
           ['{ task <- unknown_factory(); task$levels(│', mode ? [] : ['cols = ']],
+          ['key <- "other"\ntask[[key]]$levels(│)', mode ? [] : ['cols = ']],
+          ['task[[key]]$levels(│)\nkey <- "other"', ['cols = ']],
         ]) {
           const text = marked.replace('│', ''), cursor = marked.indexOf('│');
           const lines = text.split('\n'), before = text.slice(0, cursor);
@@ -399,7 +401,7 @@ suite("Completion in the VS Code extension host", () => {
         }
       }
       assert.ok(inspected.length >= 10);
-      assert.ok(inspected.every(expression => expression === 'task$levels'));
+      assert.deepEqual(new Set(inspected), new Set(['task$levels', 'task[[key]]$levels']));
     } finally { await lang.dispose(); }
   });
 
