@@ -226,6 +226,11 @@ test("real language-server field and method edits preserve control characters in
 test("typing and accepting package functions opens real argument suggestions without another keystroke", { timeout: 90000 }, async t => {
   const { createConsoleLsp, packageCompletionEdit } = require("./helpers/console-lsp.cjs");
   const { createTerminal } = require("./helpers/inline-terminal.cjs");
+  const { startInspector } = require("./helpers/live-inspector.cjs");
+  const { submit, inspect } = await startInspector(t);
+  await submit('df <- data.frame(zebra = 1, alpha = 2, beta = 3, "a b" = 4, check.names = FALSE); dt <- data.table::as.data.table(df)');
+  const snapshot = await inspect(".GlobalEnv", "workspace");
+  assert.equal(snapshot.status, "workspace");
   const { client } = createConsoleLsp(t);
   // The helper's host adapter returns protocol kinds; emulate VS Code's enum
   // conversion while retaining the production client and real R server.
@@ -246,6 +251,13 @@ test("typing and accepting package functions opens real argument suggestions wit
     },
     "../../Language/consoleLspClient": { ConsoleLspClient: class { constructor() { return client; } } },
   });
+  // Cached columns support data masks. Classed $ completion also needs a
+  // live lookup to verify the accessor in the same R session.
+  const createWorkspaceLang = () => {
+    const lang = new RTermLang({ extensionPath: "", rPath: "", env: {}, requestRuntimeMemberCompletions: inspect });
+    lang.updateSessionData(snapshot.data);
+    return lang;
+  };
   const waitFor = async (predicate, label) => {
     const deadline = Date.now() + 10000;
     while (!predicate()) {
@@ -260,12 +272,7 @@ test("typing and accepting package functions opens real argument suggestions wit
     client.updateInput("");
     const { terminal, screen } = createTerminal(t);
     delete terminal.applyCompletion;
-    terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
-    const handle = terminal.lang.handleAutocomplete.bind(terminal.lang);
-    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], globalenv: {
-      df: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.frame'], type: 'list' },
-      dt: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.table', 'data.frame'], type: 'list' },
-    } }) });
+    terminal.lang = createWorkspaceLang();
     const choices = () => terminal.inlineCompletion.items.filter(item => "insertText" in item);
     for (const text of typed) terminal.applyKeyAction({ type: "text", text });
     await waitFor(() => terminal.inlineCompletion.visible, `automatic popup after ${typed}`);
@@ -279,7 +286,6 @@ test("typing and accepting package functions opens real argument suggestions wit
     assert.equal(terminal.inputState.text, expected);
     assert.equal(terminal.inputState.textBeforeCursor, expected.slice(0, -1));
     assert.equal(terminal.submitted, undefined);
-    if (!argument) { terminal.dismissInlineCompletion(false); terminal.lang.cancelCompletion(); continue; }
     await waitFor(() => choices().some(item => item.insertText === `${argument} = `), `argument popup after ${expected}`);
     if (typed === "stats::" || typed === "stats:::") {
       assert.deepEqual(choices().filter(item => item.detail === "parameter").slice(0, 4).map(item => item.insertText),
@@ -350,6 +356,7 @@ test("typing and accepting package functions opens real argument suggestions wit
     ["df[['│']]", "a b", "df[['a b']]"],
     ['df[, "│"]', "a b", 'df[, "a b"]'],
     ["df$│", "alpha", "df$alpha"],
+    ["dt$│", "alpha", "dt$alpha"],
     ["dt[, │]", "alpha", "dt[, alpha]"],
     ["dt[, │]", "`a b`", "dt[, `a b`]"],
     ["dt[[│]]", '"alpha"', 'dt[["alpha"]]'],
@@ -372,12 +379,7 @@ test("typing and accepting package functions opens real argument suggestions wit
     client.updateInput("");
     const { terminal } = createTerminal(t);
     delete terminal.applyCompletion;
-    terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
-    const handle = terminal.lang.handleAutocomplete.bind(terminal.lang);
-    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], globalenv: {
-      df: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.frame'], type: 'list' },
-      dt: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.table', 'data.frame'], type: 'list' },
-    } }) });
+    terminal.lang = createWorkspaceLang();
     const cursor = marked.indexOf("│");
     terminal.inputState.insertText(marked.replace("│", ""));
     terminal.inputState.cursorPosition = cursor;
@@ -393,13 +395,9 @@ test("typing and accepting package functions opens real argument suggestions wit
     const choices = () => terminal.inlineCompletion.items.filter(item => "insertText" in item);
     await waitFor(() => inserted ? choices().some(item => item.insertText === inserted) : choices().length > 0,
       `automatic real-provider suggestions for ${marked}`);
-    if (/^(df(?:\[|\$)|dt\[|obj\$data\[|nested\[|outer\(df\[|subset\(df,|df \|> subset\()/.test(marked)) {
+    if (/^((?:df|dt)(?:\[|\$)|outer\(df\[|subset\(df,|df \|> subset\()/.test(marked)) {
       assert.deepEqual(choices().filter(item => / (zebra|alpha|beta|a b)$/.test(item.label)).map(item => item.label.replace(/^\$\([^)]+\) /, "")),
         marked === "df[[al│pha]]" ? ["alpha"] : ["zebra", "alpha", "beta", "a b"], `column order: ${marked}`);
-    }
-    if (marked === "obj$choose(method = │)") {
-      assert.deepEqual(choices().filter(item => item.detail === "value for method").map(item => item.insertText),
-        ['"zebra"', '"alpha"', '"beta"'], "declared value order");
     }
     if (marked.includes("method =")) {
       assert.ok(choices().every(item => !item.insertText.endsWith(" = ")), marked);

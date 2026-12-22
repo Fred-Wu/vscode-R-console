@@ -309,10 +309,16 @@ test("unsubmitted object declarations are not a runtime source with static analy
 
 test("cached storage cannot authorize classed dollar access or active bindings", async () => {
   const workspace = { globalenv: {
+    df: { class: ["data.frame"], type: "list", names: ["alpha"] },
+    dt: { class: ["data.table", "data.frame"], type: "list", names: ["alpha"] },
     custom_obj: { class: ["dangerous"], type: "list", names: ["inner"] },
     active_obj: { class: ["active_binding"], type: "active_binding" },
   } };
-  for (const [input, expected] of [["custom_obj$", []], ["custom_obj[[", ["inner"]], ["active_obj$", []]]) {
+  for (const [input, expected] of [
+    ["df$", []], ["df[[", ["alpha"]],
+    ["dt$", []], ["dt[[", ["alpha"]],
+    ["custom_obj$", []], ["custom_obj[[", ["inner"]], ["active_obj$", []],
+  ]) {
     const context = completion.getCompletionContext(input, input.length);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
       workspace, [], [], undefined);
