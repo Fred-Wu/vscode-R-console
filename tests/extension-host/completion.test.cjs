@@ -186,6 +186,7 @@ suite("Completion in the VS Code extension host", () => {
       await submit('registered <- list(other = function(wrong) NULL); registerS3method("$", "model", function(x, name) registered[[name]], envir = baseenv())');
       await submit('ops <- list(fit = function(data, weights) stop("do not call")); `$.model` <- function(x, name) if (name %in% names(x)) x[[name]] else ops[[name]]; model <- structure(list(title = "example"), class = "model")');
       await submit('blocked <- list(secret = TRUE, private_field = TRUE); `$.view` <- function(x, name) if (name %in% names(blocked)) stop("private") else if (name %in% names(ops)) ops[[name]] else NextMethod(generic = "$"); obj <- structure(list(public_field = 42L, private_field = 1), class = "view")');
+      await submit('private_index <- "public"; `[[.view` <- function(x, i, ...) if (i == "public") 42L else stop("private")');
       await submit('methods::setClass("ModelHolder", slots = c(model = "ANY", reset = "function")); holder <- methods::new("ModelHolder", model = model, reset = function(seed) NULL)');
       const harness = completionHarness({
         getStaticAnalysisEnabled: () => staticMode,
@@ -219,6 +220,10 @@ suite("Completion in the VS Code extension host", () => {
           assert.deepEqual(fields.map(item => item.insertText).sort(), ["fit()", "public_field"]);
           await harness.complete(mode, "obj$pub│", "public_field");
           await harness.complete(mode, "obj$fi│", "fit()");
+          if (!staticMode) {
+            const indices = await harness.complete(mode, "obj[[priv│]]", "private_index");
+            assert.ok(!indices.some(item => item.insertText === '"private_field"'), mode);
+          }
         }
       }
       if (output.includes("HAVE_POLARS")) {

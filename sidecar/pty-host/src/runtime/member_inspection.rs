@@ -1038,18 +1038,18 @@ impl Native {
         }
     }
 
-    unsafe fn vector_members(&self, value: Sexp, direct: bool) -> Result<Members, Suppression> {
+    unsafe fn vector_members(&self, value: Sexp, direct: bool, preview: bool) -> Result<Members, Suppression> {
         self.check_deadline()?;
         let names = self.vector_names(value)?;
         if names == self.nil || (self.type_of)(names) != STRING { return Ok(Members::empty()); }
         let length = (self.xlength)(names);
         if length < 0 { return Ok(Members::empty()); }
-        if length as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
+        if !preview && length as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
         let type_ = (self.type_of)(value);
         let direct = direct && matches!(type_, VECTOR | EXPRESSION);
         let mut members = Members::empty();
         let mut seen = HashSet::new();
-        for index in 0..length {
+        for index in 0..length.min(MAX_NAMES as isize) {
             if index % 32 == 0 { self.check_deadline()?; }
             let Some(name) = self.text((self.string_elt)(names, index)) else { continue; };
             if name.is_empty() || !seen.insert(name.clone()) { continue; }
@@ -1072,7 +1072,7 @@ impl Native {
         Ok(self.text((self.string_elt)(names, index as isize)))
     }
 
-    unsafe fn pair_members(&self, value: Sexp, direct: bool) -> Result<Members, Suppression> {
+    unsafe fn pair_members(&self, value: Sexp, direct: bool, preview: bool) -> Result<Members, Suppression> {
         let mut cursor = value;
         let mut members = Members::empty();
         let mut seen = HashSet::new();
@@ -1095,7 +1095,7 @@ impl Native {
             }
             cursor = (self.cdr)(cursor);
         }
-        if cursor != self.nil { return Err(Suppression::InspectionLimit); }
+        if !preview && cursor != self.nil { return Err(Suppression::InspectionLimit); }
         Ok(members)
     }
 
@@ -1180,9 +1180,12 @@ impl Native {
         Ok(Members { names, kinds, bracket_kind: 0, root_missing: false, receiver: None })
     }
 
-    unsafe fn bracket_kind(&self, value: Sexp) -> Result<u8, Suppression> {
-        if !self.ordinary_dispatch(value, "[")? { return Ok(0); }
-        Ok(frame_kind(&self.classes(value)?).map_or(0, |kind| kind as u8))
+    // A single bracket can introduce a column expression. For an exact
+    // lookup, even a plain field suggestion requires verified storage access.
+    unsafe fn storage_dispatch(&self, value: Sexp, target: Target) -> Result<bool, Suppression> {
+        let direct = self.ordinary_dispatch(value, target.accessor())?;
+        if !direct && target != Target::Bracket { return Err(Suppression::UnsafeDispatch); }
+        Ok(direct)
     }
 
     // R Internals, "Prototypes for primitives": base stores the signatures
@@ -1262,14 +1265,13 @@ impl Native {
                 return self.class_members(value, Target::Slot, target == Target::ClassSlot),
             _ => {}
         }
-        if (self.type_of)(value) == ENV {
-            if target != Target::DoubleBracket { return Ok(Members::empty()); }
-            // A custom [[ may address keys entirely unrelated to the
-            // environment's bindings. Use the same guard as traversal.
-            if !self.ordinary_dispatch(value, "[[")? { return Err(Suppression::UnsafeDispatch); }
+        let environment = (self.type_of)(value) == ENV;
+        if environment && target != Target::DoubleBracket { return Ok(Members::empty()); }
+        let direct = self.storage_dispatch(value, target)?;
+        if environment {
             return self.stored_members(value, true, true);
         }
-        self.storage_members(value, target, self.ordinary_dispatch(value, target.accessor())?)
+        self.storage_members(value, target, direct)
     }
 
     unsafe fn storage_members(&self, value: Sexp, target: Target, direct: bool) -> Result<Members, Suppression> {
@@ -1277,15 +1279,18 @@ impl Native {
         if target == Target::Dollar && !matches!(kind, VECTOR | EXPRESSION | LIST | LANGUAGE) {
             return Ok(Members::empty());
         }
+        // Exact keys in a verified [[ preview remain valid beyond the name
+        // limit. Accessor tables require complete sets to resolve shadowing.
+        let preview = target == Target::DoubleBracket;
         let mut members = if matches!(kind, LIST | LANGUAGE | DOTS) {
-            self.pair_members(value, direct)?
+            self.pair_members(value, direct, preview)?
         } else if matches!(kind, VECTOR | EXPRESSION | LOGICAL | INTEGER | REAL | COMPLEX | STRING | RAW) {
-            self.vector_members(value, direct)?
+            self.vector_members(value, direct, preview)?
         } else {
             Members::empty()
         };
-        if target == Target::Bracket {
-            members.bracket_kind = self.bracket_kind(value)?;
+        if direct && target == Target::Bracket {
+            members.bracket_kind = frame_kind(&self.classes(value)?).map_or(0, |kind| kind as u8);
         }
         Ok(members)
     }
@@ -1533,12 +1538,7 @@ impl Native {
                     View::Slice { source, index } => {
                         if query.target.is_arguments() { return Err(Suppression::InspectionLimit); }
                         if matches!(query.target, Target::Slot | Target::ClassSlot) { return Ok(Inspection::Available(Members::empty())); }
-                        let ordinary = self.ordinary_dispatch(source, query.target.accessor())?;
-                        // A data.frame slice retains its class. Its column
-                        // name is a $ candidate only under ordinary dispatch.
-                        if !ordinary && matches!(query.target, Target::Dollar | Target::ClassDollar) {
-                            return Err(Suppression::UnsafeDispatch);
-                        }
+                        let ordinary = self.storage_dispatch(source, query.target)?;
                         let names: Vec<String> = self.name_at(source, index)?.into_iter().collect();
                         let kind = if ordinary {
                             self.item(source, index)?.map(|stored| self.stored_kind(stored)).unwrap_or(0)
@@ -1548,8 +1548,8 @@ impl Native {
                         // class, including repeated slices of the same view.
                         // step() rejects custom dispatch and data.table slices
                         // before creating a view; no extraction method runs here.
-                        let bracket_kind = if query.target == Target::Bracket {
-                            self.bracket_kind(source)?
+                        let bracket_kind = if ordinary && query.target == Target::Bracket {
+                            frame_kind(&self.classes(source)?).map_or(0, |kind| kind as u8)
                         } else { 0 };
                         Ok(Inspection::Available(Members { names, kinds, bracket_kind, root_missing: false, receiver: None }))
                     }

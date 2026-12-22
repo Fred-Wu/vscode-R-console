@@ -171,7 +171,7 @@ impl Native {
         }
         let slots = self.attribute(definition, "slots")?;
         let count = self.list_size(slots)?;
-        let names = self.vector_members(slots, false)?.names;
+        let names = self.vector_members(slots, false, false)?.names;
         if names.len() != count { return Err(Suppression::InspectionLimit); }
         Ok(names)
     }

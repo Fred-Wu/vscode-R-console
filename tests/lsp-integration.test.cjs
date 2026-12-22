@@ -11,6 +11,7 @@ const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
 const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 const { runRJson } = require("./helpers/run-r-json.cjs");
+const { startInspector } = require("./helpers/live-inspector.cjs");
 const { nativeStaticEvidence } = require("./helpers/native-static-evidence.cjs");
 const { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspSocketAuth.ts");
@@ -226,7 +227,6 @@ test("real language-server field and method edits preserve control characters in
 test("typing and accepting package functions opens real argument suggestions without another keystroke", { timeout: 90000 }, async t => {
   const { createConsoleLsp, packageCompletionEdit } = require("./helpers/console-lsp.cjs");
   const { createTerminal } = require("./helpers/inline-terminal.cjs");
-  const { startInspector } = require("./helpers/live-inspector.cjs");
   const { submit, inspect } = await startInspector(t);
   await submit('df <- data.frame(zebra = 1, alpha = 2, beta = 3, "a b" = 4, check.names = FALSE); dt <- data.table::as.data.table(df)');
   const snapshot = await inspect(".GlobalEnv", "workspace");
@@ -1326,8 +1326,12 @@ test("real console languageserver authenticates, initializes and completes code"
   lsp.notify("exit", null);
 });
 
-test("subscript options and adjacent nested closers preserve native R indexing", async () => {
+test("subscript options and adjacent nested closers preserve native R indexing", async t => {
   const setup = 'df <- data.frame(alpha = 1:2, beta = 3:4, row.names = c("row_one", "row_two")); cols <- 1:2;\n';
+  const { submit, inspect } = await startInspector(t);
+  await submit(setup);
+  const snapshot = await inspect(".GlobalEnv", "workspace");
+  assert.equal(snapshot.status, "workspace");
   for (const [marked, expected] of [
     ['df[[│, exact = TRUE]]', ['alpha', 'beta']],
     ['df[│, drop = FALSE]', ['alpha', 'beta']],
@@ -1339,7 +1343,7 @@ test("subscript options and adjacent nested closers preserve native R indexing",
     const text = marked.replace('│', ''), cursor = marked.indexOf('│');
     const context = completion.getCompletionContext(text, cursor);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      { globalenv: { df: { names: ['alpha', 'beta'], class: ['data.frame'], type: 'list' } } }, []);
+      snapshot.data, [], [], undefined, inspect);
     assert.deepEqual(entries.filter(item => item.kind === 4).map(item => item.label), expected, marked);
     if (!expected.length) continue;
     const selected = entries.find(item => item.label === expected[0]);
@@ -1979,6 +1983,8 @@ test("sess argument exhaustion preserves variadic and unknown signatures", { tim
 
 test("completion sources stay inside every R cursor context", { timeout: 90000 }, async t => {
   const { client } = require('./helpers/console-lsp.cjs').createConsoleLsp(t);
+  const { submit, inspect } = await startInspector(t);
+  await submit('df <- data.frame(zebra = 1, alpha = 2, beta = 3)');
   const session = { globalenv: {
     global_function: { type: 'closure' }, global_value: { type: 'double' },
     df: { class: ['data.frame'], names: ['zebra', 'alpha', 'beta'] },
@@ -1990,7 +1996,8 @@ test("completion sources stay inside every R cursor context", { timeout: 90000 }
     const row = before.split('\n').length - 1, col = before.split('\n').at(-1).length;
     const context = completion.getCompletionContext(lines[row], col, before, text.slice(cursor));
     return collectStaticEntries(client, context, { getText: () => text, uri: client.inputDocument.uri },
-      { line: row, character: col }, session, lines.slice(0, row), ['global_history']);
+      { line: row, character: col }, session, lines.slice(0, row), ['global_history'],
+      context?.kind === 'bracket' ? inspect : undefined);
   };
   const labels = entries => entries.map(item => item.label);
   for (const [marked, expected] of [

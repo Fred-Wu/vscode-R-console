@@ -77,6 +77,9 @@ export function getDataColumnCompletions(
   const obj = cachedWorkspaceBinding(data, parseRuntimeMemberQuery(context.dataObjectName));
   if (!obj) return [];
   const classes = workspaceStrings(obj.class);
+  // A snapshot records storage, but only live dispatch can establish that
+  // a classed object's [[ accepts those keys, even for a data frame.
+  if (context.bracketOperator === "[[" && classes.length) return [];
   const mode = bracketFieldMode(context, workspaceFrameKind(classes));
   if (mode === undefined) return [];
   const bare = context.kind === "bracket" ? mode === "bare" : classes.includes("data.table");

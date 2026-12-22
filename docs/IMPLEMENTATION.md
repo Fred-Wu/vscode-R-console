@@ -910,9 +910,10 @@ syntax and rejects unsupported embedded values.
 
 - Default storage exposes named list entries and environment bindings, including
   inherited R6 methods. Active bindings are properties and stop traversal.
-  Primitive `[[` traversal uses exact keys on classed lists after checking for
-  method overrides. Environment `[[` completion requires ordinary dispatch
-  before listing binding names or following an exact key. Cached and live
+  The inspector verifies `[[` dispatch before listing keys or following an
+  exact key, including on classed lists, environments and data-frame slices.
+  Classed receivers require a live lookup. Verified wide lists expose up to
+  1,000 keys. Unclassed lists can also use cached keys. Cached and live
   `[` completion use the full class sequence for `data.frame` and `data.table`
   method metadata.
 - For S3 dispatch, the backend examines classes in inheritance order. Within

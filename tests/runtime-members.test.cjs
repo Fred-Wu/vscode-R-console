@@ -441,6 +441,67 @@ test("opaque dollar methods cannot expose raw storage through live or cached com
   assert.deepEqual((await inspect("obj")).names, ["secret"]);
 });
 
+test("double-bracket completion verifies dispatch before suggesting stored keys", async t => {
+  let output = "";
+  const { submit, inspect } = await startInspector(t, text => { output += text; });
+  await submit([
+    'hits <- 0L',
+    'obj <- structure(list(private = 123), class = "view")',
+    'child <- structure(obj, class = c("child", "view"))',
+    'box <- list(inner = child)',
+    'private_index <- "public"',
+    '`[[.view` <- function(x, i, ...) { hits <<- hits + 1L; if (i == "public") return(42); stop("Unknown property") }',
+    'stopifnot(obj[["public"]] == 42, inherits(try(obj[["private"]], silent = TRUE), "try-error"))',
+    'hits <- 0L; cat("INDEX_READY\\n")',
+  ].join("; "));
+  assert.match(output, /INDEX_READY/);
+  const snapshot = (await inspect(".GlobalEnv", "workspace")).data;
+  assert.deepEqual(snapshot.globalenv.obj.names, ["private"]);
+  const collect = (text, data, request) => completion.collectCompletionEntries(
+    completion.getCompletionContext(text, text.length), undefined, undefined, data, [], [], undefined, request);
+  const refused = { status: "suppressed", reason: "unsafe-dispatch" };
+  for (const root of ["obj", "child", "box$inner"]) {
+    assert.deepEqual(await inspect(root, "[["), refused, root);
+    assert.deepEqual(await inspect(root + '[["private"]]'), refused, root);
+    for (const suffix of ['[["', "[['pr", "[["]) {
+      for (const data of [undefined, snapshot]) {
+        const entries = await collect(root + suffix, data, inspect);
+        assert.deepEqual(entries.map(item => item.label), [], root + suffix);
+      }
+    }
+  }
+  const indices = await collect("obj[[pri", snapshot, inspect);
+  assert.deepEqual(indices.map(item => item.insertText), ["private_index"]);
+  const pending = await collect('obj[["', snapshot, async () => ({ status: "unavailable" }));
+  assert.equal(pending.length, 0);
+  assert.equal(pending.isIncomplete, true);
+  assert.deepEqual((await inspect("obj", "$")).names, ["private"]);
+  await submit('stopifnot(hits == 0L); rm("[[.view"); cat("INDEX_CHECKED\\n")');
+  assert.match(output, /INDEX_CHECKED/);
+  const restored = await collect('box$inner[["', snapshot, inspect);
+  assert.deepEqual(restored.map(item => item.insertText), ["private"]);
+});
+
+test("verified double-bracket previews retain bounded keys for wide classed lists", async t => {
+  const { submit, inspect } = await startInspector(t);
+  await submit([
+    'fields <- setNames(as.list(1:1501), sprintf("field%04d", 1:1501))',
+    'frame <- as.data.frame(fields)',
+    'pairs <- structure(as.pairlist(fields), class = "view")',
+  ].join("; "));
+  for (const name of ["frame", "pairs"]) {
+    const result = await inspect(name, "[[");
+    assert.equal(result.status, "available", name);
+    assert.equal(result.names.length, 1000);
+    assert.equal(result.names[0], "field0001");
+    assert.equal(result.names[999], "field1000");
+  }
+  await submit('`[[.data.frame` <- `[[.view` <- function(...) stop("no stored keys")');
+  for (const name of ["frame", "pairs"]) {
+    assert.deepEqual(await inspect(name, "[["), { status: "suppressed", reason: "unsafe-dispatch" }, name);
+  }
+});
+
 test("unverified S3 branches shadow matching keys without contributing candidates", async t => {
   let output = "";
   const { submit, inspect } = await startInspector(t, text => { output += text; });
@@ -1940,11 +2001,16 @@ test("real embedded R completion inspects nested storage without running user co
         await submit(code);
         assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(root + suffix)),
           {status: "suppressed", reason: "unsafe-dispatch"}, location + " " + name);
-        if (accessor === "$") {
+        if (accessor === "[[" || accessor === "$") {
+          if (accessor === "[[") {
+            assert.deepEqual(await inspectTyped(root, [], accessor), unsafeDispatch, location + " " + name);
+          }
           if (klass === "data.frame") {
-            assert.deepEqual(await inspectTyped("override_df", [{kind:"slice-index", index:1}], "$"),
+            assert.deepEqual(await inspectTyped(root, [{kind:"slice-index", index:1}], accessor),
               unsafeDispatch, location + " " + name);
           }
+        }
+        if (accessor === "$") {
           assert.deepEqual(await inspect("override_df", [{kind:"slice-index", index:1}, {kind:"field", name:"inner"}]),
             klass === "data.frame" ? {status:"suppressed",reason:"unsafe-dispatch"} : available(["storage"]));
         }

@@ -207,8 +207,10 @@ test("bracket insertions distinguish ordinary indexing, data.table expressions a
     ["df[, │]", ["data.table", "data.frame"], "`a b`"],
     ["df[, '│']", ["data.table", "data.frame"], "a b"],
   ]) {
-    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
-      { globalenv: { df: { class: classes, names: ["a b"] } } }, []);
+    const context = contextAt(marked);
+    const inspect = context.bracketOperator === "[[" ? async () => ({ status: "available", names: ["a b"] }) : undefined;
+    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
+      { globalenv: { df: { class: classes, names: ["a b"] } } }, [], [], undefined, inspect);
     assert.equal(entries.find(item => item.label === "a b").insertText, expected, marked);
   }
 });

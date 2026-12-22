@@ -29,8 +29,8 @@ test("workspace members and slots retain cached fallback when native inspection 
 test("cached data columns belong to the decoded top-level receiver", async () => {
   const workspace = { globalenv: {
     "d f": { class: "data.frame", names: ["right"] },
-    "`d f`": { class: "data.frame", names: ["literal"] },
-    "obj$df": { class: "data.frame", names: ["unrelated"] },
+    "`d f`": { type: "list", names: ["literal"] },
+    "obj$df": { type: "list", names: ["unrelated"] },
   } };
   for (const [input, expected] of [
     ["with(`d f`, ", ["right"]], ["`d f`[, ", ["right"]],
@@ -183,10 +183,10 @@ test("stored environment fields complete through the guarded double-bracket path
   ]);
 });
 
-test("truncated workspace cache remains bounded if guarded member inspection is unavailable", async () => {
+test("unclassed lists retain bounded cached keys if guarded member inspection is unavailable", async () => {
   const names = Array.from({ length: 1501 }, (_, i) => "field" + String(i).padStart(4, "0"));
   const workspace = { globalenv: { df: {
-    class: ["data.frame"], type: "list", length: names.length, names: names.slice(0, 1000),
+    class: [], type: "list", names: names.slice(0, 1000),
   } } };
   const requested = [];
   for (const [input, label, present] of [
@@ -307,7 +307,7 @@ test("unsubmitted object declarations are not a runtime source with static analy
   assert.equal(entries.isIncomplete, true, "unavailable live inspection may be retried");
 });
 
-test("cached storage cannot authorize classed dollar access or active bindings", async () => {
+test("cached storage cannot authorize classed dollar or double-bracket access", async () => {
   const workspace = { globalenv: {
     df: { class: ["data.frame"], type: "list", names: ["alpha"] },
     dt: { class: ["data.table", "data.frame"], type: "list", names: ["alpha"] },
@@ -315,9 +315,9 @@ test("cached storage cannot authorize classed dollar access or active bindings",
     active_obj: { class: ["active_binding"], type: "active_binding" },
   } };
   for (const [input, expected] of [
-    ["df$", []], ["df[[", ["alpha"]],
-    ["dt$", []], ["dt[[", ["alpha"]],
-    ["custom_obj$", []], ["custom_obj[[", ["inner"]], ["active_obj$", []],
+    ["df$", []], ["df[[", []], ['df[["', []], ["df[, ", ["alpha"]],
+    ["dt$", []], ["dt[[", []], ["dt[['", []], ["dt[, ", ["alpha"]],
+    ["custom_obj$", []], ["custom_obj[[", []], ["active_obj$", []],
   ]) {
     const context = completion.getCompletionContext(input, input.length);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
