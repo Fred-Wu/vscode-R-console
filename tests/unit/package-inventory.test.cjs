@@ -267,45 +267,78 @@ for (const notificationDelay of [0, 100]) {
   });
 }
 
-test("one R evaluation consolidates sequential package changes and watcher reconciliation", async t => {
-  let reads = 0;
-  const f = fixture(t, 0, {
-    promises: { ...fs.promises, opendir: (...args) => { reads++; return fs.promises.opendir(...args); } },
+for (const registration of ["before", "after"]) {
+  test(`one R evaluation batches package changes with watch registration ${registration} the first scan`, async t => {
+    let reads = 0;
+    const control = controlledWatches();
+    const f = fixture(t, 0, {
+      watch: control.watch,
+      promises: { ...fs.promises, opendir: (...args) => { reads++; return fs.promises.opendir(...args); } },
+    });
+    const [first, second] = f.libraries;
+    f.install(first, "1", "alpha");
+    f.install(second, "1", "beta");
+    f.install(second, "1", "removed");
+    f.inventory.setLibraryPaths(f.libraries);
+    await f.settle();
+    const before = f.changes.length, watched = f.watches.length;
+    f.logs.length = 0;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const notify = (library, ...entries) => {
+      for (const entry of entries) control.handles.get(library).trigger("rename", entry);
+      t.mock.timers.tick(300);
+    };
+    f.inventory.setRuntimeBusy(true);
+    reads = 0;
+    for (const [library, name] of [[first, "alpha"], [second, "beta"], [first, "added"]]) {
+      const lock = path.join(library, "00LOCK-" + name);
+      fs.mkdirSync(lock);
+      f.install(library, "2", name);
+      notify(library, path.basename(lock), name);
+      fs.rmdirSync(lock);
+      notify(library, path.basename(lock));
+    }
+    fs.rmSync(path.join(second, "removed"), { recursive: true });
+    notify(second, "removed");
+    assert.equal(f.inventory.pending, undefined);
+    for (const watcher of f.inventory.watchers.values()) assert.equal(watcher.refreshPromise, undefined);
+    assert.equal(reads, 0, "evaluation queues changes without inventory scans or watch-set enumeration");
+    assert.equal(f.watches.length, watched);
+    assert.equal(f.changes.length, before);
+    assert.deepEqual(f.logs, [], "intermediate lock/scan states stay out of the lifecycle log");
+
+    // A new watch requests a metadata check. If the first observation is
+    // already complete, only that library needs another confirmation.
+    f.inventory.setRuntimeBusy(false);
+    if (registration === "after") await f.inventory.refresh();
+    t.mock.timers.tick(50);
+    await Promise.all([...f.inventory.watchers.values()].map(watcher => watcher.refreshPromise));
+    assert.ok(f.inventory.watchers.get(first).directories.has(path.join(first, "added")));
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(250);
+      await f.inventory.pending;
+    }
+    t.mock.timers.reset();
+    await f.settle();
+    const publications = f.changes.slice(before);
+    const batches = publications.map(change => [...change.changed].sort());
+    if (registration === "before") {
+      assert.deepEqual(batches, [["added", "alpha", "beta", "removed"]]);
+    } else {
+      assert.deepEqual(batches, [["beta", "removed"], ["added", "alpha"]]);
+      assert.ok(publications[0].unmonitoredRoots.includes(first));
+      assert.equal(publications[0].packages.get("alpha"), f.changes[before - 1].packages.get("alpha"));
+    }
+    const final = publications.at(-1);
+    assert.deepEqual(final.unmonitoredRoots, []);
+    assert.ok(matchesDescription(final.packages.get("alpha"), path.join(first, "alpha")));
+    assert.ok(matchesDescription(final.packages.get("added"), path.join(first, "added")));
+    assert.ok(matchesDescription(final.packages.get("beta"), path.join(second, "beta")));
+    assert.equal(final.packages.has("removed"), false);
+    assert.ok(!f.logs.some(line => /Scanning folder|inventory changed|inventory unchanged|Search order:/.test(line)));
+    assert.equal(f.logs.filter(line => line.includes("unique package names")).length, 1);
   });
-  const [first, second] = f.libraries;
-  f.install(first, "1", "alpha");
-  f.install(second, "1", "beta");
-  f.install(second, "1", "removed");
-  f.inventory.setLibraryPaths(f.libraries);
-  await f.settle();
-  const before = f.changes.length, watched = f.watches.length;
-  f.logs.length = 0;
-  f.inventory.setRuntimeBusy(true);
-  reads = 0;
-  for (const [library, name] of [[first, "alpha"], [second, "beta"], [first, "added"]]) {
-    const lock = path.join(library, "00LOCK-" + name);
-    fs.mkdirSync(lock);
-    f.install(library, "2", name);
-    await new Promise(resolve => setTimeout(resolve, 300));
-    fs.rmdirSync(lock);
-    await new Promise(resolve => setTimeout(resolve, 300));
-  }
-  fs.rmSync(path.join(second, "removed"), { recursive: true });
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal(reads, 0, "evaluation queues changes without inventory scans or watch-set enumeration");
-  assert.equal(f.watches.length, watched);
-  assert.equal(f.changes.length, before);
-  assert.deepEqual(f.logs, [], "intermediate lock/scan states stay out of the lifecycle log");
-  f.inventory.setRuntimeBusy(false);
-  await f.settle(() => f.changes.at(-1).packages.has("added"));
-  assert.equal(f.changes.length, before + 1, "one final inventory reaches the language server");
-  assert.deepEqual(f.changes.at(-1).changed.sort(), ["added", "alpha", "beta", "removed"]);
-  assert.ok(matchesDescription(f.changes.at(-1).packages.get("alpha"), path.join(first, "alpha")));
-  assert.ok(matchesDescription(f.changes.at(-1).packages.get("beta"), path.join(second, "beta")));
-  assert.equal(f.inventory.watchers.get(first).directories.has(path.join(first, "added")), true);
-  assert.ok(!f.logs.some(line => /Scanning folder|inventory changed|inventory unchanged|Search order:/.test(line)));
-  assert.equal(f.logs.filter(line => line.includes("unique package names")).length, 1);
-});
+}
 
 test("evaluation invalidates an in-flight scan and resumes its uncommitted changes", async t => {
   const f = fixture(t);
