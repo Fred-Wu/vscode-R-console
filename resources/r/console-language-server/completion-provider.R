@@ -93,7 +93,7 @@ console_supplement_completion <- function(reply, self, params) {
     if (static_analysis && !is.null(params$rConsoleOpaqueFunction) &&
         !isTRUE(tryCatch(console_source_overrides_opaque(params$rConsoleOpaqueFunction,
             uri, workspace, document, params$rConsoleOpaqueFunctionPosition,
-            identity_only = has_members || has_member_signature),
+            inferred_member = has_members || has_member_signature),
             error = function(e) FALSE))) {
         reply$result$items <- list()
         reply$result$isIncomplete <- TRUE
@@ -137,7 +137,7 @@ console_supplement_completion <- function(reply, self, params) {
     member_call <- !is.null(call) && call$accessor %in% c("$", "@")
     method_root <- if (member_call) console_call_root(params$rConsoleCall, include_calls = TRUE) else NULL
     source_root <- if (static_analysis && member_call && !is.null(method_root))
-        console_call_binding(document, point, method_root, uri, workspace, identity_only = has_member_signature) else NULL
+        console_call_binding(document, point, method_root, uri, workspace, inferred_member = has_member_signature) else NULL
     runtime_method <- if (member_call) console_runtime_arguments(params) else NULL
     runtime_method_evidence <- member_call && (!is.null(runtime_method) ||
         isTRUE(params$rConsoleRuntimeArgumentsRefused))

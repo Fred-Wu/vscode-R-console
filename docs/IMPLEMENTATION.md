@@ -840,10 +840,11 @@ expression-evaluation operation.
 Live results, including empty results, remain authoritative. A safety refusal
 can use optional source inference only when the provider supplies evidence for
 the requested receiver. Opaque bindings block unrelated package or global
-namesakes. When the server has inferred a member or method signature, the
-console checks the draft binding at the receiver's location without repeating
-type inference. After a traversal refusal, a guarded identity lookup can still
-verify an attached export without reading its members. Cached workspace data
+namesakes. The console checks draft bindings at the receiver's location.
+When the server has already inferred members or a method signature, a known
+draft type can validate that result even while other package metadata loads.
+After a traversal refusal, a guarded identity lookup can still verify an
+attached export without reading its members. Cached workspace data
 supplies symbols, search paths, schemas and available signatures. Typing does
 not request member inspection through `sess`.
 

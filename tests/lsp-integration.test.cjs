@@ -89,12 +89,18 @@ test("console supplements reuse native members, constructor signatures and packa
     stopifnot(isTRUE(limited$result$isIncomplete), length(limited$result$items) == 2L,
         identical(limited$result$items[[2]]$insertText, "\x60a b\x60 = "))
 
-    # The native request already inferred these members and formals. A
-    # separate lookup can establish the draft's identity without knowing
-    # the constructor's return type. A namesake outside the draft cannot.
+    # Pending package metadata can coexist with a known draft type. Only
+    # independently inferred member results can use this partial evidence.
+    pending <- list(transient = TRUE)
+    typed <- list(type = "list")
+    stopifnot(!console_binding_unknown(typed, pending, TRUE),
+        console_binding_unknown(typed, pending, FALSE),
+        console_binding_unknown(list(), pending, TRUE),
+        console_binding_unknown(typed, list(exhausted = TRUE), TRUE))
+
+    # A declaration with no inferred type can still mask a package namesake.
     workspace$member_metadata <- collections::dict()
-    for (draft in c(FALSE, TRUE)) {
-        prefix <- if (draft) "obj <- make_widget(); " else "other <- make_widget(); "
+    for (prefix in c("other <- list(); ", "obj <- unknown_factory(); ", "obj <- list(secret=1); ")) {
         text <- paste0(prefix, "obj$")
         document <- languageserver:::Document$new(uri, language = "r", version = 1L, content = text)
         document$update_parse_data(languageserver:::parse_document(uri, text))
@@ -102,20 +108,10 @@ test("console supplements reuse native members, constructor signatures and packa
             list(textDocument = list(uri = uri), position = list(line = 0L, character = nchar(text)),
                 rConsoleStaticAnalysis = TRUE, rConsoleOpaqueFunction = "obj",
                 rConsoleOpaqueFunctionPosition = list(line = 0L, character = nchar(prefix))))
-        stopifnot(identical(isTRUE(reply$result$rConsoleMemberResolved), draft),
-            length(reply$result$items) == as.integer(draft))
+        expected <- identical(prefix, "obj <- list(secret=1); ")
+        stopifnot(identical(isTRUE(reply$result$rConsoleMemberResolved), expected),
+            length(reply$result$items) == as.integer(expected))
     }
-    text <- "obj <- make_widget(); obj$new("
-    document <- languageserver:::Document$new(uri, language = "r", version = 1L, content = text)
-    document$update_parse_data(languageserver:::parse_document(uri, text))
-    reply <- console_supplement_completion(list(result = list(items = list(constructor))), self,
-        list(textDocument = list(uri = uri), position = list(line = 0L, character = nchar(text)),
-            rConsoleStaticAnalysis = TRUE, rConsoleCall = "obj$new", rConsoleArgumentTags = list(NULL),
-            rConsoleOpaqueFunction = "obj",
-            rConsoleOpaqueFunctionPosition = list(line = 0L, character = nchar("obj <- make_widget(); ")),
-            rConsoleRuntimeArgumentsRefused = TRUE))
-    stopifnot(isTRUE(reply$result$rConsoleArgumentsResolved), isTRUE(reply$result$rConsoleNativeArguments),
-        isTRUE(reply$result$rConsoleRuntimeArgumentsIgnored))
 
     # S3 arguments alone do not establish the identity of a member receiver.
     # They must never replace an explicit refusal from the runtime inspector.
