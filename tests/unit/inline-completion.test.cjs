@@ -1140,6 +1140,76 @@ test("console resize keeps completion visible and keyboard or mouse accepts the 
   }
 });
 
+function openPrintCompletionForResize(t, input) {
+  const { terminal, screen } = createTerminal(t, 100, 24, "tab");
+  terminal.promptVisible = true;
+  terminal.rProcess = {};
+  terminal.isSessionProtocolActive = () => false;
+  terminal.syncReplayTerminalSize = () => screen.resize(terminal.dimensions.columns, terminal.dimensions.rows);
+  terminal.buildTerminalReplay = () => ({ lines: [""] });
+  terminal.inputState.insertText(input);
+  const cursor = input.indexOf("print") + 5;
+  terminal.inputState.cursorPosition = cursor;
+  const choices = Array.from({ length: 20 }, (_, i) => ({
+    ...item("print." + i), replaceStart: terminal.inputState.cursorCol - 5,
+    snapshotInput: terminal.inputState.currentLine, snapshotCursor: terminal.inputState.cursorCol,
+  }));
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries(choices);
+  terminal.renderInput();
+  terminal.applyKeyAction({ type: "tab" });
+  const buffer = screen.buffer.active;
+  const line = row => buffer.getLine(buffer.baseY + row).translateToString(true);
+  assert.ok(terminal.inlineCompletion.visible);
+  assert.match(line(buffer.cursorY), /print$/);
+  return { terminal, buffer, line, cursor, choices };
+}
+
+for (const columns of [12, 24, 80]) {
+  test("resizing to " + columns + " columns keeps wrapped drafts out of scrollback during selection", t => {
+    const indent = columns === 12 ? "  " : "\t";
+    const value = columns === 12 ? "1234" : "1".repeat(columns - 12);
+    const assignments = ["a", "b", "c", "d"].map(name => indent + name + " <- " + value);
+    const input = ["{", "  print", ...assignments, "}"].join("\n");
+    const { terminal, buffer, line, cursor, choices } = openPrintCompletionForResize(t, input);
+    terminal.setDimensions({ columns, rows: 8 });
+    for (let i = 0; i <= 3; i++) {
+      if (i) terminal.applyKeyAction({ type: "arrow", dir: "down" });
+      assert.equal(terminal.inlineCompletion.current(), choices[i]);
+      assert.equal(buffer.baseY, 0);
+      assert.ok(terminal.renderer.renderedLineCount <= 8);
+      assert.match(line(buffer.cursorY), /print$/);
+      assert.ok(line(buffer.cursorY + 1).includes("╭"));
+      assert.ok(line(buffer.cursorY + terminal.inlineSuggestionRowCount).includes("╰"));
+    }
+    assert.equal(terminal.inputState.text, input);
+    assert.equal(terminal.inputState.cursorPosition, cursor);
+  });
+}
+
+test("a three-row caret line releases the four-row menu in a six-row terminal", t => {
+  const input = "{\n\tx\t+\tx\t+\tx\t+\tprint\n}";
+  const { terminal, buffer, line, cursor } = openPrintCompletionForResize(t, input);
+  terminal.setDimensions({ columns: 24, rows: 6 });
+  assert.equal(terminal.inlineCompletion.visible, false);
+  assert.equal(terminal.inlineMouseReporting, false);
+  assert.equal(buffer.baseY, 0);
+  assert.equal(line(buffer.cursorY), "rint");
+  assert.equal(line(buffer.cursorY + 1).trim(), "}");
+  assert.equal(terminal.inputState.text, input);
+  assert.equal(terminal.inputState.cursorPosition, cursor);
+});
+
+test("a three-row caret line keeps a compact menu when four rows remain", t => {
+  const { terminal, buffer, line, choices } = openPrintCompletionForResize(t, "{\n\tx\t+\tx\t+\tx\t+\tprint\n}");
+  terminal.setDimensions({ columns: 24, rows: 7 });
+  terminal.applyKeyAction({ type: "arrow", dir: "down" });
+  assert.equal(terminal.inlineCompletion.current(), choices[1]);
+  assert.equal(terminal.inlineSuggestionRowCount, 4);
+  assert.equal(buffer.baseY, 0);
+  assert.equal(line(buffer.cursorY), "rint");
+  assert.match(line(6), /^╰─+╯$/);
+});
+
 test("resize dismisses completion when the panel no longer fits", t => {
   const { terminal, screen } = createTerminal(t);
   terminal.inputState.insertText("entry");

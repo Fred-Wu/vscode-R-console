@@ -2814,7 +2814,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     // Input below the caret can share rows with the panel. Keep the usual
     // end-of-input sizing and windowing when there is nothing to cover.
     let panelTop = plan.renderedRowCount;
-    if (this.inlineCompletion.visible && !this.inputState.isAtEnd) {
+    if (this.inlineCompletion.visible && !this.inputState.isAtEnd &&
+        plan.renderedRowCount <= this.dimensions.rows) {
       const precedingRows = getRenderedRowCount(plan.lines.slice(0, plan.cursorRow),
         columns, this.renderer.promptLen, getContinuationPromptLength(this.renderer.continuationPromptText),
         this.renderer.displayWidth);
@@ -2843,8 +2844,11 @@ export class RTerminal implements vscode.Pseudoterminal {
       const windowAnchorColumn = Math.max(1, getWrappedLineLayout(
         plan.lines[plan.cursorRow]?.slice(0, plan.cursorCol) ?? "", columns,
         windowPromptLength, this.renderer.displayWidth).endColumn);
-      if (windowAnchorColumn !== anchorColumn) {
-        suggestions = this.inlineCompletion.lines(columns, availableRows, windowAnchorColumn, colors);
+      // Even the active line alone can span several rows when it contains tabs.
+      const windowRows = Math.min(availableRows, this.dimensions.rows - plan.renderedRowCount);
+      if (windowAnchorColumn !== anchorColumn || windowRows < suggestions.length) {
+        suggestions = this.inlineCompletion.lines(columns, windowRows, windowAnchorColumn, colors);
+        if (suggestions.length === 0) plan = this.buildCurrentInputRenderPlan();
       }
     }
     if (this.inlineCompletion.visible && suggestions.length === 0) {
