@@ -13,10 +13,14 @@ async function retryStaticCompletion(collect, { attempts = 3, delayMs = 100 } = 
   }
 }
 
-function staticFixtureAccess() {
-  // These document fixtures have no embedded session. Tests of live binding
-  // identity supply their own resolver backed by the native inspector.
-  return { bindings: createGuardedBindingResolver(async () => ({ status: 'missing' })) };
+// Source-only fixtures use ordinary base constructors. Tests with simulated
+// attached exports supply the corresponding guarded identities explicitly.
+async function staticFixtureBinding(_name, target) {
+  return target === 'function-binding' ? { status: 'package', packageName: 'base' } : { status: 'missing' };
+}
+
+function staticFixtureAccess(requestBinding = staticFixtureBinding) {
+  return { bindings: createGuardedBindingResolver(requestBinding) };
 }
 
 function staticFixtureProvider(client) {
@@ -42,4 +46,4 @@ async function completeStatic(client, doc, position, triggerCharacter) {
     ...staticFixtureAccess() });
 }
 
-module.exports = { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider, completeStatic };
+module.exports = { retryStaticCompletion, staticFixtureAccess, staticFixtureBinding, staticFixtureProvider, completeStatic };

@@ -357,7 +357,7 @@ The Rust host binds a TCP listener on `127.0.0.1:0` and publishes its connection
 information in the protected runtime broker. The `RCI1` request returns:
 
 ```json
-{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","pid":67890,"port":12345,"protocolVersion":4,"runtimeVersion":"0.2.14"}
+{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","pid":67890,"port":12345,"protocolVersion":4,"runtimeVersion":"0.2.15"}
 ```
 
 A bounded anonymous pipe reports startup identity and whether persistence is
@@ -840,13 +840,36 @@ expression-evaluation operation.
 Live results, including empty results, remain authoritative. A safety refusal
 can use optional source inference only when the provider supplies evidence for
 the requested receiver. Opaque bindings block unrelated package or global
-namesakes; a draft override requires positive lexical evidence. Verified package
-bindings retain their package identity. Cached workspace data supplies symbols,
-search paths, schemas and available signatures; typing does not request member
-inspection through `sess`.
+namesakes. The console checks draft bindings at the receiver's location.
+When the server has already inferred members or a method signature, a known
+draft type can validate that result even while other package metadata loads.
+After a traversal refusal, a guarded identity lookup can still verify an
+attached export without reading its members. Backends advertising
+`member-inspection-package-owner` return the verified namespace with the
+package result. The adapter projects its qualified export ahead of the draft,
+preserving selective attachment and later lexical definitions. Earlier backends
+retain their original response format.
 
-Guarded reads are bounded by count, source size and deadline, and cached only for
-one request. Input, document, runtime, package or session
+The console checks possible package dependencies in the expression the
+language server recovered at the cursor. This includes inline arguments,
+local field updates, earlier draft bindings, aliases and function defaults.
+Each traversal checks a shared definition once by name and source position,
+so later assignments to the same name receive their own checks.
+It checks bare calls by function identity and other names by value identity.
+A definite earlier draft import can supply a missing live name when the package
+is unattached and the loader resolves to base. Explicit namespace references
+retain their specified package.
+
+When a binding conflicts, the console requests inference once more with the
+conflicting names as unknown parameters in a temporary function scope. The
+provider can still infer independent fields and signatures. The console
+checks the new dependencies, excludes artificial scope suggestions and maps
+edits back to the original input. Cached workspace data supplies symbols,
+search paths, schemas and available signatures.
+
+Guarded reads share a per-request count, byte limit, cache and time budget.
+Only outstanding reads consume that budget. The provider deadline covers
+the entire request. Input, document, runtime, package or session
 changes invalidate outstanding results. Provider outcomes distinguish resolved,
 empty, unresolved and pending analysis. Pending work can be retried on a later
 request; unavailable evidence cannot authorize candidates. Cancellation propagates

@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const loadSource = require("../helpers/load-source.cjs");
 const { packageCompletionEdit, waitFor } = require("../helpers/console-lsp.cjs");
+const { staticFixtureBinding } = require("../helpers/static-completion.cjs");
 const { nativeStaticEvidence } = require("../helpers/native-static-evidence.cjs");
 
 // Observe real Quick Picks alongside inline entries without invoking a
@@ -26,7 +27,8 @@ function completionHarness(options) {
   });
   const lang = new RTermLang({
     extensionPath: path.resolve(__dirname, "../.."),
-    rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env }, ...options,
+    rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
+    requestRuntimeFunctionSource: staticFixtureBinding, ...options,
   });
   async function complete(mode, marked, expected, search) {
     const cursorCol = marked.indexOf("│"), text = marked.replace("│", "");
@@ -160,6 +162,7 @@ suite("Completion in the VS Code extension host", () => {
     const lang = new RTermLang({
       extensionPath: path.resolve(__dirname, '../..'), rPath: process.env.R_TEST_EXECUTABLE || 'R', env: { ...process.env },
       getStaticAnalysisEnabled: () => staticMode,
+      requestRuntimeFunctionSource: staticFixtureBinding,
       requestRuntimeFunctionArguments: async expression => {
         inspected.push(expression);
         return { status: 'arguments', names: ['cols'] };
@@ -209,6 +212,7 @@ suite("Completion in the VS Code extension host", () => {
       rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
       // These legacy cases deliberately exercise the opt-in source analyzer.
       getStaticAnalysisEnabled: () => staticMode,
+      requestRuntimeFunctionSource: staticFixtureBinding,
     });
     const snapshot = (text, cursor = text.length) => {
       const lines = text.split("\n"), before = text.slice(0, cursor);
@@ -467,6 +471,7 @@ suite("Subscript completion in the VS Code extension host", () => {
       rPath: process.env.R_TEST_EXECUTABLE || 'R', env: { ...process.env },
       // These legacy cases deliberately exercise the opt-in source analyzer.
       getStaticAnalysisEnabled: () => true,
+      requestRuntimeFunctionSource: staticFixtureBinding,
       requestRuntimeMemberCompletions: async expression => { inspectedReceivers.push(expression); return undefined; },
     });
     const session = { search: [], loaded_namespaces: [], globalenv: {
@@ -527,8 +532,9 @@ suite("Static fallback routing in the VS Code extension host", () => {
       extensionPath: path.resolve(__dirname, "../.."),
       rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
       getStaticAnalysisEnabled: () => staticEnabled,
-      requestRuntimeFunctionSource: async name => {
-        sourceRequests.push(name);
+      requestRuntimeFunctionSource: async (name, target) => {
+        if (target === "function-binding") return staticFixtureBinding(name, target);
+        sourceRequests.push([name, target]);
         if (name === "data.frame") return { status: "unavailable" };
         return name === "make_data" ? { status: "source", text: storedDefinition } : { status: "missing" };
       },
@@ -571,7 +577,9 @@ suite("Static fallback routing in the VS Code extension host", () => {
       const redefined = await complete("make_data()$");
       assert.ok(redefined.includes("redefined_beta") && !redefined.includes("stored_alpha"),
         "a redefined stored function is re-inferred, not served from a source journal");
-      assert.deepEqual(sourceRequests, ["make_data", "make_data", "make_data"]);
+      assert.deepEqual(sourceRequests, [
+        ["obj", "binding"], ["make_data", "source"], ["make_data", "source"], ["make_data", "source"],
+      ]);
       assert.deepEqual(native, [["obj", "$"]], "function source lookup never executes an accessor");
 
       storedDefinition = "function() list(alpha = 1, `odd field` = 2)";
@@ -591,7 +599,7 @@ suite("Static fallback routing in the VS Code extension host", () => {
         const line = source.split("\n").at(-1), col = source.slice(0, cursor).split("\n").at(-1).length;
         assert.equal(line.slice(0, items[0].replaceStart) + items[0].insertText +
           line.slice(items[0].replaceEnd ?? col), expected, marked);
-        assert.equal(sourceRequests.at(-1), "make_data");
+        assert.deepEqual(sourceRequests.at(-1), ["make_data", "source"]);
       }
       assert.deepEqual(native, [["obj", "$"]], "continued and quoted receivers remain source-only");
       assert.deepEqual(await complete('data.frame(fake = 1)$'), [],

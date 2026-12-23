@@ -240,7 +240,11 @@ impl OutputSink {
         match result {
             Inspection::Unavailable => payload.push(0),
             Inspection::NotCallable => payload.push(12),
-            Inspection::PackageBinding => payload.push(13),
+            Inspection::PackageBinding(None) => payload.push(13),
+            Inspection::PackageBinding(Some(owner)) => {
+                payload.push(15);
+                payload.extend_from_slice(owner.as_bytes());
+            }
             Inspection::Opaque => payload.push(14),
             Inspection::FunctionSource(source) if !source.is_empty() && source.len() <= 64 * 1024 => {
                 payload.push(10);

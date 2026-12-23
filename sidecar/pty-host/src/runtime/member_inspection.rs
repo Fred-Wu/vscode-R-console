@@ -47,6 +47,7 @@ pub(crate) enum Target {
     FunctionArguments,
     // Check a computed receiver's root identity without traversing its value.
     Binding,
+    FunctionBinding,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +64,7 @@ pub(crate) enum Step {
 
 impl Target {
     fn accessor(self) -> &'static str {
-        match self { Self::Dollar => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding => "" }
+        match self { Self::Dollar => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::FunctionBinding => "" }
     }
 }
 
@@ -84,6 +85,7 @@ pub(crate) struct MemberQuery {
     pub target: Target,
     pub utf8_byte_escapes: bool,
     pub search_path: bool,
+    pub package_owner: bool,
 }
 
 impl MemberQuery {
@@ -91,15 +93,20 @@ impl MemberQuery {
         if bytes.len() < 6 { return None; }
         // 0x80 requests a native UTF-8 locale check before resolving any name.
         let depth = bytes[1] as usize;
-        let target = match bytes[0] & !0xc0 {
+        // Only peers requesting the owner can decode a named package response.
+        let package_owner = bytes[0] & 0x20 != 0;
+        let search_path = bytes[0] & 0x40 != 0;
+        if package_owner && !search_path { return None; }
+        let target = match bytes[0] & !0xe0 {
             0 => Target::Dollar,
             1 => Target::Slot,
             2 => Target::Bracket,
             3 => Target::DoubleBracket,
             4 if depth == 0 => Target::FunctionSource,
             5 => Target::FunctionArguments,
-            6 if depth == 0 && bytes[0] & 0x40 != 0 => Target::Binding,
+            6 if depth == 0 && search_path => Target::Binding,
             7 if depth == 0 && bytes[0] & 0xc0 == 0x40 => Target::FunctionSourceValue,
+            8 if depth == 0 && bytes[0] == 0x68 => Target::FunctionBinding,
             _ => return None,
         };
         if depth > MAX_DEPTH { return None; }
@@ -124,7 +131,7 @@ impl MemberQuery {
         }
         if at != bytes.len() { return None; }
         Some(Self { root, steps, target, utf8_byte_escapes: bytes[0] & 0x80 != 0,
-            search_path: bytes[0] & 0x40 != 0 })
+            search_path, package_owner })
     }
 }
 
@@ -284,7 +291,7 @@ impl InspectorApi {
 pub(crate) enum Inspection {
     Available(Members),
     NotCallable,
-    PackageBinding,
+    PackageBinding(Option<String>),
     Opaque,
     FunctionSource(String),
     FunctionArguments(Vec<String>),
@@ -296,7 +303,7 @@ enum RootBinding {
     Missing,
     NotCallable,
     Stored(Sexp),
-    Package(Sexp),
+    Package(Sexp, String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -732,17 +739,19 @@ impl Native {
     // An attached package and its namespace share stored export bindings,
     // including unforced lazy-load promises. Verify that identity before using
     // installed metadata. An environment's display name alone proves nothing.
-    unsafe fn package_binding(&self, env: Sexp, name: &str, raw: Sexp) -> Result<bool, Suppression> {
-        let namespace = if env == self.base_env { self.base_namespace } else {
+    unsafe fn package_binding(&self, env: Sexp, name: &str, raw: Sexp) -> Result<Option<String>, Suppression> {
+        let (namespace, owner) = if env == self.base_env {
+            (self.base_namespace, "base".to_owned())
+        } else {
             let label = (self.get_attrib)(env, self.symbol("name").ok_or(Suppression::InspectionLimit)?);
-            if label == self.nil || (self.type_of)(label) != STRING { return Ok(false); }
+            if label == self.nil || (self.type_of)(label) != STRING { return Ok(None); }
             if (self.altrep)(label) != 0 { return Err(Suppression::UnsafeAltRep); }
-            if (self.xlength)(label) != 1 { return Ok(false); }
-            let Some(label) = self.text((self.string_elt)(label, 0)) else { return Ok(false); };
-            let Some(package) = label.strip_prefix("package:") else { return Ok(false); };
-            let Some(namespace) = self.stored_binding(self.namespace_registry, package)? else { return Ok(false); };
-            if (self.type_of)(namespace) != ENV { return Ok(false); }
-            namespace
+            if (self.xlength)(label) != 1 { return Ok(None); }
+            let Some(label) = self.text((self.string_elt)(label, 0)) else { return Ok(None); };
+            let Some(package) = label.strip_prefix("package:") else { return Ok(None); };
+            let Some(namespace) = self.stored_binding(self.namespace_registry, package)? else { return Ok(None); };
+            if (self.type_of)(namespace) != ENV { return Ok(None); }
+            (namespace, package.to_owned())
         };
         let same = |candidate: Sexp| candidate == raw ||
             self.cached_value(raw).is_some_and(|value| self.cached_value(candidate) == Some(value));
@@ -753,17 +762,17 @@ impl Native {
             if cursor == self.global || cursor == self.empty_env { break; }
             if cursor.is_null() || (self.type_of)(cursor) != ENV { return Err(Suppression::UnsafeEnvironment); }
             if let Some(candidate) = self.stored_binding(cursor, name)? {
-                if same(candidate) { return Ok(true); }
+                if same(candidate) { return Ok(Some(owner)); }
                 break;
             }
             cursor = (self.enclosing_env)(cursor);
         }
         // Lazy datasets are kept in the namespace's separate data environment.
-        let Some(info) = self.stored_binding(namespace, ".__NAMESPACE__.")? else { return Ok(false); };
-        if (self.type_of)(info) != ENV { return Ok(false); }
-        let Some(data) = self.stored_binding(info, "lazydata")? else { return Ok(false); };
-        if (self.type_of)(data) != ENV { return Ok(false); }
-        Ok(self.stored_binding(data, name)?.is_some_and(same))
+        let Some(info) = self.stored_binding(namespace, ".__NAMESPACE__.")? else { return Ok(None); };
+        if (self.type_of)(info) != ENV { return Ok(None); }
+        let Some(data) = self.stored_binding(info, "lazydata")? else { return Ok(None); };
+        if (self.type_of)(data) != ENV { return Ok(None); }
+        Ok(self.stored_binding(data, name)?.is_some_and(same).then_some(owner))
     }
 
     // Resolve the actual search-path binding without evaluating it. Bare
@@ -774,7 +783,7 @@ impl Native {
             return Ok(self.binding(self.global, &query.root)?.map(RootBinding::Stored)
                 .unwrap_or(RootBinding::Missing));
         }
-        let function_lookup = query.target == Target::FunctionSource ||
+        let function_lookup = matches!(query.target, Target::FunctionSource | Target::FunctionBinding) ||
             (query.target == Target::FunctionArguments && query.steps.is_empty());
         let mut env = self.global;
         let mut skipped = false;
@@ -785,8 +794,8 @@ impl Native {
             }
             if env.is_null() || (self.type_of)(env) != ENV { return Err(Suppression::UnsafeEnvironment); }
             if let Some(raw) = self.stored_binding(env, &query.root)? {
-                let package = env != self.global && self.package_binding(env, &query.root, raw)?;
-                let value = if package { self.cached_value(raw) } else { Some(raw) };
+                let package = if env == self.global { None } else { self.package_binding(env, &query.root, raw)? };
+                let value = if package.is_some() { self.cached_value(raw) } else { Some(raw) };
                 if let Some(value) = value {
                     let kind = (self.type_of)(value);
                     if kind == PROMISE { return Err(Suppression::DeferredBinding); }
@@ -796,7 +805,7 @@ impl Native {
                         continue;
                     }
                 }
-                return Ok(if package { RootBinding::Package(raw) } else { RootBinding::Stored(raw) });
+                return Ok(match package { Some(owner) => RootBinding::Package(raw, owner), None => RootBinding::Stored(raw) });
             }
             env = (self.enclosing_env)(env);
         }
@@ -1435,16 +1444,16 @@ impl Native {
         let root = match self.root_binding(query)? {
             RootBinding::Missing => return Ok(Inspection::Available(Members::missing())),
             RootBinding::NotCallable => return Ok(Inspection::NotCallable),
-            RootBinding::Package(raw) => {
-                if query.target == Target::Binding || (query.target == Target::FunctionArguments && query.steps.is_empty()) {
-                    return Ok(Inspection::PackageBinding);
+            RootBinding::Package(raw, owner) => {
+                if matches!(query.target, Target::Binding | Target::FunctionBinding) || (query.target == Target::FunctionArguments && query.steps.is_empty()) {
+                    return Ok(Inspection::PackageBinding(query.package_owner.then_some(owner)));
                 }
                 // Already materialized package receivers have ordinary live
                 // storage too. Read that current value when it is available.
-                let Some(value) = self.cached_value(raw) else { return Ok(Inspection::PackageBinding); };
+                let Some(value) = self.cached_value(raw) else { return Ok(Inspection::PackageBinding(query.package_owner.then_some(owner))); };
                 value
             }
-            RootBinding::Stored(_) if query.target == Target::Binding => return Ok(Inspection::Opaque),
+            RootBinding::Stored(_) if matches!(query.target, Target::Binding | Target::FunctionBinding) => return Ok(Inspection::Opaque),
             RootBinding::Stored(value) => value,
         };
         (self.protect)(root);
@@ -1587,7 +1596,7 @@ mod tests {
             root: "obj".to_owned(),
             steps: vec![Step::Field("inner".to_owned()),
                 Step::NamedIndex("a b".to_owned()), Step::Index(1)],
-            target: Target::DoubleBracket, utf8_byte_escapes: false, search_path: false,
+            target: Target::DoubleBracket, utf8_byte_escapes: false, search_path: false, package_owner: false,
         }));
         bytes[0] |= 0x80;
         assert!(MemberQuery::decode(&bytes).unwrap().utf8_byte_escapes);
@@ -1604,16 +1613,22 @@ mod tests {
         let mut root = vec![0, 0];
         name("task", &mut root);
         assert_eq!(MemberQuery::decode(&root), Some(MemberQuery {
-            root: "task".to_owned(), steps: Vec::new(), target: Target::Dollar, utf8_byte_escapes: false, search_path: false,
+            root: "task".to_owned(), steps: Vec::new(), target: Target::Dollar, utf8_byte_escapes: false, search_path: false, package_owner: false,
         }));
         root[0] = 4;
         assert_eq!(MemberQuery::decode(&root), Some(MemberQuery {
-            root: "task".to_owned(), steps: Vec::new(), target: Target::FunctionSource, utf8_byte_escapes: false, search_path: false,
+            root: "task".to_owned(), steps: Vec::new(), target: Target::FunctionSource, utf8_byte_escapes: false, search_path: false, package_owner: false,
         }));
         root[0] = 6;
         assert_eq!(MemberQuery::decode(&root), None, "binding queries require search-path semantics");
         root[0] = 0x46;
         assert_eq!(MemberQuery::decode(&root).unwrap().target, Target::Binding);
+        root[0] = 0x66;
+        assert!(MemberQuery::decode(&root).unwrap().package_owner);
+        root[0] = 0x48;
+        assert_eq!(MemberQuery::decode(&root), None);
+        root[0] = 0x68;
+        assert_eq!(MemberQuery::decode(&root).unwrap().target, Target::FunctionBinding);
         root[0] = 7;
         assert_eq!(MemberQuery::decode(&root), None, "value source requires search-path lookup");
         root[0] = 0xc7;

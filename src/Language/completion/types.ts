@@ -108,14 +108,15 @@ export type StaticCompletionResult = vscode.CompletionList<StaticCompletionCandi
 
 export type CompletionAnalysisMode = "runtime" | "static";
 
-type BindingLookup = "function" | "value" | "identity";
+type BindingLookup = "function" | "value" | "identity" | "function-identity";
 export type StaticBindingQuery = {
   name: string;
   lookup: BindingLookup;
 };
 export type StaticBindingResult =
   | { status: "source"; source: string }
-  | { status: "package" | "missing" | "not-callable" | "opaque" }
+  | { status: "package"; packageName?: string }
+  | { status: "missing" | "not-callable" | "opaque" }
   | { status: "unavailable"; reason: "invalid-request" | "cancelled" | "analysis-limit" | "runtime-unavailable" }
   | { status: "suppressed"; reason: CompletionSuppressionReason };
 
@@ -128,6 +129,7 @@ export interface GuardedBindingResolver {
 
 export type StaticCompletionAccess = {
   bindings: GuardedBindingResolver;
+  runtimePackage?: { expression: string; packageName: string };
   runtimeRefusal?: { expression: string; reason: CompletionSuppressionReason };
 };
 
@@ -159,7 +161,7 @@ export interface CompletionProvider {
   ): Promise<CompletionResult | undefined>;
 }
 
-export type RuntimeFunctionSourceTarget = "source" | "source-value" | "binding";
+export type RuntimeFunctionSourceTarget = "source" | "source-value" | "binding" | "function-binding";
 export type RuntimeFunctionSourceRequester = (name: string, target?: RuntimeFunctionSourceTarget) =>
   Promise<MemberInspectionResult | undefined> | undefined;
 

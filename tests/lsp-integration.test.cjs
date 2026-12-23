@@ -9,10 +9,9 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { test } = require("node:test");
 const loadSource = require("./helpers/load-source.cjs");
-const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 const { runRJson } = require("./helpers/run-r-json.cjs");
 const { nativeStaticEvidence } = require("./helpers/native-static-evidence.cjs");
-const { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
+const { retryStaticCompletion, staticFixtureAccess, staticFixtureBinding, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 const { authenticateLspSocket } = loadSource("src/Language/consoleLspClient/lspSocketAuth.ts");
 const { BACKEND_AUTH_TIMEOUT_MS } = loadSource("src/Runtime/backend/backendAuthentication.ts");
 const completion = loadSource("src/Language/completion.ts", { vscode: {
@@ -88,6 +87,30 @@ test("console supplements reuse native members, constructor signatures and packa
     invisible(languageserver:::lsp_settings$set("max_completions", limit))
     stopifnot(isTRUE(limited$result$isIncomplete), length(limited$result$items) == 2L,
         identical(limited$result$items[[2]]$insertText, "\x60a b\x60 = "))
+
+    # Pending package metadata can coexist with a known draft type. Only
+    # independently inferred member results can use this partial evidence.
+    pending <- list(transient = TRUE)
+    typed <- list(type = "list")
+    stopifnot(!console_binding_unknown(typed, pending, TRUE),
+        console_binding_unknown(typed, pending, FALSE),
+        console_binding_unknown(list(), pending, TRUE),
+        console_binding_unknown(typed, list(exhausted = TRUE), TRUE))
+
+    # A declaration with no inferred type can still mask a package namesake.
+    workspace$member_metadata <- collections::dict()
+    for (prefix in c("other <- list(); ", "obj <- unknown_factory(); ", "obj <- list(secret=1); ")) {
+        text <- paste0(prefix, "obj$")
+        document <- languageserver:::Document$new(uri, language = "r", version = 1L, content = text)
+        document$update_parse_data(languageserver:::parse_document(uri, text))
+        reply <- console_supplement_completion(list(result = list(items = list(member))), self,
+            list(textDocument = list(uri = uri), position = list(line = 0L, character = nchar(text)),
+                rConsoleStaticAnalysis = TRUE, rConsoleOpaqueFunction = "obj",
+                rConsoleOpaqueFunctionPosition = list(line = 0L, character = nchar(prefix))))
+        expected <- identical(prefix, "obj <- list(secret=1); ")
+        stopifnot(identical(isTRUE(reply$result$rConsoleMemberResolved), expected),
+            length(reply$result$items) == as.integer(expected))
+    }
 
     # S3 arguments alone do not establish the identity of a member receiver.
     # They must never replace an explicit refusal from the runtime inspector.
@@ -460,7 +483,8 @@ test("accepting a chained method opens its inferred arguments without executing 
   });
   const { terminal } = createTerminal(t, 100, 24, 'typing', { 'completion.staticAnalysis': true });
   delete terminal.applyCompletion;
-  terminal.lang = new RTermLang({ extensionPath: '', rPath: '', env: {}, getStaticAnalysisEnabled: () => true });
+  terminal.lang = new RTermLang({ extensionPath: '', rPath: '', env: {},
+    getStaticAnalysisEnabled: () => true, requestRuntimeFunctionSource: staticFixtureBinding });
   t.after(() => terminal.lang.cancelCompletion());
   const marker = path.join(os.tmpdir(), 'r-console-chain-' + randomBytes(8).toString('hex'));
   t.after(() => fs.rmSync(marker, { force: true }));
@@ -640,7 +664,7 @@ test("unfinished multiline definitions complete immediately without executing or
   const { terminal } = require("./helpers/inline-terminal.cjs").createTerminal(t);
   delete terminal.applyCompletion;
   terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {},
-    getStaticAnalysisEnabled: () => true,
+    getStaticAnalysisEnabled: () => true, requestRuntimeFunctionSource: staticFixtureBinding,
   });
   const input = cases[0][0].replace("│", "");
   terminal.applyKeyAction({ type: "text", text: input });
@@ -1724,9 +1748,7 @@ test("static completion explains missing source and unresolved accessors using n
     assert.equal(result.rConsoleStaticUnavailableReason, reason, text);
     // This source-only fixture has no live bindings to mask native inference.
     const entries = await completion.collectStaticFallbackEntries(context, doc, position,
-      lines.slice(0, -1), client, {
-        bindings: createGuardedBindingResolver(async () => ({ status: 'missing' })),
-      });
+      lines.slice(0, -1), client, staticFixtureAccess());
     assert.equal(entries.staticResolved, resolved, text);
     assert.equal(entries.staticUnavailableReason, reason, text);
     assert.deepEqual(entries.map(entry => entry.label), labels, text);
@@ -1880,7 +1902,7 @@ test("receiver-only static inference uses the shared path across object systems"
         return { ...outcome, completion: result && {
           ...result, items: result.items.map(item => ({ ...item, kind: item.kind - 1 })),
         } };
-      } }));
+      } }, staticFixtureAccess()));
     assert.equal(entries.staticResolved, true, `${definition}: ${entries.staticUnavailableReason ?? 'resolved'}`);
     for (const label of expected) assert.ok(entries.some(item => item.label === label), definition + ': ' + label);
     assert.ok(entries.every(item => item.role === 'member'), definition);

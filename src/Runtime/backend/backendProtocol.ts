@@ -63,6 +63,7 @@ export type BackendCapability =
   | "member-inspection"
   | "member-inspection-utf8-escapes"
   | "member-inspection-search-path"
+  | "member-inspection-package-owner"
   | "function-source"
   | "function-source-value"
   | "function-arguments";
@@ -99,13 +100,13 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value";
+export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "function-binding";
 
 export type MemberInspectionResult =
   | { status: "available"; names: string[]; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
   | { status: "missing" }
   | { status: "not-callable" }
-  | { status: "package" }
+  | { status: "package"; packageName?: string }
   | { status: "opaque" }
   | { status: "source"; text: string }
   | { status: "arguments"; names: string[] }
@@ -121,6 +122,7 @@ export type MemberInspectionQuery = {
   utf8ByteEscapes?: boolean;
   // Negotiates search-path lookup and its package/opaque response statuses.
   searchPath?: boolean;
+  packageOwner?: boolean;
 };
 
 export type BackendControlEvent =
@@ -222,6 +224,7 @@ function isBackendCapability(value: string): value is BackendCapability {
     value === "member-inspection" ||
     value === "member-inspection-utf8-escapes" ||
     value === "member-inspection-search-path" ||
+    value === "member-inspection-package-owner" ||
     value === "function-source" ||
     value === "function-source-value" ||
     value === "function-arguments"
@@ -377,8 +380,15 @@ function parseControlFrame(
     case FrameKind.OutputFlush:
       return { type: "output-flush" };
     case FrameKind.MemberNamesResult: {
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 14) {
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 15) {
         throw new Error("invalid member inspection result");
+      }
+      if (payload[0] === 15) {
+        const packageName = payload.subarray(1).toString("utf8");
+        if (payload.length > 4097 || !/^[A-Za-z][A-Za-z0-9.]*$/.test(packageName)) {
+          throw new Error("invalid member inspection result package");
+        }
+        return { type: "member-names-result", requestId, result: { status: "package", packageName } };
       }
       if (payload[0] === 11) {
         if (parseU32(payload, 1) > 128) throw new Error("too many inspected arguments");
@@ -664,9 +674,12 @@ export function encodeShutdownFrame(): Buffer {
 }
 
 export function encodeMemberNamesRequestFrame(requestId: number, query: MemberInspectionQuery): Buffer {
-  if (query.steps.length > 12 || (["source", "source-value", "binding"].includes(query.target) && (query.steps.length !== 0 || query.utf8ByteEscapes)) || query.root.length === 0 ||
+  if (query.steps.length > 12 || (["source", "source-value", "binding", "function-binding"].includes(query.target) && (query.steps.length !== 0 || query.utf8ByteEscapes)) || query.root.length === 0 ||
       Buffer.byteLength(query.root, "utf8") > 4096) {
     throw new Error("invalid member inspection request");
+  }
+  if ((query.packageOwner && !query.searchPath) || (query.target === "function-binding" && !query.packageOwner)) {
+    throw new Error("package owner inspection requires negotiated search-path lookup");
   }
   if (query.target === "source-value" && !query.searchPath) {
     throw new Error("value source inspection requires search-path lookup");
@@ -679,14 +692,15 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7 };
+  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "function-binding": 8 };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,
   } as const;
-  // Both flags are negotiated separately for persistent backends.
+  // Flags are negotiated separately for persistent backends.
   const parts: Buffer[] = [Buffer.from([targetCodes[query.target] |
-    (query.utf8ByteEscapes ? 0x80 : 0) | (query.searchPath ? 0x40 : 0), query.steps.length]), encodeString(query.root)];
+    (query.utf8ByteEscapes ? 0x80 : 0) | (query.searchPath ? 0x40 : 0) |
+    (query.packageOwner ? 0x20 : 0), query.steps.length]), encodeString(query.root)];
   for (const step of query.steps) {
     if ("index" in step) {
       if (!Number.isSafeInteger(step.index) || step.index < 1 || step.index > 100000) {

@@ -58,10 +58,10 @@ test("runtime completion logs deduplicate each reason and context across prefixe
   assert.match(lines[3], /No inspection result was used/);
 });
 
-test("static diagnostics reuse safety reasons with one consistent outcome and no provider text", () => {
+test("static diagnostics distinguish inference failures from live refusals without provider text", () => {
   const message = formatCompletionDecision({ kind: "StaticUnavailable",
     reason: "receiver-unresolved", runtimeReason: "unsafe-dispatch" });
-  assert.equal(message, "[Static Completion - Unavailable]: Request completion could run a custom method. No completion suggestions were returned.");
+  assert.equal(message, "[Static Completion - Unavailable]: This object's members could not be inferred from source. Live inspection could run a custom method. No completion suggestions were returned.");
   const method = formatCompletionDecision({ kind: "StaticUnavailable", reason: "unresolved-dispatch" });
   assert.match(method, /Custom method results could not be inferred from source/);
   for (const output of [message, method]) {
@@ -72,14 +72,12 @@ test("static diagnostics reuse safety reasons with one consistent outcome and no
   assert.doesNotMatch(unexpected, /secret_object|INJECTED|toString|undefined/);
   assert.match(unexpected, /No members could be inferred from source/);
   for (const output of [message, method, unexpected]) {
-    assert.equal(output.split('. ').length, 2, 'one reason sentence and one action sentence');
     assert.ok(output.endsWith('No completion suggestions were returned.'));
     assert.doesNotMatch(output, /was not executed|definition.*missing|Insufficient source/);
   }
   for (const runtimeReason of ['active-binding', 'deferred-binding', 'unsafe-dispatch', 'unsafe-altrep', 'unsafe-environment']) {
-    const runtime = formatCompletionDecision({ kind: 'Suppressed', reason: runtimeReason }).split(']: ')[1].split('. ')[0];
     const fallback = formatCompletionDecision({ kind: 'StaticUnavailable', reason: 'receiver-unresolved', runtimeReason });
-    assert.equal(fallback, `[Static Completion - Unavailable]: ${runtime}. No completion suggestions were returned.`);
+    assert.match(fallback, /This object's members could not be inferred from source\. Live inspection could /);
   }
   assert.equal(formatCompletionDecision({ kind: 'StaticUnavailable', reason: 'provider-unavailable',
     runtimeReason: 'unsafe-dispatch' }),

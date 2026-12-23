@@ -6,6 +6,62 @@ const { createTerminal, createTerminalWithScreen, nextPrompt, deferred, runtime 
 // exposed promise. Tests control parser completion explicitly, never by sleeps.
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+for (const [width, partial] of [[12, "partial: 1234567890"], [40, "partial: " + "🙂".repeat(18) + "9"]]) {
+  test(`unfinished output survives an 80 to ${width} column round trip on screen and in replay`, t => {
+    const { terminal, screen, screenLines } = createTerminalWithScreen(t);
+    terminal.mode = "executing";
+    terminal.promptReady = false;
+    terminal.replayStartAbsoluteRow = 0;
+    terminal.terminalState = terminal.createReplayTerminal();
+    t.after(() => terminal.terminalState.dispose());
+    const display = terminal.writeEmitter.fire;
+    terminal.writeEmitter.fire = text => { terminal.captureTerminalWrite(text); display(text); };
+
+    runtime.handleRuntimeOutput(terminal.runtimeHostAdapter, partial);
+    for (const columns of [width, 80]) {
+      screen.resize(columns, 24);
+      terminal.setDimensions({ columns, rows: 24 });
+    }
+    runtime.handleRuntimeOutput(terminal.runtimeHostAdapter, " OK\n");
+    const expected = partial + " OK";
+    assert.deepEqual(screenLines(), [expected]);
+    const { ui } = terminal.exportPersistentState({ options: terminal.options, runtime: {} });
+    assert.deepEqual(ui.replay.lines, [expected, ""]);
+    screen.reset();
+    terminal.applyPersistedUiSnapshot(ui);
+    terminal.restoreTerminalState();
+    assert.deepEqual(screenLines(), [expected]);
+  });
+}
+
+for (const dismiss of [false, true]) {
+  test(`R can restore its saved cursor ${dismiss ? "after dismissing" : "while showing"} an inline overlay`, t => {
+    const { terminal, screenLines } = createTerminalWithScreen(t);
+    terminal.replayStartAbsoluteRow = 0;
+    terminal.terminalState = terminal.createReplayTerminal();
+    t.after(() => terminal.terminalState.dispose());
+    const display = terminal.writeEmitter.fire;
+    terminal.writeEmitter.fire = text => { terminal.captureTerminalWrite(text); display(text); };
+    const output = text => runtime.handleRuntimeOutput(terminal.runtimeHostAdapter, text);
+    output("value = \x1b7...\n");
+    terminal.clearPromptRenderTimer();
+    terminal.showPrompt();
+    terminal.inputState.insertText("{\n  print\n}");
+    terminal.inputState.cursorPosition = "{\n  print".length;
+    terminal.renderInput();
+    terminal.inlineCompletion.set([{
+      label: "print", insertText: "print", replaceStart: 2,
+      snapshotInput: "  print", snapshotCursor: 7, source: "session",
+    }], terminal.inlineCompletion.token);
+    terminal.renderInput();
+    assert.ok(screenLines().some(line => line.includes("╭")));
+    if (dismiss) terminal.applyKeyAction({ type: "escape" });
+    output("\x1b8123\n");
+    assert.deepEqual(screenLines(), ["value = 123", "R> {", "     print", "   }"]);
+    assert.deepEqual(terminal.buildTerminalReplay().lines, ["value = 123", ""]);
+  });
+}
+
 for (const ephemeral of [false, true]) {
   test(`disposing a ${ephemeral ? "temporary" : "persistent"} console handles its runtime lifetime`, async () => {
     const { terminal } = createTerminal();
