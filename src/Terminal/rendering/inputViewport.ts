@@ -202,10 +202,13 @@ function clipViewportLine(
   }
 
   const focusCells = displayFocus === undefined ? total : widthOf(line.slice(0, displayFocus));
-  const usable = maxLen - 3;
+  // Leave at least two cells for input between the clipping markers.
+  const marker = maxLen < 8 ? "…" : "...";
+  const usable = maxLen - marker.length;
+  const middle = usable - marker.length;
+  const beforeCaret = Math.min(Math.floor(middle / 2), middle - 2);
   const desired = displayFocus === undefined || focusCells <= usable ? 0 :
-    total - focusCells <= usable ? Math.max(0, total - usable) :
-    Math.max(0, focusCells - Math.floor((maxLen - 6) / 2));
+    total - focusCells <= usable ? total - usable : focusCells - beforeCaret;
   let start = 0;
   let cells = 0;
   for (const char of line) {
@@ -215,7 +218,7 @@ function clipViewportLine(
     cells += size;
     start += char.length;
   }
-  const prefix = start ? "..." : "";
+  const prefix = start ? marker : "";
   const take = (budget: number): { text: string; end: number } => {
     let text = "";
     let used = 0;
@@ -230,9 +233,9 @@ function clipViewportLine(
     return { text, end };
   };
   const preview = take(maxLen - prefix.length);
-  const slice = preview.end === line.length ? preview : take(maxLen - prefix.length - 3);
+  const slice = preview.end === line.length ? preview : take(usable - prefix.length);
   return {
-    text: prefix + slice.text + (slice.end < line.length ? "..." : ""),
+    text: prefix + slice.text + (slice.end < line.length ? marker : ""),
     cursorCol: prefix.length + Math.max(0, Math.min((displayFocus ?? slice.end) - start, slice.text.length)),
   };
 }

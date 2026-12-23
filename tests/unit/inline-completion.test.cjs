@@ -1358,6 +1358,29 @@ test("resize dismisses completion when the panel no longer fits", t => {
   assert.equal(terminal.submitted, "entry");
 });
 
+test("a narrow resize keeps both clipping markers and the caret on one physical row", t => {
+  for (const columns of [7, 8]) {
+    const { terminal, screen } = createTerminal(t, 80, 6);
+    const input = "abc\nabcdefghiabcdefghijk\n123\n456\n789";
+    terminal.inputState.insertText(input);
+    terminal.inputState.cursorPosition = input.indexOf("hi") + 1;
+    terminal.rProcess = {};
+    terminal.isSessionProtocolActive = () => false;
+    terminal.inlineCompletion.set([item("abcdefghi")], terminal.inlineCompletion.token);
+    terminal.renderInput();
+    assert.ok(terminal.inlineCompletion.hasRenderedRows);
+    screen.resize(columns, 5);
+    terminal.setDimensions({ columns, rows: 5 });
+    const buffer = screen.buffer.active;
+    assert.equal(terminal.inlineCompletion.visible, false);
+    assert.equal(buffer.cursorY, 1);
+    assert.equal(buffer.getLine(1).getCell(buffer.cursorX).getChars(), "i");
+    assert.equal(buffer.getLine(2).translateToString(true), "   123");
+    assert.equal(buffer.getLine(2).isWrapped, false);
+    assert.equal(terminal.inputState.text, input);
+  }
+});
+
 test("compact panels fit narrow and short terminals without hiding choices or capturing invisible controls", t => {
   for (const [columns, rows] of [[12, 5], [12, 6], [19, 8], [80, 5], [80, 6]]) {
     const { terminal, screen } = createTerminal(t, columns, rows);
