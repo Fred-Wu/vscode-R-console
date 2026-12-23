@@ -1395,7 +1395,8 @@ function writeRuntimeSubmissionEcho(host: RuntimeHost, task: Submission): void {
     Math.max(1, host.dimensions.rows - 1),
     host.dimensions.columns,
     host.renderer.promptLen,
-    getContinuationPromptLength(host.renderer.continuationPromptText)
+    getContinuationPromptLength(host.renderer.continuationPromptText),
+    host.renderer.displayWidth
   );
   const styledLines = host.syntax.highlightLines(plan.lines, plan.sourceLineMap);
   const promptKinds = [...plan.promptKinds];

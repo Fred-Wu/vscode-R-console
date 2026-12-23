@@ -5,43 +5,39 @@ const loadSource = require("./load-source.cjs");
 // a headless terminal in place of the VS Code UI.
 function createTerminal(t, columns = 80, rows = 24, trigger = "typing", settings = {}) {
   const scrollCommands = [];
-  const { InputState } = loadSource("src/Terminal/input/inputState.ts");
-  const { Renderer } = loadSource("src/Terminal/rendering/renderer.ts");
-  const { KeyProcessor } = loadSource("src/Terminal/input/keyProcessor.ts");
-  const { InlineCompletion } = loadSource("src/Terminal/completion/inlineCompletion.ts");
   const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
-    "./rTerminal/lang": {},
+    "./history": { HistoryManager: class { load() {} setSearchNoDuplicates() {} } },
+    "./rendering/consoleSyntax": { ConsoleSyntax: class {
+      setSource() {}
+      highlightLines(lines) { return lines; }
+    } },
+    "./rTerminal/lang": { RTermLang: class {
+      constructor(options) { this.options = options; }
+      cancelCompletion() {}
+      updateInput() {}
+      refineInlineCompletion() {}
+    } },
     vscode: {
-      EventEmitter: class {}, window: {},
+      EventEmitter: class { fire() {} }, window: { onDidChangeActiveColorTheme() {} },
       commands: { executeCommand(command) { scrollCommands.push(command); return Promise.resolve(); } },
-      workspace: { getConfiguration: () => ({ get: (key, fallback) =>
+      workspace: { onDidChangeConfiguration() {}, getConfiguration: () => ({ get: (key, fallback) =>
         key in settings ? settings[key] : key === "completionUI" ? "inline" : key === "inlineCompletion.trigger" ? trigger : fallback }) },
     },
   });
   const screen = new Terminal({ cols: columns, rows, allowProposedApi: true });
-  const unicode = screen._core.unicodeService;
-  const terminal = Object.assign(Object.create(RTerminal.prototype), {
-    inputState: new InputState(), inlineCompletion: new InlineCompletion(unicode),
-    mode: "ready", promptReady: true, dimensions: { columns, rows },
-    runtimeHostAdapter: { options: { vscodeR: { kind: "disabled" } } },
-    inlineSuggestionRowCount: 0,
-    lang: { cancelCompletion() {}, updateInput() {}, refineInlineCompletion() {} },
-    syntax: { setSource() {} },
+  const terminal = new RTerminal({ rArgs: [], vscodeR: { kind: "disabled" } },
+    "", undefined, undefined, { folder: "" });
+  Object.assign(terminal, {
+    mode: "ready", promptReady: true, promptVisible: true, dimensions: { columns, rows },
     writeEmitter: { fire(text) { screen._core._writeBuffer.writeSync(text); } },
-    ensureReadyPromptVisibleForInput() {},
-    withTerminalStateCaptureSuppressed(callback) { callback(); },
     applyCompletion(selection) { this.accepted = selection; },
     handleEnterKey() { this.submitted = this.inputState.text; },
   });
-  terminal.renderer = new Renderer(text => terminal.writeEmitter.fire(text), undefined,
-    text => [...text].reduce((sum, char) => sum + unicode.wcwidth(char.codePointAt(0)), 0));
   terminal.renderer.setContinuationPrompt("   ");
-  const keys = new KeyProcessor();
-  screen.onData(data => {
-    for (const action of keys.parseInputChunk(data)) terminal.applyKeyAction(action);
-  });
+  screen.onData(data => terminal.handleInput(data));
   t.after(() => {
     terminal.dismissInlineCompletion(false);
+    terminal.terminalState.dispose();
     screen.dispose();
   });
   return { terminal, screen, scrollCommands };

@@ -11,6 +11,160 @@ const item = label => ({ label, insertText: label, replaceStart: 0, snapshotInpu
 
 const { createTerminal } = require("../helpers/inline-terminal.cjs");
 
+test("package invalidation uncovers the draft before Enter resumes submission", t => {
+  const { terminal, screen } = createTerminal(t, 80, 24, "tab");
+  const input = 'print\n        message("second line")';
+  terminal.handleInput("\x1b[200~" + input + "\x1b[201~");
+  terminal.handleInput("\x1b[A");
+  const buffer = screen.buffer.active;
+  const rows = () => Array.from({ length: screen.rows }, (_, i) =>
+    buffer.getLine(buffer.baseY + i).translateToString(true));
+  const before = rows();
+  const caret = [buffer.cursorY, buffer.cursorX];
+  let publish;
+  const entries = [{ ...item("print"), snapshotInput: "print", snapshotCursor: 5 }];
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => {
+    publish = onInlineEntries;
+    publish(entries);
+  };
+  terminal.handleInput("\t");
+  assert.ok(rows()[1].includes("╭") && !rows()[1].includes("message"));
+  terminal.lang.options.onPackagesChanged();
+  publish(entries);
+  assert.equal(terminal.inlineCompletion.visible, false);
+  assert.equal(terminal.inlineMouseReporting, false);
+  assert.deepEqual(rows(), before);
+  assert.deepEqual([buffer.cursorY, buffer.cursorX], caret);
+  assert.equal(terminal.inputState.text, input);
+  assert.equal(terminal.submitted, undefined);
+  terminal.handleInput("\r");
+  assert.equal(terminal.submitted, input);
+});
+
+test("package invalidation cancels suggestions without drawing a hidden prompt", t => {
+  const { terminal, screen } = createTerminal(t);
+  terminal.inputState.insertText("pri");
+  terminal.inlineCompletion.set([item("print")], terminal.inlineCompletion.token);
+  terminal.promptVisible = false;
+  terminal.lang.options.onPackagesChanged();
+  assert.equal(terminal.inlineCompletion.visible, false);
+  assert.equal(screen.buffer.active.getLine(0).translateToString(true), "");
+});
+
+test("pasted tabs in wrapped input keep the displayed choice and its mouse target aligned", t => {
+  const { terminal, screen } = createTerminal(t, 24, 10, "tab");
+  const input = 'print\n\tmessage("hello!")';
+  terminal.handleInput("\x1b[200~" + input + "\x1b[201~");
+  const buffer = screen.buffer.active;
+  assert.deepEqual([buffer.cursorY, buffer.cursorX], [2, 1]);
+  terminal.handleInput("\x1b[A");
+  assert.equal(terminal.inputState.cursorRow, 1, "first Up stays within the wrapped line");
+  terminal.handleInput("\x1b[A\x05");
+  assert.equal(terminal.inputState.cursorPosition, 5);
+  const rows = () => Array.from({ length: screen.rows }, (_, i) =>
+    buffer.getLine(buffer.baseY + i).translateToString(true));
+  const choices = ["print", "print.AsIs", "print.by", "print.default", "print.Date"].map(label =>
+    ({ ...item(label), insertText: label + "()", snapshotInput: "print", snapshotCursor: 5 }));
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries([{ label: "Functions" }, ...choices]);
+  terminal.lang.recordCompletion = () => {};
+  delete terminal.applyCompletion;
+  terminal.handleInput("\t");
+  const row = rows().findIndex(line => line.includes("│ print ")) + 1;
+  assert.ok(row > 0);
+  terminal.handleInput("\x1b[<0;5;" + row + "M\x1b[<0;5;" + row + "m");
+  assert.equal(terminal.inputState.text, 'print()\n\tmessage("hello!")');
+  assert.deepEqual(rows().filter(Boolean), ["R> print()", '        message("hello!"', ")"]);
+  assert.equal(buffer.baseY, 0);
+});
+
+test("tabs follow physical stops after prompts, wide characters and soft wraps", t => {
+  const { terminal, screen } = createTerminal(t, 80, 10);
+  const buffer = screen.buffer.active;
+  for (const [prefix, row, col] of [["\t", 0, 11], ["abc漢\t", 0, 19], ["x".repeat(78) + "\t", 1, 11]]) {
+    const input = prefix + "pri";
+    terminal.inputState.reset();
+    terminal.inputState.insertText(input);
+    terminal.inlineCompletion.set([item("print")], terminal.inlineCompletion.token);
+    terminal.renderInput();
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], [row, col]);
+    assert.equal(buffer.getLine(row + 1).getCell(col - 1).getChars(), "╭");
+    terminal.handleInput("\x1b");
+    assert.equal(terminal.inputState.text, input);
+  }
+});
+
+test("clipping a tabbed line keeps its caret and never wraps into the panel", t => {
+  const { terminal, screen } = createTerminal(t, 16, 5);
+  const input = "a\tb\tcXY\tprint";
+  terminal.inputState.insertText(input);
+  terminal.inlineCompletion.set([item("print")], terminal.inlineCompletion.token);
+  const buffer = screen.buffer.active;
+  for (let i = 0; i < 2; i++) {
+    terminal.renderInput();
+    assert.equal(buffer.baseY, 0);
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], [0, 15]);
+    assert.match(buffer.getLine(0).translateToString(true), /print$/);
+    assert.match(buffer.getLine(1).translateToString(true), /^╭─+╮$/);
+  }
+  terminal.handleInput("\x1b");
+  assert.equal(terminal.inputState.text, input);
+  assert.equal(terminal.inputState.cursorPosition, input.length);
+});
+
+test("vertical movement preserves the preferred cell across a tab and an exact-width line", t => {
+  const { terminal, screen } = createTerminal(t, 16, 8);
+  const input = "short\n\t12345678";
+  terminal.handleInput("\x1b[200~" + input + "\x1b[201~");
+  const buffer = screen.buffer.active;
+  assert.deepEqual([buffer.cursorY, buffer.cursorX], [1, 15]);
+  terminal.handleInput("\x1b[A");
+  assert.equal(terminal.inputState.cursorPosition, 5);
+  terminal.handleInput("\x1b[B");
+  assert.equal(terminal.inputState.cursorPosition, input.length);
+  terminal.handleInput("\x1b[A\x1b[D\x1b[B");
+  assert.equal(terminal.inputState.cursorCol, 0, "column seven falls inside the tab");
+  terminal.handleInput("\x1b[A");
+  assert.equal(terminal.inputState.cursorPosition, 4);
+});
+
+test("a two-row input window leaves room for the entire compact panel", t => {
+  const { terminal, screen } = createTerminal(t, 80, 6);
+  const input = "a <- 1\nb <- 2\nprint";
+  terminal.inputState.insertText(input);
+  terminal.inlineCompletion.set([item("print")], terminal.inlineCompletion.token);
+  terminal.renderInput();
+  const buffer = screen.buffer.active;
+  assert.equal(buffer.baseY, 0);
+  assert.equal(buffer.cursorY, 1);
+  assert.match(buffer.getLine(1).translateToString(true), /print$/);
+  assert.match(buffer.getLine(5).translateToString(true), /╰─+╯$/);
+  terminal.handleInput("\x1b");
+  assert.equal(terminal.inputState.text, input);
+});
+
+test("a compact panel uses the last available row without windowing the input", t => {
+  const { terminal, screen } = createTerminal(t, 80, 7, "tab");
+  const input = "test <- function(x) {\n\n  print\n  }";
+  terminal.handleInput("\x1b[200~" + input + "\x1b[201~");
+  terminal.handleInput("\x1b[A\x05");
+  const buffer = screen.buffer.active;
+  const rows = () => Array.from({ length: screen.rows }, (_, i) => buffer.getLine(i).translateToString(true));
+  const before = rows();
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries([
+    { label: "Functions" }, item("print"), item("print.AsIs"),
+  ]);
+  for (const key of ["\t", "\x1b[B"]) {
+    terminal.handleInput(key);
+    assert.equal(buffer.baseY, 0);
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], [2, 10]);
+    assert.deepEqual(rows().slice(0, 3), before.slice(0, 3));
+    assert.match(rows()[3], /^     }   ╭─/);
+    assert.match(rows()[6], /╰─+╯$/);
+  }
+  terminal.handleInput("\x1b");
+  assert.deepEqual(rows(), before);
+});
+
 test("pending inline results cannot reopen the panel after switching to Quick Pick", t => {
   const settings = { completionUI: "inline" };
   const { terminal } = createTerminal(t, 80, 24, "typing", settings);
@@ -167,7 +321,7 @@ test("clicking the visible suggestion still works after the panel shrinks", t =>
 });
 
 test("a panel that cannot fit releases Enter and mouse reporting", t => {
-  for (const [columns, rows] of [[11, 24], [80, 5]]) {
+  for (const [columns, rows] of [[11, 24], [80, 4]]) {
     const { terminal } = createTerminal(t, columns, rows);
     terminal.inputState.insertText("mea");
     terminal.inlineCompletion.set([{ ...item("mean"), snapshotInput: "mea", snapshotCursor: 3 }], terminal.inlineCompletion.token);
@@ -1205,7 +1359,7 @@ test("resize dismisses completion when the panel no longer fits", t => {
 });
 
 test("compact panels fit narrow and short terminals without hiding choices or capturing invisible controls", t => {
-  for (const [columns, rows] of [[12, 6], [19, 8], [80, 6]]) {
+  for (const [columns, rows] of [[12, 5], [12, 6], [19, 8], [80, 5], [80, 6]]) {
     const { terminal, screen } = createTerminal(t, columns, rows);
     terminal.inputState.insertText("a");
     terminal.inlineCompletion.set([{ label: "A long heading" }, ...Array.from({ length: 10 }, (_, i) => ({
@@ -1815,14 +1969,14 @@ test("multiline suggestions preserve both sides of the box and restore covered i
 });
 
 test("windowed Unicode input fits its reserved viewport row", t => {
-  const { terminal, screen } = createTerminal(t, 24, 7);
+  const { terminal, screen } = createTerminal(t, 24, 6);
   terminal.inputState.insertText("漢".repeat(30));
   terminal.inlineCompletion.set([item("candidate")], terminal.inlineCompletion.token);
   terminal.renderInput();
-  assert.ok(terminal.renderer.renderedLineCount <= 7);
+  assert.ok(terminal.renderer.renderedLineCount <= screen.rows);
   const buffer = screen.buffer.active;
   assert.equal(buffer.getLine(buffer.baseY).isWrapped, false);
-  assert.ok(Array.from({ length: 7 }, (_, i) =>
+  assert.ok(Array.from({ length: screen.rows }, (_, i) =>
     buffer.getLine(buffer.baseY + i).translateToString(true)).some(line => line.includes("╭")));
 });
 
@@ -1953,7 +2107,7 @@ test("windowed clipping preserves supplementary characters and mixed Unicode cel
 
 test("manually opened completion keeps the input tail and caret visible while editing clipped wide text", t => {
   for (const columns of [25, 27]) {
-    const { terminal, screen } = createTerminal(t, columns, 7);
+    const { terminal, screen } = createTerminal(t, columns, 6);
     const input = "漢".repeat(29) + "終";
     const entry = { ...item("candidate"), snapshotInput: input, snapshotCursor: input.length };
     terminal.inlineCompletionExplicit = true;

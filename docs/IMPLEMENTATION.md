@@ -913,12 +913,15 @@ ending in `::` opens the package's exports automatically. Quick Pick waits for
 another explicit request. A package name in a loader argument keeps the
 provider's bare or quoted spelling.
 
-The terminal draws the suggestion panel over the rows below the caret. Multiline
-and wrapped input keep their row positions, and a redraw restores any text the
-panel uncovers. The panel respects terminal width, Unicode display-cell widths
-and configured suggestion colors. Keyboard navigation, group buttons,
-scrollbar and mouse handling share a bounded viewport. Suggestion rows are excluded
-from replay. Prefix-only edits can reuse safely rebased candidates while refreshed
+The terminal draws the suggestion panel over the rows below the caret. The input
+keeps its layout whenever four rows fit below the caret, including the bottom
+margin. Wrapping, clipping and vertical navigation use Unicode cell widths and
+eight-column tab stops. Pasted tabs remain intact in the R source. Dismissing
+the panel, including during a package refresh, redraws the visible prompt and
+restores covered input. The panel respects configured suggestion colors.
+Keyboard navigation, group buttons, the scrollbar and mouse handling share a
+bounded viewport. Suggestion rows are excluded from replay. Prefix-only edits
+can reuse safely rebased candidates while refreshed
 results are pending; changed surrounding input invalidates reuse.
 
 #### Language Server Lifecycle

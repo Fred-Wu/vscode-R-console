@@ -18,7 +18,7 @@ import { HistoryManager, getHistoryPickerTogglePresentation,
 import { InputState } from "./input/inputState";
 import { KeyProcessor, KeyAction } from "./input/keyProcessor";
 import { Renderer, type InputRenderPlan } from "./rendering/renderer";
-import { getContinuationPromptLength } from "./rendering/inputViewport";
+import { getContinuationPromptLength, type InputRenderMetrics } from "./rendering/inputViewport";
 import {
   type RTerminalOptions,
 } from "./rTerminal/options";
@@ -289,7 +289,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       env: this.options.env,
       cwd: this.options.cwd,
       getRecentSessionEntries: () => this.rHistory.getRecentSessionEntries(),
-      onPackagesChanged: () => this.dismissInlineCompletion(false),
+      onPackagesChanged: () => this.dismissInlineCompletion(this.promptVisible),
       requestRuntimeMemberCompletions: (expression, operator) =>
         this.requestStoredMemberCompletions(expression, operator),
       requestRuntimeFunctionSource: (name, target) => this.requestStoredFunctionSource(name, target),
@@ -2429,13 +2429,10 @@ export class RTerminal implements vscode.Pseudoterminal {
     return getViewPromptRenderDelay(this.pendingInitialPromptGap, this.lastOutputAt);
   }
 
-  private getInputRenderMetrics(): {
-    columns: number;
-    promptLen: number;
-    continuationPromptLen: number;
-  } {
+  private getInputRenderMetrics(): InputRenderMetrics {
     return {
       columns: this.dimensions.columns,
+      displayWidth: this.renderer.displayWidth,
       promptLen: this.renderer.promptLen,
       continuationPromptLen: getContinuationPromptLength(
         this.renderer.continuationPromptText
@@ -2796,17 +2793,17 @@ export class RTerminal implements vscode.Pseudoterminal {
     const isLight = vscode.window.activeColorTheme?.kind === vscode.ColorThemeKind?.Light;
     const overrides = vscode.workspace.getConfiguration("workbench")
       .get<Record<string, unknown>>("colorCustomizations", {});
-    // Rows following the caret can also display suggestions. Window the
-    // input further only when even a compact panel cannot fit below it.
-    const rowsBelow = this.dimensions.rows - plan.caretRow - 2;
-    const availableRows = Math.min(this.dimensions.rows - 2, Math.max(4, rowsBelow));
+    // A compact panel can use the input viewport's bottom margin. Keep
+    // that margin for larger panels to avoid scrolling for an extra choice.
+    const rowsBelow = this.dimensions.rows - plan.caretRow - 1;
+    const availableRows = Math.min(this.dimensions.rows - 1, Math.max(4, rowsBelow - 1));
     const colors = resolveInlineCompletionColors(isLight, overrides);
     let suggestions = this.mode === "ready" ? this.inlineCompletion.lines(
       columns, availableRows, plan.anchorColumn, colors
     ) : [];
     if (suggestions.length > 0 && suggestions.length > rowsBelow) {
       const previousAnchor = plan.anchorColumn;
-      plan = this.buildCurrentInputRenderPlan(suggestions.length);
+      plan = this.buildCurrentInputRenderPlan(suggestions.length - 1);
       if (plan.anchorColumn !== previousAnchor) {
         suggestions = this.inlineCompletion.lines(columns, availableRows, plan.anchorColumn, colors);
       }

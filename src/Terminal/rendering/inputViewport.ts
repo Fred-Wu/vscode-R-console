@@ -21,6 +21,7 @@ export type InputRenderMetrics = {
   columns: number;
   promptLen: number;
   continuationPromptLen: number;
+  displayWidth?: (text: string) => number;
 };
 
 type WrappedCursorMove = {
@@ -30,20 +31,16 @@ type WrappedCursorMove = {
   preferredColumn: number;
 };
 
-function getPromptLengthForLine(
-  lineIndex: number,
-  promptLen: number,
-  continuationPromptLen: number
-): number {
-  return lineIndex === 0 ? promptLen : continuationPromptLen;
-}
+// Source offsets are UTF-16 indices. Terminal rows and cells are zero-based.
+type VisitCell = (index: number, row: number, column: number, size: number) => void;
 
 export function getWrappedLineLayout(
   line: string,
   columns: number,
   promptLen: number,
   widthOf: (text: string) => number,
-  cursorCol = line.length
+  cursorCol = line.length,
+  visit?: VisitCell
 ): { rows: number; anchorColumn: number; cursorRow: number; cursorColumn: number } {
   const width = Math.max(1, columns);
   let row = Math.max(0, Math.ceil(promptLen / width) - 1);
@@ -53,7 +50,11 @@ export function getWrappedLineLayout(
   let cursorColumn = 1;
   let anchorColumn = col;
   for (const char of line) {
-    const size = widthOf(char);
+    // A tab advances to the next xterm tab stop, capped at the
+    // final cell. It neither wraps nor cancels a pending right-edge wrap.
+    const size = char === "\t"
+      ? Math.max(0, Math.min(8 - col % 8, width - 1 - col))
+      : widthOf(char);
     // A wide character leaves the final cell empty if it cannot fit there.
     if (size > 0 && col + size > width) {
       row++;
@@ -63,34 +64,20 @@ export function getWrappedLineLayout(
       cursorRow = row;
       cursorColumn = Math.min(width, col + 1);
     }
+    visit?.(index, row, col, size);
     col += size;
     // The character after the caret can wrap onto a new physical row.
     if (index < cursorCol) anchorColumn = col;
     index += char.length;
   }
+  // At end of input the caret stays on the last cell until the next glyph.
+  visit?.(index, row, Math.min(width - 1, col), 0);
   return {
     rows: row + 1,
     anchorColumn,
     cursorRow: cursorRow < 0 ? row : cursorRow,
     cursorColumn: cursorRow < 0 ? Math.min(width, col + 1) : cursorColumn,
   };
-}
-
-function getRenderedRowCountForLine(
-  line: string,
-  lineIndex: number,
-  columns: number,
-  promptLen: number,
-  continuationPromptLen: number,
-  widthOf: (text: string) => number = text => text.length
-): number {
-  const safeColumns = Math.max(1, columns || 80);
-  const visiblePromptLen = getPromptLengthForLine(
-    lineIndex,
-    promptLen,
-    continuationPromptLen
-  );
-  return getWrappedLineLayout(line, safeColumns, visiblePromptLen, widthOf).rows;
 }
 
 export function getContinuationPromptLength(
@@ -109,19 +96,9 @@ export function getRenderedRowCount(
   continuationPromptLen: number,
   widthOf: (text: string) => number = text => text.length
 ): number {
-  return lines.reduce((sum, line, idx) => {
-    return (
-      sum +
-      getRenderedRowCountForLine(
-        line,
-        idx,
-        columns,
-        promptLen,
-        continuationPromptLen,
-        widthOf
-      )
-    );
-  }, 0);
+  return lines.reduce((sum, line, index) => sum + getWrappedLineLayout(
+    line, columns, index === 0 ? promptLen : continuationPromptLen, widthOf
+  ).rows, 0);
 }
 
 export function moveCursorByRenderedRows(
@@ -129,80 +106,36 @@ export function moveCursorByRenderedRows(
   cursorRow: number,
   cursorCol: number,
   deltaRows: number,
-  {
-    columns,
-    promptLen,
-    continuationPromptLen,
-  }: InputRenderMetrics,
+  { columns, promptLen, continuationPromptLen, displayWidth = text => text.length }: InputRenderMetrics,
   preferredColumn?: number
 ): WrappedCursorMove {
-  const safeColumns = Math.max(1, columns || 80);
-  const rowCounts = lines.map((line, lineIndex) =>
-    getRenderedRowCountForLine(
-      line,
-      lineIndex,
-      safeColumns,
-      promptLen,
-      continuationPromptLen
-    )
-  );
-  const currentLine = lines[cursorRow] ?? "";
-  const clampedCursorCol = Math.max(0, Math.min(cursorCol, currentLine.length));
-  const currentPromptLen = getPromptLengthForLine(
-    cursorRow,
-    promptLen,
-    continuationPromptLen
-  );
-  const currentOffset = currentPromptLen + clampedCursorCol;
-  const currentRowWithinLine =
-    currentOffset > 0 ? Math.floor(currentOffset / safeColumns) : 0;
-  const currentVisualColumn = preferredColumn ?? (currentOffset % safeColumns);
-  let currentVisualRow = currentRowWithinLine;
-  for (let lineIndex = 0; lineIndex < cursorRow; lineIndex += 1) {
-    currentVisualRow += rowCounts[lineIndex] ?? 0;
+  const layout = (row: number, cursor?: number, visit?: VisitCell) =>
+    getWrappedLineLayout(lines[row], columns, row === 0 ? promptLen : continuationPromptLen,
+      displayWidth, cursor, visit);
+  const current = layout(cursorRow, cursorCol);
+  const column = preferredColumn ?? current.cursorColumn - 1;
+  let targetRow = cursorRow;
+  let wrappedRow = current.cursorRow + deltaRows;
+  let count = current.rows;
+  while (wrappedRow < 0 && targetRow > 0) {
+    count = layout(--targetRow).rows;
+    wrappedRow += count;
+  }
+  while (wrappedRow >= count && targetRow < lines.length - 1) {
+    wrappedRow -= count;
+    count = layout(++targetRow).rows;
+  }
+  if (wrappedRow < 0 || wrappedRow >= count) {
+    return { row: cursorRow, col: cursorCol, moved: false, preferredColumn: column };
   }
 
-  const totalRows = rowCounts.reduce((sum, count) => sum + count, 0);
-  const targetVisualRow = currentVisualRow + deltaRows;
-  if (targetVisualRow < 0 || targetVisualRow >= totalRows) {
-    return {
-      row: cursorRow,
-      col: clampedCursorCol,
-      moved: false,
-      preferredColumn: currentVisualColumn,
-    };
-  }
-
-  let targetRow = 0;
-  let rowStart = 0;
-  while (targetRow < rowCounts.length) {
-    const rowCount = rowCounts[targetRow] ?? 0;
-    if (targetVisualRow < rowStart + rowCount) {
-      break;
-    }
-    rowStart += rowCount;
-    targetRow += 1;
-  }
-
-  const targetLine = lines[targetRow] ?? "";
-  const targetRowWithinLine = targetVisualRow - rowStart;
-  const targetPromptLen = getPromptLengthForLine(
-    targetRow,
-    promptLen,
-    continuationPromptLen
-  );
-  const targetOffset = targetRowWithinLine * safeColumns + currentVisualColumn;
-  const targetCol = Math.max(
-    0,
-    Math.min(targetLine.length, targetOffset - targetPromptLen)
-  );
-
-  return {
-    row: targetRow,
-    col: targetCol,
-    moved: true,
-    preferredColumn: currentVisualColumn,
-  };
+  // A tab or a wide glyph can span the preferred cell. Land at its
+  // source boundary, keeping the preferred column for the next move.
+  let targetCol: number | undefined;
+  layout(targetRow, undefined, (index, row, col) => {
+    if (row === wrappedRow && (targetCol === undefined || col <= column)) targetCol = index;
+  });
+  return { row: targetRow, col: targetCol ?? 0, moved: true, preferredColumn: column };
 }
 
 export function shouldRenderCollapsed(
@@ -234,30 +167,45 @@ function clipViewportLine(
 ): { text: string; cursorCol: number } {
   const safeColumns = Math.max(1, columns || 80);
   const maxLen = Math.max(1, safeColumns - Math.max(0, promptLen));
-  const clampedFocusCol =
-    focusCol === undefined
-      ? undefined
-      : Math.max(0, Math.min(focusCol, line.length));
+  const focus = focusCol === undefined ? undefined : Math.max(0, Math.min(focusCol, line.length));
+  let displayFocus = focus;
 
-  if (widthOf(line) <= maxLen) {
+  // Moving a slice changes its tab stops. Materialize the original gaps
+  // only for clipped display text, keeping source and edit offsets intact.
+  if (line.includes("\t")) {
+    let expanded = "";
+    let offset = 0;
+    let start = 0;
+    const layout = getWrappedLineLayout(line, safeColumns, promptLen, widthOf, line.length,
+      (index, _row, _column, size) => {
+        if (line[index] !== "\t") return;
+        expanded += line.slice(start, index) + " ".repeat(size);
+        start = index + 1;
+        if (focus !== undefined && index < focus) offset += size - 1;
+      });
+    if (layout.rows === 1) return { text: line, cursorCol: focus ?? line.length };
+    if (focus !== undefined) displayFocus = focus + offset;
+    line = expanded + line.slice(start);
+  }
+  const total = widthOf(line);
+  if (total <= maxLen) {
     return {
       text: line,
-      cursorCol: clampedFocusCol ?? line.length,
+      cursorCol: displayFocus ?? line.length,
     };
   }
   if (maxLen <= 3) {
     return {
       text: ".".repeat(maxLen),
-      cursorCol: clampedFocusCol === undefined ? maxLen : Math.min(maxLen, clampedFocusCol),
+      cursorCol: displayFocus === undefined ? maxLen : Math.min(maxLen, displayFocus),
     };
   }
 
-  const total = widthOf(line);
-  const focus = widthOf(line.slice(0, clampedFocusCol ?? line.length));
+  const focusCells = displayFocus === undefined ? total : widthOf(line.slice(0, displayFocus));
   const usable = maxLen - 3;
-  const desired = clampedFocusCol === undefined || focus <= usable ? 0 :
-    total - focus <= usable ? Math.max(0, total - usable) :
-    Math.max(0, focus - Math.floor((maxLen - 6) / 2));
+  const desired = displayFocus === undefined || focusCells <= usable ? 0 :
+    total - focusCells <= usable ? Math.max(0, total - usable) :
+    Math.max(0, focusCells - Math.floor((maxLen - 6) / 2));
   let start = 0;
   let cells = 0;
   for (const char of line) {
@@ -285,7 +233,7 @@ function clipViewportLine(
   const slice = preview.end === line.length ? preview : take(maxLen - prefix.length - 3);
   return {
     text: prefix + slice.text + (slice.end < line.length ? "..." : ""),
-    cursorCol: prefix.length + Math.max(0, Math.min((clampedFocusCol ?? slice.end) - start, slice.text.length)),
+    cursorCol: prefix.length + Math.max(0, Math.min((displayFocus ?? slice.end) - start, slice.text.length)),
   };
 }
 
@@ -435,6 +383,8 @@ export function buildCollapsedRenderPlan(
     };
   }
 
+  // A head, an ellipsis and a tail require at least three rows.
+  if (visibleRowBudget === 2) return undefined;
   const budgetExcludingEllipsis = visibleRowBudget - 1;
   let topCount = Math.max(1, Math.ceil(budgetExcludingEllipsis / 2));
   let bottomCount = Math.max(1, budgetExcludingEllipsis - topCount);
@@ -496,7 +446,8 @@ export function buildSubmissionRenderPlan(
   visibleRowBudget: number,
   columns: number,
   promptLen: number,
-  continuationPromptLen: number
+  continuationPromptLen: number,
+  widthOf: (text: string) => number = text => text.length
 ): DisplayRenderPlan {
   const safeLines = allLines.length > 0 ? allLines : [""];
   const safeBudget = Math.max(1, visibleRowBudget);
@@ -504,7 +455,8 @@ export function buildSubmissionRenderPlan(
     safeLines,
     columns,
     promptLen,
-    continuationPromptLen
+    continuationPromptLen,
+    widthOf
   );
 
   if (totalRows <= safeBudget) {
@@ -520,7 +472,8 @@ export function buildSubmissionRenderPlan(
     safeBudget,
     columns,
     promptLen,
-    continuationPromptLen
+    continuationPromptLen,
+    widthOf
   );
   if (collapsed) {
     return {
@@ -537,7 +490,8 @@ export function buildSubmissionRenderPlan(
     safeBudget,
     columns,
     promptLen,
-    continuationPromptLen
+    continuationPromptLen,
+    widthOf
   );
   return {
     lines: windowed.lines,
