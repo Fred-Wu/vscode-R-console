@@ -46,6 +46,24 @@ export class Renderer {
     this.continuationPromptColor = ANSI.reset;
   }
 
+  private splitStyledLine(line: string, offset: number): [string, string] {
+    let count = 0;
+    let style = "";
+    let i = 0;
+    while (i < line.length && count < offset) {
+      const sgr = /^\x1b\[[0-9;]*m/.exec(line.slice(i));
+      if (sgr) {
+        style = sgr[0] === "\x1b[0m" ? "" : style + sgr[0];
+        i += sgr[0].length;
+        continue;
+      }
+      const char = String.fromCodePoint(line.codePointAt(i)!);
+      count += char.length;
+      i += char.length;
+    }
+    return [line.slice(0, i) + ANSI.reset, style + line.slice(i)];
+  }
+
   renderWithCursor(
     lines: string[],
     cursorRow: number,
@@ -55,7 +73,7 @@ export class Renderer {
     promptKinds: RenderPromptKind[],
     suggestions: string[] = []
   ): void {
-    const highlighted = this.lineHighlighter
+    const input = this.lineHighlighter
       ? this.lineHighlighter.highlightLines(lines, sourceLineMap)
       : lines;
     const safeColumns = Math.max(1, columns);
@@ -63,23 +81,44 @@ export class Renderer {
     const promptLen = promptKinds[cursorRow] === "main" ? this.promptLen : continuationLen;
     const sourceLine = lines[cursorRow] ?? "";
     const caret = getWrappedLineLayout(sourceLine, safeColumns, promptLen, this.displayWidth, cursorCol);
+    // Split a long logical input line at the end of the caret's physical row.
+    // The suffix stays below the panel, while the caret remains in the prefix.
+    const split = suggestions.length > 0 && caret.splitIndex < sourceLine.length;
+    let inputLines = input;
+    let inputKinds: Array<RenderPromptKind | "none"> = [...promptKinds];
+    if (split) {
+      const before = this.splitStyledLine(input[cursorRow] ?? "", caret.splitIndex);
+      inputLines = [...input.slice(0, cursorRow), before[0], before[1], ...input.slice(cursorRow + 1)];
+      inputKinds = [...promptKinds.slice(0, cursorRow + 1), "none", ...promptKinds.slice(cursorRow + 1)];
+    }
+    const insertAt = Math.min(inputLines.length, cursorRow + 1);
+    const highlighted = [
+      ...inputLines.slice(0, insertAt), ...suggestions, ...inputLines.slice(insertAt),
+    ];
+    const layoutKinds: Array<RenderPromptKind | "none"> = [
+      ...inputKinds.slice(0, insertAt),
+      ...suggestions.map(() => "none" as const),
+      ...inputKinds.slice(insertAt),
+    ];
     const continuationPad = 2;
-    const getPromptKind = (index: number): RenderPromptKind => promptKinds[index]!;
-    const lineRows = highlighted.map((line, idx) => {
-      const pLen = getPromptKind(idx) === "main" ? this.promptLen : continuationLen;
-      return getWrappedLineLayout(line.replace(/\x1b\[[0-9;]*m/g, ""),
+    const getPromptKind = (index: number): RenderPromptKind | "none" => layoutKinds[index] ?? "none";
+
+    const lineRows = highlighted.map((_, idx) => {
+      // Suggestion rows are already fitted to the terminal's cell width.
+      if (getPromptKind(idx) === "none" && idx < insertAt + suggestions.length) return 1;
+      const pLen = getPromptKind(idx) === "none" ? 0 :
+        getPromptKind(idx) === "main" ? this.promptLen : continuationLen;
+      return getWrappedLineLayout(highlighted[idx].replace(/\x1b\[[0-9;]*m/g, ""),
         safeColumns, pLen, this.displayWidth).rows;
     });
-    const inputRows = lineRows.reduce((sum, n) => sum + n, 0);
-    const prefixRows = lineRows.slice(0, cursorRow).reduce((sum, n) => sum + n, 0);
-    const terminalRow = prefixRows + caret.cursorRow;
-    this.suggestionStartRow = terminalRow + 1;
-    // Rows shared by input and suggestions occupy the same terminal space.
-    const totalRows = Math.max(inputRows, this.suggestionStartRow + suggestions.length);
+    const totalRows = lineRows.reduce((sum, n) => sum + n, 0) || 1;
+    const inputRows = lineRows.reduce((sum, n, index) =>
+      sum + (getPromptKind(index) === "none" ? 0 : n), 0);
+    this.suggestionStartRow = lineRows.slice(0, insertAt).reduce((sum, n) => sum + n, 0);
     const sameSuggestions = suggestions.length > 0 &&
       suggestions.length === this.lastSuggestions.length &&
       suggestions.every((line, index) => line === this.lastSuggestions[index]);
-    const repaintInputOnly = this.suggestionStartRow === inputRows &&
+    const repaintInputOnly = !split && insertAt === lines.length &&
       sameSuggestions && inputRows === this.lastInputRows &&
       totalRows === this.renderedLineCount;
     this.lastSuggestions = [...suggestions];
@@ -122,7 +161,7 @@ export class Renderer {
         if (row < inputRows - 1) this.write("\x1b[1B\r");
       }
       if (inputRows > 1) this.write(`\x1b[${inputRows - 1}A\r`);
-      highlighted.forEach((line, idx) => {
+      highlighted.slice(0, lines.length).forEach((line, idx) => {
         if (idx > 0) this.write("\r\n");
         const promptKind = getPromptKind(idx);
         const prompt = promptKind === "main"
@@ -132,6 +171,10 @@ export class Renderer {
               : `${ANSI.reset}${this.continuationPromptColor}${this.continuationPromptText}${ANSI.reset}`);
         this.write(prompt + line);
       });
+      const prefix = lineRows.slice(0, cursorRow).reduce((sum, n) => sum + n, 0);
+      const terminalRow = prefix + caret.cursorRow;
+      const delta = Math.max(0, inputRows - 1 - terminalRow);
+      if (delta > 0) this.write(`\x1b[${delta}A`);
       this.write(`\r\x1b[${caret.cursorColumn}G`);
       this.cursorRowFromTop = terminalRow;
       return;
@@ -151,25 +194,24 @@ export class Renderer {
     highlighted.forEach((line, idx) => {
       if (idx > 0) this.write("\r\n");
       const promptKind = getPromptKind(idx);
-      const prompt = promptKind === "main"
-        ? `${ANSI.reset}${this.promptColor}${this.promptText}${ANSI.reset}`
-        : (this.continuationPromptText === null
-            ? " ".repeat(continuationPad)
-            : `${ANSI.reset}${this.continuationPromptColor}${this.continuationPromptText}${ANSI.reset}`);
+      const prompt = promptKind === "none" ? "" :
+        promptKind === "main"
+          ? `${ANSI.reset}${this.promptColor}${this.promptText}${ANSI.reset}`
+          : (this.continuationPromptText === null
+              ? " ".repeat(continuationPad)
+              : `${ANSI.reset}${this.continuationPromptColor}${this.continuationPromptText}${ANSI.reset}`);
       this.write(prompt + line);
     });
 
-    const deltaUp = inputRows - 1 - terminalRow;
+    const prefixRows = lineRows.slice(0, cursorRow).reduce((sum, n) => sum + n, 0);
+    const terminalRow = prefixRows + caret.cursorRow;
+    const col = caret.cursorColumn;
+
+    const deltaUp = Math.max(0, totalRows - 1 - terminalRow);
     if (deltaUp > 0) {
       this.write(`\x1b[${deltaUp}A`);
     }
-    if (suggestions.length > 0) {
-      // The rows are already reserved. Paint only the panel cells over the
-      // original input, including any soft wraps below the caret.
-      for (const line of suggestions) this.write("\x1b[1B\r" + line);
-      this.write(`\x1b[${suggestions.length}A`);
-    }
-    this.write(`\r\x1b[${caret.cursorColumn}G`);
+    this.write(`\r\x1b[${col}G`);
 
     this.renderedLineCount = totalRows;
     this.cursorRowFromTop = terminalRow;
