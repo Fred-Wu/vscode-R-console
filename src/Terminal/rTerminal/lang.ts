@@ -22,7 +22,7 @@ import {
 import { ConsoleLspClient } from "../../Language/consoleLspClient";
 import { createGuardedBindingResolver } from "../../Language/completion/static/bindings";
 import { clearCompletionDiagnosticsScope, logConsoleCompletionDecision, noteConsoleCompletionContext } from "../../Language/completion/diagnostics/outputChannel";
-import { completionDecisionContext, type CompletionSuppressionReason } from "../../Language/completion/diagnostics/diagnostics";
+import { completionDecisionContext } from "../../Language/completion/diagnostics/diagnostics";
 import { VirtualRDocument } from "../../Language/consoleLspClient/virtualRDocument";
 import type { WorkspaceData } from "../../Runtime/VSCR";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
@@ -396,7 +396,11 @@ export class RTermLang {
         signal,
         isCurrent,
       }) };
-    const fallback = async (logUnresolved = true, runtimeReason?: CompletionSuppressionReason): Promise<CompletionEntries | undefined> => {
+    const fallback = async (inspection?: Extract<MemberInspectionResult,
+      { status: "missing" | "package" | "suppressed" }>): Promise<CompletionEntries | undefined> => {
+      const runtimeReason = inspection?.status === "suppressed" ? inspection.reason : undefined;
+      const packageName = inspection?.status === "package" ? inspection.packageName : undefined;
+      const logUnresolved = !inspection || inspection.status === "suppressed";
       const lsp = provider ?? await this.getCompletionProvider(false);
       if (!isCurrent()) return undefined;
       const doc = document ?? await this.getOrOpenCompletionDocument(inputText);
@@ -415,6 +419,7 @@ export class RTermLang {
         return pending;
       }
       const staticAccess: StaticCompletionAccess = { ...access,
+        ...(packageName && context.objectName ? { runtimePackage: { expression: context.objectName, packageName } } : {}),
         ...(runtimeReason && context.objectName ? { runtimeRefusal: { expression: context.objectName, reason: runtimeReason } } : {}) };
       const entries = await collectStaticFallbackEntries(context, doc, position, linesBefore, lsp, staticAccess);
       // Generic providers can decline ordinary literals and comments. That is
@@ -440,16 +445,18 @@ export class RTermLang {
       const result = await Promise.resolve(requester(context.objectName, context.operator ?? "$"))
         .catch(() => undefined);
       if (!isCurrent()) return undefined;
-      if (result?.status === "suppressed") return fallback(true, result.reason);
-      if (result?.status === "missing" || result?.status === "package") return fallback(false);
+      if (result?.status === "suppressed" || result?.status === "missing" || result?.status === "package") {
+        return fallback(result);
+      }
       return collectCompletionEntries(context, undefined, undefined, sessionData,
         linesBefore, recentEntries, undefined, () => Promise.resolve(result), inputText);
     }
     if (staticEnabled && context.kind === "bracket" && bracketInspection) {
       const result = await bracketInspection.catch(() => undefined);
       if (!isCurrent()) return undefined;
-      if (result?.status === "suppressed") return fallback(true, result.reason);
-      if (result?.status === "missing" || result?.status === "package") return fallback(false);
+      if (result?.status === "suppressed" || result?.status === "missing" || result?.status === "package") {
+        return fallback(result);
+      }
       bracketInspection = Promise.resolve(result);
     }
     if (!isCurrent()) return undefined;

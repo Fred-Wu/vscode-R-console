@@ -338,7 +338,7 @@ mod unix_host {
 
         let session_transport = session_transport_config().is_some();
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-package-owner"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }
@@ -1993,7 +1993,7 @@ mod unix_host {
             let mut state = SharedState::default();
             state.pending_commands.push_back(PendingCommand::MemberNames {
                 request_id: 42,
-                query: MemberQuery { root: "wide".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false },
+                query: MemberQuery { root: "wide".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false, package_owner: false },
                 queued_at: Instant::now() - super::MEMBER_REQUEST_TTL,
             });
             let (id, query) = take_next_member_request(&mut state).expect("queued request");
@@ -2006,7 +2006,7 @@ mod unix_host {
             let mut state = SharedState::default();
             state.pending_commands.push_back(PendingCommand::MemberNames {
                 request_id: 1,
-                query: MemberQuery { root: "obj".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false },
+                query: MemberQuery { root: "obj".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false, package_owner: false },
                 queued_at: Instant::now(),
             });
             assert_eq!(enqueue_parse_status(&mut state, 2, "1 + 1".into()), vec![1]);
@@ -2341,7 +2341,7 @@ mod windows_host {
             }
         })?;
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-package-owner"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }
@@ -4637,7 +4637,7 @@ mod windows_host {
             let mut state = SharedState::default();
             state.pending_commands.push_back(PendingCommand::MemberNames {
                 request_id: 42,
-                query: MemberQuery { root: "wide".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false },
+                query: MemberQuery { root: "wide".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false, package_owner: false },
                 queued_at: Instant::now() - super::MEMBER_REQUEST_TTL,
             });
             let (id, query) = take_next_member_request(&mut state).expect("queued request");
@@ -4654,7 +4654,7 @@ mod windows_host {
             let mut state = SharedState::default();
             state.pending_commands.push_back(PendingCommand::MemberNames {
                 request_id: 1,
-                query: MemberQuery { root: "obj".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false },
+                query: MemberQuery { root: "obj".into(), steps: vec![], target: Target::Dollar, utf8_byte_escapes: false, search_path: false, package_owner: false },
                 queued_at: Instant::now(),
             });
             assert_eq!(enqueue_parse_status(&mut state, 2, "1 + 1".into()), vec![1]);

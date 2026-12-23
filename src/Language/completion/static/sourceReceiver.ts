@@ -12,7 +12,7 @@ export function storedCompletionReceiver(
 ): { name: string; start: number; target: RuntimeFunctionSourceTarget } | undefined {
   const methodArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
-  if (!methodArguments && (!context.staticFallback || (context.kind !== "member" && context.kind !== "bracket"))) {
+  if (!methodArguments && context.kind !== "member" && context.kind !== "bracket") {
     return undefined;
   }
   const tokens = syntax.prefixTokens.filter(token =>

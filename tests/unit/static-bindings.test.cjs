@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
+const { createGuardedBindingResolver, unverifiedPackageDependencies } = loadSource('src/Language/completion/static/bindings.ts');
 const query = (name, lookup = 'function', extra = {}) => ({ name, lookup, ...extra });
 
 test('provider deadlines retain retryability and reject late candidates', async () => {
@@ -45,6 +45,44 @@ test('binding capability preserves lookup identity and caches only within one re
   source = 'function() list(beta=1)';
   assert.equal((await first.resolve(query('factory'))).source, a.source);
   assert.equal((await createGuardedBindingResolver(inspect).resolve(query('factory'))).source, source);
+});
+
+test('provider package dependencies can request only bounded identity checks', async () => {
+  const calls = [];
+  const resolver = createGuardedBindingResolver(async (name, target) => {
+    calls.push([name, target]);
+    return { status: 'package', packageName: 'verified' };
+  });
+  const api = { name: 'api', packageName: 'verified', callable: false };
+  const build = { ...api, name: 'build', callable: true };
+  for (const invalid of [false, {}, [null], [{ ...api, callable: 'source' }],
+    [{ ...api, draftImport: 'foo' }], Array(17).fill(api)]) {
+    assert.equal(await unverifiedPackageDependencies(resolver, invalid), undefined);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await unverifiedPackageDependencies(resolver, [api, build]), []);
+  assert.deepEqual(await unverifiedPackageDependencies(resolver, [{ ...api, packageName: 'other' }]), ['api']);
+  assert.deepEqual(calls, [['api', 'binding'], ['build', 'function-binding']]);
+  for (const live of [{ status: 'package' }, { status: 'opaque' }, { status: 'missing' },
+    { status: 'suppressed', reason: 'active-binding' }, undefined]) {
+    assert.deepEqual(await unverifiedPackageDependencies(createGuardedBindingResolver(() => live), [api]),
+      live ? ['api'] : undefined);
+  }
+});
+
+test('only a verified draft loader can supply a missing live dependency', async () => {
+  const api = { name: 'api', packageName: 'example', callable: false, draftImport: 'library' };
+  for (const [status, loader, expected] of [
+    ['missing', 'base', []], ['missing', 'other', ['api']], ['opaque', 'base', ['api']],
+    ['package', 'base', ['api']],
+  ]) {
+    const resolver = createGuardedBindingResolver((name, target) => {
+      if (name === 'api') return { status, packageName: 'other' };
+      assert.deepEqual([name, target], ['library', 'function-binding']);
+      return { status: 'package', packageName: loader };
+    });
+    assert.deepEqual(await unverifiedPackageDependencies(resolver, [api]), expected);
+  }
 });
 
 test('binding queries reject unsupported scopes and options without inspecting a namesake', async () => {
@@ -196,7 +234,7 @@ test('runtime-only providers cannot silently supply static completion', async ()
   assert.deepEqual(result.items, []);
 });
 
-test('settled binding snapshots survive the lookup deadline while new reads and cancelled reuse remain blocked', async () => {
+test('provider work between guarded reads does not consume the binding budget or bypass cancellation', async () => {
   const controller = new AbortController();
   const calls = [];
   const resolver = createGuardedBindingResolver(async name => {
@@ -205,10 +243,10 @@ test('settled binding snapshots survive the lookup deadline while new reads and 
   const first = await resolver.resolve(query('factory'));
   await new Promise(resolve => setTimeout(resolve, 25));
   assert.deepEqual(await resolver.resolve(query('factory')), first);
-  assert.equal((await resolver.resolve(query('another'))).reason, 'analysis-limit');
+  assert.equal((await resolver.resolve(query('another'))).status, 'source');
   controller.abort();
   assert.equal((await resolver.resolve(query('factory'))).reason, 'cancelled');
-  assert.deepEqual(calls, ['factory']);
+  assert.deepEqual(calls, ['factory', 'another']);
 });
 
 test('provider outcomes preserve evidence without publishing refused candidates or mutating provider lists', async () => {

@@ -42,11 +42,6 @@ export type CompletionDecision =
 
 const descriptions = {
   "executable-receiver": "Request completion includes an expression that cannot be inspected safely",
-  "active-binding": "Request completion could run a function automatically linked to this variable",
-  "deferred-binding": "Request completion could evaluate a deferred value",
-  "unsafe-dispatch": "Request completion could run a custom method",
-  "unsafe-altrep": "Request completion could run code to access this object's data",
-  "unsafe-environment": "Request completion could run code supplied by a custom data source",
   "runtime-unavailable": "The R session could not complete the inspection",
 } as const;
 
@@ -57,11 +52,11 @@ const actions = {
 } as const;
 
 const runtimeRefusals: Record<CompletionSuppressionReason, string> = {
-  "active-binding": descriptions["active-binding"],
-  "deferred-binding": descriptions["deferred-binding"],
-  "unsafe-dispatch": descriptions["unsafe-dispatch"],
-  "unsafe-altrep": descriptions["unsafe-altrep"],
-  "unsafe-environment": descriptions["unsafe-environment"],
+  "active-binding": "could run a function automatically linked to this variable",
+  "deferred-binding": "could evaluate a deferred value",
+  "unsafe-dispatch": "could run a custom method",
+  "unsafe-altrep": "could run code to access this object's data",
+  "unsafe-environment": "could run code supplied by a custom data source",
 };
 
 export function formatCompletionDecision(decision: CompletionDecision): string {
@@ -73,15 +68,15 @@ export function formatCompletionDecision(decision: CompletionDecision): string {
   }
   if (decision.kind === "StaticUnavailable") {
     const reason = staticCompletionUnavailableReason(decision.reason) ?? "no-receiver-members";
-    // Reuse the established runtime safety reason when that refusal prompted
-    // fallback. Otherwise report the native source-inference reason. Keep one
-    // reason and one consistent outcome; completion never executes user code.
+    // A refused live read and an inconclusive source analysis are separate outcomes.
     const inferFailed = ["receiver-unresolved", "unresolved-dispatch", "no-receiver-members", "method-arguments-unavailable"].includes(reason);
-    const description = inferFailed && decision.runtimeReason && Object.hasOwn(runtimeRefusals, decision.runtimeReason)
-      ? runtimeRefusals[decision.runtimeReason] : staticDescriptions[reason];
-    return `[Static Completion - Unavailable]: ${description}. No completion suggestions were returned.`;
+    const live = inferFailed && decision.runtimeReason && Object.hasOwn(runtimeRefusals, decision.runtimeReason)
+      ? ` Live inspection ${runtimeRefusals[decision.runtimeReason]}.` : "";
+    return `[Static Completion - Unavailable]: ${staticDescriptions[reason]}.${live} No completion suggestions were returned.`;
   }
-  return `[Runtime Completion - ${decision.kind}]: ${descriptions[decision.reason]}. ${actions[decision.kind]}.`;
+  const description = decision.kind === "Suppressed"
+    ? `Request completion ${runtimeRefusals[decision.reason]}` : descriptions[decision.reason];
+  return `[Runtime Completion - ${decision.kind}]: ${description}. ${actions[decision.kind]}.`;
 }
 
 export function completionDecisionContext(text: string, context?: CompletionContext): string {

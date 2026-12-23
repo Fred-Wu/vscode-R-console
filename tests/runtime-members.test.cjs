@@ -81,9 +81,8 @@ test("real embedded R completion inspects nested storage without running user co
     const lines = text.split("\n");
     const row = before.length - 1, col = before.at(-1).length;
     const context = completion.getStaticCompletionContext(lines[row], col, text.slice(0, cursor), text.slice(cursor));
-    const bindings = createGuardedBindingResolver(useStoredSource
-      ? (name, target) => inspect(name, [], target)
-      : async () => ({ status: 'missing' }));
+    const bindings = createGuardedBindingResolver((name, target) =>
+      useStoredSource || target === "function-binding" ? inspect(name, [], target) : { status: 'missing' });
     return completion.collectStaticFallbackEntries(context, {
       getText: () => text, uri: { toString: () => "r-console://real-lifecycle-test/console.R" },
     }, { line: row, character: col }, lines.slice(0, row), sourceClient, { bindings });
@@ -1093,12 +1092,13 @@ test("real embedded R completion inspects nested storage without running user co
 
 test("static routing preserves search-path identity, opaque callables and stored factory signatures", { timeout: 120000 }, async (t) => {
   const root = path.resolve(__dirname, "..");
+  const logs = [];
+  let currentPick;
   const vscode = { Position: class {
     constructor(line, character) {
       Object.assign(this, { line, character });
     }
-  }, CompletionItemKind: { Method: 1, Function: 2, Field: 4, Variable: 5, Property: 9, Text: 0, Snippet: 14 }, QuickPickItemKind: { Separator: -1 }, window: { createOutputChannel: () => ({ appendLine() {
-  }, dispose() {
+  }, CompletionItemKind: { Method: 1, Function: 2, Field: 4, Variable: 5, Property: 9, Text: 0, Snippet: 14 }, QuickPickItemKind: { Separator: -1 }, window: { createQuickPick: () => currentPick, createOutputChannel: () => ({ appendLine(line) { logs.push(line); }, dispose() {
   } }) } };
   const completion = loadSource("src/Language/completion.ts", { vscode });
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", { vscode, "../../Language/consoleLspClient": { ConsoleLspClient: class {
@@ -1150,17 +1150,26 @@ test("static routing preserves search-path identity, opaque callables and stored
     const q = completion.parseRuntimeMemberQuery(expression, target);
     return q ? backend.inspectMemberNames(session, q) : void 0;
   };
-  const library = path.join(cwd, 'library'), pkg = path.join(cwd, 'rconsolebindingtest');
+  const library = path.join(cwd, 'library');
   fs.mkdirSync(library);
-  fs.mkdirSync(path.join(pkg, 'R'), { recursive: true });
-  fs.writeFileSync(path.join(pkg, 'DESCRIPTION'), [
-    'Package: rconsolebindingtest', 'Version: 1.0', 'Title: Binding Inspection Test',
-    'Description: A test package.', 'Author: Test', 'Maintainer: Test <test@example.org>', 'License: MIT', '',
-  ].join('\n'));
-  fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(api)\n');
-  fs.writeFileSync(path.join(pkg, 'R', 'api.R'), 'api <- list(scan = function(path) NULL)\n');
-  execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
-    { stdio: 'pipe', timeout: 30000 });
+  const install = (name, exports, body) => {
+    const pkg = path.join(cwd, name);
+    fs.mkdirSync(path.join(pkg, 'R'), { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'DESCRIPTION'), [
+      'Package: ' + name, 'Version: 1.0', 'Title: Binding Inspection Test',
+      'Description: A test package.', 'Author: Test', 'Maintainer: Test <test@example.org>', 'License: MIT', '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(' + exports + ')\n');
+    fs.writeFileSync(path.join(pkg, 'R', 'api.R'), body);
+    execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
+      { stdio: 'pipe', timeout: 30000 });
+  };
+  install('rconsolebindingtest', 'api, catalog, build_item',
+    'build_item <- function() list(run = function(resource) NULL)\n' +
+    'api <- list(scan = function(path) NULL, build = function() list(run = function(input) NULL, fields = list(id = 1)))\n' +
+    'catalog <- structure(list(scan = function(path) NULL, options = list(delimiter = ",")), class = "review_catalog")\n');
+  install('rconsolebindingother', 'catalog',
+    'catalog <- structure(list(scan = function(otherarg) NULL, options = list(otherfield = 1)), class = "review_catalog")\n');
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     libraries: [library], requestRuntimeFunctionArguments: (e) => inspect(e, "arguments"),
   });
@@ -1171,18 +1180,31 @@ test("static routing preserves search-path identity, opaque callables and stored
     return { ...outcome, completion: r && { ...r, items: r.items.map(x => ({ ...x, kind: x.kind - 1 })) } };
   } });
   lang.getOrOpenCompletionDocument = async (text) => ({ getText: () => text, uri: client.inputDocument.uri });
-  const complete = async (text) => {
+  const complete = async (text, quickPick = false) => {
     const lines = text.split("\n"), input = { text, lines, currentLine: lines.at(-1), cursorRow: lines.length - 1, cursorCol: lines.at(-1).length, textBeforeCursor: text };
+    const options = { input, getCurrentInput: () => input, getWorkspaceData: () => void 0, applyCompletion() {} };
     let entries = [];
-    await lang.handleAutocomplete({ input, getCurrentInput: () => input, getWorkspaceData: () => void 0, applyCompletion() {
-    }, onInlineEntries: (e) => {
-      entries = e;
-    } });
+    if (quickPick) {
+      let hide;
+      currentPick = { items: [], value: "", activeItems: [], selectedItems: [],
+        onDidChangeValue() {}, onDidAccept() {}, onDidHide(fn) { hide = fn; },
+        show() {}, hide() { hide?.(); }, dispose() {} };
+      const showing = lang.handleAutocomplete({ ...options, force: true });
+      try {
+        await until(() => currentPick.items.some(item => "insertText" in item), "Quick Pick for " + text);
+        entries = currentPick.items;
+      } finally {
+        currentPick.hide();
+        await showing;
+      }
+    } else {
+      await lang.handleAutocomplete({ ...options, onInlineEntries: items => { entries = items; } });
+    }
     return entries.filter((x) => "insertText" in x).map((x) => ({ label: x.label, insert: x.insertText }));
   };
   // Routing is under test here, not the separate R language server's cold
   // start. Startup and native package indexing can exceed a single static
-  // completion request's 10-second budget on slower macOS runners.
+  // completion request on slower macOS runners.
   await client.start();
   const expectPackageMember = async (input, expected) => {
     // Allow a fresh request after the full 20-second provider deadline.
@@ -1198,10 +1220,16 @@ test("static routing preserves search-path identity, opaque callables and stored
   };
   await submit("review_hits <- 0L");
   assert.equal(backend.hasCapability(session, 'member-inspection-search-path'), true);
-  assert.deepEqual(await inspect('iris', '$'), { status: 'package' }, 'lazy package datasets remain unforced');
-  assert.deepEqual(await inspect('data.frame', 'source'), { status: 'package' });
+  assert.equal(backend.hasCapability(session, 'member-inspection-package-owner'), true);
+  await submit('data.frame <- 42');
+  const identity = target => backend.inspectMemberNames(session, { root: 'data.frame', steps: [], target });
+  assert.deepEqual(await identity('binding'), { status: 'opaque' });
+  assert.deepEqual(await identity('function-binding'), { status: 'package', packageName: 'base' });
+  await submit('rm(data.frame)');
+  assert.deepEqual(await inspect('iris', '$'), { status: 'package', packageName: 'datasets' }, 'lazy package datasets remain unforced');
+  assert.deepEqual(await inspect('data.frame', 'source'), { status: 'package', packageName: 'base' });
   await expectPackageMember('iris$', 'Sepal.Length');
-  assert.deepEqual(await inspect('iris', 'binding'), { status: 'package' });
+  assert.deepEqual(await inspect('iris', 'binding'), { status: 'package', packageName: 'datasets' });
   await expectPackageMember('iris[1,,drop=FALSE]$', 'Sepal.Length');
   assert.deepEqual((await complete('data.frame(fake=1)$')).map(x => x.insert), ['fake']);
   for (const name of ['review_attached', 'package:datasets']) {
@@ -1245,15 +1273,151 @@ test("static routing preserves search-path identity, opaque callables and stored
   }
   await submit('stopifnot(review_hits == 0L); rm(iris, computed_index)');
 
-  await submit(`library(rconsolebindingtest, lib.loc=${JSON.stringify(library.replaceAll('\\', '/'))})`);
-  await client.syncSessionState({ attachedPackages: ['rconsolebindingtest', 'stats', 'graphics', 'grDevices', 'utils', 'datasets', 'methods', 'base'] });
-  assert.deepEqual(await inspect('api$scan', 'arguments'), { status: 'package' });
-  const deadline = Date.now() + 15000;
-  while (!(await complete('rconsolebindingtest::api$scan(')).some(x => x.insert === 'path = ')) {
-    assert.ok(Date.now() < deadline, 'installed fixture metadata is available');
-    await delay(50);
+  // The draft can introduce a package before it is attached in live R.
+  // Load its catalog through explicit namespace completion first.
+  const imported = 'library(rconsolebindingtest)\nobj <- api$build()\nobj$fields$';
+  await expectPackageMember('rconsolebindingtest::api$build()$fields$', 'id');
+  assert.deepEqual(await inspect('api', 'binding'), { status: 'missing' });
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete(imported, picker)).map(x => x.insert), ['id']);
   }
+  await submit('api <- list()');
+  assert.deepEqual(await complete(imported), []);
+  await submit('rm(api)');
+
+  await submit(`library(rconsolebindingtest, lib.loc=${JSON.stringify(library.replaceAll('\\', '/'))})`);
+  const attachedPackages = ['rconsolebindingtest', 'stats', 'graphics', 'grDevices', 'utils', 'datasets', 'methods', 'base'];
+  await client.syncSessionState({ attachedPackages });
+  assert.deepEqual(await inspect('api$scan', 'arguments'), { status: 'package', packageName: 'rconsolebindingtest' });
+  await expectPackageMember('rconsolebindingtest::api$scan(', 'path = ');
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['path = ']);
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('api$build()$run(', picker)).map(x => x.insert), ['input = ']);
+  }
+  // Once the export is materialized, native traversal stops at the custom
+  // accessor. Its verified package identity still permits static completion.
+  await submit('invisible(catalog); `$.review_catalog` <- function(x, name) { review_hits <<- review_hits+1L; unclass(x)[[name]] }');
+  assert.deepEqual(await inspect('catalog', 'binding'), { status: 'package', packageName: 'rconsolebindingtest' });
+  assert.deepEqual(await inspect('catalog$options', '$'), { status: 'suppressed', reason: 'unsafe-dispatch' });
+  assert.deepEqual(await inspect('catalog$scan', 'arguments'), { status: 'suppressed', reason: 'unsafe-dispatch' });
+  assert.deepEqual((await complete('rconsolebindingtest::catalog$scan(')).map(x => x.insert), ['path = ']);
+  assert.deepEqual((await complete('rconsolebindingtest::catalog$options$')).map(x => x.insert), ['delimiter']);
+  assert.deepEqual((await complete('catalog$options$')).map(x => x.insert), ['delimiter']);
+  assert.deepEqual((await complete('catalog$scan(')).map(x => x.insert), ['path = ']);
+  logs.length = 0;
+  assert.deepEqual(await complete('catalog$missing('), []);
+  assert.ok(logs.some(line => line.includes("could run a custom method")), logs.join("\n"));
+  // The language server sees a full package list. R attaches only selected exports.
+  await submit(`library(rconsolebindingother, exclude="catalog", lib.loc=${JSON.stringify(library.replaceAll('\\', '/'))})`);
+  await client.syncSessionState({ attachedPackages: ['rconsolebindingother', ...attachedPackages] });
+  await expectPackageMember('rconsolebindingother::catalog$scan(', 'otherarg = ');
+  assert.deepEqual(await inspect('catalog', 'binding'), { status: 'package', packageName: 'rconsolebindingtest' });
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('catalog$options$', picker)).map(x => x.insert), ['delimiter']);
+    assert.deepEqual((await complete('catalog$scan(', picker)).map(x => x.insert), ['path = ']);
+  }
+  assert.deepEqual(await complete('catalog <- unknown_factory()\ncatalog$scan('), []);
+  await submit('detach("package:rconsolebindingother")');
+  await client.syncSessionState({ attachedPackages });
+
+  await submit('built <- structure(list(), class="review_catalog")');
+  // Only the requested member must survive removal of a masked package
+  // assumption. Check both missing and refused roots, including aliases.
+  const intrinsic = 'obj <- head(list(id=1))\nobj$';
+  assert.deepEqual((await complete(intrinsic)).map(item => item.insert), ['id']);
+  await submit('head <- function(...) { review_hits <<- review_hits+1L; list(local=1) }');
+  assert.deepEqual(await complete(intrinsic), []);
+  await submit('rm(head)');
+  // Each level shares one earlier definition. Expanding every path would
+  // exhaust the dependency budget before reaching the last reference.
+  const shared = ['x0 <- list(id=1)'];
+  for (let i = 1; i <= 7; i++) shared.push(`x${i} <- list(left=x${i - 1}, right=x${i - 1})`);
+  const sharedQuery = [...shared, 'x7$'].join('\n');
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete(sharedQuery, picker)).map(item => item.insert), ['left', 'right']);
+  }
+  // A second definition of the same name must still check its own dependencies.
+  const redefined = 'part <- list(own=1)\nfirst <- part\npart <- list(tbl=iris)\n' +
+    'out <- list(old=first, current=part)\nout$current$tbl$';
+  assert.ok((await complete(redefined)).some(item => item.insert === 'Sepal.Length'));
+  const inlineReceiver = 'list(tbl=iris)$tbl$';
+  const localWrite = 'g <- function() { obj <- list(tbl=iris); obj$foo <- 12; obj$tbl$';
+  assert.ok((await complete(inlineReceiver)).some(item => item.insert === 'Sepal.Length'));
+  // Local field writes are inferable starting with languageserver 0.3.23.
+  const supportsWrite = (await complete('g <- function() { obj <- list(); obj$foo <- 12; obj$'))
+    .some(item => item.insert === 'foo');
+  if (supportsWrite) assert.ok((await complete(localWrite)).some(item => item.insert === 'Sepal.Length'));
+  await submit('iris <- list(local=1L)');
+  for (const query of [inlineReceiver, localWrite, redefined]) assert.deepEqual(await complete(query), [], query);
+  for (const picker of [false, true]) {
+    const independent = supportsWrite
+      ? 'g <- function() { obj <- list(tbl=iris); obj$foo <- list(own=1); obj$foo$'
+      : 'g <- function() { obj <- list(tbl=iris, foo=list(own=1)); obj$foo$';
+    assert.deepEqual((await complete(independent, picker)).map(item => item.insert), ['own']);
+  }
+  for (const root of ['obj', 'built']) {
+    for (const picker of [false, true]) {
+      for (const [definition, query, expected] of [
+        ['list(data=iris, run=function(limit) NULL)', '$run(', 'limit = '],
+        ['list(run=function(limit) iris)', '$run(', 'limit = '],
+        ['list(data=iris, summary=list(count=2))', '$summary$', 'count'],
+        ['list(run=function(limit) NULL, other=function() iris)', '$run(', 'limit = '],
+      ]) {
+        const input = root + ' <- ' + definition + '\n' + root + query;
+        assert.deepEqual((await complete(input, picker)).map(x => x.insert), [expected], input);
+      }
+    }
+    for (const definition of [
+      root + ' <- list(tbl=iris)\n' + root + '$foo <- 1',
+      root + ' <- list(tbl=iris)\n' + root + '$foo <- 1\n' + root + '[["bar"]] <- 2',
+      'make <- function(x=iris) list(tbl=x)\n' + root + ' <- make()',
+      'alias <- iris\nmake <- function(x=alias) list(tbl=x)\n' + root + ' <- make()',
+    ]) assert.deepEqual(await complete(definition + '\n' + root + '$tbl$'), [], definition);
+    const explicit = 'make <- function(x=iris) list(tbl=x)\n' + root + ' <- make(list(own=1))\n' + root + '$tbl$';
+    assert.deepEqual((await complete(explicit)).map(x => x.insert), ['own']);
+  }
+  await submit('rm(iris)');
+  const draft = 'alias <- api\nbuilt <- alias$build()\n';
+  const run = 'built$run(', fields = 'built$fields$';
+  const defaults = 'make <- function(x=api) x$build()\nbuilt <- make()\n';
+  const writes = 'built <- api$build()\nbuilt$extra <- 1\n';
+  assert.deepEqual((await complete(defaults + run)).map(x => x.insert), ['input = ']);
+  assert.deepEqual((await complete(defaults + fields)).map(x => x.insert), ['id']);
+  assert.deepEqual((await complete(draft + run)).map(x => x.insert), ['input = ']);
+  assert.deepEqual((await complete(draft + fields)).map(x => x.insert), ['id']);
+  for (const setup of [
+    'api <- list(build = function() list(run = function(local) NULL))',
+    'makeActiveBinding("api", function() { review_hits <<- review_hits+1L; list() }, .GlobalEnv)',
+    'delayedAssign("api", { review_hits <<- review_hits+1L; list() })',
+  ]) {
+    await submit(setup);
+    assert.deepEqual(await complete(draft + run), [], setup);
+    assert.deepEqual(await complete(draft + fields), [], setup);
+    for (const prefix of [defaults, writes]) {
+      assert.deepEqual(await complete(prefix + run), [], setup + ': ' + prefix + run);
+      assert.deepEqual(await complete(prefix + fields), [], setup + ': ' + prefix + fields);
+    }
+    const expressions = await complete('input_local <- 1\n' + draft + run + 'inp');
+    assert.ok(expressions.some(x => x.insert === 'input_local'), setup);
+    assert.ok(!expressions.some(x => x.insert === 'input = '), setup);
+    assert.deepEqual((await complete('built <- rconsolebindingtest::api$build()\n' + run)).map(x => x.insert), ['input = ']);
+    assert.deepEqual((await complete('api <- list(build=function() list(fields=list(local=1)))\n' + draft + fields))
+      .map(x => x.insert), ['local']);
+    await submit('rm(api)');
+  }
+  const namedCall = 'library(rconsolebindingtest)\nbuilt <- build_item()\n' + run;
+  assert.deepEqual((await complete(namedCall)).map(x => x.insert), ['resource = ']);
+  await submit('build_item <- 1');
+  assert.deepEqual((await complete(namedCall)).map(x => x.insert), ['resource = ']);
+  await submit('build_item <- function() { review_hits <<- review_hits+1L; list() }');
+  assert.deepEqual(await complete(namedCall), []);
+  await submit('rm(build_item, built)');
+  await submit('catalog <- structure(list(), class="review_catalog")');
+  assert.deepEqual(await complete('catalog$options$'), []);
+  assert.deepEqual(await complete('catalog$scan('), []);
+  assert.deepEqual((await complete('catalog <- list(scan=function(draft) NULL)\ncatalog$scan(')).map(x => x.insert), ['draft = ']);
+  await submit('stopifnot(review_hits == 0L); rm(catalog, `$.review_catalog`)');
+
   for (const setup of [
     'api <- list(scan = base::sum)',
     'api <- list(scan = 1)',
@@ -1297,6 +1461,10 @@ test("static routing preserves search-path identity, opaque callables and stored
   await submit("make_data <- function() list(method=function(beta) NULL)");
   assert.deepEqual((await complete("make_data()$method(")).map((x) => x.insert), ["beta = "]);
   assert.deepEqual((await complete("make_data <- function() list(method=function(draft) NULL)\nmake_data()$method(")).map((x) => x.insert), ["draft = "]);
+  await submit('data.frame <- function(...) { review_hits <<- review_hits+1L; list(actual=1) }');
+  assert.deepEqual(await complete('obj <- list(res=data.frame(fake=1))\nobj$res$'), []);
+  assert.deepEqual(await complete('make <- function(x=data.frame(fake=1)) list(tbl=x)\nobj <- make()\nobj$tbl$'), []);
+  await submit('rm(data.frame)');
   await submit(' { stopifnot(review_hits == 0L); cat("STATIC_ROUTING_SAFE\\n") }');
   assert.ok(output.includes("STATIC_ROUTING_SAFE\r\n") || output.includes("STATIC_ROUTING_SAFE\n"));
 });

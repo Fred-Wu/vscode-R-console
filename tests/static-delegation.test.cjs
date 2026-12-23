@@ -62,13 +62,11 @@ test('opaque live bindings require positive native source evidence', () => {
   const result = runRJson(setup + String.raw`
     out <- lapply(inputs, function(code) {
       f <- fixture(code)
-      position <- f$document$to_lsp_position(f$point$row, f$point$col)
-      console_source_overrides_opaque('f', f$uri, f$workspace, f$document, position)
+      console_source_overrides_opaque(console_source_binding("f", f$uri, f$workspace, f$document, f$point))
     })
     f <- fixture('f <- function(alpha) NULL; f(|CURSOR|)')
-    position <- f$document$to_lsp_position(f$point$row, f$point$col)
     f$document$version <- f$document$version + 1L
-    stale <- console_source_overrides_opaque('f', f$uri, f$workspace, f$document, position)
+    stale <- console_source_overrides_opaque(console_source_binding("f", f$uri, f$workspace, f$document, f$point))
     cat(jsonlite::toJSON(list(overrides = out, stale = stale), auto_unbox = TRUE))
   `, [
     'f(|CURSOR|)',

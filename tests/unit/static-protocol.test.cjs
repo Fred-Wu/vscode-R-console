@@ -69,7 +69,7 @@ test('protocol syntax uses the projected cursor for matching and parameter ident
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const position = { line: 0, character: cursor };
-    const document = { getText: () => text, offsetAt: p => p.character };
+    const document = { getText: () => text, offsetAt: p => p.character, positionAt: character => ({ line: 0, character }) };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos) => ({ position: pos }) } };
     const before = tokenizations;
     const params = createCompletionParams(client, document, position, {}, true);
@@ -133,5 +133,21 @@ test('opaque projected receivers share cursor tokens and retain their projected 
     assert.equal(params.rConsoleOpaqueFunction, 'factory');
     assert.deepEqual(params.rConsoleOpaqueFunctionPosition, { line: 0, character: prefix.length });
     assert.equal(scans.filter(code => code === fragment).length, 1, marked);
+  }
+});
+
+test('refused stored receivers check source scope at the root token, including inside quoted keys', () => {
+  const { createCompletionParams } = loadSource('src/Language/completion/sources/protocol.ts');
+  const client = { code2ProtocolConverter: { asCompletionParams: (_doc, position) => ({ position }) } };
+  for (const marked of ['│obj$inner$na', '│obj$inner[["na', '│`obj`[["inner"]][["na', 'list(│obj$inner[["na']) {
+    const prefix = 'obj <- list(inner = list(name = 1)); ';
+    const text = prefix + marked.replace('│', '');
+    const document = { getText: () => text, offsetAt: p => p.character,
+      positionAt: character => ({ line: 0, character }) };
+    const position = document.positionAt(text.length);
+    const params = createCompletionParams(client, document, position, {}, true, { name: 'obj', opaqueReceiver: true });
+    assert.equal(params.position, position);
+    assert.equal(params.rConsoleOpaqueFunction, 'obj');
+    assert.deepEqual(params.rConsoleOpaqueFunctionPosition, document.positionAt(prefix.length + marked.indexOf('│')), marked);
   }
 });

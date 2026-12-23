@@ -6,7 +6,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { createConsoleLsp, isPackage, waitFor, waitForVerifiedInventory } = require("./helpers/console-lsp.cjs");
 const loadSource = require("./helpers/load-source.cjs");
-const { staticFixtureAccess, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
+const { staticFixtureAccess, staticFixtureBinding, staticFixtureProvider, completeStatic } = require("./helpers/static-completion.cjs");
 
 test("real R receives the full query once and completes only consecutive matches", { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
@@ -218,6 +218,11 @@ test("installed package chain signatures also supply arguments without running t
     vscode: { CompletionItemKind: { Method: 1, Function: 2, Field: 4, Variable: 5, Text: 0 } },
   });
   let staticMode = true;
+  // Mirror the live search path separately from the server's package catalog.
+  // Only the api root can be inspected for a call chain.
+  let apiBinding = { status: 'package', packageName: pkg };
+  const binding = (name, target) => name === 'api' && target === 'binding'
+    ? apiBinding : staticFixtureBinding(name, target);
   const collect = async marked => {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const before = text.slice(0, cursor), lines = text.split('\n'), row = before.split('\n').length - 1;
@@ -229,7 +234,7 @@ test("installed package chain signatures also supply arguments without running t
           const response = await client.provideCompletionItems(...args);
           return { ...response, items: response.items.map(item => ({ ...item, kind: item.kind - 1 })) };
         },
-      }, undefined, undefined, undefined, staticMode ? 'static' : 'runtime', staticFixtureAccess());
+      }, undefined, undefined, undefined, staticMode ? 'static' : 'runtime', staticFixtureAccess(binding));
     assert.equal(fs.existsSync(marker), false, 'completion must not execute constructors or methods');
     return result;
   };
@@ -262,7 +267,11 @@ test("installed package chain signatures also supply arguments without running t
     'function(api) api$scan()$collect(│)']) {
     assert.deepEqual((await collect(marked)).filter(item => item.role === 'argument'), [], marked);
   }
+  apiBinding = { status: 'opaque' };
+  assert.deepEqual((await collect('api$scan()$collect(│)')).filter(item => item.role === 'argument'), [],
+    'a masked root cannot borrow the attached package signature');
   await client.syncSessionState({ attachedPackages: [] });
+  apiBinding = { status: 'missing' };
   assert.deepEqual((await collect('api$scan()$collect(│)')).filter(item => item.role === 'argument'), [],
     'preparation must not retain members of a detached package');
   staticMode = false;
@@ -273,6 +282,7 @@ test("installed package chain signatures also supply arguments without running t
   await client.syncSessionState({ attachedPackages: [pkg] });
   staticMode = true;
   client.setStaticAnalysis(staticMode);
+  apiBinding = { status: 'opaque' };
   inspection = { status: 'arguments', names: ['live_arg'] };
   assert.deepEqual((await collect('api$scan(│)')).filter(item => item.role === 'argument')
     .map(item => item.label), ['live_arg'], 'live global shadows attached package catalog');

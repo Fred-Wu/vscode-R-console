@@ -51,12 +51,12 @@ impl Native {
         let root = match self.root_binding(query)? {
             RootBinding::Missing => return Ok(Inspection::Available(Members::missing())),
             RootBinding::NotCallable => return Ok(Inspection::NotCallable),
-            RootBinding::Package(raw) => {
+            RootBinding::Package(raw, owner) => {
                 if value_lookup && !self.cached_value(raw).is_some_and(|value|
                     matches!((self.type_of)(value), CLOSURE | SPECIAL | BUILTIN)) {
                     return Ok(Inspection::Opaque);
                 }
-                return Ok(Inspection::PackageBinding);
+                return Ok(Inspection::PackageBinding(query.package_owner.then_some(owner)));
             }
             RootBinding::Stored(value) => value,
         };
