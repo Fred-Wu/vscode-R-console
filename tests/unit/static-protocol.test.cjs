@@ -62,7 +62,6 @@ test('protocol syntax uses the projected cursor for matching and parameter ident
     '../../syntax/lexer': { ...lexer, tokenize: (...args) => { tokenizations++; return lexer.tokenize(...args); } },
   });
   for (const [marked, expected] of [
-    ['x <- api$build(); x$│', { rConsoleDraftReceiver: { name: 'x', position: { line: 0, character: 18 } } }],
     ['factory()[[1]] |> target(│)', { rConsoleCall: 'target', rConsoleArgumentTags: ['', null] }],
     ['target(df[, col│])', { rConsoleDataObject: 'df', rConsoleSubscriptOperator: '[', rConsoleSubscriptTags: ['', null] }],
     ['target(df[1]) |> fo│obar()', { rConsoleEmptyPipe: undefined, rConsolePrefix: undefined }],

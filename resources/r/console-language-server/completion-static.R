@@ -1,5 +1,5 @@
 # Static semantics belong to languageserver. This adapter reads its recovered
-# scope and inferred values; it never walks assignment syntax or evaluates code.
+# syntax, binding history and inferred values without evaluating source.
 # Unknown source bindings remain opaque, including when native analysis is absent.
 console_native_formals <- function(symbol, index) {
     if ("formals" %in% names(symbol))
@@ -70,35 +70,44 @@ console_draft_import <- function(owner, at, index, document, workspace) {
 # Collect possible package reads in the recovered receiver definition. The
 # provider determines which ones matter by inferring again with any conflicting
 # names shadowed. This also covers aliases, unused defaults and nested closures.
-console_draft_dependencies <- function(name, index, bindings, document, workspace) {
+console_draft_dependencies <- function(uri, workspace, document, point, method = FALSE) {
+    # Native recovery retains inline arguments and the earlier statements
+    # used to materialize local fields. Read its index without inferring the
+    # receiver again.
+    data <- document$parse_data$member_data
+    if (is.null(data)) return(FALSE)
+    if (method) {
+        location <- languageserver:::member_call_location(document, point)
+        point <- location$point
+        cursor <- location$cursor
+    } else cursor <- languageserver:::member_cursor(document, point)
+    if (is.null(cursor)) return(FALSE)
+    recovered <- languageserver:::member_recover_scope(document, point, cursor, data)
+    if (!length(recovered$parsed)) return(FALSE)
+    position <- c(point$row, point$col)
+    index <- languageserver:::member_context_index(workspace, uri, document, position, recovered$parsed)
     dependencies <- list()
     provider <- asNamespace("languageserver")
     history_at <- get0("member_history_at", provider, inherits = FALSE)
     attached_root <- get0("member_attached_root", provider, inherits = FALSE)
     remaining <- 512L
-    visit <- function(expr, env, callable = FALSE, depth = 0L) {
+    visit <- function(expr, at, locals = character(), callable = FALSE, depth = 0L) {
         remaining <<- remaining - 1L
         if (remaining < 0L || depth > 48L) return(FALSE)
         if (is.symbol(expr)) {
             key <- as.character(expr)
-            if (!nzchar(key)) return(TRUE)
-            binding <- env[[key]]
-            if (!is.null(binding)) {
-                if (is.null(binding$binding_expr)) return(TRUE)
-                return(visit(binding$binding_expr, binding$binding_env, depth = depth + 1L))
-            }
-            at <- env$.__member_position__
+            if (!nzchar(key) || key %in% locals) return(TRUE)
             history <- index$document_bindings[[key]]
             if (length(history)) {
                 # Providers with reference aliases can record writes through
                 # another name. Use their merged history at the read position.
-                if (!is.null(history_at) && !is.null(at)) history <- history_at(history, at)
-                i <- if (is.null(at)) length(history) else languageserver:::member_history_position(history, at)
+                if (!is.null(history_at)) history <- history_at(history, at)
+                i <- languageserver:::member_history_position(history, at)
                 # Each field write augments the preceding value. Follow the
                 # writes back to the last complete definition at this read.
                 while (i > 0L) {
                     entry <- history[[i]]
-                    if (!visit(entry$expr, list(.__member_position__ = entry$start), depth = depth + 1L))
+                    if (!visit(entry$expr, entry$start, depth = depth + 1L))
                         return(FALSE)
                     if (is.null(entry$first_write)) return(TRUE)
                     at <- entry$start
@@ -108,8 +117,11 @@ console_draft_dependencies <- function(name, index, bindings, document, workspac
             root <- if (is.null(attached_root)) index$attached_roots[[key]] else attached_root(index, key, at)
             owner <- if (length(root$member_package)) root$member_package else root$metadata
             # Native constructors can be inferred without a namespace snapshot.
-            if (is.null(owner) && key %in% languageserver:::member_base_intrinsics &&
-                exists(key, baseenv(), inherits = FALSE)) owner <- "base"
+            if (is.null(owner) && key %in% languageserver:::member_base_intrinsics) {
+                if (exists(key, baseenv(), inherits = FALSE)) owner <- "base"
+                else if (key %in% getNamespaceExports("utils")) owner <- "utils"
+                else return(FALSE)
+            }
             if (is.null(owner)) return(TRUE)
             id <- paste0(if (callable) "f" else "v", key)
             dependency <- list(name = key, packageName = owner, callable = callable)
@@ -121,26 +133,42 @@ console_draft_dependencies <- function(name, index, bindings, document, workspac
         if (!is.call(expr)) return(TRUE)
         op <- if (is.symbol(expr[[1L]])) as.character(expr[[1L]]) else ""
         if (op %in% c("::", ":::", "quote", "expression")) return(TRUE)
-        if (op %in% c("$", "@")) return(visit(expr[[2L]], env, depth = depth + 1L))
+        if (op %in% c("$", "@")) return(visit(expr[[2L]], at, locals, depth = depth + 1L))
+        if (op == "{") {
+            if (length(expr) - 1L > remaining) return(FALSE)
+            # The provider distinguishes complete local redefinitions from
+            # writes through a field. Only a complete assignment introduces
+            # a new local after its right-hand side has been read.
+            assigned <- languageserver:::member_scope_index(expr)$assigned
+            for (i in seq_along(assigned)) {
+                child <- expr[[i + 1L]]
+                local <- assigned[[i]]
+                if (nzchar(local)) child <- child[[3L]]
+                if (!visit(child, at, locals, depth = depth + 1L)) return(FALSE)
+                if (nzchar(local)) locals <- union(locals, local)
+            }
+            return(TRUE)
+        }
         if (op == "function") {
             formals <- expr[[2L]]
-            for (formal in names(formals)) env[[formal]] <- list()
+            locals <- union(locals, names(formals))
             for (i in seq_along(formals)) {
-                if (!visit(formals[[i]], env, depth = depth + 1L)) return(FALSE)
+                if (!visit(formals[[i]], at, locals, depth = depth + 1L)) return(FALSE)
             }
-            return(visit(expr[[3L]], env, depth = depth + 1L))
+            return(visit(expr[[3L]], at, locals, depth = depth + 1L))
         }
         for (i in seq_along(expr)) {
-            if (!visit(expr[[i]], env, i == 1L, depth + 1L)) return(FALSE)
+            if (!visit(expr[[i]], at, locals, i == 1L, depth + 1L)) return(FALSE)
         }
         TRUE
     }
-    if (!visit(as.name(name), bindings)) return(FALSE)
+    block <- as.call(c(list(as.name("{")), as.list(recovered$parsed)))
+    if (!visit(block, position)) return(FALSE)
     if (length(dependencies)) unname(dependencies)
 }
 
 console_source_binding <- function(name, uri, workspace, document, point, location = NULL,
-    inferred_member = FALSE, check_dependencies = inferred_member) {
+    inferred_member = FALSE) {
     if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) ||
         !exists("member_resolve_cursor", asNamespace("languageserver"), inherits = FALSE) ||
         !exists("member_infer", asNamespace("languageserver"), inherits = FALSE))
@@ -210,21 +238,17 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
             return(list(unknown = TRUE, source_binding = TRUE))
     }
     unknown <- console_binding_unknown(value, resolved$budget, inferred_member)
-    list(value = value, index = resolved$index, source_binding = TRUE, unknown = unknown,
-        dependencies = if (check_dependencies && !unknown)
-            console_draft_dependencies(name, resolved$index, bindings, document, workspace))
+    list(value = value, index = resolved$index, source_binding = TRUE, unknown = unknown)
 }
 
 console_call_binding <- function(document, point, name, uri, workspace,
-    inferred_member = FALSE, check_dependencies = FALSE) {
+    inferred_member = FALSE) {
     # Resolve a binding in the call site's lexical scope, including quoted
     # arguments. Native call detection owns the position and token boundaries.
     location <- if (exists("member_call_location", asNamespace("languageserver"), inherits = FALSE))
         languageserver:::member_call_location(document, point, symbols = TRUE)
-    # Both the native response and supplemental formals can depend on a
-    # package. An ordinary function lookup has no member receiver.
     console_source_binding(name, uri, workspace, document, point, location,
-        inferred_member = inferred_member, check_dependencies = check_dependencies)
+        inferred_member = inferred_member)
 }
 
 console_source_function <- function(document, point, name, uri, workspace) {

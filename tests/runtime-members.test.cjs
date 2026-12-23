@@ -1320,7 +1320,26 @@ test("static routing preserves search-path identity, opaque callables and stored
   await submit('built <- structure(list(), class="review_catalog")');
   // Only the requested member must survive removal of a masked package
   // assumption. Check both missing and refused roots, including aliases.
+  const intrinsic = 'obj <- head(list(id=1))\nobj$';
+  assert.deepEqual((await complete(intrinsic)).map(item => item.insert), ['id']);
+  await submit('head <- function(...) { review_hits <<- review_hits+1L; list(local=1) }');
+  assert.deepEqual(await complete(intrinsic), []);
+  await submit('rm(head)');
+  const inlineReceiver = 'list(tbl=iris)$tbl$';
+  const localWrite = 'g <- function() { obj <- list(tbl=iris); obj$foo <- 12; obj$tbl$';
+  assert.ok((await complete(inlineReceiver)).some(item => item.insert === 'Sepal.Length'));
+  // Local field writes are inferable starting with languageserver 0.3.23.
+  const supportsWrite = (await complete('g <- function() { obj <- list(); obj$foo <- 12; obj$'))
+    .some(item => item.insert === 'foo');
+  if (supportsWrite) assert.ok((await complete(localWrite)).some(item => item.insert === 'Sepal.Length'));
   await submit('iris <- list(local=1L)');
+  for (const query of [inlineReceiver, localWrite]) assert.deepEqual(await complete(query), [], query);
+  for (const picker of [false, true]) {
+    const independent = supportsWrite
+      ? 'g <- function() { obj <- list(tbl=iris); obj$foo <- list(own=1); obj$foo$'
+      : 'g <- function() { obj <- list(tbl=iris, foo=list(own=1)); obj$foo$';
+    assert.deepEqual((await complete(independent, picker)).map(item => item.insert), ['own']);
+  }
   for (const root of ['obj', 'built']) {
     for (const picker of [false, true]) {
       for (const [definition, query, expected] of [

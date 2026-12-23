@@ -91,14 +91,10 @@ console_supplement_completion <- function(reply, self, params) {
     native_signature <- if (native_arguments) console_native_signature(reply$result$items, uri) else NULL
     has_member_signature <- member_arguments && !is.null(native_signature)
     opaque <- !is.null(params$rConsoleOpaqueFunction)
-    receiver <- if (opaque) list(name = params$rConsoleOpaqueFunction,
-        position = params$rConsoleOpaqueFunctionPosition) else params$rConsoleDraftReceiver
-    if (static_analysis && !is.null(receiver) && is.list(receiver$position) &&
-        (opaque || has_members)) {
-        binding <- console_source_binding(receiver$name, uri, workspace, document,
-            document$from_lsp_position(receiver$position), inferred_member = has_members || has_member_signature)
-        reply$result$rConsoleDependencies <- binding$dependencies
-    } else binding <- NULL
+    binding <- if (static_analysis && opaque && is.list(params$rConsoleOpaqueFunctionPosition))
+        console_source_binding(params$rConsoleOpaqueFunction, uri, workspace, document,
+            document$from_lsp_position(params$rConsoleOpaqueFunctionPosition),
+            inferred_member = has_members || has_member_signature)
     if (static_analysis && opaque && !console_source_overrides_opaque(binding)) {
         reply$result$items <- list()
         reply$result$isIncomplete <- TRUE
@@ -110,6 +106,7 @@ console_supplement_completion <- function(reply, self, params) {
     # This uses its cached receiver and avoids probing stale live objects when
     # the current source defines an empty list or the prefix has no matches.
     if (static_analysis && has_members) {
+        reply$result$rConsoleDependencies <- console_draft_dependencies(uri, workspace, document, point)
         reply$result$rConsoleMemberResolved <- TRUE
     } else if (static_analysis && !length(reply$result$items)) {
         cursor <- if (exists("member_cursor", asNamespace("languageserver"), inherits = FALSE) &&
@@ -143,7 +140,7 @@ console_supplement_completion <- function(reply, self, params) {
     method_root <- if (member_call) console_call_root(params$rConsoleCall, include_calls = TRUE) else NULL
     source_root <- if (static_analysis && member_call && !is.null(method_root))
         console_call_binding(document, point, method_root, uri, workspace,
-            inferred_member = has_member_signature, check_dependencies = TRUE) else NULL
+            inferred_member = has_member_signature) else NULL
     runtime_method <- if (member_call) console_runtime_arguments(params) else NULL
     runtime_method_evidence <- member_call && (!is.null(runtime_method) ||
         isTRUE(params$rConsoleRuntimeArgumentsRefused))
@@ -209,8 +206,8 @@ console_supplement_completion <- function(reply, self, params) {
     if (!is.null(call) && !member_call && !native_arguments && is.null(source)) {
         signature <- console_package_signature(reply$result, call, document, point, uri, workspace)
     }
-    if (member_call && !is.null(signature) && !is.null(source_root$dependencies))
-        reply$result$rConsoleDependencies <- source_root$dependencies
+    if (source_method_root && !is.null(signature))
+        reply$result$rConsoleDependencies <- console_draft_dependencies(uri, workspace, document, point, method = TRUE)
     if (member_call || source_is_static) {
         reply$result$rConsoleArgumentsResolved <- !is.null(signature)
         reply$result$rConsoleStaticUnavailableReason <- if (is.null(signature))

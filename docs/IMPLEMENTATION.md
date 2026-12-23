@@ -850,8 +850,9 @@ package result. The adapter projects its qualified export ahead of the draft,
 preserving selective attachment and later lexical definitions. Earlier backends
 retain their original response format.
 
-The console checks possible package dependencies in the language server's
-recovered bindings, including aliases, field updates and function defaults.
+The console checks possible package dependencies in the expression the
+language server recovered at the cursor. This includes inline arguments,
+local field updates, earlier draft bindings, aliases and function defaults.
 It checks bare calls by function identity and other names by value identity.
 A definite earlier draft import can supply a missing live name when the package
 is unattached and the loader resolves to base. Explicit namespace references
