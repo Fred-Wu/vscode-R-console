@@ -30,6 +30,7 @@ import { ConsoleSyntax } from "../rendering/consoleSyntax";
 import { InputState } from "../input/inputState";
 import {
   buildSubmissionRenderPlan,
+  type DisplayPromptKind,
   getContinuationPromptLength,
 } from "../rendering/inputViewport";
 import {
@@ -1400,7 +1401,7 @@ function writeRuntimeSubmissionEcho(host: RuntimeHost, task: Submission): void {
   );
   const styledLines = host.syntax.highlightLines(plan.lines, plan.sourceLineMap);
   const promptKinds = [...plan.promptKinds];
-  if (task.initialPromptKind === "cont" && promptKinds.length > 0) {
+  if (task.initialPromptKind === "cont" && promptKinds[0] === "main") {
     promptKinds[0] = "cont";
   }
   writeRuntimeSubmissionLines(host, styledLines, promptKinds);
@@ -1410,22 +1411,15 @@ function writeRuntimeSubmissionEcho(host: RuntimeHost, task: Submission): void {
 function writeRuntimeSubmissionLines(
   host: RuntimeHost,
   styledLines: string[],
-  promptKinds: Array<"main" | "cont">
+  promptKinds: DisplayPromptKind[]
 ): void {
-  const continuationPad = 2;
+  const prompts = host.renderer.styledPrompts();
 
   styledLines.forEach((line, index) => {
     if (index > 0) {
       host.writeEmitter.fire("\r\n");
     }
-    const promptKind = promptKinds[index] ?? (index === 0 ? "main" : "cont");
-    const prompt =
-      promptKind === "main"
-        ? `${ANSI.reset}${host.renderer.promptColor}${host.renderer.promptText}${ANSI.reset}`
-        : (host.renderer.continuationPromptText === null
-            ? " ".repeat(continuationPad)
-            : `${ANSI.reset}${host.renderer.continuationPromptColor}${host.renderer.continuationPromptText}${ANSI.reset}`);
-    host.writeEmitter.fire(prompt + line);
+    host.writeEmitter.fire(prompts[promptKinds[index]] + line);
   });
 
   host.writeEmitter.fire("\r\n");

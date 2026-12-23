@@ -1,5 +1,10 @@
 import { ANSI } from "./ansi";
-import { getWrappedLineLayout, type DisplayRenderPlan, type WindowedRenderPlan } from "./inputViewport";
+import {
+  getWrappedLineLayout,
+  type DisplayPromptKind,
+  type DisplayRenderPlan,
+  type WindowedRenderPlan,
+} from "./inputViewport";
 
 export interface RendererLineHighlighter {
   highlightLines(lines: string[], sourceLineMap?: Array<number | undefined>): string[];
@@ -49,12 +54,21 @@ export class Renderer {
     this.continuationPromptColor = ANSI.reset;
   }
 
+  styledPrompts(): Record<DisplayPromptKind, string> {
+    return {
+      main: ANSI.reset + this.promptColor + this.promptText + ANSI.reset,
+      cont: this.continuationPromptText === null
+        ? "  " : ANSI.reset + this.continuationPromptColor + this.continuationPromptText + ANSI.reset,
+      none: "",
+    };
+  }
+
   layoutInput(input: WindowedRenderPlan, columns: number): InputRenderPlan {
     const { lines, cursorRow, cursorCol, sourceLineMap, promptKinds } = input;
-    const continuationLen = this.continuationPromptText?.length ?? 2;
+    const lengths = { main: this.promptLen, cont: this.continuationPromptText?.length ?? 2, none: 0 };
     let inputRows = 0, caretRow = 0, caretColumn = 1, anchorColumn = 1;
     lines.forEach((line, index) => {
-      const promptLen = promptKinds[index] === "main" ? this.promptLen : continuationLen;
+      const promptLen = lengths[promptKinds[index]];
       const layout = getWrappedLineLayout(line, columns, promptLen, this.displayWidth,
         index === cursorRow ? cursorCol : line.length);
       if (index === cursorRow) {
@@ -107,14 +121,12 @@ export class Renderer {
     const highlighted = this.lineHighlighter
       ? this.lineHighlighter.highlightLines(lines, sourceLineMap)
       : lines;
-    const main = ANSI.reset + this.promptColor + this.promptText + ANSI.reset;
-    const continuation = this.continuationPromptText === null
-      ? "  " : ANSI.reset + this.continuationPromptColor + this.continuationPromptText + ANSI.reset;
+    const prompts = this.styledPrompts();
 
     this.write("\r");
     highlighted.forEach((line, index) => {
       if (index > 0) this.write("\r\n");
-      this.write((promptKinds[index] === "main" ? main : continuation) + line);
+      this.write(prompts[promptKinds[index]] + line);
     });
     const deltaUp = inputRows - 1 - caretRow;
     if (deltaUp > 0) this.write("\x1b[" + deltaUp + "A");

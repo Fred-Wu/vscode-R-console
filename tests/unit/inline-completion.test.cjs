@@ -11,6 +11,82 @@ const item = label => ({ label, insertText: label, replaceStart: 0, snapshotInpu
 
 const { createTerminal } = require("../helpers/inline-terminal.cjs");
 
+test("Delete at a clipping boundary shows the character being removed and its successor", t => {
+  for (const [columns, prefix, target] of [[12, " print", "("], [12, "abcdx", "漢"], [24, "x".repeat(18), "("]]) {
+    const { terminal, screen } = createTerminal(t, columns, 5, "tab");
+    const tail = "123456789)\n2\n3\n4\n5";
+    terminal.inputState.insertText(prefix + target + tail);
+    terminal.inputState.cursorPosition = prefix.length;
+    terminal.renderInput();
+    const buffer = screen.buffer.active;
+    const underCaret = () => buffer.getLine(buffer.baseY + buffer.cursorY).getCell(buffer.cursorX).getChars();
+    assert.equal(underCaret(), target);
+    terminal.handleInput("\x1b[3~");
+    assert.equal(terminal.inputState.text, prefix + tail);
+    assert.equal(underCaret(), "1");
+  }
+});
+
+test("windowed and collapsed drafts stay within terminals as narrow as the prompt", t => {
+  for (const columns of [2, 3, 4]) {
+    const { terminal, screen } = createTerminal(t, columns, 5, "tab");
+    const input = "abc漢def\n2\n3\n4\n5\nend";
+    terminal.inputState.insertText(input);
+    const buffer = screen.buffer.active;
+    for (const cursor of [input.length, 3, input.length]) {
+      terminal.inputState.cursorPosition = cursor;
+      for (let i = 0; i < 3; i++) {
+        terminal.renderInput();
+        assert.equal(buffer.baseY, 0);
+        assert.ok(terminal.renderer.renderedLineCount < screen.rows);
+        if (cursor === 3) assert.equal(buffer.getLine(buffer.cursorY).getCell(buffer.cursorX).getChars(), "漢");
+      }
+    }
+    assert.equal(terminal.inputState.text, input);
+  }
+});
+
+test("Enter after overlay dismissal submits the original tabbed Unicode source and replays only its echo", async t => {
+  for (const [value, echo] of [["漢字", '        "漢字")'], ["漢".repeat(32), '        "漢漢漢漢漢漢...']]) {
+    const { terminal, screen } = createTerminal(t, 24, 5, "tab");
+    delete terminal.handleEnterKey;
+    const commands = [];
+    terminal.rProcess = {};
+    terminal.sessionHostConnected = true;
+    terminal.runtimeBackend = {
+      hasCapability: () => false,
+      canUseSessionCommands: () => true,
+      sendSessionCommand(_, command) { commands.push(command); return true; },
+    };
+    terminal.rHistory.resetIndex = () => {};
+    terminal.rHistory.push = () => {};
+    terminal.lang.refreshCompletionContextDocument = async () => {};
+    terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries([item("print"), item("print.Date")]);
+    const source = 'print(\n\t"' + value + '")';
+    terminal.handleInput("\x1b[200~" + source + "\x1b[201~");
+    terminal.handleInput("\x01\x1b[A\x05\x1b[D");
+    const rows = () => {
+      const buffer = screen.buffer.active;
+      return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i).translateToString(true)).filter(Boolean);
+    };
+    const before = rows();
+    terminal.handleInput("\t");
+    assert.match(rows()[1], /╭/);
+    assert.deepEqual(terminal.buildTerminalReplay().lines, [""]);
+    terminal.handleInput("\x1b");
+    assert.deepEqual(rows(), before);
+    assert.deepEqual(commands, []);
+    terminal.handleInput("\r");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(commands, [{ type: "submit", code: source }]);
+    assert.deepEqual(rows(), ["R> print(", echo]);
+    screen.reset();
+    assert.deepEqual(rows(), []);
+    terminal.restoreTerminalState();
+    assert.deepEqual(rows(), ["R> print(", echo]);
+  }
+});
+
 test("package invalidation uncovers the draft before Enter resumes submission", t => {
   const { terminal, screen } = createTerminal(t, 80, 24, "tab");
   const input = 'print\n        message("second line")';

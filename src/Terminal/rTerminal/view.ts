@@ -186,18 +186,7 @@ function buildCollapsedInputRenderPlan({
     renderer.displayWidth
   );
 
-  if (!plan) {
-    return buildWindowedInputRenderPlan({ renderer, inputState, dimensions });
-  }
-
-  const lines = [...plan.multiline, plan.inputLine];
-  return {
-    lines,
-    cursorRow: lines.length - 1,
-    cursorCol: plan.inputLineCursorCol,
-    sourceLineMap: plan.sourceLineMap,
-    promptKinds: plan.promptKinds,
-  };
+  return plan ?? buildWindowedInputRenderPlan({ renderer, inputState, dimensions });
 }
 
 function getOutputQuietDelay(baseDelay: number, lastOutputAt: number): number {

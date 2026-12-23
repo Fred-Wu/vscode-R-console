@@ -18,7 +18,11 @@ function createTerminal(t, columns = 80, rows = 24, trigger = "typing", settings
       refineInlineCompletion() {}
     } },
     vscode: {
-      EventEmitter: class { fire() {} }, window: { onDidChangeActiveColorTheme() {} },
+      EventEmitter: class {
+        event = listener => { this.listener = listener; };
+        fire(value) { this.listener?.(value); }
+      },
+      window: { onDidChangeActiveColorTheme() {} },
       commands: { executeCommand(command) { scrollCommands.push(command); return Promise.resolve(); } },
       workspace: { onDidChangeConfiguration() {}, getConfiguration: () => ({ get: (key, fallback) =>
         key in settings ? settings[key] : key === "completionUI" ? "inline" : key === "inlineCompletion.trigger" ? trigger : fallback }) },
@@ -29,10 +33,11 @@ function createTerminal(t, columns = 80, rows = 24, trigger = "typing", settings
     "", undefined, undefined, { folder: "" });
   Object.assign(terminal, {
     mode: "ready", promptReady: true, promptVisible: true, dimensions: { columns, rows },
-    writeEmitter: { fire(text) { screen._core._writeBuffer.writeSync(text); } },
     applyCompletion(selection) { this.accepted = selection; },
     handleEnterKey() { this.submitted = this.inputState.text; },
   });
+  terminal.syncReplayTerminalSize();
+  terminal.onDidWrite(text => screen._core._writeBuffer.writeSync(text));
   terminal.renderer.setContinuationPrompt("   ");
   screen.onData(data => terminal.handleInput(data));
   t.after(() => {

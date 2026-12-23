@@ -1,20 +1,14 @@
+export type DisplayPromptKind = "main" | "cont" | "none";
+
 export type DisplayRenderPlan = {
   lines: string[];
   sourceLineMap: Array<number | undefined>;
-  promptKinds: Array<"main" | "cont">;
+  promptKinds: DisplayPromptKind[];
 };
 
 export type WindowedRenderPlan = DisplayRenderPlan & {
   cursorRow: number;
   cursorCol: number;
-};
-
-type CollapsedRenderPlan = {
-  multiline: string[];
-  inputLine: string;
-  inputLineCursorCol: number;
-  sourceLineMap: Array<number | undefined>;
-  promptKinds: Array<"main" | "cont">;
 };
 
 export type InputRenderMetrics = {
@@ -152,21 +146,14 @@ export function shouldRenderCollapsed(
   return isAtEnd && totalLines > maxRows;
 }
 
-function getPromptKindForDisplayLine(
-  sourceLineIndex: number | undefined
-): "main" | "cont" {
-  return sourceLineIndex === 0 ? "main" : "cont";
-}
-
 function clipViewportLine(
   line: string,
   columns: number,
   promptLen: number,
-  focusCol?: number,
-  widthOf: (text: string) => number = text => text.length
+  focusCol: number | undefined,
+  widthOf: (text: string) => number
 ): { text: string; cursorCol: number } {
-  const safeColumns = Math.max(1, columns || 80);
-  const maxLen = Math.max(1, safeColumns - Math.max(0, promptLen));
+  const maxLen = columns - promptLen;
   const focus = focusCol === undefined ? undefined : Math.max(0, Math.min(focusCol, line.length));
   let displayFocus = focus;
 
@@ -176,7 +163,7 @@ function clipViewportLine(
     let expanded = "";
     let offset = 0;
     let start = 0;
-    const layout = getWrappedLineLayout(line, safeColumns, promptLen, widthOf, line.length,
+    const layout = getWrappedLineLayout(line, columns, promptLen, widthOf, line.length,
       (index, _row, _column, size) => {
         if (line[index] !== "\t") return;
         expanded += line.slice(start, index) + " ".repeat(size);
@@ -194,20 +181,16 @@ function clipViewportLine(
       cursorCol: displayFocus ?? line.length,
     };
   }
-  if (maxLen <= 3) {
-    return {
-      text: ".".repeat(maxLen),
-      cursorCol: displayFocus === undefined ? maxLen : Math.min(maxLen, displayFocus),
-    };
-  }
-
-  const focusCells = displayFocus === undefined ? total : widthOf(line.slice(0, displayFocus));
-  // Leave at least two cells for input between the clipping markers.
-  const marker = maxLen < 8 ? "…" : "...";
+  // Keep the entire character at the caret visible, including a wide
+  // character that would straddle the start of the trailing marker.
+  const focusCells = displayFocus === undefined ? 0 : widthOf(line.slice(0, displayFocus));
+  const codePoint = displayFocus === undefined ? undefined : line.codePointAt(displayFocus);
+  const caretWidth = codePoint === undefined ? 0 : widthOf(String.fromCodePoint(codePoint));
+  const marker = maxLen < 4 ? "" : maxLen < 8 ? "…" : "...";
   const usable = maxLen - marker.length;
   const middle = usable - marker.length;
-  const beforeCaret = Math.min(Math.floor(middle / 2), middle - 2);
-  const desired = displayFocus === undefined || focusCells <= usable ? 0 :
+  const beforeCaret = Math.min(Math.floor(middle / 2), middle - caretWidth);
+  const desired = focusCells + caretWidth <= usable ? 0 :
     total - focusCells <= usable ? total - usable : focusCells - beforeCaret;
   let start = 0;
   let cells = 0;
@@ -240,30 +223,34 @@ function clipViewportLine(
   };
 }
 
-function getPromptLengthForDisplayLine(
-  promptKind: "main" | "cont",
-  promptLen: number,
-  continuationPromptLen: number
-): number {
-  return promptKind === "main" ? promptLen : continuationPromptLen;
-}
-
-function clipDisplayLine(
-  line: string,
+function clipInputWindow(
+  lines: string[],
+  sourceLineMap: Array<number | undefined>,
+  cursorRow: number,
+  cursorCol: number,
   columns: number,
-  promptKind: "main" | "cont",
   promptLen: number,
   continuationPromptLen: number,
-  focusCol?: number,
-  widthOf: (text: string) => number = text => text.length
-): { text: string; cursorCol: number } {
-  return clipViewportLine(
-    line,
-    columns,
-    getPromptLengthForDisplayLine(promptKind, promptLen, continuationPromptLen),
-    focusCol,
-    widthOf
-  );
+  widthOf: (text: string) => number
+): WindowedRenderPlan {
+  const width = Math.max(1, columns);
+  const promptKinds: DisplayPromptKind[] = [];
+  const clipped = lines.map((line, index) => {
+    const main = sourceLineMap[index] === 0;
+    const length = main ? promptLen : continuationPromptLen;
+    // Each row must fit a full-width glyph, even if that leaves no room for a prompt.
+    const showPrompt = length + 2 <= width;
+    promptKinds.push(showPrompt ? (main ? "main" : "cont") : "none");
+    return clipViewportLine(line, width, showPrompt ? length : 0,
+      index === cursorRow ? cursorCol : undefined, widthOf);
+  });
+  return {
+    lines: clipped.map(line => line.text),
+    cursorRow,
+    cursorCol: clipped[cursorRow]?.cursorCol ?? 0,
+    sourceLineMap,
+    promptKinds,
+  };
 }
 
 export function buildWindowedRenderPlan(
@@ -276,26 +263,6 @@ export function buildWindowedRenderPlan(
   continuationPromptLen: number,
   widthOf: (text: string) => number = text => text.length
 ): WindowedRenderPlan {
-  if (visibleRowBudget === 1) {
-    const promptKinds: Array<"main" | "cont"> = [cursorRow === 0 ? "main" : "cont"];
-    const onlyLine = clipDisplayLine(
-      allLines[cursorRow] ?? "",
-      columns,
-      promptKinds[0],
-      promptLen,
-      continuationPromptLen,
-      cursorCol,
-      widthOf
-    );
-    return {
-      lines: [onlyLine.text],
-      cursorRow: 0,
-      cursorCol: onlyLine.cursorCol,
-      sourceLineMap: [cursorRow],
-      promptKinds,
-    };
-  }
-
   const totalLines = allLines.length;
   let startLine = Math.max(0, cursorRow - Math.floor(visibleRowBudget / 2));
   let endLine = startLine + visibleRowBudget;
@@ -320,29 +287,8 @@ export function buildWindowedRenderPlan(
     sourceLineMap[lastRow] = undefined;
   }
 
-  const promptKinds = sourceLineMap.map((sourceLineIndex) =>
-    getPromptKindForDisplayLine(sourceLineIndex)
-  );
-  const clippedLines = windowedLines.map((line, idx) =>
-    clipDisplayLine(
-      line,
-      columns,
-      promptKinds[idx]!,
-      promptLen,
-      continuationPromptLen,
-      idx === adjustedCursorRow ? cursorCol : undefined,
-      widthOf
-    )
-  );
-  const cursorLine = clippedLines[adjustedCursorRow];
-
-  return {
-    lines: clippedLines.map((line) => line.text),
-    cursorRow: adjustedCursorRow,
-    cursorCol: cursorLine?.cursorCol ?? 0,
-    sourceLineMap,
-    promptKinds,
-  };
+  return clipInputWindow(windowedLines, sourceLineMap, adjustedCursorRow, cursorCol,
+    columns, promptLen, continuationPromptLen, widthOf);
 }
 
 export function buildCollapsedRenderPlan(
@@ -352,30 +298,12 @@ export function buildCollapsedRenderPlan(
   promptLen: number,
   continuationPromptLen: number,
   widthOf: (text: string) => number = text => text.length
-): CollapsedRenderPlan | undefined {
+): WindowedRenderPlan | undefined {
   const totalLines = allLines.length;
-
+  const lastLine = allLines[totalLines - 1] ?? "";
   if (visibleRowBudget === 1) {
-    const sourceLineIndex = allLines.length - 1;
-    const promptKinds: Array<"main" | "cont"> = [
-      sourceLineIndex === 0 ? "main" : "cont"
-    ];
-    const onlyLine = clipDisplayLine(
-      allLines[sourceLineIndex] ?? "",
-      columns,
-      promptKinds[0],
-      promptLen,
-      continuationPromptLen,
-      (allLines[sourceLineIndex] ?? "").length,
-      widthOf
-    );
-    return {
-      multiline: [],
-      inputLine: onlyLine.text,
-      inputLineCursorCol: onlyLine.cursorCol,
-      sourceLineMap: [sourceLineIndex],
-      promptKinds,
-    };
+    return clipInputWindow([lastLine], [totalLines - 1], 0, lastLine.length,
+      columns, promptLen, continuationPromptLen, widthOf);
   }
 
   // A head, an ellipsis and a tail require at least three rows.
@@ -410,30 +338,8 @@ export function buildCollapsedRenderPlan(
     undefined,
     ...bottomLines.map((_, index) => totalLines - bottomCount + index),
   ];
-  const promptKinds = sourceLineMap.map((sourceLineIndex) =>
-    getPromptKindForDisplayLine(sourceLineIndex)
-  );
-
-  const visibleLines = [...topLines, ellipsis, ...bottomLines];
-  const clippedVisibleLines = visibleLines.map((line, idx) =>
-    clipDisplayLine(
-      line,
-      columns,
-      promptKinds[idx]!,
-      promptLen,
-      continuationPromptLen,
-      idx === visibleLines.length - 1 ? line.length : undefined,
-      widthOf
-    )
-  );
-
-  return {
-    multiline: clippedVisibleLines.slice(0, -1).map((line) => line.text),
-    inputLine: clippedVisibleLines[clippedVisibleLines.length - 1]?.text ?? "",
-    inputLineCursorCol: clippedVisibleLines[clippedVisibleLines.length - 1]?.cursorCol ?? 0,
-    sourceLineMap,
-    promptKinds,
-  };
+  return clipInputWindow([...topLines, ellipsis, ...bottomLines], sourceLineMap,
+    sourceLineMap.length - 1, lastLine.length, columns, promptLen, continuationPromptLen, widthOf);
 }
 
 export function buildSubmissionRenderPlan(
@@ -470,15 +376,7 @@ export function buildSubmissionRenderPlan(
     continuationPromptLen,
     widthOf
   );
-  if (collapsed) {
-    return {
-      lines: [...collapsed.multiline, collapsed.inputLine],
-      sourceLineMap: collapsed.sourceLineMap,
-      promptKinds: collapsed.promptKinds,
-    };
-  }
-
-  const windowed = buildWindowedRenderPlan(
+  return collapsed ?? buildWindowedRenderPlan(
     safeLines,
     0,
     (safeLines[0] ?? "").length,
@@ -488,9 +386,4 @@ export function buildSubmissionRenderPlan(
     continuationPromptLen,
     widthOf
   );
-  return {
-    lines: windowed.lines,
-    sourceLineMap: windowed.sourceLineMap,
-    promptKinds: windowed.promptKinds,
-  };
 }
