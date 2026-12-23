@@ -73,7 +73,7 @@ export class Renderer {
         index === cursorRow ? cursorCol : line.length);
       if (index === cursorRow) {
         caretRow = inputRows + layout.cursorRow;
-        caretColumn = layout.cursorColumn;
+        caretColumn = Math.min(Math.max(1, columns), layout.cursorColumn + 1);
         anchorColumn = layout.anchorColumn;
       }
       inputRows += layout.rows;

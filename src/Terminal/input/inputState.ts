@@ -7,6 +7,12 @@ import {
   type InputRenderMetrics,
 } from "../rendering/inputViewport";
 
+// Completion and parser offsets use UTF-16. An edit that reaches the middle
+// of a surrogate pair must include the entire code point.
+function characterBoundary(text: string, offset: number, direction: -1 | 1): number {
+  return (text.codePointAt(offset - 1) ?? 0) > 0xffff ? offset + direction : offset;
+}
+
 export class InputState {
   private value: string = "";
   constructor(private readonly onDidChange?: () => void) {}
@@ -27,9 +33,7 @@ export class InputState {
 
   set text(value: string) {
     this._text = value;
-    if (this._cursorPosition > value.length) {
-      this._cursorPosition = value.length;
-    }
+    this.cursorPosition = this._cursorPosition;
   }
 
   get cursorPosition(): number {
@@ -37,7 +41,9 @@ export class InputState {
   }
 
   set cursorPosition(value: number) {
-    this._cursorPosition = Math.max(0, Math.min(value, this._text.length));
+    const offset = Math.max(0, Math.min(value, this._text.length));
+    this._cursorPosition = characterBoundary(this._text, offset, -1);
+    this.preferredColumn = null;
   }
 
   get lines(): string[] {
@@ -111,14 +117,6 @@ export class InputState {
     return lineStart + col;
   }
 
-  getCursorLeftPosition(count: number = 1): number {
-    return -Math.min(this.cursorCol, count);
-  }
-
-  getCursorRightPosition(count: number = 1): number {
-    return Math.min(count, this.currentLineAfterCursor.length);
-  }
-
   getStartOfLinePosition(): number {
     return -this.cursorCol;
   }
@@ -128,12 +126,12 @@ export class InputState {
   }
 
   cursorLeft(count: number = 1): void {
-    this._cursorPosition += this.getCursorLeftPosition(count);
-    this.preferredColumn = null;
+    this.cursorPosition -= Math.min(this.cursorCol, count);
   }
 
   cursorRight(count: number = 1): void {
-    this._cursorPosition += this.getCursorRightPosition(count);
+    const end = this._cursorPosition + Math.min(count, this.currentLineAfterCursor.length);
+    this._cursorPosition = characterBoundary(this._text, end, 1);
     this.preferredColumn = null;
   }
 
@@ -157,18 +155,18 @@ export class InputState {
   }
 
   deleteBeforeCursor(count: number = 1): string {
-    const deleteCount = Math.min(count, this._cursorPosition);
-    const deleted = this._text.slice(this._cursorPosition - deleteCount, this._cursorPosition);
-    this._text = this._text.slice(0, this._cursorPosition - deleteCount) + this._text.slice(this._cursorPosition);
-    this._cursorPosition -= deleteCount;
+    const start = characterBoundary(this._text, Math.max(0, this._cursorPosition - count), -1);
+    const deleted = this._text.slice(start, this._cursorPosition);
+    this._text = this._text.slice(0, start) + this._text.slice(this._cursorPosition);
+    this._cursorPosition = start;
     this.preferredColumn = null;
     return deleted;
   }
 
   deleteAfterCursor(count: number = 1): string {
-    const deleteCount = Math.min(count, this._text.length - this._cursorPosition);
-    const deleted = this._text.slice(this._cursorPosition, this._cursorPosition + deleteCount);
-    this._text = this._text.slice(0, this._cursorPosition) + this._text.slice(this._cursorPosition + deleteCount);
+    const end = characterBoundary(this._text, Math.min(this._text.length, this._cursorPosition + count), 1);
+    const deleted = this._text.slice(this._cursorPosition, end);
+    this._text = this._text.slice(0, this._cursorPosition) + this._text.slice(end);
     this.preferredColumn = null;
     return deleted;
   }

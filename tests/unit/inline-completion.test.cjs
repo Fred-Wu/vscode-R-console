@@ -11,6 +11,43 @@ const item = label => ({ label, insertText: label, replaceStart: 0, snapshotInpu
 
 const { createTerminal } = require("../helpers/inline-terminal.cjs");
 
+test("a wrapped emoji below the caret stays aligned through completion and dismissal", t => {
+  const { terminal, screen } = createTerminal(t, 24, 10, "tab");
+  const input = "print\n# " + "🙂".repeat(10);
+  terminal.handleInput("\x1b[200~" + input + "\x1b[201~");
+  terminal.handleInput("\x01\x1b[A\x05");
+  const buffer = screen.buffer.active;
+  const rows = () => Array.from({ length: buffer.length }, (_, i) =>
+    buffer.getLine(i).translateToString(true)).filter(Boolean);
+  const before = ["R> print", "   # " + "🙂".repeat(9), "🙂"];
+  assert.deepEqual(rows(), before);
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries([item("print"), item("print.Date")]);
+  terminal.handleInput("\t\x1b[B");
+  assert.equal(terminal.inlineBoxTop, 2);
+  assert.match(rows()[1], /^╭─+╮$/);
+  terminal.handleInput("\x1b");
+  assert.deepEqual(rows(), before);
+  assert.equal(terminal.inputState.text, input);
+  assert.deepEqual([buffer.cursorY, buffer.cursorX], [0, 8]);
+});
+
+test("the input and panel follow Unicode setting changes after clearing the terminal", t => {
+  const { terminal, screen, setUnicodeVersion } = createTerminal(t, 80, 12, "tab", { unicodeVersion: "6" });
+  terminal.rHistory.resetIndex = () => {};
+  terminal.handleInput('\x1b[200~"🙂"; pri\x1b[201~');
+  terminal.handleInput("\x0c");
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries([item("print🙂")]);
+  terminal.handleInput("\t");
+  const buffer = screen.buffer.active;
+  for (const [version, column] of [["6", 11], ["11", 12], ["6", 11]]) {
+    setUnicodeVersion(version);
+    assert.equal(buffer.cursorX, column);
+    assert.equal(buffer.getLine(1).getCell(column - 1).getChars(), "╭");
+    assert.equal(buffer.getLine(2).getCell(column + 58).getChars(), "│");
+    assert.equal(terminal.terminalState.unicode.activeVersion, version);
+  }
+});
+
 test("Delete at a clipping boundary shows the character being removed and its successor", t => {
   for (const [columns, prefix, target] of [[12, " print", "("], [12, "abcdx", "漢"], [24, "x".repeat(18), "("]]) {
     const { terminal, screen } = createTerminal(t, columns, 5, "tab");

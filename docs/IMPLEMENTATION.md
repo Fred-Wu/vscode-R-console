@@ -915,14 +915,19 @@ provider's bare or quoted spelling.
 
 The terminal draws the suggestion panel over the rows below the caret. The input
 keeps its layout whenever four rows fit below the caret, including the bottom
-margin. Wrapping, clipping and vertical navigation use Unicode cell widths and
-eight-column tab stops. Pasted tabs remain intact in the R source. Dismissing
-the panel, including during a package refresh, redraws the visible prompt and
-restores covered input. The panel respects configured suggestion colors.
+margin. Input, suggestions and replay share the xterm width tables selected by
+`terminal.integrated.unicodeVersion`. Wrapping, clipping and vertical navigation
+use display cells and eight-column tab stops. Navigation skips prompt-only rows
+and distinguishes the last cell from the insertion point after it. Editing
+preserves whole Unicode code points and uses UTF-16 offsets for completion.
+Pasted tabs remain intact in the R source.
+
+Dismissing the panel, including during a package refresh, redraws the visible
+prompt and restores covered input. The panel respects configured suggestion colors.
 Keyboard navigation, group buttons, the scrollbar and mouse handling share a
 bounded viewport. Suggestion rows are excluded from replay. Prefix-only edits
-can reuse safely rebased candidates while refreshed
-results are pending; changed surrounding input invalidates reuse.
+can reuse safely rebased candidates while refreshed results are pending.
+Changed surrounding input invalidates reuse.
 
 #### Language Server Lifecycle
 

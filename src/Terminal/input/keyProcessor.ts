@@ -144,8 +144,8 @@ export class KeyProcessor {
     }
 
     while (i < chunk.length) {
-      const ch = chunk[i];
-      const code = ch.charCodeAt(0);
+      const code = chunk.codePointAt(i)!;
+      const ch = String.fromCodePoint(code);
 
       if (code === 27) {
         const remaining = chunk.length - i;
@@ -240,7 +240,7 @@ export class KeyProcessor {
 
       if (this.inPaste) {
         actions.push({ type: "text", text: ch });
-        i += 1;
+        i += ch.length;
         continue;
       }
 
@@ -284,7 +284,7 @@ export class KeyProcessor {
       }
 
       actions.push({ type: "text", text: ch });
-      i += 1;
+      i += ch.length;
     }
 
     return actions;

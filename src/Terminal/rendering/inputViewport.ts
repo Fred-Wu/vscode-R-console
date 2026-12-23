@@ -13,6 +13,7 @@ export type WindowedRenderPlan = DisplayRenderPlan & {
 
 export type InputRenderMetrics = {
   columns: number;
+  rows?: number;
   promptLen: number;
   continuationPromptLen: number;
   displayWidth?: (text: string) => number;
@@ -35,13 +36,14 @@ export function getWrappedLineLayout(
   widthOf: (text: string) => number,
   cursorCol = line.length,
   visit?: VisitCell
-): { rows: number; anchorColumn: number; cursorRow: number; cursorColumn: number } {
+) {
   const width = Math.max(1, columns);
   let row = Math.max(0, Math.ceil(promptLen / width) - 1);
   let col = promptLen - row * width;
   let index = 0;
+  let firstInputRow = row;
   let cursorRow = -1;
-  let cursorColumn = 1;
+  let cursorColumn = 0;
   let anchorColumn = col;
   for (const char of line) {
     // A tab advances to the next xterm tab stop, capped at the
@@ -54,9 +56,10 @@ export function getWrappedLineLayout(
       row++;
       col = 0;
     }
+    if (index === 0) firstInputRow = row;
     if (cursorRow < 0 && index >= cursorCol) {
       cursorRow = row;
-      cursorColumn = Math.min(width, col + 1);
+      cursorColumn = col;
     }
     visit?.(index, row, col, size);
     col += size;
@@ -64,13 +67,15 @@ export function getWrappedLineLayout(
     if (index < cursorCol) anchorColumn = col;
     index += char.length;
   }
-  // At end of input the caret stays on the last cell until the next glyph.
-  visit?.(index, row, Math.min(width - 1, col), 0);
+  // Keep the boundary after the last cell distinct from the cell itself.
+  // Only the terminal cursor command needs to clamp this position.
+  visit?.(index, row, col, 0);
   return {
     rows: row + 1,
+    firstInputRow,
     anchorColumn,
     cursorRow: cursorRow < 0 ? row : cursorRow,
-    cursorColumn: cursorRow < 0 ? Math.min(width, col + 1) : cursorColumn,
+    cursorColumn: cursorRow < 0 ? col : cursorColumn,
   };
 }
 
@@ -95,31 +100,44 @@ export function getRenderedRowCount(
   ).rows, 0);
 }
 
+// Windowed rows reserve room for at least one full-width character.
+function windowPromptLength(length: number, columns: number): number {
+  return length + 2 <= columns ? length : 0;
+}
+
 export function moveCursorByRenderedRows(
   lines: string[],
   cursorRow: number,
   cursorCol: number,
   deltaRows: number,
-  { columns, promptLen, continuationPromptLen, displayWidth = text => text.length }: InputRenderMetrics,
+  { columns, rows, promptLen, continuationPromptLen, displayWidth = text => text.length }: InputRenderMetrics,
   preferredColumn?: number
 ): WrappedCursorMove {
+  if (rows !== undefined && Math.max(promptLen, continuationPromptLen) + 2 > columns &&
+      getRenderedRowCount(lines, columns, promptLen, continuationPromptLen, displayWidth) > Math.max(1, rows - 1)) {
+    promptLen = windowPromptLength(promptLen, columns);
+    continuationPromptLen = windowPromptLength(continuationPromptLen, columns);
+  }
   const layout = (row: number, cursor?: number, visit?: VisitCell) =>
     getWrappedLineLayout(lines[row], columns, row === 0 ? promptLen : continuationPromptLen,
       displayWidth, cursor, visit);
   const current = layout(cursorRow, cursorCol);
-  const column = preferredColumn ?? current.cursorColumn - 1;
+  const column = preferredColumn ?? current.cursorColumn;
   let targetRow = cursorRow;
   let wrappedRow = current.cursorRow + deltaRows;
-  let count = current.rows;
-  while (wrappedRow < 0 && targetRow > 0) {
-    count = layout(--targetRow).rows;
-    wrappedRow += count;
+  // A prompt can occupy whole rows before the first editable position.
+  let target = current;
+  while (wrappedRow < target.firstInputRow && targetRow > 0) {
+    wrappedRow -= target.firstInputRow;
+    target = layout(--targetRow);
+    wrappedRow += target.rows;
   }
-  while (wrappedRow >= count && targetRow < lines.length - 1) {
-    wrappedRow -= count;
-    count = layout(++targetRow).rows;
+  while (wrappedRow >= target.rows && targetRow < lines.length - 1) {
+    wrappedRow -= target.rows;
+    target = layout(++targetRow);
+    wrappedRow += target.firstInputRow;
   }
-  if (wrappedRow < 0 || wrappedRow >= count) {
+  if (wrappedRow < target.firstInputRow || wrappedRow >= target.rows) {
     return { row: cursorRow, col: cursorCol, moved: false, preferredColumn: column };
   }
 
@@ -237,11 +255,9 @@ function clipInputWindow(
   const promptKinds: DisplayPromptKind[] = [];
   const clipped = lines.map((line, index) => {
     const main = sourceLineMap[index] === 0;
-    const length = main ? promptLen : continuationPromptLen;
-    // Each row must fit a full-width glyph, even if that leaves no room for a prompt.
-    const showPrompt = length + 2 <= width;
-    promptKinds.push(showPrompt ? (main ? "main" : "cont") : "none");
-    return clipViewportLine(line, width, showPrompt ? length : 0,
+    const length = windowPromptLength(main ? promptLen : continuationPromptLen, width);
+    promptKinds.push(length ? (main ? "main" : "cont") : "none");
+    return clipViewportLine(line, width, length,
       index === cursorRow ? cursorCol : undefined, widthOf);
   });
   return {

@@ -51,6 +51,68 @@ test("editing and wrapped cursor movement preserve input", () => {
   assert.equal(input.text, "abcdefghij\nsecond");
 });
 
+test("vertical navigation distinguishes the last glyph from the end of an exact-width line", t => {
+  for (const columns of [12, 80]) {
+    const { terminal, screen } = createTerminal(t, columns, 10, "tab");
+    const prefix = "x <- " + "1".repeat(columns - 9);
+    const source = prefix + "4\n" + prefix;
+    terminal.handleInput("\x1b[200~" + source + "\x1b[201~");
+    terminal.handleInput("\x1b[A");
+    const buffer = screen.buffer.active;
+    assert.equal(buffer.getLine(0).getCell(buffer.cursorX).getChars(), "4");
+    assert.equal(terminal.inputState.currentChar, "4");
+    terminal.handleInput("\x1b[3~");
+    assert.equal(terminal.inputState.text, prefix + "\n" + prefix);
+  }
+});
+
+test("Up and Down skip prompt-only rows and respect suppressed prompts", t => {
+  for (const [columns, rows, input] of [
+    [2, 5, "1\n2\n3"], [3, 5, "1\n2\n3"], [4, 5, "1\n2\n漢"],
+    [4, 5, "a\nbc\n漢字"], [3, 10, "a\nb\nc"],
+  ]) {
+    const { terminal } = createTerminal(t, columns, rows, "tab");
+    terminal.handleInput("\x1b[200~" + input + "\x1b[201~");
+    for (const row of [1, 0, 1, 2]) {
+      terminal.handleInput(row < terminal.inputState.cursorRow ? "\x1b[A" : "\x1b[B");
+      assert.equal(terminal.inputState.cursorRow, row, columns + " columns");
+    }
+    assert.equal(terminal.inputState.cursorPosition, input.length);
+  }
+});
+
+test("supplementary characters stay whole during motion and deletion in drafts and replies", t => {
+  assert.deepEqual(new KeyProcessor().parseInputChunk("𠀀🙂"), [
+    { type: "text", text: "𠀀" }, { type: "text", text: "🙂" },
+  ]);
+  for (const mode of ["ready", "reply"]) {
+    const { terminal } = createTerminal(t, 80, 24, "tab");
+    terminal.mode = mode;
+    terminal.handleInput("\x1b[200~a𠀀🙂b\x1b[201~");
+    terminal.handleInput("\x1b[D\x1b[D");
+    assert.equal(terminal.inputState.cursorPosition, 3);
+    terminal.handleInput("\x1b[C");
+    assert.equal(terminal.inputState.cursorPosition, 5);
+    terminal.handleInput("\x7f");
+    assert.equal(terminal.inputState.text, "a𠀀b");
+    terminal.handleInput("\x1b[D\x1b[3~");
+    assert.equal(terminal.inputState.text, "ab");
+    assert.equal(terminal.inputState.cursorPosition, 1);
+  }
+});
+
+test("vertical edits use the terminal's configured width for supplementary characters", t => {
+  for (const [unicodeVersion, digits] of [["11", "12345678"], ["6", "1234567"]]) {
+    const { terminal, screen } = createTerminal(t, 80, 24, "tab", { unicodeVersion });
+    terminal.handleInput('\x1b[200~a <- "🙂x"\n' + digits + "\x1b[201~");
+    terminal.handleInput("\x1b[A");
+    const buffer = screen.buffer.active;
+    assert.equal(buffer.getLine(0).getCell(buffer.cursorX).getChars(), "x");
+    terminal.handleInput("\x1b[3~");
+    assert.equal(terminal.inputState.text, 'a <- "🙂"\n' + digits);
+  }
+});
+
 test("window markers count every hidden source line and preserve the caret row", () => {
   const { buildWindowedRenderPlan } = loadSource("src/Terminal/rendering/inputViewport.ts");
   const lines = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];

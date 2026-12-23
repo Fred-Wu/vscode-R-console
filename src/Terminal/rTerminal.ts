@@ -2,6 +2,7 @@ import type { PreparedSessionAttachment, WindowsRuntimeSelection } from "../Runt
 import type { PipeMember } from "../Runtime/sessions/windowsHelper";
 import { SessionAttachment, type AttachmentResult } from "../Runtime/sessions/sessionAttachment";
 import * as vscode from "vscode";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { Terminal as HeadlessTerminal, type IBufferCell, type IBufferLine } from "@xterm/headless";
 import { CompletionPickItem, getCompletionContext, getStaticCompletionContext, parseRuntimeMemberQuery, type RuntimeFunctionSourceTarget } from "../Language/completion";
 import { logConsoleCompletionDecision, noteConsoleCompletionContext } from "../Language/completion/diagnostics/outputChannel";
@@ -89,6 +90,11 @@ type ReplayTerminal = HeadlessTerminal & {
     };
   };
 };
+
+function terminalUnicodeVersion(): string {
+  return vscode.workspace.getConfiguration("terminal.integrated").get<string>("unicodeVersion", "11") === "6"
+    ? "6" : "11";
+}
 
 type SerializedReplayRow = {
   plainText: string;
@@ -267,7 +273,9 @@ export class RTerminal implements vscode.Pseudoterminal {
       };
     }
     this.terminalState = this.createReplayTerminal();
-    this.inlineCompletion = new InlineCompletion(this.terminalState._core.unicodeService);
+    // Reattachment and Ctrl+L replace the replay terminal.
+    const wcwidth = (codePoint: number) => this.terminalState._core.unicodeService.wcwidth(codePoint);
+    this.inlineCompletion = new InlineCompletion({ wcwidth });
     this.writeEmitter = this.createWriteEmitter();
     this.runtimeBackend = createRuntimeBackend(this.extensionPath);
     if (!historyStorage) {
@@ -306,8 +314,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       }
     );
     this.renderer = new Renderer((text) => this.writeEmitter.fire(text), this.syntax,
-      text => [...text].reduce((width, character) =>
-        width + this.terminalState._core.unicodeService.wcwidth(character.codePointAt(0)!), 0));
+      text => [...text].reduce((width, character) => width + wcwidth(character.codePointAt(0)!), 0));
 
     this.loadSettings();
     this.inlineThemeDisposables.push(
@@ -315,7 +322,11 @@ export class RTerminal implements vscode.Pseudoterminal {
         if (this.inlineCompletion.visible) this.renderInput();
       }),
       vscode.workspace.onDidChangeConfiguration(event => {
-        if (event.affectsConfiguration("workbench.colorCustomizations") &&
+        if (event.affectsConfiguration("terminal.integrated.unicodeVersion")) {
+          this.terminalState.unicode.activeVersion = terminalUnicodeVersion();
+          this.inputState.preferredColumn = null;
+          if (this.promptVisible) this.renderInput();
+        } else if (event.affectsConfiguration("workbench.colorCustomizations") &&
             this.inlineCompletion.visible) this.renderInput();
       })
     );
@@ -402,12 +413,15 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   private createReplayTerminal(): ReplayTerminal {
-    return new HeadlessTerminal({
+    const terminal = new HeadlessTerminal({
       cols: Math.max(20, this.dimensions.columns || 80),
       rows: Math.max(5, this.dimensions.rows || 24),
       scrollback: RTerminal.TERMINAL_SCROLLBACK,
       allowProposedApi: true,
     }) as ReplayTerminal;
+    terminal.loadAddon(new Unicode11Addon());
+    terminal.unicode.activeVersion = terminalUnicodeVersion();
+    return terminal;
   }
 
   private captureTerminalWrite(data: string): void {
@@ -845,6 +859,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       this.dismissInlineCompletion(false);
     }
     this.dimensions = dimensions;
+    this.inputState.preferredColumn = null;
 
     this.syncReplayTerminalSize();
 
@@ -1443,6 +1458,7 @@ export class RTerminal implements vscode.Pseudoterminal {
         });
         // Ctrl+L is a hard visual reset. Drop the replay buffer too so old
         // output cannot reappear on resize or terminal reattach.
+        this.terminalState.dispose();
         this.terminalState = this.createReplayTerminal();
         this.replayStartAbsoluteRow = 0;
         this.lastWriteEndedWithNewline = true;
@@ -2275,7 +2291,6 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.inputState.text = nextInput;
     this.lang.recordCompletion(nextInput, selectionStart, { ...selection, insertText });
     this.inputState.cursorPosition = nextCursor;
-    this.inputState.preferredColumn = null;
     if (selection.source === "lsp" && insertText.endsWith("::") && this.inlineCompletionMode() === "inline" &&
         this.inlineCompletionContext(this.getInputSnapshot())?.kind === "package") {
       // Continue the inline selection even when Tab opened the panel.
@@ -2432,6 +2447,7 @@ export class RTerminal implements vscode.Pseudoterminal {
   private getInputRenderMetrics(): InputRenderMetrics {
     return {
       columns: this.dimensions.columns,
+      rows: this.dimensions.rows,
       displayWidth: this.renderer.displayWidth,
       promptLen: this.renderer.promptLen,
       continuationPromptLen: getContinuationPromptLength(
