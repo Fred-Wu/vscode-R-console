@@ -346,7 +346,8 @@ export class InlineCompletion {
       Math.max(1, Math.floor(anchorColumn)) - 1,
       width - boxWidth - 1
     ));
-    const indent = " ".repeat(left);
+    // Move past input to the left of the panel without overwriting it.
+    const indent = left ? ESC + (left + 1) + "G" : "";
     if (previousWidth !== boxWidth || previousLeft !== left) this.endScroll();
     const contentWidth = boxWidth - 4;
     const compact = width < 30 || availableRows < 7;

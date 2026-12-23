@@ -20,6 +20,7 @@ import { KeyProcessor, KeyAction } from "./input/keyProcessor";
 import { Renderer } from "./rendering/renderer";
 import {
   getContinuationPromptLength,
+  getRenderedRowCount,
   getWrappedLineLayout,
 } from "./rendering/inputViewport";
 import {
@@ -294,7 +295,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       env: this.options.env,
       cwd: this.options.cwd,
       getRecentSessionEntries: () => this.rHistory.getRecentSessionEntries(),
-      onPackagesChanged: () => this.dismissInlineCompletion(false),
+      onPackagesChanged: () => this.dismissInlineCompletion(this.promptVisible),
       requestRuntimeMemberCompletions: (expression, operator) =>
         this.requestStoredMemberCompletions(expression, operator),
       requestRuntimeFunctionSource: (name, target) => this.requestStoredFunctionSource(name, target),
@@ -2810,17 +2811,32 @@ export class RTerminal implements vscode.Pseudoterminal {
     const isLight = vscode.window.activeColorTheme?.kind === vscode.ColorThemeKind?.Light;
     const overrides = vscode.workspace.getConfiguration("workbench")
       .get<Record<string, unknown>>("colorCustomizations", {});
-    // Keep the active input's physical rows visible when possible by
-    // reducing the completion height before resorting to windowing.
-    const availableRows = Math.min(this.dimensions.rows - 2, Math.max(5,
-      this.dimensions.rows - plan.renderedRowCount - 1));
+    // Input below the caret can share rows with the panel. Keep the usual
+    // end-of-input sizing and windowing when there is nothing to cover.
+    let panelTop = plan.renderedRowCount;
+    if (this.inlineCompletion.visible && !this.inputState.isAtEnd) {
+      const precedingRows = getRenderedRowCount(plan.lines.slice(0, plan.cursorRow),
+        columns, this.renderer.promptLen, getContinuationPromptLength(this.renderer.continuationPromptText),
+        this.renderer.displayWidth);
+      const caret = getWrappedLineLayout(plan.lines[plan.cursorRow], columns,
+        promptLength, this.renderer.displayWidth, plan.cursorCol);
+      panelTop = precedingRows + caret.cursorRow + 1;
+    }
+    const rowsBelow = this.dimensions.rows - panelTop;
+    const overlay = panelTop < plan.renderedRowCount && rowsBelow >= 4;
+    const availableRows = Math.min(this.dimensions.rows - 2, Math.max(overlay ? 4 : 5, rowsBelow - 1));
     const colors = resolveInlineCompletionColors(isLight, overrides);
     let suggestions = this.mode === "ready" ? this.inlineCompletion.lines(
       columns, availableRows, anchorColumn,
       colors
     ) : [];
-    if (plan.renderedRowCount + suggestions.length >= this.dimensions.rows && suggestions.length > 0) {
+    if (!overlay && suggestions.length > 0 && suggestions.length >= rowsBelow) {
       plan = this.buildCurrentInputRenderPlan(suggestions.length);
+      // A windowed line can still wrap in a narrow terminal. If the panel
+      // would run off screen, reserve the remaining space for the caret line.
+      if (plan.renderedRowCount + suggestions.length > this.dimensions.rows) {
+        plan = this.buildCurrentInputRenderPlan(this.dimensions.rows - 2);
+      }
       const windowPromptLength = plan.promptKinds[plan.cursorRow] === "main"
         ? this.renderer.promptLen
         : (this.renderer.continuationPromptText?.length ?? 2);

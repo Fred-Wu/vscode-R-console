@@ -6,6 +6,34 @@ const { createTerminal, createTerminalWithScreen, nextPrompt, deferred, runtime 
 // exposed promise. Tests control parser completion explicitly, never by sleeps.
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+for (const [width, partial] of [[12, "partial: 1234567890"], [40, "partial: " + "🙂".repeat(18) + "9"]]) {
+  test(`unfinished output survives an 80 to ${width} column round trip on screen and in replay`, t => {
+    const { terminal, screen, screenLines } = createTerminalWithScreen(t);
+    terminal.mode = "executing";
+    terminal.promptReady = false;
+    terminal.replayStartAbsoluteRow = 0;
+    terminal.terminalState = terminal.createReplayTerminal();
+    t.after(() => terminal.terminalState.dispose());
+    const display = terminal.writeEmitter.fire;
+    terminal.writeEmitter.fire = text => { terminal.captureTerminalWrite(text); display(text); };
+
+    runtime.handleRuntimeOutput(terminal.runtimeHostAdapter, partial);
+    for (const columns of [width, 80]) {
+      screen.resize(columns, 24);
+      terminal.setDimensions({ columns, rows: 24 });
+    }
+    runtime.handleRuntimeOutput(terminal.runtimeHostAdapter, " OK\n");
+    const expected = partial + " OK";
+    assert.deepEqual(screenLines(), [expected]);
+    const { ui } = terminal.exportPersistentState({ options: terminal.options, runtime: {} });
+    assert.deepEqual(ui.replay.lines, [expected, ""]);
+    screen.reset();
+    terminal.applyPersistedUiSnapshot(ui);
+    terminal.restoreTerminalState();
+    assert.deepEqual(screenLines(), [expected]);
+  });
+}
+
 for (const ephemeral of [false, true]) {
   test(`disposing a ${ephemeral ? "temporary" : "persistent"} console handles its runtime lifetime`, async () => {
     const { terminal } = createTerminal();

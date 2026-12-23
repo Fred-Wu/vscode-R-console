@@ -47,16 +47,20 @@ export function getWrappedLineLayout(
   promptLen: number,
   widthOf: (text: string) => number,
   cursorCol = line.length
-): { rows: number; endColumn: number; cursorRow: number; cursorColumn: number; splitIndex: number } {
+): { rows: number; endColumn: number; cursorRow: number; cursorColumn: number } {
   const width = Math.max(1, columns);
   let row = Math.max(0, Math.ceil(promptLen / width) - 1);
   let col = promptLen - row * width;
   let index = 0;
   let cursorRow = -1;
   let cursorColumn = 1;
-  let splitIndex = line.length;
   for (const char of line) {
-    const size = widthOf(char);
+    let size = widthOf(char);
+    // xterm reports zero glyph width for a tab, but advances to the next
+    // tab stop. Count that gap when locating rows under the panel.
+    if (char === "\t" && size === 0) {
+      size = Math.max(0, Math.min(8 - col % 8, width - 1 - col));
+    }
     // A wide character leaves the final cell empty if it cannot fit there.
     if (size > 0 && col + size > width) {
       row++;
@@ -66,9 +70,6 @@ export function getWrappedLineLayout(
       cursorRow = row;
       cursorColumn = Math.min(width, col + 1);
     }
-    if (cursorRow >= 0 && row > cursorRow && splitIndex === line.length) {
-      splitIndex = index;
-    }
     col += size;
     index += char.length;
   }
@@ -77,7 +78,6 @@ export function getWrappedLineLayout(
     endColumn: col,
     cursorRow: cursorRow < 0 ? row : cursorRow,
     cursorColumn: cursorRow < 0 ? Math.min(width, col + 1) : cursorColumn,
-    splitIndex,
   };
 }
 
