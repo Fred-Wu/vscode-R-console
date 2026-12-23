@@ -27,7 +27,10 @@ import {
   StreamMessageReader,
   StreamMessageWriter,
 } from "vscode-languageclient/node";
-import type { CompletionAnalysisMode, CompletionPickItem, CompletionProvider, CompletionResult, RuntimeFunctionArgumentsRequester } from "../completion";
+import type {
+  CompletionAnalysisMode, CompletionPickItem, CompletionProvider, CompletionResult,
+  GuardedBindingResolver, RuntimeFunctionArgumentsRequester,
+} from "../completion";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import { VirtualRDocument } from "./virtualRDocument";
 import { getEnclosingCall } from "../completion/context/contextParser";
@@ -337,7 +340,7 @@ export class ConsoleLspClient implements CompletionProvider {
     return provideNativeStaticCompletion(async binding => {
       if (!await ready || !request.bindings.isCurrent()) return undefined;
       return this.provideCompletionItems(request.document, request.position, request.triggerCharacter,
-        undefined, "static", binding, request.bindings.signal);
+        undefined, "static", binding, request.bindings);
     }, request);
   }
 
@@ -348,8 +351,9 @@ export class ConsoleLspClient implements CompletionProvider {
     runtimeBracketKind?: "data.frame" | "data.table" | null,
     analysisMode?: CompletionAnalysisMode,
     sourceBinding?: NativeSourceBinding,
-    signal?: AbortSignal
+    bindings?: GuardedBindingResolver
   ): Promise<CompletionResult | undefined> {
+    const signal = bindings?.signal;
     // A transport restart can retry this request only before live arguments
     // have been inspected. A changed session needs a fresh completion.
     let inspectedArguments = false;
@@ -440,6 +444,13 @@ export class ConsoleLspClient implements CompletionProvider {
               { status: "unavailable" };
           } catch { functionInspection = { status: "unavailable" }; }
           if (!isCurrent()) return undefined;
+          // After a refused traversal, a root-only lookup can still verify an
+          // attached export without invoking the accessor or reading the method.
+          if (staticAnalysis && bindings && functionQuery.steps.length && functionInspection.status === "suppressed") {
+            const root = await bindings.resolve({ name: functionQuery.root, lookup: "identity" });
+            if (!isCurrent()) return undefined;
+            if (root.status === "package") functionInspection = { status: "package" };
+          }
           if (functionInspection?.status === "arguments") {
             Object.assign(params, { rConsoleRuntimeArgumentNames: functionInspection.names,
               rConsoleRuntimeArgumentRoot: functionQuery.root });

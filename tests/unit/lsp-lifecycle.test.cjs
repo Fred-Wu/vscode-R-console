@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { test } = require("node:test");
 const loadSource = require("../helpers/load-source.cjs");
+const { createGuardedBindingResolver } = loadSource("src/Language/completion/static/bindings.ts");
 
 class Position {
   constructor(line, character) { Object.assign(this, { line, character }); }
@@ -208,7 +209,8 @@ test('cancelled startup cannot replace a newer stored-source projection', { time
   let text = 'factory()$';
   const doc = { getText: () => text };
   const old = client.provideCompletionItems(doc, new Position(0, text.length), undefined, undefined,
-    'static', { name: 'factory', body: 'function() list(alpha=1)' }, controller.signal);
+    'static', { name: 'factory', body: 'function() list(alpha=1)' },
+    createGuardedBindingResolver(undefined, { signal: controller.signal }));
   while (!instances[0]?.running) await new Promise(resolve => setImmediate(resolve));
   controller.abort();
   text = 'other()$';
@@ -250,7 +252,7 @@ test('cancellation during session preparation or queued synchronization prevents
     }
     const controller = new AbortController();
     const old = client.provideCompletionItems({ getText: () => 'old(' }, new Position(0, 4),
-      undefined, undefined, 'static', undefined, controller.signal);
+      undefined, undefined, 'static', undefined, createGuardedBindingResolver(undefined, { signal: controller.signal }));
     await waiting;
     controller.abort();
     if (phase === 'refresh') client.packageRefreshPromise = undefined;
@@ -477,6 +479,24 @@ test("runtime changes while reading stored arguments discard the snapshot before
   finish({ status: 'arguments', names: ['stale'] });
   assert.equal(await pending, undefined);
   assert.equal(instances[0].requests.filter(request => request.method === 'completion').length, 0);
+});
+
+test('a runtime change during package verification discards the refused method request', async t => {
+  const { client, instances } = createClient(t, { staticAnalysis: true,
+    requestRuntimeFunctionArguments: () => ({ status: 'suppressed', reason: 'unsafe-dispatch' }),
+  });
+  const lookups = [];
+  const bindings = createGuardedBindingResolver(async (name, target) => {
+    lookups.push([name, target]);
+    client.invalidateRuntimeCompletion();
+    return { status: 'package' };
+  });
+  const text = 'api$scan(';
+  const result = await client.provideCompletionItems({ getText: () => text }, new Position(0, text.length),
+    undefined, undefined, 'static', undefined, bindings);
+  assert.deepEqual(lookups, [['api', 'binding']]);
+  assert.equal(result, undefined);
+  assert.ok(!instances[0].requests.some(request => request.method === 'completion'));
 });
 
 test("any stored callable can supply arguments independently of its display class", async t => {
@@ -1164,7 +1184,6 @@ test('static provider cancellation reaches the LSP and rejects late results', as
     return new Promise(resolve => { release = resolve; });
   } });
   const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
-  const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
   const controller = new AbortController();
   const input = 'stats::lm(';
   const position = new Position(0, input.length);

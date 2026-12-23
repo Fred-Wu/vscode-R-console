@@ -1157,8 +1157,9 @@ test("static routing preserves search-path identity, opaque callables and stored
     'Package: rconsolebindingtest', 'Version: 1.0', 'Title: Binding Inspection Test',
     'Description: A test package.', 'Author: Test', 'Maintainer: Test <test@example.org>', 'License: MIT', '',
   ].join('\n'));
-  fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(api)\n');
-  fs.writeFileSync(path.join(pkg, 'R', 'api.R'), 'api <- list(scan = function(path) NULL)\n');
+  fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(api, catalog)\n');
+  fs.writeFileSync(path.join(pkg, 'R', 'api.R'), 'api <- list(scan = function(path) NULL)\n' +
+    'catalog <- structure(list(scan = function(path) NULL, options = list(delimiter = ",")), class = "review_catalog")\n');
   execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
     { stdio: 'pipe', timeout: 30000 });
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
@@ -1254,6 +1255,22 @@ test("static routing preserves search-path identity, opaque callables and stored
     await delay(50);
   }
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['path = ']);
+  // Once the export is materialized, native traversal stops at the custom
+  // accessor. Its verified package identity still permits static completion.
+  await submit('invisible(catalog); `$.review_catalog` <- function(x, name) { review_hits <<- review_hits+1L; NULL }');
+  assert.deepEqual(await inspect('catalog', 'binding'), { status: 'package' });
+  assert.deepEqual(await inspect('catalog$options', '$'), { status: 'suppressed', reason: 'unsafe-dispatch' });
+  assert.deepEqual(await inspect('catalog$scan', 'arguments'), { status: 'suppressed', reason: 'unsafe-dispatch' });
+  assert.deepEqual((await complete('rconsolebindingtest::catalog$scan(')).map(x => x.insert), ['path = ']);
+  assert.deepEqual((await complete('rconsolebindingtest::catalog$options$')).map(x => x.insert), ['delimiter']);
+  assert.deepEqual((await complete('catalog$options$')).map(x => x.insert), ['delimiter']);
+  assert.deepEqual((await complete('catalog$scan(')).map(x => x.insert), ['path = ']);
+  await submit('catalog <- structure(list(), class="review_catalog")');
+  assert.deepEqual(await complete('catalog$options$'), []);
+  assert.deepEqual(await complete('catalog$scan('), []);
+  assert.deepEqual((await complete('catalog <- list(scan=function(draft) NULL)\ncatalog$scan(')).map(x => x.insert), ['draft = ']);
+  await submit('stopifnot(review_hits == 0L); rm(catalog, `$.review_catalog`)');
+
   for (const setup of [
     'api <- list(scan = base::sum)',
     'api <- list(scan = 1)',

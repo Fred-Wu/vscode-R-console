@@ -840,10 +840,12 @@ expression-evaluation operation.
 Live results, including empty results, remain authoritative. A safety refusal
 can use optional source inference only when the provider supplies evidence for
 the requested receiver. Opaque bindings block unrelated package or global
-namesakes; a draft override requires positive lexical evidence. Verified package
-bindings retain their package identity. Cached workspace data supplies symbols,
-search paths, schemas and available signatures; typing does not request member
-inspection through `sess`.
+namesakes. When the server has inferred a member or method signature, the
+console checks the draft binding at the receiver's location without repeating
+type inference. After a traversal refusal, a guarded identity lookup can still
+verify an attached export without reading its members. Cached workspace data
+supplies symbols, search paths, schemas and available signatures. Typing does
+not request member inspection through `sess`.
 
 Guarded reads are bounded by count, source size and deadline, and cached only for
 one request. Input, document, runtime, package or session

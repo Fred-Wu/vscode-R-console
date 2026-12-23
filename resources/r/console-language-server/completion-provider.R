@@ -83,9 +83,18 @@ console_supplement_completion <- function(reply, self, params) {
 
     point <- document$from_lsp_position(params$position)
     static_analysis <- isTRUE(params$rConsoleStaticAnalysis)
+    has_members <- any(vapply(reply$result$items, function(item)
+        identical(item$data$type, "member") && is.null(item$data$parameter), logical(1)))
+    member_arguments <- any(vapply(reply$result$items, console_is_member_argument, logical(1)))
+    native_arguments <- member_arguments || any(vapply(reply$result$items, function(item)
+        isTRUE(item$data$type %in% c("s3_parameter", "s3_argument_value")), logical(1)))
+    native_signature <- if (native_arguments) console_native_signature(reply$result$items, uri) else NULL
+    has_member_signature <- member_arguments && !is.null(native_signature)
     if (static_analysis && !is.null(params$rConsoleOpaqueFunction) &&
         !isTRUE(tryCatch(console_source_overrides_opaque(params$rConsoleOpaqueFunction,
-            uri, workspace, document, params$rConsoleOpaqueFunctionPosition), error = function(e) FALSE))) {
+            uri, workspace, document, params$rConsoleOpaqueFunctionPosition,
+            identity_only = has_members || has_member_signature),
+            error = function(e) FALSE))) {
         reply$result$items <- list()
         reply$result$isIncomplete <- TRUE
         reply$result$rConsoleMemberResolved <- FALSE
@@ -95,8 +104,6 @@ console_supplement_completion <- function(reply, self, params) {
     # Ask the native resolver whether an empty member list is authoritative.
     # This uses its cached receiver and avoids probing stale live objects when
     # the current source defines an empty list or the prefix has no matches.
-    has_members <- any(vapply(reply$result$items, function(item)
-        identical(item$data$type, "member") && is.null(item$data$parameter), logical(1)))
     if (static_analysis && has_members) {
         reply$result$rConsoleMemberResolved <- TRUE
     } else if (static_analysis && !length(reply$result$items)) {
@@ -115,7 +122,8 @@ console_supplement_completion <- function(reply, self, params) {
         reply$result$rConsoleStaticUnavailableReason <- reason
     }
 
-    if (static_analysis && is.character(params$rConsoleDataObject) && length(params$rConsoleDataObject) == 1L) {
+    if (static_analysis && !has_members && is.character(params$rConsoleDataObject) &&
+        length(params$rConsoleDataObject) == 1L) {
         root <- tryCatch(str2lang(params$rConsoleDataObject), error = function(e) NULL)
         while (is.call(root) && is.symbol(root[[1L]]) && as.character(root[[1L]]) %in% c("$", "@", "[[")) root <- root[[2L]]
         # An unexecuted source binding is not the same object as a live namesake.
@@ -126,18 +134,14 @@ console_supplement_completion <- function(reply, self, params) {
     }
 
     call <- console_call_identity(params$rConsoleCall)
-    member_arguments <- any(vapply(reply$result$items, console_is_member_argument, logical(1)))
-    native_arguments <- member_arguments || any(vapply(reply$result$items, function(item)
-        isTRUE(item$data$type %in% c("s3_parameter", "s3_argument_value")), logical(1)))
     member_call <- !is.null(call) && call$accessor %in% c("$", "@")
     method_root <- if (member_call) console_call_root(params$rConsoleCall, include_calls = TRUE) else NULL
     source_root <- if (static_analysis && member_call && !is.null(method_root))
-        console_call_binding(document, point, method_root, uri, workspace) else NULL
+        console_call_binding(document, point, method_root, uri, workspace, identity_only = has_member_signature) else NULL
     runtime_method <- if (member_call) console_runtime_arguments(params) else NULL
     runtime_method_evidence <- member_call && (!is.null(runtime_method) ||
         isTRUE(params$rConsoleRuntimeArgumentsRefused))
-    native_signature <- if (native_arguments) console_native_signature(reply$result$items, uri) else NULL
-    native_member <- static_analysis && member_call && member_arguments && !is.null(native_signature) &&
+    native_member <- static_analysis && member_call && has_member_signature &&
         !isTRUE(source_root$unknown) && (!runtime_method_evidence || isTRUE(source_root$source_binding)) &&
         !identical(method_root, "")
     member_source <- if (static_analysis && member_call && !native_member)

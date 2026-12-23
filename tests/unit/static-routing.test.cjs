@@ -131,7 +131,9 @@ test("unavailable stored method arguments log the reason and remain retryable", 
     const refused = harness({ staticAnalysis, lspItems: { items: [], rConsoleArgumentsResolved: false,
       rConsoleStaticUnavailableReason: 'method-arguments-unavailable', rConsoleArgumentSuppressionReason: 'unsafe-dispatch' } });
     await refused.complete('task$levels(');
-    assert.match(refused.logs[0], /Request completion could run a custom method\./);
+    assert.match(refused.logs[0], staticAnalysis
+      ? /could not determine this method's arguments\. Live inspection could run a custom method\./
+      : /Request completion could run a custom method\./);
     const known = harness({ staticAnalysis, lspItems: { items: [], rConsoleArgumentsResolved: true,
       rConsoleWorkspaceFunction: true, rConsoleArgumentsExhausted: true } });
     await known.complete('task$levels(cols = NULL, ');
@@ -411,7 +413,7 @@ test("static fallback explains unresolved methods without calling an empty resul
       lspItems: { rConsoleMemberResolved: true, rConsoleStaticUnavailableReason: reason, items: [] } });
     assert.deepEqual(labels(await h.complete("custom_obj$inner$")), []);
     const log = h.logs.find(line => line.includes("[Static Completion - Unavailable]"));
-    assert.match(log, /Request completion could run a custom method/);
+    assert.match(log, /could not be inferred from source\. Live inspection could run a custom method/);
     assert.match(log, /No completion suggestions were returned\.$/);
     assert.ok(h.logs.every(line => !line.includes("Inferred") && !line.includes("stale_secret")));
   }
@@ -921,6 +923,24 @@ test("refused live receivers carry their root identity into source fallback", as
     await h.complete(text);
     assert.deepEqual(h.requests.at(-1).sourceDefinition, { name: 'iris', opaqueReceiver: true });
   }
+});
+
+test('refused traversal permits package inference only for a verified export', async () => {
+  for (const status of ['package', 'opaque', 'missing', 'unavailable', 'suppressed']) {
+    const h = harness({ inspected: { status: 'suppressed', reason: 'unsafe-dispatch' },
+      storedSources: { api: status === 'suppressed' ? { status, reason: 'active-binding' } : { status } } });
+    await h.complete('api$options$');
+    assert.deepEqual(h.sourceRequests, ['api']);
+    assert.deepEqual(h.sourceTargets, ['binding']);
+    assert.deepEqual(h.requests[0].sourceDefinition,
+      status === 'package' ? undefined : { name: 'api', opaqueReceiver: true }, status);
+  }
+  const live = harness({ staticAnalysis: false, inspected: { status: 'suppressed', reason: 'unsafe-dispatch' },
+    storedSources: { api: { status: 'package' } } });
+  assert.deepEqual(labels(await live.complete('api$options$')), []);
+  assert.deepEqual(live.native, [['api$options', '$']]);
+  assert.deepEqual(live.sourceRequests, []);
+  assert.deepEqual(live.requests, []);
 });
 
 test('static providers discover multiple dependencies without terminal receiver selection', async () => {

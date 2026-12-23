@@ -38,7 +38,7 @@ console_enclosing_source_function <- function(document, point, name) {
     tail(declarations[after_start & before_end], 1L)
 }
 
-console_source_binding <- function(name, uri, workspace, document, point, location = NULL) {
+console_source_binding <- function(name, uri, workspace, document, point, location = NULL, identity_only = FALSE) {
     if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) ||
         !exists("member_resolve_cursor", asNamespace("languageserver"), inherits = FALSE) ||
         !exists("member_infer", asNamespace("languageserver"), inherits = FALSE))
@@ -92,6 +92,11 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
         return(if (length(declaration) || editing_binding)
             list(unknown = TRUE, source_binding = TRUE) else NULL)
     }
+    # A native member or method signature already describes the receiver.
+    # Check its lexical identity without requiring a second type inference
+    # (which may have a different budget or pending package metadata).
+    if (identity_only && !editing_binding && !length(declaration))
+        return(list(source_binding = TRUE))
     bindings <- resolved$bindings
     bindings[names(fields)] <- fields
     value <- languageserver:::member_infer(as.name(name), resolved$index,
@@ -112,12 +117,12 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
             (!length(value$type) && is.null(value$function_expr) && is.null(value$function_key)))
 }
 
-console_call_binding <- function(document, point, name, uri, workspace) {
+console_call_binding <- function(document, point, name, uri, workspace, identity_only = FALSE) {
     # Resolve a binding in the call site's lexical scope, including quoted
     # arguments. Native call detection owns the position and token boundaries.
     location <- if (exists("member_call_location", asNamespace("languageserver"), inherits = FALSE))
         languageserver:::member_call_location(document, point, symbols = TRUE)
-    console_source_binding(name, uri, workspace, document, point, location)
+    console_source_binding(name, uri, workspace, document, point, location, identity_only)
 }
 
 console_source_function <- function(document, point, name, uri, workspace) {
@@ -130,10 +135,10 @@ console_source_function <- function(document, point, name, uri, workspace) {
     c(console_native_formals(symbol, binding$index), list(source_binding = TRUE))
 }
 
-console_source_overrides_opaque <- function(name, uri, workspace, document, position) {
+console_source_overrides_opaque <- function(name, uri, workspace, document, position, identity_only = FALSE) {
     if (!is.list(position)) return(FALSE)
     binding <- console_source_binding(name, uri, workspace, document,
-        document$from_lsp_position(position))
+        document$from_lsp_position(position), identity_only = identity_only)
     isTRUE(binding$source_binding) && !isTRUE(binding$unknown)
 }
 

@@ -27,13 +27,20 @@ export async function provideNativeStaticCompletion(
   }
   let sourceBinding: NativeSourceBinding | undefined;
   let bindingSuppression: CompletionSuppressionReason | undefined;
-  // Runtime refusal is evidence about this receiver. Keep it opaque even when
-  // another binding lookup would return a callable source snapshot.
-  const refusedRoot = request.runtimeRefusal && parseRuntimeMemberQuery(request.runtimeRefusal.expression)?.root;
-  if (refusedRoot) sourceBinding = { name: refusedRoot, opaqueReceiver: true };
-  else if (context && !(context.kind === "argument" && context.functionName &&
+  const refusal = request.runtimeRefusal;
+  const refused = refusal && parseRuntimeMemberQuery(refusal.expression);
+  if (refused) {
+    // If traversal stopped at an accessor, the root may still be a verified
+    // export. Keep a refused root binding opaque without reading it again.
+    const { root, steps } = refused;
+    const verified = (steps.length > 0 || refusal.reason === "unsafe-dispatch") &&
+      (await bindings.resolve({ name: root, lookup: "identity" })).status === "package";
+    if (!verified) sourceBinding = { name: root, opaqueReceiver: true };
+  } else if (context && !(context.kind === "argument" && context.functionName &&
       parseRuntimeMemberQuery(context.functionName, "arguments"))) {
-    const receiver = storedCompletionReceiver(context, input, cursor, syntax);
+    // Ordinary stored receivers already have a live inspection result.
+    const stored = !context.staticFallback && (context.kind === "member" || context.kind === "bracket");
+    const receiver = !stored && storedCompletionReceiver(context, input, cursor, syntax);
     if (receiver) {
       const result = await bindings.resolve({ name: receiver.name,
         lookup: receiver.target === "source" ? "function" : receiver.target === "source-value" ? "value" : "identity" });
