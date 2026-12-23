@@ -21,6 +21,7 @@ import { KeyProcessor, KeyAction } from "./input/keyProcessor";
 import { Renderer } from "./rendering/renderer";
 import {
   getContinuationPromptLength,
+  getRenderedRowCount,
   getWrappedLineLayout,
 } from "./rendering/inputViewport";
 import {
@@ -296,7 +297,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       env: this.options.env,
       cwd: this.options.cwd,
       getRecentSessionEntries: () => this.rHistory.getRecentSessionEntries(),
-      onPackagesChanged: () => this.dismissInlineCompletion(this.promptVisible && !!this.inlineOverlay),
+      onPackagesChanged: () => this.dismissInlineCompletion(this.promptVisible),
       requestRuntimeMemberCompletions: (expression, operator) =>
         this.requestStoredMemberCompletions(expression, operator),
       requestRuntimeFunctionSource: (name, target) => this.requestStoredFunctionSource(name, target),
@@ -2799,26 +2800,55 @@ export class RTerminal implements vscode.Pseudoterminal {
     });
   }
 
+  private overlayFits(start: number, draftRows: number): boolean {
+    return start < draftRows && draftRows <= this.dimensions.rows && start + 4 <= this.dimensions.rows;
+  }
+
+  private inlineCaret(plan: InputRenderPlan) {
+    return getWrappedLineLayout(plan.lines[plan.cursorRow] ?? "", this.dimensions.columns,
+      this.inlinePromptLength(plan), this.renderer.displayWidth, plan.cursorCol);
+  }
+
+  private canOverlayDraft(plan: InputRenderPlan): boolean {
+    // A window may end at the caret even when the full input continues.
+    // Check the same geometry before drawing so fallback paints only once.
+    const preceding = getRenderedRowCount(plan.lines.slice(0, plan.cursorRow), this.dimensions.columns,
+      this.renderer.promptLen, getContinuationPromptLength(this.renderer.continuationPromptText),
+      this.renderer.displayWidth);
+    return this.overlayFits(preceding + this.inlineCaret(plan).cursorRow + 1, plan.renderedRowCount);
+  }
+
   private rememberDisplayedDraft(plan: InputRenderPlan, availableRows?: number): void {
     this.inlineOverlay = undefined;
     const start = this.renderer.cursorRowFromTop + 1;
     const below = this.dimensions.rows - start;
-    if (this.mode !== "ready" || start >= this.renderer.renderedLineCount ||
-        this.renderer.renderedLineCount > this.dimensions.rows || below < 4) return;
+    if (this.mode !== "ready" || !this.overlayFits(start, this.renderer.renderedLineCount)) return;
     this.inlineOverlay = new InlineOverlay(
       this.inputState.text, this.inputState.cursorPosition, this.inlineAnchor(plan),
       availableRows ?? Math.min(this.dimensions.rows - 2, Math.max(4, below - 1)),
-      this.renderer.renderedLineCount - start
+      this.renderer.renderedLineCount - start, this.inlineCaret(plan).cursorColumn
     );
   }
 
-  private inlineAnchor(plan: InputRenderPlan): number {
-    const promptLength = plan.promptKinds[plan.cursorRow] === "main"
+  private inlinePromptLength(plan: InputRenderPlan): number {
+    return plan.promptKinds[plan.cursorRow] === "main"
       ? this.renderer.promptLen
       : (this.renderer.continuationPromptText?.length ?? 2);
+  }
+
+  private inlineAnchor(plan: InputRenderPlan): number {
     return Math.max(1, getWrappedLineLayout(
       plan.lines[plan.cursorRow]?.slice(0, plan.cursorCol) ?? "", this.dimensions.columns,
-      promptLength, this.renderer.displayWidth).endColumn);
+      this.inlinePromptLength(plan), this.renderer.displayWidth).endColumn);
+  }
+
+  private hasStableRowCount(plan: InputRenderPlan): boolean {
+    // A tab stop or a wider Unicode version in the host can wrap a line
+    // earlier than the replay terminal predicts. Keep the usual windowed
+    // rendering if the overlay's row positions would be uncertain.
+    return getRenderedRowCount(plan.lines, this.dimensions.columns, this.renderer.promptLen,
+      getContinuationPromptLength(this.renderer.continuationPromptText),
+      char => char === "\t" ? 8 : char > "\x7f" ? 2 : 1) <= plan.renderedRowCount;
   }
 
   private clearInlineOverlay(): void {
@@ -2834,7 +2864,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     if (this.inlineSuggestionRowCount !== lines.length) this.inlineBoxTop = undefined;
     this.inlineSuggestionRowCount = lines.length;
     this.withTerminalStateCaptureSuppressed(() => {
-      this.writeEmitter.fire(overlay.paint(lines));
+      this.writeEmitter.fire(overlay.paint(lines, this.terminalState?.modes.wraparoundMode ?? true));
       this.writeEmitter.fire("\x1b[6n");
     });
     return true;
@@ -2848,14 +2878,17 @@ export class RTerminal implements vscode.Pseudoterminal {
     const colors = resolveInlineCompletionColors(isLight, overrides);
     const showing = this.mode === "ready" && this.inlineCompletion.visible;
     let plan: InputRenderPlan | undefined;
-    if (showing && this.inlineOverlay && (this.inlineOverlay.text !== this.inputState.text ||
-        this.inlineOverlay.cursor !== this.inputState.cursorPosition)) {
-      // An edit changes the underlying draft. Paint it with the regular input
-      // renderer before attaching suggestions to the new caret.
+    const edited = showing && this.inlineOverlay && (this.inlineOverlay.text !== this.inputState.text ||
+      this.inlineOverlay.cursor !== this.inputState.cursorPosition);
+    if (edited || (resized && showing && !this.inputState.isAtEnd)) {
+      // Lay out the draft just as we would with the menu closed. Reserving
+      // rows for the panel first can hide input that fits beside it.
       this.clearInlineOverlay();
       this.lang.updateInput(this.inputState.text);
       plan = this.buildCurrentInputRenderPlan();
-      if (plan.renderedRowCount <= this.dimensions.rows) this.redrawDraft(plan);
+      if (this.canOverlayDraft(plan) && (!resized || this.hasStableRowCount(plan))) {
+        this.redrawDraft(plan);
+      }
     }
     // The draft already on screen needs no layout or redraw for menu actions.
     const draft = this.inlineOverlay;
@@ -2894,9 +2927,10 @@ export class RTerminal implements vscode.Pseudoterminal {
     if (this.inlineCompletion.visible && suggestions.length === 0) {
       this.dismissInlineCompletion(false);
     }
-    // A resize has already selected the appropriate window and menu size.
+    // The windowed fallback can still share rows with the panel once
+    // the input renderer has selected a window that fits.
     if (resized && suggestions.length && !this.inputState.isAtEnd &&
-        plan.renderedRowCount + suggestions.length <= this.dimensions.rows) {
+        plan.renderedRowCount + suggestions.length <= this.dimensions.rows && this.canOverlayDraft(plan)) {
       this.redrawDraft(plan, [], availableRows);
       if (this.drawInlineOverlay(suggestions)) return;
     }

@@ -28,6 +28,56 @@ function openPrintCompletionForResize(t, input) {
   return { terminal, buffer, line, cursor, choices };
 }
 
+for (const rows of [7, 8, 9]) {
+  test(`resizing to ${rows} rows keeps the same draft and panel as reopening Tab`, t => {
+    const input = "test <- function(x) {\n\n  print\n  }";
+    const { terminal, buffer, line, cursor } = openPrintCompletionForResize(t, input);
+    terminal.setDimensions({ columns: 80, rows });
+    const check = () => {
+      assert.deepEqual([buffer.baseY, buffer.cursorY, buffer.cursorX], [0, 2, 10]);
+      assert.equal(line(0), "R> test <- function(x) {");
+      assert.equal(line(2), "     print");
+      assert.match(line(3), /^     }   ╭─/);
+      assert.match(line(2 + terminal.inlineSuggestionRowCount), /╰─/);
+    };
+    check();
+    const resized = Array.from({ length: rows }, (_, i) => line(i));
+    terminal.applyKeyAction({ type: "page", dir: "down" });
+    check();
+    terminal.applyKeyAction({ type: "escape" });
+    assert.equal(line(3), "     }");
+    assert.equal(terminal.inputState.text, input);
+    assert.equal(terminal.inputState.cursorPosition, cursor);
+    terminal.applyKeyAction({ type: "tab" });
+    assert.deepEqual(Array.from({ length: rows }, (_, i) => line(i)), resized);
+  });
+}
+
+test("a tabbed draft reaching the right edge stays beside the panel after resize", t => {
+  const input = "{\n  print\n\tx <- 12345678909\n  }";
+  const { terminal, buffer, line } = openPrintCompletionForResize(t, input);
+  terminal.setDimensions({ columns: 24, rows: 13 });
+  for (let i = 0; i < 3; i++) {
+    assert.equal(buffer.baseY, 0);
+    assert.equal(line(buffer.cursorY), "     print");
+    assert.match(line(buffer.cursorY + 1), /^╭─+╮9$/);
+    terminal.applyKeyAction({ type: "arrow", dir: "down" });
+  }
+  terminal.applyKeyAction({ type: "escape" });
+  assert.equal(line(2), "        x <- 12345678909");
+  assert.equal(terminal.inputState.text, input);
+});
+
+test("resizing to a window with no input below the caret paints the draft only once", t => {
+  const input = "{\n\tx\t+\tx\t+\tx\t+\tprint\n}";
+  const { terminal, buffer } = openPrintCompletionForResize(t, input);
+  const render = t.mock.method(terminal.renderer, "renderWithCursor");
+  terminal.setDimensions({ columns: 24, rows: 7 });
+  assert.equal(render.mock.callCount(), 1);
+  assert.ok(buffer.baseY <= 1);
+  assert.equal(terminal.inputState.text, input);
+});
+
 for (const columns of [12, 24, 80]) {
   test("resizing to " + columns + " columns keeps wrapped drafts out of scrollback during selection", t => {
     const indent = columns === 12 ? "  " : "\t";
@@ -156,6 +206,99 @@ test("multiline suggestions preserve both sides of the panel and uncover input o
   terminal.applyKeyAction({ type: "mouse", pressed: false, row: suggestionRow, col: 14 });
   assert.equal(terminal.accepted, entry);
   assert.deepEqual([line(1), line(2)], before);
+});
+
+test("painting an overlay restores the caret at a full column and before a wrapped wide character", t => {
+  for (const [prefix, suffix, caret] of [
+    ["x".repeat(21), "\nafter", [0, 23]],
+    ["x".repeat(20), "漢" + "z".repeat(23), [1, 0]],
+  ]) {
+    const { terminal, screen } = createTerminal(t, 24, 16);
+    terminal.inputState.insertText(prefix + suffix);
+    terminal.inputState.cursorPosition = prefix.length;
+    terminal.renderInput();
+    const buffer = screen.buffer.active;
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], caret);
+    terminal.inlineCompletion.set([item("candidate")], terminal.inlineCompletion.token);
+    terminal.renderInput();
+    assert.ok(buffer.getLine(buffer.cursorY + 1).translateToString(true).includes("╭"));
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], caret);
+    terminal.applyKeyAction({ type: "escape" });
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], caret);
+  }
+});
+
+test("a wider host glyph cannot wrap the overlay onto the next row or change R's wrap mode", t => {
+  const loadSource = require("../helpers/load-source.cjs");
+  const { InlineCompletion } = loadSource("src/Terminal/completion/inlineCompletion.ts");
+  for (const wrap of [true, false]) {
+    const { terminal, screen } = createTerminal(t, 24, 10);
+    terminal.terminalState = screen;
+    if (!wrap) terminal.writeEmitter.fire("\x1b[?7l");
+    // Model different Unicode tables in replay and the display. The host
+    // renders each wide character in two cells, the list expects one.
+    terminal.inlineCompletion = new InlineCompletion({ wcwidth: () => 1 });
+    terminal.inputState.insertText("{\n  print\n}");
+    terminal.inputState.cursorPosition = "{\n  print".length;
+    terminal.renderInput();
+    const buffer = screen.buffer.active;
+    const rows = () => Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i).translateToString(true));
+    const before = rows();
+    terminal.inlineCompletion.set([item("print." + "漢".repeat(12)), item("print.Date")], terminal.inlineCompletion.token);
+    for (let i = 0; i < 2; i++) {
+      if (i) terminal.applyKeyAction({ type: "arrow", dir: "down" });
+      else terminal.renderInput();
+      assert.deepEqual([buffer.baseY, buffer.cursorY, buffer.cursorX], [0, 1, 10]);
+      assert.ok(rows()[4].includes("print.Date"));
+      assert.equal(screen.modes.wraparoundMode, wrap);
+    }
+    terminal.applyKeyAction({ type: "escape" });
+    assert.deepEqual(rows(), before);
+  }
+});
+
+test("a package refresh clears suggestions after resizing into a windowed draft", t => {
+  const loadSource = require("../helpers/load-source.cjs");
+  const { Terminal } = require("@xterm/headless");
+  const screen = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
+  const { RTerminal } = loadSource("src/Terminal/rTerminal.ts", {
+    vscode: {
+      EventEmitter: class { fire(text) { screen._core._writeBuffer.writeSync(text); } },
+      window: { activeColorTheme: { kind: 2 }, onDidChangeActiveColorTheme() {} },
+      ColorThemeKind: { Light: 1, Dark: 2 },
+      extensions: { all: [] },
+      workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }), onDidChangeConfiguration() {} },
+    },
+    "./history": { HistoryManager: class { load() {} setSearchNoDuplicates() {} } },
+    "./rTerminal/lang": { RTermLang: class {
+      constructor(options) { this.options = options; }
+      cancelCompletion() {}
+      updateInput() {}
+    } },
+  });
+  const terminal = new RTerminal({ rArgs: [] }, "", undefined, undefined, { folder: __dirname });
+  t.after(() => { terminal.terminalState.dispose(); screen.dispose(); });
+  Object.assign(terminal, { mode: "ready", promptReady: true, promptKind: "main", rProcess: {}, lastWriteEndedWithNewline: true });
+  terminal.showPrompt();
+  const input = "a <- 1\nb <- 2\nc <- 3\nd <- 4\ne <- 5\n  print\n  a\n  b\n  c";
+  terminal.inputState.insertText(input);
+  terminal.inputState.cursorPosition = input.indexOf("print") + 5;
+  terminal.renderInput();
+  const buffer = screen.buffer.active;
+  const rows = () => Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i).translateToString(true));
+  for (const height of [9, 7]) {
+    terminal.inlineCompletion.set(Array.from({ length: 20 }, (_, i) => item("print." + i)), terminal.inlineCompletion.token);
+    terminal.renderInput();
+    screen.resize(24, height);
+    terminal.setDimensions({ columns: 24, rows: height });
+    assert.ok(rows().some(line => line.includes("╭")));
+    terminal.lang.options.onPackagesChanged();
+    assert.equal(terminal.inlineCompletion.visible, false);
+    assert.equal(terminal.inlineMouseReporting, false);
+    assert.ok(!rows().some(line => line.includes("╭") || line.includes("╰")));
+    assert.match(rows()[buffer.baseY + buffer.cursorY], /print$/);
+    assert.equal(terminal.inputState.text, input);
+  }
 });
 
 test("wrapped input stays on its original rows through an inline completion", t => {
