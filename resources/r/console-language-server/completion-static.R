@@ -48,12 +48,33 @@ console_binding_unknown <- function(value, budget, inferred_member) {
         (!length(value$type) && is.null(value$function_expr) && is.null(value$function_key))
 }
 
-# Follow only the provider's recovered bindings for this receiver. Its
-# captured environments and history positions determine which definition
-# each reference reads. Report package assumptions for guarded verification
-# in the live session, without evaluating the expressions.
-console_draft_dependencies <- function(name, index, bindings) {
+# Only a definite import before this read can account for a missing live
+# binding. Reattaching an already loaded package cannot restore excluded names.
+console_draft_import <- function(owner, at, index, document, workspace) {
+    if (is.null(at) || owner %in% workspace$startup_packages) return(NULL)
+    for (item in document$parse_data$member_data$imports) {
+        expr <- item$expr
+        if (isTRUE(item$uncertain) || length(expr) < 2L ||
+            !identical(languageserver:::member_name(expr[[2L]]), owner)) next
+        loader <- languageserver:::member_name(expr[[1L]])
+        if (!isTRUE(loader %in% c("library", "require"))) next
+        if (exists("member_import_visible", asNamespace("languageserver"), inherits = FALSE)) {
+            if (!languageserver:::member_import_visible(item, index$document_bindings, at)) next
+        } else if (length(expr) != 2L || !languageserver:::member_before(item$end, at) ||
+            languageserver:::member_history_position(index$document_bindings[[loader]], item$start)) next
+        return(if (isTRUE(item$qualified)) "qualified" else loader)
+    }
+    NULL
+}
+
+# Collect possible package reads in the recovered receiver definition. The
+# provider determines which ones matter by inferring again with any conflicting
+# names shadowed. This also covers aliases, unused defaults and nested closures.
+console_draft_dependencies <- function(name, index, bindings, document, workspace) {
     dependencies <- list()
+    provider <- asNamespace("languageserver")
+    history_at <- get0("member_history_at", provider, inherits = FALSE)
+    attached_root <- get0("member_attached_root", provider, inherits = FALSE)
     remaining <- 512L
     visit <- function(expr, env, callable = FALSE, depth = 0L) {
         remaining <<- remaining - 1L
@@ -69,17 +90,32 @@ console_draft_dependencies <- function(name, index, bindings) {
             at <- env$.__member_position__
             history <- index$document_bindings[[key]]
             if (length(history)) {
+                # Providers with reference aliases can record writes through
+                # another name. Use their merged history at the read position.
+                if (!is.null(history_at) && !is.null(at)) history <- history_at(history, at)
                 i <- if (is.null(at)) length(history) else languageserver:::member_history_position(history, at)
-                if (i > 0L) {
+                # Each field write augments the preceding value. Follow the
+                # writes back to the last complete definition at this read.
+                while (i > 0L) {
                     entry <- history[[i]]
-                    return(visit(entry$expr, list(.__member_position__ = entry$start), depth = depth + 1L))
+                    if (!visit(entry$expr, list(.__member_position__ = entry$start), depth = depth + 1L))
+                        return(FALSE)
+                    if (is.null(entry$first_write)) return(TRUE)
+                    at <- entry$start
+                    i <- i - 1L
                 }
             }
-            root <- index$attached_roots[[key]]
+            root <- if (is.null(attached_root)) index$attached_roots[[key]] else attached_root(index, key, at)
             owner <- if (length(root$member_package)) root$member_package else root$metadata
+            # Native constructors can be inferred without a namespace snapshot.
+            if (is.null(owner) && key %in% languageserver:::member_base_intrinsics &&
+                exists(key, baseenv(), inherits = FALSE)) owner <- "base"
             if (is.null(owner)) return(TRUE)
             id <- paste0(if (callable) "f" else "v", key)
-            dependencies[[id]] <<- list(name = key, packageName = owner, callable = callable)
+            dependency <- list(name = key, packageName = owner, callable = callable)
+            if (is.null(dependencies[[id]]) || !is.null(dependencies[[id]]$draftImport))
+                dependency$draftImport <- console_draft_import(owner, at, index, document, workspace)
+            dependencies[[id]] <<- dependency
             return(length(dependencies) <= 16L)
         }
         if (!is.call(expr)) return(TRUE)
@@ -87,7 +123,11 @@ console_draft_dependencies <- function(name, index, bindings) {
         if (op %in% c("::", ":::", "quote", "expression")) return(TRUE)
         if (op %in% c("$", "@")) return(visit(expr[[2L]], env, depth = depth + 1L))
         if (op == "function") {
-            for (formal in names(expr[[2L]])) env[[formal]] <- list()
+            formals <- expr[[2L]]
+            for (formal in names(formals)) env[[formal]] <- list()
+            for (i in seq_along(formals)) {
+                if (!visit(formals[[i]], env, depth = depth + 1L)) return(FALSE)
+            }
             return(visit(expr[[3L]], env, depth = depth + 1L))
         }
         for (i in seq_along(expr)) {
@@ -172,7 +212,7 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
     unknown <- console_binding_unknown(value, resolved$budget, inferred_member)
     list(value = value, index = resolved$index, source_binding = TRUE, unknown = unknown,
         dependencies = if (check_dependencies && !unknown)
-            console_draft_dependencies(name, resolved$index, bindings))
+            console_draft_dependencies(name, resolved$index, bindings, document, workspace))
 }
 
 console_call_binding <- function(document, point, name, uri, workspace,

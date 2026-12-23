@@ -81,9 +81,8 @@ test("real embedded R completion inspects nested storage without running user co
     const lines = text.split("\n");
     const row = before.length - 1, col = before.at(-1).length;
     const context = completion.getStaticCompletionContext(lines[row], col, text.slice(0, cursor), text.slice(cursor));
-    const bindings = createGuardedBindingResolver(useStoredSource
-      ? (name, target) => inspect(name, [], target)
-      : async () => ({ status: 'missing' }));
+    const bindings = createGuardedBindingResolver((name, target) =>
+      useStoredSource || target === "function-binding" ? inspect(name, [], target) : { status: 'missing' });
     return completion.collectStaticFallbackEntries(context, {
       getText: () => text, uri: { toString: () => "r-console://real-lifecycle-test/console.R" },
     }, { line: row, character: col }, lines.slice(0, row), sourceClient, { bindings });
@@ -1274,6 +1273,18 @@ test("static routing preserves search-path identity, opaque callables and stored
   }
   await submit('stopifnot(review_hits == 0L); rm(iris, computed_index)');
 
+  // The draft can introduce a package before it is attached in live R.
+  // Load its catalog through explicit namespace completion first.
+  const imported = 'library(rconsolebindingtest)\nobj <- api$build()\nobj$fields$';
+  await expectPackageMember('rconsolebindingtest::api$build()$fields$', 'id');
+  assert.deepEqual(await inspect('api', 'binding'), { status: 'missing' });
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete(imported, picker)).map(x => x.insert), ['id']);
+  }
+  await submit('api <- list()');
+  assert.deepEqual(await complete(imported), []);
+  await submit('rm(api)');
+
   await submit(`library(rconsolebindingtest, lib.loc=${JSON.stringify(library.replaceAll('\\', '/'))})`);
   const attachedPackages = ['rconsolebindingtest', 'stats', 'graphics', 'grDevices', 'utils', 'datasets', 'methods', 'base'];
   await client.syncSessionState({ attachedPackages });
@@ -1306,11 +1317,38 @@ test("static routing preserves search-path identity, opaque callables and stored
   await submit('detach("package:rconsolebindingother")');
   await client.syncSessionState({ attachedPackages });
 
-  // An opaque live receiver can have a newer, inferable draft definition.
-  // Verify the package dependencies of the definition, including aliases.
   await submit('built <- structure(list(), class="review_catalog")');
+  // Only the requested member must survive removal of a masked package
+  // assumption. Check both missing and refused roots, including aliases.
+  await submit('iris <- list(local=1L)');
+  for (const root of ['obj', 'built']) {
+    for (const picker of [false, true]) {
+      for (const [definition, query, expected] of [
+        ['list(data=iris, run=function(limit) NULL)', '$run(', 'limit = '],
+        ['list(run=function(limit) iris)', '$run(', 'limit = '],
+        ['list(data=iris, summary=list(count=2))', '$summary$', 'count'],
+        ['list(run=function(limit) NULL, other=function() iris)', '$run(', 'limit = '],
+      ]) {
+        const input = root + ' <- ' + definition + '\n' + root + query;
+        assert.deepEqual((await complete(input, picker)).map(x => x.insert), [expected], input);
+      }
+    }
+    for (const definition of [
+      root + ' <- list(tbl=iris)\n' + root + '$foo <- 1',
+      root + ' <- list(tbl=iris)\n' + root + '$foo <- 1\n' + root + '[["bar"]] <- 2',
+      'make <- function(x=iris) list(tbl=x)\n' + root + ' <- make()',
+      'alias <- iris\nmake <- function(x=alias) list(tbl=x)\n' + root + ' <- make()',
+    ]) assert.deepEqual(await complete(definition + '\n' + root + '$tbl$'), [], definition);
+    const explicit = 'make <- function(x=iris) list(tbl=x)\n' + root + ' <- make(list(own=1))\n' + root + '$tbl$';
+    assert.deepEqual((await complete(explicit)).map(x => x.insert), ['own']);
+  }
+  await submit('rm(iris)');
   const draft = 'alias <- api\nbuilt <- alias$build()\n';
   const run = 'built$run(', fields = 'built$fields$';
+  const defaults = 'make <- function(x=api) x$build()\nbuilt <- make()\n';
+  const writes = 'built <- api$build()\nbuilt$extra <- 1\n';
+  assert.deepEqual((await complete(defaults + run)).map(x => x.insert), ['input = ']);
+  assert.deepEqual((await complete(defaults + fields)).map(x => x.insert), ['id']);
   assert.deepEqual((await complete(draft + run)).map(x => x.insert), ['input = ']);
   assert.deepEqual((await complete(draft + fields)).map(x => x.insert), ['id']);
   for (const setup of [
@@ -1321,6 +1359,10 @@ test("static routing preserves search-path identity, opaque callables and stored
     await submit(setup);
     assert.deepEqual(await complete(draft + run), [], setup);
     assert.deepEqual(await complete(draft + fields), [], setup);
+    for (const prefix of [defaults, writes]) {
+      assert.deepEqual(await complete(prefix + run), [], setup + ': ' + prefix + run);
+      assert.deepEqual(await complete(prefix + fields), [], setup + ': ' + prefix + fields);
+    }
     const expressions = await complete('input_local <- 1\n' + draft + run + 'inp');
     assert.ok(expressions.some(x => x.insert === 'input_local'), setup);
     assert.ok(!expressions.some(x => x.insert === 'input = '), setup);
@@ -1385,6 +1427,10 @@ test("static routing preserves search-path identity, opaque callables and stored
   await submit("make_data <- function() list(method=function(beta) NULL)");
   assert.deepEqual((await complete("make_data()$method(")).map((x) => x.insert), ["beta = "]);
   assert.deepEqual((await complete("make_data <- function() list(method=function(draft) NULL)\nmake_data()$method(")).map((x) => x.insert), ["draft = "]);
+  await submit('data.frame <- function(...) { review_hits <<- review_hits+1L; list(actual=1) }');
+  assert.deepEqual(await complete('obj <- list(res=data.frame(fake=1))\nobj$res$'), []);
+  assert.deepEqual(await complete('make <- function(x=data.frame(fake=1)) list(tbl=x)\nobj <- make()\nobj$tbl$'), []);
+  await submit('rm(data.frame)');
   await submit(' { stopifnot(review_hits == 0L); cat("STATIC_ROUTING_SAFE\\n") }');
   assert.ok(output.includes("STATIC_ROUTING_SAFE\r\n") || output.includes("STATIC_ROUTING_SAFE\n"));
 });

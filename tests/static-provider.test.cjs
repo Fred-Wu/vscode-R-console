@@ -4,7 +4,7 @@ const { createConsoleLsp } = require('./helpers/console-lsp.cjs');
 const loadSource = require('./helpers/load-source.cjs');
 const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
 const { requestStaticCompletion } = loadSource('src/Language/completion/static/staticProvider.ts');
-const { retryStaticCompletion, staticFixtureAccess, staticFixtureProvider } = require('./helpers/static-completion.cjs');
+const { retryStaticCompletion, staticFixtureAccess, staticFixtureBinding, staticFixtureProvider } = require('./helpers/static-completion.cjs');
 
 test('a delayed native reply eventually resolves without losing candidates', { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
@@ -26,7 +26,7 @@ test('a delayed native reply eventually resolves without losing candidates', { t
   const results = [];
   const entries = await retryStaticCompletion(async () => {
     const result = await collectStaticFallbackEntries(context,
-      { version: 1, getText: () => input, uri: client.inputDocument.uri }, position, ['obj <- list(stored=1)'], client);
+      { version: 1, getText: () => input, uri: client.inputDocument.uri }, position, ['obj <- list(stored=1)'], client, staticFixtureAccess());
     results.push(result);
     return result;
   });
@@ -79,13 +79,16 @@ test('general static contract uses the real languageserver adapter and preserves
     return requestStaticCompletion(client, {
       input: text, cursor: text.length, position,
       document: { getText: () => text, version: 1 },
-      bindings: createGuardedBindingResolver(async (name, lookup) => { calls.push([name, lookup]); return snapshot; }),
+      bindings: createGuardedBindingResolver(async (name, lookup) => {
+        calls.push([name, lookup]);
+        return lookup === 'function-binding' ? staticFixtureBinding(name, lookup) : snapshot;
+      }),
     });
   };
   let result = await complete('factory()$');
   assert.equal(result.staticStatus, 'resolved');
   assert.ok(result.items.some(item => item.label === 'alpha'));
-  assert.deepEqual(calls, [['factory', 'source']]);
+  assert.deepEqual(calls, [['factory', 'source'], ['list', 'function-binding']]);
   snapshot = { status: 'source', text: 'function() list(beta=1)' };
   result = await complete('factory()$');
   assert.ok(result.items.some(item => item.label === 'beta'));
@@ -139,14 +142,14 @@ test('source method arguments retain call-site provenance across statement layou
       const result = await requestStaticCompletion(client, {
         document: { version: 1, getText: () => input }, input, cursor: input.length,
         position,
-        bindings: createGuardedBindingResolver(async () => ({ status: 'missing' })),
+        ...staticFixtureAccess(),
       });
       assert.deepEqual(result.items.filter(item => item.detail === 'parameter').map(item => item.label), expected, input);
     }
   }
 });
 
-test('an unmatched method argument finishes after one query and one guarded read', { timeout: 60000 }, async t => {
+test('an unmatched method argument finishes after one query and one guarded source read', { timeout: 60000 }, async t => {
   class Position { constructor(line, character) { Object.assign(this, { line, character }); } }
   const { getLanguageServerCompletions } = loadSource('src/Language/completion/sources/languageServer.ts', {
     vscode: { Position, CompletionItemKind: { Text: 0, Function: 2, Field: 4, Snippet: 14 } },
@@ -163,7 +166,8 @@ test('an unmatched method argument finishes after one query and one guarded read
   const input = 'factory()$method(qqux';
   const result = await getLanguageServerCompletions(getCompletionContext(input, input.length),
     { version: 1, getText: () => input }, new Position(0, input.length), [], client, undefined, 'static', {
-      bindings: createGuardedBindingResolver(async () => {
+      bindings: createGuardedBindingResolver(async (name, target) => {
+        if (target === 'function-binding') return staticFixtureBinding(name, target);
         reads++; return { status: 'source', text: 'function() list(method=function(q_quux, zebra) NULL)' };
       }),
     });

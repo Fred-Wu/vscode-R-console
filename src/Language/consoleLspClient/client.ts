@@ -43,7 +43,7 @@ import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import { lifecycleOutputChannel } from "../completion/diagnostics/outputChannel";
 import { staticCompletionUnavailableReason } from "../completion/diagnostics/diagnostics";
 import { packageSourceBinding, provideNativeStaticCompletion, type NativeSourceBinding } from "../completion/static/nativeStaticProvider";
-import { verifyPackageDependencies } from "../completion/static/bindings";
+import { unverifiedPackageDependencies } from "../completion/static/bindings";
 
 const CONSOLE_LSP_HOST = "127.0.0.1";
 
@@ -400,6 +400,14 @@ export class ConsoleLspClient implements CompletionProvider {
           revision === this.packageRevision && runtimeRevision === this.runtimeRevision &&
           this.sessionState === sessionState && (!bindings || bindings.isCurrent()) &&
           this.syncedDocuments.get(uri)?.version === documentVersion;
+        const reproject = async (binding?: NativeSourceBinding, masked?: string[]) => {
+          projection = this.inputDocument.project(input, true, position, binding, masked);
+          await this.syncDocument(client, projection.document, signal);
+          documentVersion = projection.document.version;
+          // Refresh projected positions while retaining the same guarded
+          // argument snapshot and any refusal for this request.
+          params = { ...params, ...parameters(binding) };
+        };
         // Use the already-published workspace snapshot; completion must not
         // query sess to resolve or inspect runtime objects.
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
@@ -458,11 +466,8 @@ export class ConsoleLspClient implements CompletionProvider {
             if (root.status === "package") methodExport = packageSourceBinding(functionQuery.root, root.packageName);
           }
           if (methodExport) {
-            projection = this.inputDocument.project(input, true, position, methodExport);
-            await this.syncDocument(client, projection.document, signal);
-            documentVersion = projection.document.version;
+            await reproject(methodExport);
             if (!isCurrent()) return undefined;
-            params = parameters(methodExport);
           } else if (functionInspection.status === "arguments") {
             Object.assign(params, { rConsoleRuntimeArgumentNames: functionInspection.names,
               rConsoleRuntimeArgumentRoot: functionQuery.root });
@@ -476,24 +481,46 @@ export class ConsoleLspClient implements CompletionProvider {
           }
         }
         if (!isCurrent()) return undefined;
-        const cancellation = signal ? new CancellationTokenSource() : undefined;
-        const cancel = () => cancellation?.cancel();
-        signal?.addEventListener("abort", cancel, { once: true });
-        const result = await (async () => {
+        const request = async () => {
+          const cancellation = signal ? new CancellationTokenSource() : undefined;
+          const cancel = () => cancellation?.cancel();
+          signal?.addEventListener("abort", cancel, { once: true });
           try {
             return await client.sendRequest(CompletionRequest.type, params, cancellation?.token);
           } finally {
             signal?.removeEventListener("abort", cancel);
             cancellation?.dispose();
           }
-        })();
+        };
+        let result = await request();
         if (signal?.aborted) return undefined;
         if (this.client !== client || revision !== this.packageRevision) continue;
         if (!isCurrent()) return undefined;
-        const dependencies = (result as { rConsoleDependencies?: unknown } | null)?.rConsoleDependencies;
-        let verified = true;
-        if (staticAnalysis && bindings && dependencies !== undefined) {
-          verified = await verifyPackageDependencies(bindings, dependencies);
+        const verify = async () => {
+          const dependencies = (result as { rConsoleDependencies?: unknown } | null)?.rConsoleDependencies;
+          return staticAnalysis && bindings && dependencies !== undefined
+            ? unverifiedPackageDependencies(bindings, dependencies) : [];
+        };
+        let masked = await verify();
+        if (!isCurrent()) return undefined;
+        if (masked?.length) {
+          // Ask the same provider once which results survive without these
+          // package bindings. Never publish the original, unverified reply.
+          const original = result;
+          await reproject(methodExport ?? sourceBinding, masked);
+          if (!isCurrent()) return undefined;
+          result = await request();
+          if (!isCurrent()) return undefined;
+          // Only the real draft can contribute lexical scope candidates.
+          // The temporary function introduces formals and moves top-level
+          // statements into a local scope.
+          if (result && !Array.isArray(result)) {
+            const scope = (item: { data?: unknown }) => (item.data as { type?: string })?.type === "scope";
+            const items = Array.isArray(original) ? original : original?.items;
+            const visible = new Set(items?.filter(scope).map(item => item.label));
+            result = { ...result, items: result.items.filter(item => !scope(item) || visible.has(item.label)) };
+          }
+          masked = await verify();
           if (!isCurrent()) return undefined;
         }
         const completions: CompletionResult | undefined = await client.protocol2CodeConverter.asCompletionResult(result);
@@ -528,7 +555,7 @@ export class ConsoleLspClient implements CompletionProvider {
         }
         if (this.client !== client || revision !== this.packageRevision) continue;
         if (!isCurrent()) return undefined;
-        if (!verified) {
+        if (masked?.length !== 0) {
           // The native adapter retains independent expression symbols when
           // argument inference fails. Member and value candidates require proof.
           const items = Array.isArray(completions) ? completions : completions?.items;

@@ -48,7 +48,7 @@ export class VirtualRDocument {
   }
 
   project(content: string, staticAnalysis = true, cursor?: vscode.Position,
-    sourceBinding?: NativeSourceBinding) {
+    sourceBinding?: NativeSourceBinding, masked: readonly string[] = []) {
     // Picker previews must not change the selections saved with the actual input.
     const visible = new VirtualRDocument(this.id, content);
     const selections = this.getSelections(content);
@@ -67,8 +67,12 @@ export class VirtualRDocument {
       sum + (selection.start <= position ? selection.packageName.length + 2 : 0), 0);
     // Project a guarded closure or verified export ahead of the draft so
     // lexical redefinitions win. Mapping stays local to this request.
-    const prelude = staticAnalysis && sourceBinding?.body
-      ? `${backtickRName(sourceBinding.name)} <- ${sourceBinding.body}\n` : "";
+    // Unbound formals keep conflicting package names opaque even when the
+    // provider has a catalog for an attached package. Only the parser sees
+    // this unfinished scope. The console text and edits stay outside it.
+    const scope = masked.length ? `function(${masked.map(backtickRName).join(", ")}) {\n` : "";
+    const prelude = staticAnalysis ? scope +
+      (sourceBinding?.body ? `${backtickRName(sourceBinding.name)} <- ${sourceBinding.body}\n` : "") : "";
     const completionText = staticAnalysis ? prelude + text : runtimeCompletionText(text, projectedOffset);
     if (!this.projectedDocument || this.projectedDocument.getText() !== completionText) {
       const version = (this.projectedDocument?.version ?? 0) + 1;

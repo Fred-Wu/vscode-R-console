@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const loadSource = require("../helpers/load-source.cjs");
 const { packageCompletionEdit, waitFor } = require("../helpers/console-lsp.cjs");
+const { staticFixtureBinding } = require("../helpers/static-completion.cjs");
 const { nativeStaticEvidence } = require("../helpers/native-static-evidence.cjs");
 
 // Observe real Quick Picks alongside inline entries without invoking a
@@ -26,7 +27,8 @@ function completionHarness(options) {
   });
   const lang = new RTermLang({
     extensionPath: path.resolve(__dirname, "../.."),
-    rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env }, ...options,
+    rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
+    requestRuntimeFunctionSource: staticFixtureBinding, ...options,
   });
   async function complete(mode, marked, expected, search) {
     const cursorCol = marked.indexOf("│"), text = marked.replace("│", "");
@@ -160,6 +162,7 @@ suite("Completion in the VS Code extension host", () => {
     const lang = new RTermLang({
       extensionPath: path.resolve(__dirname, '../..'), rPath: process.env.R_TEST_EXECUTABLE || 'R', env: { ...process.env },
       getStaticAnalysisEnabled: () => staticMode,
+      requestRuntimeFunctionSource: staticFixtureBinding,
       requestRuntimeFunctionArguments: async expression => {
         inspected.push(expression);
         return { status: 'arguments', names: ['cols'] };
@@ -209,6 +212,7 @@ suite("Completion in the VS Code extension host", () => {
       rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
       // These legacy cases deliberately exercise the opt-in source analyzer.
       getStaticAnalysisEnabled: () => staticMode,
+      requestRuntimeFunctionSource: staticFixtureBinding,
     });
     const snapshot = (text, cursor = text.length) => {
       const lines = text.split("\n"), before = text.slice(0, cursor);
@@ -467,6 +471,7 @@ suite("Subscript completion in the VS Code extension host", () => {
       rPath: process.env.R_TEST_EXECUTABLE || 'R', env: { ...process.env },
       // These legacy cases deliberately exercise the opt-in source analyzer.
       getStaticAnalysisEnabled: () => true,
+      requestRuntimeFunctionSource: staticFixtureBinding,
       requestRuntimeMemberCompletions: async expression => { inspectedReceivers.push(expression); return undefined; },
     });
     const session = { search: [], loaded_namespaces: [], globalenv: {
@@ -528,6 +533,7 @@ suite("Static fallback routing in the VS Code extension host", () => {
       rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
       getStaticAnalysisEnabled: () => staticEnabled,
       requestRuntimeFunctionSource: async (name, target) => {
+        if (target === "function-binding") return staticFixtureBinding(name, target);
         sourceRequests.push([name, target]);
         if (name === "data.frame") return { status: "unavailable" };
         return name === "make_data" ? { status: "source", text: storedDefinition } : { status: "missing" };

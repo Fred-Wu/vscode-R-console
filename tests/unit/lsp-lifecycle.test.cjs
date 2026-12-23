@@ -499,6 +499,47 @@ test('a runtime change during package verification discards the refused method r
   assert.ok(!instances[0].requests.some(request => request.method === 'completion'));
 });
 
+test('a masked draft retries once, retaining refusal evidence and only original scope names', async t => {
+  const text = 'obj <- list(data=iris, run=function(limit) NULL)\nobj$run(';
+  const dependencies = [{ name: 'iris', packageName: 'datasets', callable: false }];
+  const scoped = label => ({ label, data: { type: 'scope' } });
+  let inspections = 0;
+  const { client, instances } = createClient(t, { staticAnalysis: true,
+    requestRuntimeFunctionArguments: () => { inspections++; return { status: 'suppressed', reason: 'unsafe-dispatch' }; },
+    completion: (_, params) => params.text === text
+      ? { items: [scoped('local'), { label: 'unverified' }], rConsoleDependencies: dependencies }
+      : { items: [scoped('local'), scoped('iris'), scoped('obj'), { label: 'limit' }] },
+  });
+  const bindings = createGuardedBindingResolver(() => ({ status: 'opaque' }));
+  const position = new Position(1, 8);
+  const result = await client.provideCompletionItems({ getText: () => text }, position,
+    undefined, undefined, 'static', undefined, bindings);
+  assert.deepEqual(result.items.map(item => item.label), ['local', 'limit']);
+  assert.equal(inspections, 1);
+  const requests = instances[0].requests.filter(item => item.method === 'completion').map(item => item.params);
+  assert.deepEqual(requests.map(r => r.position.line), [1, 2]);
+  assert.ok(requests.every(r => r.rConsoleRuntimeArgumentsRefused && r.position.character === 8));
+});
+
+test('a conflicting or stale second inference cannot publish members or trigger another retry', async t => {
+  for (const stale of [true, false]) {
+    let count = 0;
+    const { client } = createClient(t, { staticAnalysis: true, completion: () => {
+      if (++count === 2 && stale) client.invalidateRuntimeCompletion();
+      return { items: [{ label: 'unverified' }], rConsoleDependencies: [
+        { name: count === 1 ? 'first' : 'second', packageName: 'example', callable: false },
+      ] };
+    } });
+    const bindings = createGuardedBindingResolver(() => ({ status: 'opaque' }));
+    const text = 'obj <- first\nobj$';
+    const result = await client.provideCompletionItems({ getText: () => text }, new Position(1, 4),
+      undefined, undefined, 'static', undefined, bindings);
+    assert.equal(count, 2);
+    if (stale) assert.equal(result, undefined);
+    else assert.deepEqual(result.items, []);
+  }
+});
+
 test('runtime changes during draft dependency checks discard the provider response', async t => {
   const { client } = createClient(t, { staticAnalysis: true,
     completion: () => ({ items: [{ label: 'stale' }], rConsoleDependencies: [
