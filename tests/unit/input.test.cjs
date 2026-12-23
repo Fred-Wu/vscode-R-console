@@ -51,6 +51,21 @@ test("editing and wrapped cursor movement preserve input", () => {
   assert.equal(input.text, "abcdefghij\nsecond");
 });
 
+test("window markers count every hidden source line and preserve the caret row", () => {
+  const { buildWindowedRenderPlan } = loadSource("src/Terminal/rendering/inputViewport.ts");
+  const lines = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+  const middle = buildWindowedRenderPlan(lines, 3, 1, 5, 80, 3, 3);
+  assert.deepEqual(middle.lines, [
+    "  ▲▲▲ (2 lines above) ▲▲▲", "3", "4", "5", "  ▼▼▼ (4 lines below) ▼▼▼",
+  ]);
+  assert.deepEqual(middle.sourceLineMap, [undefined, 2, 3, 4, undefined]);
+
+  const compact = buildWindowedRenderPlan(lines, 3, 1, 2, 80, 3, 3);
+  assert.deepEqual(compact.lines, ["  ▲▲▲ (3 lines above) ▲▲▲", "4"]);
+  assert.equal(compact.sourceLineMap[compact.cursorRow], 3);
+  assert.equal(compact.cursorCol, 1);
+});
+
 test("Tab uses a non-negative indent width and Backspace works at zero width", t => {
   const settings = {};
   const { terminal } = createTerminal(t, 80, 24, "tab", settings);

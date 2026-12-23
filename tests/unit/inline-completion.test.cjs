@@ -142,6 +142,24 @@ test("a two-row input window leaves room for the entire compact panel", t => {
   assert.equal(terminal.inputState.text, input);
 });
 
+test("opening a compact panel reports all hidden lines above the visible draft", t => {
+  const { terminal, screen } = createTerminal(t, 80, 8, "tab");
+  const input = "1\n2\n3\n4\n5\nprint\n7";
+  terminal.handleInput("\x1b[200~" + input + "\x1b[201~");
+  terminal.handleInput("\x1b[A\x05");
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries([item("print")]);
+  const buffer = screen.buffer.active;
+  const row = i => buffer.getLine(buffer.baseY + i).translateToString(true);
+  const before = Array.from({ length: screen.rows }, (_, i) => row(i));
+  terminal.handleInput("\t");
+  assert.match(row(0), /4 lines above/);
+  assert.equal(row(1).trim(), "5");
+  assert.equal(row(2).trim(), "print");
+  assert.match(row(3), /^\s+7\s+╭/);
+  terminal.handleInput("\x1b");
+  assert.deepEqual(Array.from({ length: screen.rows }, (_, i) => row(i)), before);
+});
+
 test("a compact panel uses the last available row without windowing the input", t => {
   const { terminal, screen } = createTerminal(t, 80, 7, "tab");
   const input = "test <- function(x) {\n\n  print\n  }";

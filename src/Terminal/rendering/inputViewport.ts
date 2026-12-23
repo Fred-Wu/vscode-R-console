@@ -305,27 +305,19 @@ export function buildWindowedRenderPlan(
     startLine = Math.max(0, endLine - visibleRowBudget);
   }
 
-  const rawLines = allLines.slice(startLine, endLine);
-  const windowedLines = [...rawLines];
-  const sourceLineMap: Array<number | undefined> = rawLines.map((_, index) => startLine + index);
+  const windowedLines = allLines.slice(startLine, endLine);
+  const sourceLineMap: Array<number | undefined> = windowedLines.map((_, index) => startLine + index);
   const adjustedCursorRow = cursorRow - startLine;
+  const lastRow = windowedLines.length - 1;
 
-  if (startLine > 0) {
-    windowedLines[0] = `  ▲▲▲ (${startLine} lines above) ▲▲▲`;
+  // Each marker also hides the source line it replaces.
+  if (startLine > 0 && adjustedCursorRow !== 0) {
+    windowedLines[0] = `  ▲▲▲ (${startLine + 1} lines above) ▲▲▲`;
     sourceLineMap[0] = undefined;
   }
-  if (endLine < totalLines) {
-    windowedLines[windowedLines.length - 1] = `  ▼▼▼ (${totalLines - endLine} lines below) ▼▼▼`;
-    sourceLineMap[sourceLineMap.length - 1] = undefined;
-  }
-
-  if (startLine > 0 && adjustedCursorRow === 0) {
-    windowedLines[0] = rawLines[0] ?? "";
-    sourceLineMap[0] = startLine;
-  }
-  if (endLine < totalLines && adjustedCursorRow === windowedLines.length - 1) {
-    windowedLines[windowedLines.length - 1] = rawLines[rawLines.length - 1] ?? "";
-    sourceLineMap[sourceLineMap.length - 1] = endLine - 1;
+  if (endLine < totalLines && adjustedCursorRow !== lastRow) {
+    windowedLines[lastRow] = `  ▼▼▼ (${totalLines - endLine + 1} lines below) ▼▼▼`;
+    sourceLineMap[lastRow] = undefined;
   }
 
   const promptKinds = sourceLineMap.map((sourceLineIndex) =>
