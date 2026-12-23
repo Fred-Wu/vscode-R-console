@@ -1,6 +1,23 @@
 import type { GuardedBindingResolver, RuntimeFunctionSourceRequester, StaticBindingQuery, StaticBindingResult } from "../types";
 
+const targets = {
+  function: "source", value: "source-value", identity: "binding", "function-identity": "function-binding",
+} as const;
+
 const STATIC_BINDING_LIMITS = { lookups: 16, sourceBytes: 64 * 1024, totalBytes: 256 * 1024, timeoutMs: 1500 };
+
+/** Validate only identity claims from the provider. This path cannot request closure source. */
+export async function verifyPackageDependencies(bindings: GuardedBindingResolver, dependencies: unknown) {
+  if (!Array.isArray(dependencies) || dependencies.length > STATIC_BINDING_LIMITS.lookups) return false;
+  for (const dependency of dependencies) {
+    if (!dependency || typeof dependency.name !== "string" || typeof dependency.callable !== "boolean" ||
+        typeof dependency.packageName !== "string") return false;
+    const live = await bindings.resolve({ name: dependency.name,
+      lookup: dependency.callable ? "function-identity" : "identity" });
+    if (live.status !== "package" || live.packageName !== dependency.packageName) return false;
+  }
+  return true;
+}
 
 /** Request-local search-path reads of inert native snapshots. */
 export function createGuardedBindingResolver(
@@ -20,7 +37,7 @@ export function createGuardedBindingResolver(
       if (!isCurrent()) return unavailable("cancelled");
       if (!query || typeof query.name !== "string" || !query.name || query.name.includes("\0") ||
           Buffer.byteLength(query.name, "utf8") > 4096 ||
-          !["function", "value", "identity"].includes(query.lookup) || "scope" in query ||
+          typeof query.lookup !== "string" || !Object.hasOwn(targets, query.lookup) || "scope" in query ||
           Object.keys(query).some(key => key !== "name" && key !== "lookup")) return unavailable("invalid-request");
       const { name, lookup } = query;
       deadline ??= Date.now() + limits.timeoutMs;
@@ -45,7 +62,7 @@ export function createGuardedBindingResolver(
         // Defer invocation until the promise has been cached, including reentrant callers.
         void Promise.resolve().then(() => {
           if (!isCurrent() || settled) return undefined;
-          return requester?.(name, lookup === "function" ? "source" : lookup === "value" ? "source-value" : "binding");
+          return requester?.(name, targets[lookup]);
         }).then(result => {
           if (settled) return;
           if (result?.status === "source") {

@@ -48,7 +48,59 @@ console_binding_unknown <- function(value, budget, inferred_member) {
         (!length(value$type) && is.null(value$function_expr) && is.null(value$function_key))
 }
 
-console_source_binding <- function(name, uri, workspace, document, point, location = NULL, inferred_member = FALSE) {
+# Follow only the provider's recovered bindings for this receiver. Its
+# captured environments and history positions determine which definition
+# each reference reads. Report package assumptions for guarded verification
+# in the live session, without evaluating the expressions.
+console_draft_dependencies <- function(name, index, bindings) {
+    dependencies <- list()
+    remaining <- 512L
+    visit <- function(expr, env, callable = FALSE, depth = 0L) {
+        remaining <<- remaining - 1L
+        if (remaining < 0L || depth > 48L) return(FALSE)
+        if (is.symbol(expr)) {
+            key <- as.character(expr)
+            if (!nzchar(key)) return(TRUE)
+            binding <- env[[key]]
+            if (!is.null(binding)) {
+                if (is.null(binding$binding_expr)) return(TRUE)
+                return(visit(binding$binding_expr, binding$binding_env, depth = depth + 1L))
+            }
+            at <- env$.__member_position__
+            history <- index$document_bindings[[key]]
+            if (length(history)) {
+                i <- if (is.null(at)) length(history) else languageserver:::member_history_position(history, at)
+                if (i > 0L) {
+                    entry <- history[[i]]
+                    return(visit(entry$expr, list(.__member_position__ = entry$start), depth = depth + 1L))
+                }
+            }
+            root <- index$attached_roots[[key]]
+            owner <- if (length(root$member_package)) root$member_package else root$metadata
+            if (is.null(owner)) return(TRUE)
+            id <- paste0(if (callable) "f" else "v", key)
+            dependencies[[id]] <<- list(name = key, packageName = owner, callable = callable)
+            return(length(dependencies) <= 16L)
+        }
+        if (!is.call(expr)) return(TRUE)
+        op <- if (is.symbol(expr[[1L]])) as.character(expr[[1L]]) else ""
+        if (op %in% c("::", ":::", "quote", "expression")) return(TRUE)
+        if (op %in% c("$", "@")) return(visit(expr[[2L]], env, depth = depth + 1L))
+        if (op == "function") {
+            for (formal in names(expr[[2L]])) env[[formal]] <- list()
+            return(visit(expr[[3L]], env, depth = depth + 1L))
+        }
+        for (i in seq_along(expr)) {
+            if (!visit(expr[[i]], env, i == 1L, depth + 1L)) return(FALSE)
+        }
+        TRUE
+    }
+    if (!visit(as.name(name), bindings)) return(FALSE)
+    if (length(dependencies)) unname(dependencies)
+}
+
+console_source_binding <- function(name, uri, workspace, document, point, location = NULL,
+    inferred_member = FALSE, check_dependencies = inferred_member) {
     if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) ||
         !exists("member_resolve_cursor", asNamespace("languageserver"), inherits = FALSE) ||
         !exists("member_infer", asNamespace("languageserver"), inherits = FALSE))
@@ -117,16 +169,22 @@ console_source_binding <- function(name, uri, workspace, document, point, locati
         if (!is.null(symbol$signature) && !identical(symbol$signature, signature))
             return(list(unknown = TRUE, source_binding = TRUE))
     }
-    list(value = value, index = resolved$index, source_binding = TRUE,
-        unknown = console_binding_unknown(value, resolved$budget, inferred_member))
+    unknown <- console_binding_unknown(value, resolved$budget, inferred_member)
+    list(value = value, index = resolved$index, source_binding = TRUE, unknown = unknown,
+        dependencies = if (check_dependencies && !unknown)
+            console_draft_dependencies(name, resolved$index, bindings))
 }
 
-console_call_binding <- function(document, point, name, uri, workspace, inferred_member = FALSE) {
+console_call_binding <- function(document, point, name, uri, workspace,
+    inferred_member = FALSE, check_dependencies = FALSE) {
     # Resolve a binding in the call site's lexical scope, including quoted
     # arguments. Native call detection owns the position and token boundaries.
     location <- if (exists("member_call_location", asNamespace("languageserver"), inherits = FALSE))
         languageserver:::member_call_location(document, point, symbols = TRUE)
-    console_source_binding(name, uri, workspace, document, point, location, inferred_member)
+    # Both the native response and supplemental formals can depend on a
+    # package. An ordinary function lookup has no member receiver.
+    console_source_binding(name, uri, workspace, document, point, location,
+        inferred_member = inferred_member, check_dependencies = check_dependencies)
 }
 
 console_source_function <- function(document, point, name, uri, workspace) {
@@ -139,10 +197,7 @@ console_source_function <- function(document, point, name, uri, workspace) {
     c(console_native_formals(symbol, binding$index), list(source_binding = TRUE))
 }
 
-console_source_overrides_opaque <- function(name, uri, workspace, document, position, inferred_member = FALSE) {
-    if (!is.list(position)) return(FALSE)
-    binding <- console_source_binding(name, uri, workspace, document,
-        document$from_lsp_position(position), inferred_member = inferred_member)
+console_source_overrides_opaque <- function(binding) {
     isTRUE(binding$source_binding) && !isTRUE(binding$unknown)
 }
 

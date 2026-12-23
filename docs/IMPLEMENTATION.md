@@ -844,9 +844,18 @@ namesakes. The console checks draft bindings at the receiver's location.
 When the server has already inferred members or a method signature, a known
 draft type can validate that result even while other package metadata loads.
 After a traversal refusal, a guarded identity lookup can still verify an
-attached export without reading its members. Cached workspace data
-supplies symbols, search paths, schemas and available signatures. Typing does
-not request member inspection through `sess`.
+attached export without reading its members. Backends advertising
+`member-inspection-package-owner` return the verified namespace with the
+package result. The adapter projects its qualified export ahead of the draft,
+preserving selective attachment and later lexical definitions. Earlier backends
+retain their original response format.
+
+The console follows the language server's recovered draft bindings and aliases
+to identify inferred package dependencies. Each unqualified dependency must
+match the live search path. Bare calls use function lookup and other references
+use value lookup. These checks read binding identity only. Explicit namespace
+references retain their specified package. Cached workspace data supplies
+symbols, search paths, schemas and available signatures.
 
 Guarded reads are bounded by count, source size and deadline, and cached only for
 one request. Input, document, runtime, package or session

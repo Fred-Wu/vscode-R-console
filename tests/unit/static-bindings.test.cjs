@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const loadSource = require('../helpers/load-source.cjs');
-const { createGuardedBindingResolver } = loadSource('src/Language/completion/static/bindings.ts');
+const { createGuardedBindingResolver, verifyPackageDependencies } = loadSource('src/Language/completion/static/bindings.ts');
 const query = (name, lookup = 'function', extra = {}) => ({ name, lookup, ...extra });
 
 test('provider deadlines retain retryability and reject late candidates', async () => {
@@ -45,6 +45,27 @@ test('binding capability preserves lookup identity and caches only within one re
   source = 'function() list(beta=1)';
   assert.equal((await first.resolve(query('factory'))).source, a.source);
   assert.equal((await createGuardedBindingResolver(inspect).resolve(query('factory'))).source, source);
+});
+
+test('provider package dependencies can request only bounded identity checks', async () => {
+  const calls = [];
+  const resolver = createGuardedBindingResolver(async (name, target) => {
+    calls.push([name, target]);
+    return { status: 'package', packageName: 'verified' };
+  });
+  const api = { name: 'api', packageName: 'verified', callable: false };
+  const build = { ...api, name: 'build', callable: true };
+  for (const invalid of [false, {}, [null], [{ ...api, callable: 'source' }], Array(17).fill(api)]) {
+    assert.equal(await verifyPackageDependencies(resolver, invalid), false);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(await verifyPackageDependencies(resolver, [api, build]), true);
+  assert.equal(await verifyPackageDependencies(resolver, [{ ...api, packageName: 'other' }]), false);
+  assert.deepEqual(calls, [['api', 'binding'], ['build', 'function-binding']]);
+  for (const live of [{ status: 'package' }, { status: 'opaque' }, { status: 'missing' },
+    { status: 'suppressed', reason: 'active-binding' }, undefined]) {
+    assert.equal(await verifyPackageDependencies(createGuardedBindingResolver(() => live), [api]), false);
+  }
 });
 
 test('binding queries reject unsupported scopes and options without inspecting a namesake', async () => {

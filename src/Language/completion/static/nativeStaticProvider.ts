@@ -4,11 +4,19 @@ import { getCompletionContext, getStaticFallbackContext } from "../context/synta
 import { allowsSymbolCompletions } from "../policy";
 import { storedCompletionReceiver } from "./sourceReceiver";
 import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
+import { backtickRName } from "../context/rText";
 import { adaptNativeCompletionResult } from "../sources/nativeMetadata";
 import { staticCompletionUnavailableReason, type CompletionSuppressionReason } from "../diagnostics/diagnostics";
 
 /** Native projection payload, confined to the installed-provider adapter. */
 export type NativeSourceBinding = { name: string; body?: string; opaqueReceiver?: boolean };
+
+// Bind the exact live export ahead of the draft. A later lexical definition
+// still wins, even if the live search path uses include.only or exclude.
+export function packageSourceBinding(name: string, owner?: string): NativeSourceBinding | undefined {
+  return owner && /^[A-Za-z][A-Za-z0-9.]*$/.test(owner)
+    ? { name, body: `${backtickRName(owner)}::${backtickRName(name)}` } : undefined;
+}
 
 /** Compatibility boundary for the installed languageserver's single-source projection. */
 export async function provideNativeStaticCompletion(
@@ -29,13 +37,17 @@ export async function provideNativeStaticCompletion(
   let bindingSuppression: CompletionSuppressionReason | undefined;
   const refusal = request.runtimeRefusal;
   const refused = refusal && parseRuntimeMemberQuery(refusal.expression);
-  if (refused) {
+  const exported = request.runtimePackage && parseRuntimeMemberQuery(request.runtimePackage.expression);
+  if (exported) {
+    sourceBinding = packageSourceBinding(exported.root, request.runtimePackage?.packageName);
+  } else if (refused) {
     // If traversal stopped at an accessor, the root may still be a verified
     // export. Keep a refused root binding opaque without reading it again.
     const { root, steps } = refused;
-    const verified = (steps.length > 0 || refusal.reason === "unsafe-dispatch") &&
-      (await bindings.resolve({ name: root, lookup: "identity" })).status === "package";
-    if (!verified) sourceBinding = { name: root, opaqueReceiver: true };
+    const identity = steps.length || refusal.reason === "unsafe-dispatch"
+      ? await bindings.resolve({ name: root, lookup: "identity" }) : undefined;
+    if (identity?.status === "package") sourceBinding = packageSourceBinding(root, identity.packageName);
+    sourceBinding ??= { name: root, opaqueReceiver: true };
   } else if (context && !(context.kind === "argument" && context.functionName &&
       parseRuntimeMemberQuery(context.functionName, "arguments"))) {
     // Ordinary stored receivers already have a live inspection result.
@@ -47,7 +59,9 @@ export async function provideNativeStaticCompletion(
       if (result.status === "suppressed") bindingSuppression = result.reason;
       if (result.status === "source" && receiver.target !== "binding") {
         sourceBinding = { name: receiver.name, body: result.source };
-      } else if (result.status !== "missing" && result.status !== "package" &&
+      } else if (result.status === "package") {
+        if (receiver.target === "binding") sourceBinding = packageSourceBinding(receiver.name, result.packageName);
+      } else if (result.status !== "missing" &&
           !(result.status === "not-callable" && receiver.target === "source")) {
         sourceBinding = { name: receiver.name, ...(receiver.target === "binding" ? { opaqueReceiver: true } : {}) };
       }

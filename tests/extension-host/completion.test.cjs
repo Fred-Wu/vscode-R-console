@@ -527,8 +527,8 @@ suite("Static fallback routing in the VS Code extension host", () => {
       extensionPath: path.resolve(__dirname, "../.."),
       rPath: process.env.R_TEST_EXECUTABLE || "R", env: { ...process.env },
       getStaticAnalysisEnabled: () => staticEnabled,
-      requestRuntimeFunctionSource: async name => {
-        sourceRequests.push(name);
+      requestRuntimeFunctionSource: async (name, target) => {
+        sourceRequests.push([name, target]);
         if (name === "data.frame") return { status: "unavailable" };
         return name === "make_data" ? { status: "source", text: storedDefinition } : { status: "missing" };
       },
@@ -571,7 +571,9 @@ suite("Static fallback routing in the VS Code extension host", () => {
       const redefined = await complete("make_data()$");
       assert.ok(redefined.includes("redefined_beta") && !redefined.includes("stored_alpha"),
         "a redefined stored function is re-inferred, not served from a source journal");
-      assert.deepEqual(sourceRequests, ["make_data", "make_data", "make_data"]);
+      assert.deepEqual(sourceRequests, [
+        ["obj", "binding"], ["make_data", "source"], ["make_data", "source"], ["make_data", "source"],
+      ]);
       assert.deepEqual(native, [["obj", "$"]], "function source lookup never executes an accessor");
 
       storedDefinition = "function() list(alpha = 1, `odd field` = 2)";
@@ -591,7 +593,7 @@ suite("Static fallback routing in the VS Code extension host", () => {
         const line = source.split("\n").at(-1), col = source.slice(0, cursor).split("\n").at(-1).length;
         assert.equal(line.slice(0, items[0].replaceStart) + items[0].insertText +
           line.slice(items[0].replaceEnd ?? col), expected, marked);
-        assert.equal(sourceRequests.at(-1), "make_data");
+        assert.deepEqual(sourceRequests.at(-1), ["make_data", "source"]);
       }
       assert.deepEqual(native, [["obj", "$"]], "continued and quoted receivers remain source-only");
       assert.deepEqual(await complete('data.frame(fake = 1)$'), [],

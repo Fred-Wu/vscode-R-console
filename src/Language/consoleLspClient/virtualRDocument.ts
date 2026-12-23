@@ -65,9 +65,8 @@ export class VirtualRDocument {
     const position = visible.offsetAt(cursor ?? visible.positionAt(content.length));
     const projectedOffset = position + insertions.reduce((sum, selection) =>
       sum + (selection.start <= position ? selection.packageName.length + 2 : 0), 0);
-    // A guarded live closure definition is projected ahead of the editable
-    // source. The user input remains last so draft redefinitions still win.
-    // All mapping is local to this request; no session source journal exists.
+    // Project a guarded closure or verified export ahead of the draft so
+    // lexical redefinitions win. Mapping stays local to this request.
     const prelude = staticAnalysis && sourceBinding?.body
       ? `${backtickRName(sourceBinding.name)} <- ${sourceBinding.body}\n` : "";
     const completionText = staticAnalysis ? prelude + text : runtimeCompletionText(text, projectedOffset);

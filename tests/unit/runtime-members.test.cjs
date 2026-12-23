@@ -145,6 +145,16 @@ test("search-path outcomes are negotiated and older absence results remain unkno
       result: { status } });
     assert.deepEqual(await request, { status });
   }
+  const callable = { ...binding, target: 'function-binding' };
+  assert.equal(backend.inspectMemberNames(session, callable), undefined);
+  state.capabilities.add('member-inspection-package-owner');
+  for (const [query, target] of [[binding, 0x66], [callable, 0x68]]) {
+    const request = backend.inspectMemberNames(session, query);
+    assert.equal(frames.at(-1)[12], target);
+    const result = { status: 'package', packageName: 'datasets' };
+    backend.handleSessionControlEvent(state, { type: 'member-names-result', requestId: state.nextRequestId, result });
+    assert.deepEqual(await request, result);
+  }
 });
 
 test("value-source requests negotiate distinct guarded lookup semantics", async () => {
@@ -199,8 +209,15 @@ test("native results distinguish silent empty from unavailable and unsafe access
     assert.deepEqual(parseBackendFrames(frame(Buffer.from([code]))).events[0].result, { status });
     assert.match(parseBackendFrames(frame(Buffer.from([code, 0]))).error, /invalid member inspection status/);
   }
-  assert.match(parseBackendFrames(frame(Buffer.from([15]))).error,
-    /invalid member inspection result/);
+  const owner = name => parseBackendFrames(frame(Buffer.concat([Buffer.from([15]), Buffer.from(name)])));
+  assert.deepEqual(owner('data.table').events[0].result, { status: 'package', packageName: 'data.table' });
+  for (const name of ['', 'a::b', 'x\0', [0xff], 'a'.repeat(4097)]) {
+    assert.match(owner(name).error, /invalid member inspection result/);
+  }
+  assert.match(parseBackendFrames(frame(Buffer.from([16]))).error, /invalid member inspection result/);
+  assert.throws(() => encodeMemberNamesRequestFrame(43, {
+    root: 'api', steps: [], target: 'binding', packageOwner: true,
+  }), /requires negotiated search-path lookup/);
   assert.match(parseBackendFrames(frame(Buffer.from([10]))).error,
     /invalid function source length/);
   const source = "function() list(alpha = 1)";

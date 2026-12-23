@@ -62,6 +62,7 @@ test('protocol syntax uses the projected cursor for matching and parameter ident
     '../../syntax/lexer': { ...lexer, tokenize: (...args) => { tokenizations++; return lexer.tokenize(...args); } },
   });
   for (const [marked, expected] of [
+    ['x <- api$build(); x$│', { rConsoleDraftReceiver: { name: 'x', position: { line: 0, character: 18 } } }],
     ['factory()[[1]] |> target(│)', { rConsoleCall: 'target', rConsoleArgumentTags: ['', null] }],
     ['target(df[, col│])', { rConsoleDataObject: 'df', rConsoleSubscriptOperator: '[', rConsoleSubscriptTags: ['', null] }],
     ['target(df[1]) |> fo│obar()', { rConsoleEmptyPipe: undefined, rConsolePrefix: undefined }],
@@ -69,7 +70,7 @@ test('protocol syntax uses the projected cursor for matching and parameter ident
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const position = { line: 0, character: cursor };
-    const document = { getText: () => text, offsetAt: p => p.character };
+    const document = { getText: () => text, offsetAt: p => p.character, positionAt: character => ({ line: 0, character }) };
     const client = { code2ProtocolConverter: { asCompletionParams: (_doc, pos) => ({ position: pos }) } };
     const before = tokenizations;
     const params = createCompletionParams(client, document, position, {}, true);

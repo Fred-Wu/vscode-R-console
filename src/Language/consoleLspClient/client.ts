@@ -42,7 +42,8 @@ import type { WorkspaceData } from "../../Runtime/VSCR/types";
 import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import { lifecycleOutputChannel } from "../completion/diagnostics/outputChannel";
 import { staticCompletionUnavailableReason } from "../completion/diagnostics/diagnostics";
-import { provideNativeStaticCompletion, type NativeSourceBinding } from "../completion/static/nativeStaticProvider";
+import { packageSourceBinding, provideNativeStaticCompletion, type NativeSourceBinding } from "../completion/static/nativeStaticProvider";
+import { verifyPackageDependencies } from "../completion/static/bindings";
 
 const CONSOLE_LSP_HOST = "127.0.0.1";
 
@@ -374,7 +375,8 @@ export class ConsoleLspClient implements CompletionProvider {
         if (this.client !== client) {
           continue;
         }
-        const projection = this.inputDocument.project(doc.getText(), staticAnalysis, position,
+        const input = doc.getText();
+        let projection = this.inputDocument.project(input, staticAnalysis, position,
           staticAnalysis ? sourceBinding : undefined);
         await this.syncDocument(client, projection.document, signal);
         if (signal?.aborted) return undefined;
@@ -387,16 +389,17 @@ export class ConsoleLspClient implements CompletionProvider {
               triggerKind: vscode.CompletionTriggerKind.Invoke,
               triggerCharacter: undefined,
             };
-        const serverPosition = projection.toServerPosition(position);
-        const params = createCompletionParams(client, projection.document, serverPosition, context,
-          staticAnalysis, sourceBinding);
-        const documentVersion = projection.document.version;
+        const parameters = (binding?: NativeSourceBinding) => createCompletionParams(client, projection.document,
+          projection.toServerPosition(position), context, staticAnalysis, binding);
+        let params = parameters(sourceBinding);
+        const uri = projection.document.uri.toString();
+        let documentVersion = projection.document.version;
         const sessionState = this.sessionState;
         const runtimeRevision = this.runtimeRevision;
         const isCurrent = () => !signal?.aborted && !this.disposed && this.client === client &&
           revision === this.packageRevision && runtimeRevision === this.runtimeRevision &&
-          this.sessionState === sessionState &&
-          this.syncedDocuments.get(projection.document.uri.toString())?.version === documentVersion;
+          this.sessionState === sessionState && (!bindings || bindings.isCurrent()) &&
+          this.syncedDocuments.get(uri)?.version === documentVersion;
         // Use the already-published workspace snapshot; completion must not
         // query sess to resolve or inspect runtime objects.
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
@@ -435,6 +438,7 @@ export class ConsoleLspClient implements CompletionProvider {
         // Source bindings take precedence and native snapshots stay request-local.
         const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, "arguments") : undefined;
         let functionInspection: MemberInspectionResult | undefined;
+        let methodExport: NativeSourceBinding | undefined;
         if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
             this.options.requestRuntimeFunctionArguments) {
           inspectedArguments = true;
@@ -446,24 +450,32 @@ export class ConsoleLspClient implements CompletionProvider {
           if (!isCurrent()) return undefined;
           // After a refused traversal, a root-only lookup can still verify an
           // attached export without invoking the accessor or reading the method.
-          if (staticAnalysis && bindings && functionQuery.steps.length && functionInspection.status === "suppressed") {
-            const root = await bindings.resolve({ name: functionQuery.root, lookup: "identity" });
+          if (staticAnalysis && bindings && functionQuery.steps.length &&
+              (functionInspection.status === "suppressed" || functionInspection.status === "package")) {
+            const root = functionInspection.status === "package" ? functionInspection :
+              await bindings.resolve({ name: functionQuery.root, lookup: "identity" });
             if (!isCurrent()) return undefined;
-            if (root.status === "package") functionInspection = { status: "package" };
+            if (root.status === "package") methodExport = packageSourceBinding(functionQuery.root, root.packageName);
           }
-          if (functionInspection?.status === "arguments") {
+          if (methodExport) {
+            projection = this.inputDocument.project(input, true, position, methodExport);
+            await this.syncDocument(client, projection.document, signal);
+            documentVersion = projection.document.version;
+            if (!isCurrent()) return undefined;
+            params = parameters(methodExport);
+          } else if (functionInspection.status === "arguments") {
             Object.assign(params, { rConsoleRuntimeArgumentNames: functionInspection.names,
               rConsoleRuntimeArgumentRoot: functionQuery.root });
-          } else if (functionInspection?.status === "suppressed" ||
-              functionInspection?.status === "opaque" || functionInspection?.status === "unavailable" ||
-              functionInspection?.status === "not-callable") {
+          } else if (functionInspection.status === "suppressed" ||
+              functionInspection.status === "opaque" || functionInspection.status === "unavailable" ||
+              functionInspection.status === "not-callable") {
             // Preserve unknown live callable identity, including unsupported
             // primitives and inspection limits. Only verified package/missing
             // outcomes authorize package inference without a source override.
             Object.assign(params, { rConsoleRuntimeArgumentsRefused: true });
           }
         }
-        if (signal?.aborted) return undefined;
+        if (!isCurrent()) return undefined;
         const cancellation = signal ? new CancellationTokenSource() : undefined;
         const cancel = () => cancellation?.cancel();
         signal?.addEventListener("abort", cancel, { once: true });
@@ -478,6 +490,12 @@ export class ConsoleLspClient implements CompletionProvider {
         if (signal?.aborted) return undefined;
         if (this.client !== client || revision !== this.packageRevision) continue;
         if (!isCurrent()) return undefined;
+        const dependencies = (result as { rConsoleDependencies?: unknown } | null)?.rConsoleDependencies;
+        let verified = true;
+        if (staticAnalysis && bindings && dependencies !== undefined) {
+          verified = await verifyPackageDependencies(bindings, dependencies);
+          if (!isCurrent()) return undefined;
+        }
         const completions: CompletionResult | undefined = await client.protocol2CodeConverter.asCompletionResult(result);
         if (!isCurrent()) return undefined;
         // VS Code's converter preserves standard LSP fields only. Carry this
@@ -495,7 +513,7 @@ export class ConsoleLspClient implements CompletionProvider {
           completions.rConsoleArgumentsResolved = argumentsResolved;
         }
         if (completions && functionInspection?.status === "suppressed" &&
-            (result as { rConsoleRuntimeArgumentsIgnored?: boolean } | null)?.rConsoleRuntimeArgumentsIgnored !== true) {
+            (methodExport || (result as { rConsoleRuntimeArgumentsIgnored?: boolean } | null)?.rConsoleRuntimeArgumentsIgnored !== true)) {
           completions.rConsoleArgumentSuppressionReason = functionInspection.reason;
         }
         const mapRange = (range: vscode.Range): vscode.Range => new vscode.Range(
@@ -510,6 +528,15 @@ export class ConsoleLspClient implements CompletionProvider {
         }
         if (this.client !== client || revision !== this.packageRevision) continue;
         if (!isCurrent()) return undefined;
+        if (!verified) {
+          // The native adapter retains independent expression symbols when
+          // argument inference fails. Member and value candidates require proof.
+          const items = Array.isArray(completions) ? completions : completions?.items;
+          return { items: params.rConsoleArgumentTags && items ? items : [],
+            isIncomplete: true, rConsoleMemberResolved: false, rConsoleArgumentsResolved: false,
+            rConsoleArgumentSuppressionReason: completions?.rConsoleArgumentSuppressionReason,
+            rConsoleStaticUnavailableReason: "receiver-unresolved" };
+        }
         return completions;
       } catch {
         // A session update can replace the server at any await above. Reopen

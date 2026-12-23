@@ -384,6 +384,8 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
         (query.utf8ByteEscapes && !state.capabilities.has("member-inspection-utf8-escapes")) ||
         state.pendingMemberRequests.size >= 16) return undefined;
     const searchPath = state.capabilities.has("member-inspection-search-path");
+    const packageOwner = searchPath && state.capabilities.has("member-inspection-package-owner");
+    if (query.target === "function-binding" && !packageOwner) return undefined;
     return new Promise<MemberInspectionResult>(resolve => {
       const requestId = ++state.nextRequestId;
       const timeout = setTimeout(() => {
@@ -394,7 +396,7 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
       }, MEMBER_NAMES_TIMEOUT_MS);
       state.pendingMemberRequests.set(requestId, { resolve, timeout });
       try {
-        if (this.writeFrame(state, encodeMemberNamesRequestFrame(requestId, { ...query, searchPath }))) return;
+        if (this.writeFrame(state, encodeMemberNamesRequestFrame(requestId, { ...query, searchPath, packageOwner }))) return;
       } catch {
         // Invalid paths must never reach the R backend.
       }

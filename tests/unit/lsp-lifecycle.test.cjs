@@ -499,6 +499,25 @@ test('a runtime change during package verification discards the refused method r
   assert.ok(!instances[0].requests.some(request => request.method === 'completion'));
 });
 
+test('runtime changes during draft dependency checks discard the provider response', async t => {
+  const { client } = createClient(t, { staticAnalysis: true,
+    completion: () => ({ items: [{ label: 'stale' }], rConsoleDependencies: [
+      { name: 'api', packageName: 'example', callable: false },
+    ] }),
+  });
+  const lookups = [];
+  const bindings = createGuardedBindingResolver(async (name, target) => {
+    lookups.push([name, target]);
+    client.invalidateRuntimeCompletion();
+    return { status: 'package', packageName: 'example' };
+  });
+  const text = 'x <- api$build()\nx$';
+  const result = await client.provideCompletionItems({ getText: () => text }, new Position(1, 2),
+    undefined, undefined, 'static', undefined, bindings);
+  assert.deepEqual(lookups, [['api', 'binding']]);
+  assert.equal(result, undefined);
+});
+
 test("any stored callable can supply arguments independently of its display class", async t => {
   const inspected = [];
   const { client, instances } = createClient(t, {

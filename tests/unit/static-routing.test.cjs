@@ -926,6 +926,10 @@ test("refused live receivers carry their root identity into source fallback", as
 });
 
 test('refused traversal permits package inference only for a verified export', async () => {
+  const verified = harness({ inspected: { status: 'suppressed', reason: 'unsafe-dispatch' },
+    storedSources: { api: { status: 'package', packageName: 'verified' } } });
+  await verified.complete('api$options$');
+  assert.deepEqual(verified.requests[0].sourceDefinition, { name: 'api', body: '`verified`::`api`' });
   for (const status of ['package', 'opaque', 'missing', 'unavailable', 'suppressed']) {
     const h = harness({ inspected: { status: 'suppressed', reason: 'unsafe-dispatch' },
       storedSources: { api: status === 'suppressed' ? { status, reason: 'active-binding' } : { status } } });
@@ -933,7 +937,7 @@ test('refused traversal permits package inference only for a verified export', a
     assert.deepEqual(h.sourceRequests, ['api']);
     assert.deepEqual(h.sourceTargets, ['binding']);
     assert.deepEqual(h.requests[0].sourceDefinition,
-      status === 'package' ? undefined : { name: 'api', opaqueReceiver: true }, status);
+      { name: 'api', opaqueReceiver: true }, status);
   }
   const live = harness({ staticAnalysis: false, inspected: { status: 'suppressed', reason: 'unsafe-dispatch' },
     storedSources: { api: { status: 'package' } } });

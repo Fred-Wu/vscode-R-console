@@ -14,7 +14,7 @@ export function createCompletionParams(
   staticAnalysis = false, sourceBinding?: NativeSourceBinding
 ) {
   const text = document.getText();
-  const hasContext = !!sourceBinding || text.includes("(") || text.includes("[") || text.includes("|>") || text.includes("%>%");
+  const hasContext = staticAnalysis || text.includes("(") || text.includes("[") || text.includes("|>") || text.includes("%>%");
   const contextOffset = hasContext ? document.offsetAt(serverPosition) : 0;
   const syntax = getCompletionSyntax(text, contextOffset);
   const call = syntax.call;
@@ -23,22 +23,32 @@ export function createCompletionParams(
   // Projected package qualifications decide whether a live binding still
   // shadows this callable. All supplemental parameters use the same document.
   let opaquePosition: vscode.Position | undefined;
-  if (staticAnalysis && sourceBinding && sourceBinding.body === undefined) {
+  let draftReceiver: { name: string; position: vscode.Position } | undefined;
+  // Without an assignment there is no draft receiver definition to verify.
+  const opaque = sourceBinding && sourceBinding.body === undefined;
+  if (staticAnalysis && (opaque || syntax.prefixTokens.some(t =>
+    ["<-", "<<-", "=", "->", "->>"].includes(t.value)))) {
     const before = text.slice(0, contextOffset), line = before.split("\n").at(-1)!;
     const visible = getCompletionContext(line, line.length, before, text.slice(contextOffset), syntax);
     const receiverContext = getStaticFallbackContext(line, line.length, before, text.slice(contextOffset), visible, syntax) ?? visible;
     const receiver = receiverContext && storedCompletionReceiver(receiverContext, text, contextOffset, syntax);
-    const root = visible?.objectName && parseRuntimeMemberQuery(visible.objectName)?.root;
-    if (sourceBinding.opaqueReceiver && root === sourceBinding.name) {
+    if (sourceBinding?.opaqueReceiver && visible?.objectName &&
+        parseRuntimeMemberQuery(visible.objectName)?.root === sourceBinding.name) {
       opaquePosition = serverPosition;
     }
-    if (receiver?.name === sourceBinding.name && (sourceBinding.opaqueReceiver || receiver.target !== "binding")) {
-      opaquePosition = document.positionAt(receiver.start);
+    if (receiver) {
+      if (opaque && receiver.name === sourceBinding.name &&
+          (sourceBinding.opaqueReceiver || receiver.target !== "binding")) {
+        opaquePosition = document.positionAt(receiver.start);
+      } else if (receiver.start > 0 && receiverContext?.kind !== "argument") {
+        draftReceiver = { name: receiver.name, position: document.positionAt(receiver.start) };
+      }
     }
   }
   return {
     ...client.code2ProtocolConverter.asCompletionParams(document, serverPosition, context),
     ...(staticAnalysis ? { rConsoleStaticAnalysis: true } : {}),
+    ...(draftReceiver ? { rConsoleDraftReceiver: draftReceiver } : {}),
     ...(opaquePosition ? { rConsoleOpaqueFunction: sourceBinding!.name,
       rConsoleOpaqueFunctionPosition: opaquePosition } : {}),
     ...(bracket ? {
