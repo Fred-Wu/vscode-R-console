@@ -1291,6 +1291,9 @@ test("static routing preserves search-path identity, opaque callables and stored
   assert.deepEqual(await inspect('api$scan', 'arguments'), { status: 'package', packageName: 'rconsolebindingtest' });
   await expectPackageMember('rconsolebindingtest::api$scan(', 'path = ');
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['path = ']);
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('api$build()$run(', picker)).map(x => x.insert), ['input = ']);
+  }
   // Once the export is materialized, native traversal stops at the custom
   // accessor. Its verified package identity still permits static completion.
   await submit('invisible(catalog); `$.review_catalog` <- function(x, name) { review_hits <<- review_hits+1L; unclass(x)[[name]] }');

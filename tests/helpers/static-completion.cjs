@@ -13,14 +13,14 @@ async function retryStaticCompletion(collect, { attempts = 3, delayMs = 100 } = 
   }
 }
 
-// Source-only fixtures use ordinary base constructors. Masking and attachment
-// tests use the embedded R inspector instead.
+// Source-only fixtures use ordinary base constructors. Tests with simulated
+// attached exports supply the corresponding guarded identities explicitly.
 async function staticFixtureBinding(_name, target) {
   return target === 'function-binding' ? { status: 'package', packageName: 'base' } : { status: 'missing' };
 }
 
-function staticFixtureAccess() {
-  return { bindings: createGuardedBindingResolver(staticFixtureBinding) };
+function staticFixtureAccess(requestBinding = staticFixtureBinding) {
+  return { bindings: createGuardedBindingResolver(requestBinding) };
 }
 
 function staticFixtureProvider(client) {
