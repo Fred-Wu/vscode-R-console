@@ -1328,6 +1328,18 @@ test("static routing preserves search-path identity, opaque callables and stored
   await submit('head <- function(...) { review_hits <<- review_hits+1L; list(local=1) }');
   assert.deepEqual(await complete(intrinsic), []);
   await submit('rm(head)');
+  // Each level shares one earlier definition. Expanding every path would
+  // exhaust the dependency budget before reaching the last reference.
+  const shared = ['x0 <- list(id=1)'];
+  for (let i = 1; i <= 7; i++) shared.push(`x${i} <- list(left=x${i - 1}, right=x${i - 1})`);
+  const sharedQuery = [...shared, 'x7$'].join('\n');
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete(sharedQuery, picker)).map(item => item.insert), ['left', 'right']);
+  }
+  // A second definition of the same name must still check its own dependencies.
+  const redefined = 'part <- list(own=1)\nfirst <- part\npart <- list(tbl=iris)\n' +
+    'out <- list(old=first, current=part)\nout$current$tbl$';
+  assert.ok((await complete(redefined)).some(item => item.insert === 'Sepal.Length'));
   const inlineReceiver = 'list(tbl=iris)$tbl$';
   const localWrite = 'g <- function() { obj <- list(tbl=iris); obj$foo <- 12; obj$tbl$';
   assert.ok((await complete(inlineReceiver)).some(item => item.insert === 'Sepal.Length'));
@@ -1336,7 +1348,7 @@ test("static routing preserves search-path identity, opaque callables and stored
     .some(item => item.insert === 'foo');
   if (supportsWrite) assert.ok((await complete(localWrite)).some(item => item.insert === 'Sepal.Length'));
   await submit('iris <- list(local=1L)');
-  for (const query of [inlineReceiver, localWrite]) assert.deepEqual(await complete(query), [], query);
+  for (const query of [inlineReceiver, localWrite, redefined]) assert.deepEqual(await complete(query), [], query);
   for (const picker of [false, true]) {
     const independent = supportsWrite
       ? 'g <- function() { obj <- list(tbl=iris); obj$foo <- list(own=1); obj$foo$'

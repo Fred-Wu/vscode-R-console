@@ -853,6 +853,8 @@ retain their original response format.
 The console checks possible package dependencies in the expression the
 language server recovered at the cursor. This includes inline arguments,
 local field updates, earlier draft bindings, aliases and function defaults.
+Each traversal checks a shared definition once by name and source position,
+so later assignments to the same name receive their own checks.
 It checks bare calls by function identity and other names by value identity.
 A definite earlier draft import can supply a missing live name when the package
 is unattached and the loader resolves to base. Explicit namespace references

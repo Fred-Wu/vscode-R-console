@@ -90,6 +90,7 @@ console_draft_dependencies <- function(uri, workspace, document, point, method =
     provider <- asNamespace("languageserver")
     history_at <- get0("member_history_at", provider, inherits = FALSE)
     attached_root <- get0("member_attached_root", provider, inherits = FALSE)
+    visited <- new.env(parent = emptyenv())
     remaining <- 512L
     visit <- function(expr, at, locals = character(), callable = FALSE, depth = 0L) {
         remaining <<- remaining - 1L
@@ -107,8 +108,14 @@ console_draft_dependencies <- function(uri, workspace, document, point, method =
                 # writes back to the last complete definition at this read.
                 while (i > 0L) {
                     entry <- history[[i]]
-                    if (!visit(entry$expr, entry$start, depth = depth + 1L))
-                        return(FALSE)
+                    # Each right-hand side has a fixed scope at its definition.
+                    # Reuse its dependencies while still following earlier writes.
+                    binding <- paste(c(key, entry$end), collapse = ":")
+                    if (!isTRUE(visited[[binding]])) {
+                        if (!visit(entry$expr, entry$start, depth = depth + 1L))
+                            return(FALSE)
+                        visited[[binding]] <- TRUE
+                    }
                     if (is.null(entry$first_write)) return(TRUE)
                     at <- entry$start
                     i <- i - 1L
