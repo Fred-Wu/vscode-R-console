@@ -7,6 +7,7 @@ import { CompletionPickItem, getCompletionContext, getStaticCompletionContext, p
 import { logConsoleCompletionDecision, noteConsoleCompletionContext } from "../Language/completion/diagnostics/outputChannel";
 import { completionDecisionContext } from "../Language/completion/diagnostics/diagnostics";
 import { getCallOpenings, isCallableName } from "../Language/syntax/parser";
+import { InlineOverlay } from "./completion/inlineOverlay";
 import { InlineCompletion, resolveInlineCompletionColors } from "./completion/inlineCompletion";
 import {
   ANSI,
@@ -20,6 +21,7 @@ import { KeyProcessor, KeyAction } from "./input/keyProcessor";
 import { Renderer } from "./rendering/renderer";
 import {
   getContinuationPromptLength,
+  getRenderedRowCount,
   getWrappedLineLayout,
 } from "./rendering/inputViewport";
 import {
@@ -158,6 +160,7 @@ export class RTerminal implements vscode.Pseudoterminal {
   private inlineBoxTop: number | undefined;
   private inlinePressedChoice: CompletionPickItem | undefined;
   private inlineSuggestionRowCount = 0;
+  private inlineOverlay?: InlineOverlay;
   private inlineCompletionTimer: ReturnType<typeof setTimeout> | undefined;
   private inlineCompletionExplicit = false;
   private readonly inlineThemeDisposables: vscode.Disposable[] = [];
@@ -294,7 +297,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       env: this.options.env,
       cwd: this.options.cwd,
       getRecentSessionEntries: () => this.rHistory.getRecentSessionEntries(),
-      onPackagesChanged: () => this.dismissInlineCompletion(false),
+      onPackagesChanged: () => this.dismissInlineCompletion(this.promptVisible),
       requestRuntimeMemberCompletions: (expression, operator) =>
         this.requestStoredMemberCompletions(expression, operator),
       requestRuntimeFunctionSource: (name, target) => this.requestStoredFunctionSource(name, target),
@@ -849,6 +852,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     } else {
       this.dismissInlineCompletion(false);
     }
+    this.inlineOverlay = undefined;
     this.dimensions = dimensions;
 
     this.syncReplayTerminalSize();
@@ -1201,8 +1205,8 @@ export class RTerminal implements vscode.Pseudoterminal {
 
     if (action.type === "cursor-report") {
       if (this.inlineCompletion?.hasRenderedRows) {
-        this.inlineBoxTop = action.row - this.renderer.cursorRowFromTop +
-          this.renderer.suggestionStartRow;
+        this.inlineBoxTop = this.inlineOverlay ? action.row + 1 :
+          action.row - this.renderer.cursorRowFromTop + this.renderer.suggestionStartRow;
       }
       return;
     }
@@ -2784,6 +2788,7 @@ export class RTerminal implements vscode.Pseudoterminal {
   }
 
   private clearInputRender(): void {
+    this.clearInlineOverlay();
     this.dismissInlineCompletion(false);
     this.withTerminalStateCaptureSuppressed(() => {
       clearViewInputRender(
@@ -2795,38 +2800,126 @@ export class RTerminal implements vscode.Pseudoterminal {
     });
   }
 
-  private renderInput(): void {
-    this.lang.updateInput(this.inputState.text);
-    let plan = this.buildCurrentInputRenderPlan();
-    const columns = Math.max(1, this.dimensions.columns);
-    const promptLength = plan.promptKinds[plan.cursorRow] === "main"
+  private overlayFits(start: number, draftRows: number): boolean {
+    return start < draftRows && draftRows <= this.dimensions.rows && start + 4 <= this.dimensions.rows;
+  }
+
+  private inlineCaret(plan: InputRenderPlan) {
+    return getWrappedLineLayout(plan.lines[plan.cursorRow] ?? "", this.dimensions.columns,
+      this.inlinePromptLength(plan), this.renderer.displayWidth, plan.cursorCol);
+  }
+
+  private canOverlayDraft(plan: InputRenderPlan): boolean {
+    // A window may end at the caret even when the full input continues.
+    // Check the same geometry before drawing so fallback paints only once.
+    const preceding = getRenderedRowCount(plan.lines.slice(0, plan.cursorRow), this.dimensions.columns,
+      this.renderer.promptLen, getContinuationPromptLength(this.renderer.continuationPromptText),
+      this.renderer.displayWidth);
+    return this.overlayFits(preceding + this.inlineCaret(plan).cursorRow + 1, plan.renderedRowCount);
+  }
+
+  private rememberDisplayedDraft(plan: InputRenderPlan, availableRows?: number): void {
+    this.inlineOverlay = undefined;
+    const start = this.renderer.cursorRowFromTop + 1;
+    const below = this.dimensions.rows - start;
+    if (this.mode !== "ready" || !this.overlayFits(start, this.renderer.renderedLineCount)) return;
+    this.inlineOverlay = new InlineOverlay(
+      this.inputState.text, this.inputState.cursorPosition, this.inlineAnchor(plan),
+      availableRows ?? Math.min(this.dimensions.rows - 2, Math.max(4, below - 1)),
+      this.renderer.renderedLineCount - start, this.inlineCaret(plan).cursorColumn
+    );
+  }
+
+  private inlinePromptLength(plan: InputRenderPlan): number {
+    return plan.promptKinds[plan.cursorRow] === "main"
       ? this.renderer.promptLen
       : (this.renderer.continuationPromptText?.length ?? 2);
-    // Anchor the panel under the last character before the caret, including
-    // terminal wrapping and windowed multiline input.
-    const anchorColumn = Math.max(1, getWrappedLineLayout(
-      plan.lines[plan.cursorRow]?.slice(0, plan.cursorCol) ?? "", columns,
-      promptLength, this.renderer.displayWidth).endColumn);
+  }
+
+  private inlineAnchor(plan: InputRenderPlan): number {
+    return Math.max(1, getWrappedLineLayout(
+      plan.lines[plan.cursorRow]?.slice(0, plan.cursorCol) ?? "", this.dimensions.columns,
+      this.inlinePromptLength(plan), this.renderer.displayWidth).endColumn);
+  }
+
+  private hasStableRowCount(plan: InputRenderPlan): boolean {
+    // A tab stop or a wider Unicode version in the host can wrap a line
+    // earlier than the replay terminal predicts. Keep the usual windowed
+    // rendering if the overlay's row positions would be uncertain.
+    return getRenderedRowCount(plan.lines, this.dimensions.columns, this.renderer.promptLen,
+      getContinuationPromptLength(this.renderer.continuationPromptText),
+      char => char === "\t" ? 8 : char > "\x7f" ? 2 : 1) <= plan.renderedRowCount;
+  }
+
+  private clearInlineOverlay(): void {
+    const erase = this.inlineOverlay?.clear();
+    this.inlineOverlay = undefined;
+    if (erase) this.withTerminalStateCaptureSuppressed(() => this.writeEmitter.fire(erase));
+  }
+
+  private drawInlineOverlay(lines: string[]): boolean {
+    const overlay = this.inlineOverlay;
+    if (!overlay) return false;
+    this.setInlineMouseReporting(true);
+    if (this.inlineSuggestionRowCount !== lines.length) this.inlineBoxTop = undefined;
+    this.inlineSuggestionRowCount = lines.length;
+    this.withTerminalStateCaptureSuppressed(() => {
+      this.writeEmitter.fire(overlay.paint(lines, this.terminalState?.modes.wraparoundMode ?? true));
+      this.writeEmitter.fire("\x1b[6n");
+    });
+    return true;
+  }
+
+  private renderInput(resized = false): void {
+    const columns = Math.max(1, this.dimensions.columns);
     const isLight = vscode.window.activeColorTheme?.kind === vscode.ColorThemeKind?.Light;
     const overrides = vscode.workspace.getConfiguration("workbench")
       .get<Record<string, unknown>>("colorCustomizations", {});
+    const colors = resolveInlineCompletionColors(isLight, overrides);
+    const showing = this.mode === "ready" && this.inlineCompletion.visible;
+    let plan: InputRenderPlan | undefined;
+    const edited = showing && this.inlineOverlay && (this.inlineOverlay.text !== this.inputState.text ||
+      this.inlineOverlay.cursor !== this.inputState.cursorPosition);
+    if (edited || (resized && showing && !this.inputState.isAtEnd)) {
+      // Lay out the draft just as we would with the menu closed. Reserving
+      // rows for the panel first can hide input that fits beside it.
+      this.clearInlineOverlay();
+      this.lang.updateInput(this.inputState.text);
+      plan = this.buildCurrentInputRenderPlan();
+      if (this.canOverlayDraft(plan) && (!resized || this.hasStableRowCount(plan))) {
+        this.redrawDraft(plan);
+      }
+    }
+    // The draft already on screen needs no layout or redraw for menu actions.
+    const draft = this.inlineOverlay;
+    if (showing && draft) {
+      const lines = this.inlineCompletion.lines(columns, draft.availableRows, draft.anchor, colors);
+      if (lines.length > 0) {
+        if (!plan && lines.length < this.inlineSuggestionRowCount) {
+          // A shorter menu uncovers part of the original draft.
+          this.clearInlineOverlay();
+          this.redrawDraft(this.buildCurrentInputRenderPlan());
+        }
+        if (this.drawInlineOverlay(lines)) return;
+      }
+    }
+    this.clearInlineOverlay();
+    if (!plan) {
+      this.lang.updateInput(this.inputState.text);
+      plan = this.buildCurrentInputRenderPlan();
+    }
+    const anchorColumn = this.inlineAnchor(plan);
     // Keep the active input's physical rows visible when possible by
     // reducing the completion height before resorting to windowing.
     const availableRows = Math.min(this.dimensions.rows - 2, Math.max(5,
       this.dimensions.rows - plan.renderedRowCount - 1));
-    const colors = resolveInlineCompletionColors(isLight, overrides);
     let suggestions = this.mode === "ready" ? this.inlineCompletion.lines(
       columns, availableRows, anchorColumn,
       colors
     ) : [];
     if (plan.renderedRowCount + suggestions.length >= this.dimensions.rows && suggestions.length > 0) {
       plan = this.buildCurrentInputRenderPlan(suggestions.length);
-      const windowPromptLength = plan.promptKinds[plan.cursorRow] === "main"
-        ? this.renderer.promptLen
-        : (this.renderer.continuationPromptText?.length ?? 2);
-      const windowAnchorColumn = Math.max(1, getWrappedLineLayout(
-        plan.lines[plan.cursorRow]?.slice(0, plan.cursorCol) ?? "", columns,
-        windowPromptLength, this.renderer.displayWidth).endColumn);
+      const windowAnchorColumn = this.inlineAnchor(plan);
       if (windowAnchorColumn !== anchorColumn) {
         suggestions = this.inlineCompletion.lines(columns, availableRows, windowAnchorColumn, colors);
       }
@@ -2834,10 +2927,21 @@ export class RTerminal implements vscode.Pseudoterminal {
     if (this.inlineCompletion.visible && suggestions.length === 0) {
       this.dismissInlineCompletion(false);
     }
+    // The windowed fallback can still share rows with the panel once
+    // the input renderer has selected a window that fits.
+    if (resized && suggestions.length && !this.inputState.isAtEnd &&
+        plan.renderedRowCount + suggestions.length <= this.dimensions.rows && this.canOverlayDraft(plan)) {
+      this.redrawDraft(plan, [], availableRows);
+      if (this.drawInlineOverlay(suggestions)) return;
+    }
     this.setInlineMouseReporting(suggestions.length > 0);
     const previousRows = this.inlineSuggestionRowCount;
     this.inlineSuggestionRowCount = suggestions.length;
     if (previousRows !== suggestions.length) this.inlineBoxTop = undefined;
+    this.redrawDraft(plan, suggestions);
+  }
+
+  private redrawDraft(plan: InputRenderPlan, suggestions: string[] = [], availableRows?: number): void {
     this.withTerminalStateCaptureSuppressed(() => {
       renderViewInput({
         syntax: this.syntax,
@@ -2850,6 +2954,7 @@ export class RTerminal implements vscode.Pseudoterminal {
         plan,
       });
       if (suggestions.length > 0) this.writeEmitter.fire("\x1b[6n");
+      else this.rememberDisplayedDraft(plan, availableRows);
     });
   }
 
@@ -2874,6 +2979,7 @@ export class RTerminal implements vscode.Pseudoterminal {
         plan.sourceLineMap,
         plan.promptKinds
       );
+      this.rememberDisplayedDraft(plan);
     });
   }
 
@@ -2905,17 +3011,9 @@ export class RTerminal implements vscode.Pseudoterminal {
         this.renderer.renderedLineCount = 1;
         this.renderer.cursorRowFromTop = 0;
         if (this.inlineCompletion.visible) {
-          this.renderInput();
+          this.renderInput(true);
         } else {
-          const plan = this.buildCurrentInputRenderPlan();
-          this.renderer.renderFreshWithCursor(
-            plan.lines,
-            plan.cursorRow,
-            plan.cursorCol,
-            this.dimensions.columns,
-            plan.sourceLineMap,
-            plan.promptKinds
-          );
+          this.renderInputFresh(this.buildCurrentInputRenderPlan());
         }
         this.promptVisible = true;
       }

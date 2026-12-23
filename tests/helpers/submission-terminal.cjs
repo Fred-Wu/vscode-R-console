@@ -92,7 +92,7 @@ function createTerminalWithScreen(t) {
   });
   const screenLines = () => Array.from({ length: screen.buffer.active.length },
     (_, index) => screen.buffer.active.getLine(index).translateToString(true)).filter(Boolean);
-  return { ...fixture, screenLines };
+  return { ...fixture, screen, screenLines };
 }
 
 module.exports = { createTerminal, createTerminalWithScreen, nextPrompt, deferred, runtime, parser };
