@@ -913,8 +913,10 @@ ending in `::` opens the package's exports automatically. Quick Pick waits for
 another explicit request. A package name in a loader argument keeps the
 provider's bare or quoted spelling.
 
-The transient panel follows the input caret, terminal width, Unicode display-cell
-widths and configured suggestion colors. Keyboard navigation, group buttons,
+The terminal draws the suggestion panel over the rows below the caret. Multiline
+and wrapped input keep their row positions, and a redraw restores any text the
+panel uncovers. The panel respects terminal width, Unicode display-cell widths
+and configured suggestion colors. Keyboard navigation, group buttons,
 scrollbar and mouse handling share a bounded viewport. Suggestion rows are excluded
 from replay. Prefix-only edits can reuse safely rebased candidates while refreshed
 results are pending; changed surrounding input invalidates reuse.

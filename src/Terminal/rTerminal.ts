@@ -17,11 +17,8 @@ import { HistoryManager, getHistoryPickerTogglePresentation,
   historyPickerText, type HistoryScope } from "./history";
 import { InputState } from "./input/inputState";
 import { KeyProcessor, KeyAction } from "./input/keyProcessor";
-import { Renderer } from "./rendering/renderer";
-import {
-  getContinuationPromptLength,
-  getWrappedLineLayout,
-} from "./rendering/inputViewport";
+import { Renderer, type InputRenderPlan } from "./rendering/renderer";
+import { getContinuationPromptLength } from "./rendering/inputViewport";
 import {
   type RTerminalOptions,
 } from "./rTerminal/options";
@@ -43,8 +40,6 @@ import {
   configureMainPrompt,
   getPromptRenderDelay as getViewPromptRenderDelay,
   getReplyPromptRenderDelay as getViewReplyPromptRenderDelay,
-  type InputRenderPlan,
-  renderInput as renderViewInput,
 } from "./rTerminal/view";
 import {
   createRuntimeBackend,
@@ -1201,8 +1196,7 @@ export class RTerminal implements vscode.Pseudoterminal {
 
     if (action.type === "cursor-report") {
       if (this.inlineCompletion?.hasRenderedRows) {
-        this.inlineBoxTop = action.row - this.renderer.cursorRowFromTop +
-          this.renderer.suggestionStartRow;
+        this.inlineBoxTop = action.row + 1;
       }
       return;
     }
@@ -2799,36 +2793,22 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.lang.updateInput(this.inputState.text);
     let plan = this.buildCurrentInputRenderPlan();
     const columns = Math.max(1, this.dimensions.columns);
-    const promptLength = plan.promptKinds[plan.cursorRow] === "main"
-      ? this.renderer.promptLen
-      : (this.renderer.continuationPromptText?.length ?? 2);
-    // Anchor the panel under the last character before the caret, including
-    // terminal wrapping and windowed multiline input.
-    const anchorColumn = Math.max(1, getWrappedLineLayout(
-      plan.lines[plan.cursorRow]?.slice(0, plan.cursorCol) ?? "", columns,
-      promptLength, this.renderer.displayWidth).endColumn);
     const isLight = vscode.window.activeColorTheme?.kind === vscode.ColorThemeKind?.Light;
     const overrides = vscode.workspace.getConfiguration("workbench")
       .get<Record<string, unknown>>("colorCustomizations", {});
-    // Keep the active input's physical rows visible when possible by
-    // reducing the completion height before resorting to windowing.
-    const availableRows = Math.min(this.dimensions.rows - 2, Math.max(5,
-      this.dimensions.rows - plan.renderedRowCount - 1));
+    // Rows following the caret can also display suggestions. Window the
+    // input further only when even a compact panel cannot fit below it.
+    const rowsBelow = this.dimensions.rows - plan.caretRow - 2;
+    const availableRows = Math.min(this.dimensions.rows - 2, Math.max(4, rowsBelow));
     const colors = resolveInlineCompletionColors(isLight, overrides);
     let suggestions = this.mode === "ready" ? this.inlineCompletion.lines(
-      columns, availableRows, anchorColumn,
-      colors
+      columns, availableRows, plan.anchorColumn, colors
     ) : [];
-    if (plan.renderedRowCount + suggestions.length >= this.dimensions.rows && suggestions.length > 0) {
+    if (suggestions.length > 0 && suggestions.length > rowsBelow) {
+      const previousAnchor = plan.anchorColumn;
       plan = this.buildCurrentInputRenderPlan(suggestions.length);
-      const windowPromptLength = plan.promptKinds[plan.cursorRow] === "main"
-        ? this.renderer.promptLen
-        : (this.renderer.continuationPromptText?.length ?? 2);
-      const windowAnchorColumn = Math.max(1, getWrappedLineLayout(
-        plan.lines[plan.cursorRow]?.slice(0, plan.cursorCol) ?? "", columns,
-        windowPromptLength, this.renderer.displayWidth).endColumn);
-      if (windowAnchorColumn !== anchorColumn) {
-        suggestions = this.inlineCompletion.lines(columns, availableRows, windowAnchorColumn, colors);
+      if (plan.anchorColumn !== previousAnchor) {
+        suggestions = this.inlineCompletion.lines(columns, availableRows, plan.anchorColumn, colors);
       }
     }
     if (this.inlineCompletion.visible && suggestions.length === 0) {
@@ -2839,16 +2819,7 @@ export class RTerminal implements vscode.Pseudoterminal {
     this.inlineSuggestionRowCount = suggestions.length;
     if (previousRows !== suggestions.length) this.inlineBoxTop = undefined;
     this.withTerminalStateCaptureSuppressed(() => {
-      renderViewInput({
-        syntax: this.syntax,
-        renderer: this.renderer,
-        inputState: this.inputState,
-        dimensions: this.dimensions,
-        historyBrowsing: this.historyBrowsing,
-        historyCollapsed: this.historyCollapsed,
-        suggestions,
-        plan,
-      });
+      this.renderer.renderWithCursor(plan, suggestions);
       if (suggestions.length > 0) this.writeEmitter.fire("\x1b[6n");
     });
   }
@@ -2866,14 +2837,7 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   private renderInputFresh(plan: InputRenderPlan): void {
     this.withTerminalStateCaptureSuppressed(() => {
-      this.renderer.renderFreshWithCursor(
-        plan.lines,
-        plan.cursorRow,
-        plan.cursorCol,
-        this.dimensions.columns,
-        plan.sourceLineMap,
-        plan.promptKinds
-      );
+      this.renderer.renderFreshWithCursor(plan);
     });
   }
 
@@ -2908,14 +2872,7 @@ export class RTerminal implements vscode.Pseudoterminal {
           this.renderInput();
         } else {
           const plan = this.buildCurrentInputRenderPlan();
-          this.renderer.renderFreshWithCursor(
-            plan.lines,
-            plan.cursorRow,
-            plan.cursorCol,
-            this.dimensions.columns,
-            plan.sourceLineMap,
-            plan.promptKinds
-          );
+          this.renderer.renderFreshWithCursor(plan);
         }
         this.promptVisible = true;
       }

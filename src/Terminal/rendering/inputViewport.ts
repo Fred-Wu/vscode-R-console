@@ -1,21 +1,18 @@
-type WindowedRenderPlan = {
+export type DisplayRenderPlan = {
   lines: string[];
-  cursorRow: number;
-  cursorCol: number;
   sourceLineMap: Array<number | undefined>;
   promptKinds: Array<"main" | "cont">;
+};
+
+export type WindowedRenderPlan = DisplayRenderPlan & {
+  cursorRow: number;
+  cursorCol: number;
 };
 
 type CollapsedRenderPlan = {
   multiline: string[];
   inputLine: string;
   inputLineCursorCol: number;
-  sourceLineMap: Array<number | undefined>;
-  promptKinds: Array<"main" | "cont">;
-};
-
-type DisplayRenderPlan = {
-  lines: string[];
   sourceLineMap: Array<number | undefined>;
   promptKinds: Array<"main" | "cont">;
 };
@@ -47,14 +44,14 @@ export function getWrappedLineLayout(
   promptLen: number,
   widthOf: (text: string) => number,
   cursorCol = line.length
-): { rows: number; endColumn: number; cursorRow: number; cursorColumn: number; splitIndex: number } {
+): { rows: number; anchorColumn: number; cursorRow: number; cursorColumn: number } {
   const width = Math.max(1, columns);
   let row = Math.max(0, Math.ceil(promptLen / width) - 1);
   let col = promptLen - row * width;
   let index = 0;
   let cursorRow = -1;
   let cursorColumn = 1;
-  let splitIndex = line.length;
+  let anchorColumn = col;
   for (const char of line) {
     const size = widthOf(char);
     // A wide character leaves the final cell empty if it cannot fit there.
@@ -66,18 +63,16 @@ export function getWrappedLineLayout(
       cursorRow = row;
       cursorColumn = Math.min(width, col + 1);
     }
-    if (cursorRow >= 0 && row > cursorRow && splitIndex === line.length) {
-      splitIndex = index;
-    }
     col += size;
+    // The character after the caret can wrap onto a new physical row.
+    if (index < cursorCol) anchorColumn = col;
     index += char.length;
   }
   return {
     rows: row + 1,
-    endColumn: col,
+    anchorColumn,
     cursorRow: cursorRow < 0 ? row : cursorRow,
     cursorColumn: cursorRow < 0 ? Math.min(width, col + 1) : cursorColumn,
-    splitIndex,
   };
 }
 
@@ -237,7 +232,7 @@ function clipViewportLine(
   focusCol?: number,
   widthOf: (text: string) => number = text => text.length
 ): { text: string; cursorCol: number } {
-  const safeColumns = Math.max(20, columns || 80);
+  const safeColumns = Math.max(1, columns || 80);
   const maxLen = Math.max(1, safeColumns - Math.max(0, promptLen));
   const clampedFocusCol =
     focusCol === undefined

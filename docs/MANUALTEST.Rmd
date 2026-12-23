@@ -656,6 +656,7 @@ For inline completion, also check:
 
 | Test | Expected behavior |
 | --- | --- |
+| Paste the three lines `test <- function(x) {`, `  print` and `}` together without pressing Enter. Place the caret after `print`, press Tab, move the selection with Down, then press Escape. | The closing brace stays on the next line to the left of the panel when space permits. Escape restores all three lines and leaves the caret after `print`. |
 | Open a top-level completion list containing several groups; click `Vars`, `R.Fns`, `Pkgs`, or `Fns` at the top | Keep separate rounded button boxes with no inner padding, gaps, or left inset; no blank row above the buttons; keep the panel's own top border separate. Clicking a button jumps to its group; Tab accepts the suggestion. |
 | Reduce the terminal height while group buttons are visible | Keep the buttons compact and clickable. |
 | Scroll partway through a group using the wheel, scrollbar, or footer arrows | Keep its full heading above the visible suggestions and highlight its top button; selection stays unchanged. |

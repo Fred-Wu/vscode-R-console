@@ -104,6 +104,52 @@ test("multiline input and suggestions share the viewport across redraw and dismi
   assert.ok(!Array.from({ length: 12 }, (_, i) => buffer.getLine(buffer.baseY + i).translateToString(true)).join("\n").includes("│"));
 });
 
+test("a full input viewport keeps its rows when the panel grows and shrinks over them", t => {
+  const { terminal, screen } = createTerminal(t, 80, 12);
+  const lines = ["f <- function(x) {", "  print", ...Array.from({ length: 8 }, (_, i) => "x <- " + i), "}"];
+  terminal.inputState.insertText(lines.join("\n"));
+  terminal.inputState.cursorPosition = lines[0].length + 1 + lines[1].length;
+  terminal.renderInput();
+  const buffer = screen.buffer.active;
+  const rows = () => Array.from({ length: screen.rows }, (_, i) => buffer.getLine(i).translateToString(true));
+  const before = rows();
+  const choices = Array.from({ length: 20 }, (_, i) => item("print" + i));
+  for (const size of [1, 20, 1]) {
+    terminal.inlineCompletion.set(choices.slice(0, size), terminal.inlineCompletion.token);
+    terminal.renderInput();
+    const visible = rows();
+    assert.equal(buffer.baseY, 0);
+    assert.equal(buffer.cursorY, 1);
+    assert.equal(terminal.renderer.renderedLineCount, lines.length);
+    assert.ok(visible[2].startsWith(before[2] + "╭"));
+    const bottom = size === 1 ? 5 : 10;
+    assert.ok(visible[bottom].includes("╰"));
+    assert.deepEqual(visible.slice(bottom + 1), before.slice(bottom + 1));
+  }
+  terminal.applyKeyAction({ type: "escape" });
+  assert.deepEqual(rows(), before);
+});
+
+test("a narrow terminal clips each windowed input row to its actual width", t => {
+  const { terminal, screen } = createTerminal(t, 12, 8);
+  const line = "a".repeat(19);
+  terminal.inputState.insertText([line, line, line].join("\n"));
+  terminal.inputState.cursorPosition = 2 * (line.length + 1) + 2;
+  terminal.renderInput();
+  const buffer = screen.buffer.active;
+  const rows = () => Array.from({ length: screen.rows }, (_, i) => buffer.getLine(i).translateToString(true));
+  const before = rows();
+  terminal.inlineCompletion.set([item("abc")], terminal.inlineCompletion.token);
+  terminal.renderInput();
+  assert.equal(buffer.baseY, 0);
+  assert.equal(buffer.cursorY, 2);
+  assert.match(rows()[3], /^╭─+╮$/);
+  assert.match(rows()[6], /^╰─+╯$/);
+  terminal.applyKeyAction({ type: "escape" });
+  assert.equal(buffer.baseY, 0);
+  assert.deepEqual(rows(), before);
+});
+
 test("clicking the visible suggestion still works after the panel shrinks", t => {
   const { terminal, screen } = createTerminal(t);
   terminal.inputState.insertText("a");
@@ -788,7 +834,7 @@ test("group buttons wrap without arrows and reach every group in narrow and Unic
     const names = ["Runtime Variables", "Runtime Functions", "列名称😀", "Packages", "Functions", "Recent Input"];
     state.set(names.flatMap(name => [{ label: name }, ...Array.from({ length: 12 }, (_, i) => item(name + i))]), state.token);
     const lines = state.lines(width, 30, 8);
-    assert.ok(lines.every(line => state.cellWidth(line.replace(/\x1b\[[0-9;]*m/g, "")) < width));
+    assert.ok(lines.every(line => state.renderedLeft + state.cellWidth(line.replace(/\x1b\[[0-9;]*[Gm]/g, "")) < width));
     for (const target of state.groupTargets) {
       assert.equal(state.groupButton(target.row, target.from), target.group);
       assert.equal(state.groupButton(target.row, target.to - 1), target.group);
@@ -1453,15 +1499,18 @@ test("unchanged inline suggestions are not repainted for a same-row input edit",
   const { Renderer } = loadSource("src/Terminal/rendering/renderer.ts");
   let writes = [];
   const renderer = new Renderer(text => writes.push(text));
-  renderer.renderWithCursor(["a"], 0, 1, 80, [0], ["main"], ["╭───╮", "│ ● │", "╰───╯"]);
+  const plan = text => renderer.layoutInput({
+    lines: [text], cursorRow: 0, cursorCol: text.length, sourceLineMap: [0], promptKinds: ["main"],
+  }, 80);
+  renderer.renderWithCursor(plan("a"), ["╭───╮", "│ ● │", "╰───╯"]);
   writes = [];
-  renderer.renderWithCursor(["ab"], 0, 2, 80, [0], ["main"], ["╭───╮", "│ ● │", "╰───╯"]);
+  renderer.renderWithCursor(plan("ab"), ["╭───╮", "│ ● │", "╰───╯"]);
   const output = writes.join("");
   assert.ok(output.includes("ab"));
   assert.ok(!output.includes("╭───╮"), "stable suggestions must not be repainted");
   assert.ok(!output.includes("●"), "stable choice rows must not be repainted");
   writes = [];
-  renderer.renderWithCursor(["ab"], 0, 2, 80, [0], ["main"], ["╭───╮", "│ ◉ │", "╰───╯"]);
+  renderer.renderWithCursor(plan("ab"), ["╭───╮", "│ ◉ │", "╰───╯"]);
   assert.ok(writes.join("").includes("◉"), "changed selection must repaint");
 });
 
@@ -1593,13 +1642,13 @@ test("suggestion panel tracks typed column, clamps near right edge and hit-tests
   const state = new InlineCompletion(unicode);
   state.set([item("library")], state.token, "lib");
   const original = state.lines(80, 8, 15);
-  assert.ok(original[0].startsWith(" ".repeat(14) + "\x1b[90m╭"));
+  assert.ok(original[0].startsWith("\x1b[15G\x1b[90m╭"));
   assert.equal(state.hitTest(1, 16)?.label, "library");
   assert.equal(state.hitTest(1, 3), undefined);
   const moved = state.lines(80, 8, 17);
-  assert.ok(moved[0].startsWith(" ".repeat(16) + "\x1b[90m╭"));
+  assert.ok(moved[0].startsWith("\x1b[17G\x1b[90m╭"));
   const clamped = state.lines(80, 8, 79);
-  assert.ok(clamped[0].startsWith(" ".repeat(19) + "\x1b[90m╭"));
+  assert.ok(clamped[0].startsWith("\x1b[20G\x1b[90m╭"));
 });
 
 test("typed matches use theme foreground, selected text has a continuous background, and group backgrounds remain plain", () => {
@@ -1698,20 +1747,60 @@ test("Unicode characters before the caret use terminal display cells for suggest
   assert.equal(terminal.renderer.renderedLineCount, 5);
 });
 
-test("multiline suggestions appear below the active caret line and accept clicks", t => {
-  const { terminal, screen } = createTerminal(t, 80, 24);
-  terminal.inputState.insertText("mean(\n  x <- 1\n  y <- 2");
-  terminal.inputState.cursorPosition = "mean(".length;
-  const entry = { ...item("na.rm = "), snapshotInput: "mean(", snapshotCursor: 5 };
-  terminal.inlineCompletion.set([{ label: "Arguments" }, entry], terminal.inlineCompletion.token);
+test("Tab overlays inline suggestions beside the closing brace without moving it", t => {
+  const { terminal, screen } = createTerminal(t, 90, 24, "tab");
+  const input = "test <- function(x) {\n\n  print\n  }";
+  terminal.inputState.insertText(input);
+  terminal.inputState.cursorPosition = input.indexOf("print") + 5;
+  terminal.lang.handleAutocomplete = ({ onInlineEntries }) => onInlineEntries([
+    { label: "Functions" }, item("print"), item("print.AsIs"), item("print.by"),
+  ]);
   terminal.renderInput();
   const buffer = screen.buffer.active;
-  assert.match(buffer.getLine(buffer.baseY).translateToString(true), /mean\($/);
-  assert.ok(buffer.getLine(buffer.baseY + 1).translateToString(true).includes("╭"),
-    "box is immediately below the caret line");
-  assert.ok(Array.from({ length: 12 }, (_, i) =>
-    buffer.getLine(buffer.baseY + i).translateToString(true)).some(line =>
-    line.includes("x <- 1")), "input after the caret remains visible");
+  const rows = () => Array.from({ length: screen.rows }, (_, i) =>
+    buffer.getLine(buffer.baseY + i).translateToString(true));
+  const before = rows();
+  assert.equal(before[3], "     }");
+  terminal.applyKeyAction({ type: "tab" });
+  for (const action of [undefined, { type: "arrow", dir: "down" }]) {
+    if (action) terminal.applyKeyAction(action);
+    assert.match(rows()[3], /^     }   ╭─/);
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], [2, 10]);
+    assert.equal(terminal.renderer.renderedLineCount, 3 + terminal.inlineSuggestionRowCount);
+  }
+  terminal.applyKeyAction({ type: "escape" });
+  assert.deepEqual(rows(), before);
+  assert.equal(terminal.inputState.text, input);
+});
+
+test("deleting a newline clears the former input beside an unchanged panel", t => {
+  const { terminal, screen } = createTerminal(t, 90, 24, "tab");
+  terminal.inputState.insertText("  print\n  }");
+  terminal.inputState.cursorPosition = 7;
+  terminal.inlineCompletion.set([item("print")], terminal.inlineCompletion.token, "print");
+  terminal.renderInput();
+  const line = i => screen.buffer.active.getLine(i).translateToString(true);
+  assert.match(line(1), /^     }   ╭─/);
+  terminal.applyKeyAction({ type: "delete" });
+  assert.equal(line(0), "R>   print  }");
+  assert.match(line(1), /^         ╭─/);
+});
+
+test("multiline suggestions preserve both sides of the box and restore covered input on click", t => {
+  const { terminal, screen } = createTerminal(t, 80, 24);
+  const input = "mean(\n  x <- 1" + " ".repeat(58) + "# keep\n  y <- 2";
+  terminal.inputState.insertText(input);
+  terminal.inputState.cursorPosition = "mean(".length;
+  const entry = { ...item("na.rm = "), snapshotInput: "mean(", snapshotCursor: 5 };
+  terminal.renderInput();
+  const buffer = screen.buffer.active;
+  const line = i => buffer.getLine(buffer.baseY + i).translateToString(true);
+  const before = [line(1), line(2)];
+  terminal.inlineCompletion.set([{ label: "Arguments" }, entry], terminal.inlineCompletion.token);
+  terminal.renderInput();
+  assert.match(line(0), /mean\($/);
+  assert.match(line(1), /^     x ╭─+╮  # keep$/);
+  assert.match(line(2), /^     y │ Arguments/);
   const suggestionRow = Array.from({ length: 12 }, (_, i) =>
     buffer.getLine(buffer.baseY + i).translateToString(true)).findIndex(line =>
     line.includes("na.rm")) + 1;
@@ -1721,6 +1810,8 @@ test("multiline suggestions appear below the active caret line and accept clicks
   terminal.applyKeyAction({ type: "mouse", pressed: true, row: suggestionRow, col: 14 });
   terminal.applyKeyAction({ type: "mouse", pressed: false, row: suggestionRow, col: 14 });
   assert.equal(terminal.accepted, entry);
+  assert.deepEqual([line(1), line(2)], before);
+  assert.equal(terminal.renderer.renderedLineCount, 3);
 });
 
 test("windowed Unicode input fits its reserved viewport row", t => {
@@ -1760,7 +1851,7 @@ test("exact-width input reserves cursor wrap row before suggestions", t => {
     terminal.inlineCompletion.token);
   terminal.renderInput();
   const buffer = screen.buffer.active;
-  assert.equal(terminal.renderer.suggestionStartRow, 1);
+  assert.equal(terminal.inlineBoxTop, 2);
   assert.ok(buffer.getLine(buffer.baseY + 1).translateToString(true).includes("╭"));
   assert.equal(terminal.renderer.cursorRowFromTop, 0);
   terminal.applyKeyAction({ type: "escape" });
@@ -1769,23 +1860,26 @@ test("exact-width input reserves cursor wrap row before suggestions", t => {
     buffer.getLine(buffer.baseY + i).translateToString(true)).join("").includes("╭"));
 });
 
-test("wrapped caret displays the completion panel before the rest of its logical line", t => {
+test("wrapped input stays on its original rows through an inline completion", t => {
   const { terminal, screen } = createTerminal(t, 24, 16);
-  const text = "x".repeat(20) + "mean(" + "z".repeat(24) + "END_OF_LINE";
+  const text = "x".repeat(20) + "mean(" + "z".repeat(116) + "END_OF_LINE";
   terminal.inputState.insertText(text);
   terminal.inputState.cursorPosition = 22;
+  terminal.renderInput();
+  const buffer = screen.buffer.active;
+  const rows = () => Array.from({ length: screen.rows }, (_, index) =>
+    buffer.getLine(buffer.baseY + index).translateToString(true));
+  const before = rows();
+  assert.equal(before[6], "END_OF_LINE");
   terminal.inlineCompletion.set([{ ...item("data = "), snapshotInput: text, snapshotCursor: 22 }],
     terminal.inlineCompletion.token);
   terminal.renderInput();
-  const buffer = screen.buffer.active;
-  const rows = Array.from({ length: 16 }, (_, index) =>
-    buffer.getLine(buffer.baseY + index).translateToString(true));
-  const top = rows.findIndex(line => line.includes("╭"));
-  const suffix = rows.findIndex(line => line.includes("END_OF_LINE"));
-  assert.ok(top > 0, "box follows the current wrapped caret row");
-  assert.ok(suffix > top, `remaining input after box: top=${top}, suffix=${suffix}, start=${terminal.renderer.suggestionStartRow}, rendered=${terminal.renderer.renderedLineCount}, rows=${JSON.stringify(rows)}`);
-  assert.ok(rows.some(line => line.includes("data = ")));
+  assert.match(rows()[2], /^╭─+╮z$/);
+  assert.ok(rows()[3].includes("data = "));
+  assert.equal(rows()[6], before[6]);
+  assert.equal(terminal.renderer.renderedLineCount, 7);
   terminal.applyKeyAction({ type: "escape" });
+  assert.deepEqual(rows(), before);
   assert.equal(terminal.inputState.text, text);
 });
 
@@ -1818,8 +1912,8 @@ test("wide characters at wrap boundaries keep redraws, cursor and mouse targets 
     terminal.renderInput();
     const buffer = screen.buffer.active;
     const before = Array.from({ length: 8 }, (_, i) => buffer.getLine(i).translateToString(true));
-    assert.equal(terminal.renderer.renderedLineCount, 7);
-    assert.equal(terminal.renderer.suggestionStartRow, panelRow);
+    assert.equal(terminal.renderer.renderedLineCount, panelRow + 4);
+    assert.equal(terminal.inlineBoxTop, panelRow + 1);
     assert.ok(before[panelRow].includes("╭"));
     assert.deepEqual([buffer.cursorY, buffer.cursorX], [row, col]);
     terminal.renderInput();
@@ -1831,7 +1925,7 @@ test("wide characters at wrap boundaries keep redraws, cursor and mouse targets 
     assert.equal(terminal.renderer.renderedLineCount, 3);
     assert.deepEqual([buffer.cursorY, buffer.cursorX], [row, col]);
     screen.reset();
-    terminal.renderer.renderFreshWithCursor([input], 0, cursor, 24, [0], ["main"]);
+    terminal.renderer.renderFreshWithCursor(terminal.buildCurrentInputRenderPlan());
     assert.equal(terminal.renderer.renderedLineCount, 3);
     assert.deepEqual([buffer.cursorY, buffer.cursorX], [row, col]);
   }
@@ -1884,7 +1978,7 @@ test("manually opened completion keeps the input tail and caret visible while ed
   }
 });
 
-test("splitting a highlighted token preserves its style below the completion panel", t => {
+test("wrapped syntax highlighting survives beside and underneath the completion panel", t => {
   const { terminal, screen } = createTerminal(t, 24, 16);
   const { Renderer } = loadSource("src/Terminal/rendering/renderer.ts");
   const { ConsoleSyntax } = loadSource("src/Terminal/rendering/consoleSyntax.ts", {
@@ -1902,11 +1996,16 @@ test("splitting a highlighted token preserves its style below the completion pan
   terminal.renderInput();
   const buffer = screen.buffer.active;
   const prefix = buffer.getLine(0).getCell(3);
-  const suffix = buffer.getLine(5).getCell(0);
-  assert.equal(suffix.getChars(), "x");
   assert.equal(prefix.getFgColor(), 2);
-  assert.equal(suffix.getFgColorMode(), prefix.getFgColorMode());
-  assert.equal(suffix.getFgColor(), prefix.getFgColor());
+  const checkStyle = cell => {
+    assert.equal(cell.getChars(), "x");
+    assert.equal(cell.getFgColorMode(), prefix.getFgColorMode());
+    assert.equal(cell.getFgColor(), prefix.getFgColor());
+  };
+  checkStyle(buffer.getLine(1).getCell(23));
+  terminal.applyKeyAction({ type: "escape" });
+  checkStyle(buffer.getLine(1).getCell(0));
+  checkStyle(buffer.getLine(2).getCell(0));
 });
 
 test("namespace kind groups produce clickable buttons and survive filtering", () => {

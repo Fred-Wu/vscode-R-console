@@ -1,5 +1,4 @@
 import { ANSI } from "../rendering/ansi";
-import { ConsoleSyntax } from "../rendering/consoleSyntax";
 import { InputState } from "../input/inputState";
 import {
   buildCollapsedRenderPlan,
@@ -7,8 +6,9 @@ import {
   getContinuationPromptLength,
   getRenderedRowCount,
   shouldRenderCollapsed,
+  type WindowedRenderPlan,
 } from "../rendering/inputViewport";
-import { Renderer } from "../rendering/renderer";
+import type { InputRenderPlan, Renderer } from "../rendering/renderer";
 
 type Dimensions = {
   columns: number;
@@ -16,23 +16,11 @@ type Dimensions = {
 };
 
 type RenderInputOptions = {
-  syntax: ConsoleSyntax;
   renderer: Renderer;
   inputState: InputState;
   dimensions: Dimensions;
   historyBrowsing: boolean;
   historyCollapsed: boolean;
-  suggestions?: string[];
-  plan?: InputRenderPlan;
-};
-
-export type InputRenderPlan = {
-  lines: string[];
-  cursorRow: number;
-  cursorCol: number;
-  sourceLineMap: Array<number | undefined>;
-  promptKinds: Array<"main" | "cont">;
-  renderedRowCount: number;
 };
 
 export function configureMainPrompt(renderer: Renderer): void {
@@ -70,44 +58,13 @@ export function clearInputRender(
   renderer.cursorRowFromTop = 0;
 }
 
-export function renderInput({
-  syntax,
-  renderer,
-  inputState,
-  dimensions,
-  historyBrowsing,
-  historyCollapsed,
-  suggestions = [],
-  plan: providedPlan,
-}: RenderInputOptions): void {
-  syntax.setSource(inputState.lines);
-
-  const plan = providedPlan ?? buildInputRenderPlan({
-    renderer,
-    inputState,
-    dimensions,
-    historyBrowsing,
-    historyCollapsed,
-  });
-
-  renderer.renderWithCursor(
-    plan.lines,
-    plan.cursorRow,
-    plan.cursorCol,
-    dimensions.columns,
-    plan.sourceLineMap,
-    plan.promptKinds,
-    suggestions
-  );
-}
-
 export function buildInputRenderPlan({
   renderer,
   inputState,
   dimensions,
   historyBrowsing,
   historyCollapsed,
-}: Omit<RenderInputOptions, "syntax">): InputRenderPlan {
+}: RenderInputOptions): InputRenderPlan {
   const lines = inputState.lines;
   const totalLines = lines.length;
   const maxRows = Math.max(1, dimensions.rows - 1);
@@ -122,8 +79,7 @@ export function buildInputRenderPlan({
     renderer.displayWidth
   );
 
-  let plan:
-    | Pick<InputRenderPlan, "lines" | "cursorRow" | "cursorCol" | "sourceLineMap" | "promptKinds">;
+  let plan: WindowedRenderPlan;
 
   if (
     totalRows > maxRows &&
@@ -148,18 +104,7 @@ export function buildInputRenderPlan({
     };
   }
 
-  const renderedRowCount = getRenderedRowCount(
-    plan.lines,
-    dimensions.columns,
-    renderer.promptLen,
-    continuationPromptLen,
-    renderer.displayWidth
-  );
-
-  return {
-    ...plan,
-    renderedRowCount,
-  };
+  return renderer.layoutInput(plan, dimensions.columns);
 }
 
 export function formatTerminalOutput(text: string): string {
@@ -204,8 +149,8 @@ function buildWindowedInputRenderPlan({
   renderer,
   inputState,
   dimensions,
-}: Omit<RenderInputOptions, "syntax" | "historyBrowsing" | "historyCollapsed">):
-  Pick<InputRenderPlan, "lines" | "cursorRow" | "cursorCol" | "sourceLineMap" | "promptKinds"> {
+}: Omit<RenderInputOptions, "historyBrowsing" | "historyCollapsed">):
+  WindowedRenderPlan {
   const continuationPromptLen = getContinuationPromptLength(
     renderer.continuationPromptText
   );
@@ -227,8 +172,8 @@ function buildCollapsedInputRenderPlan({
   renderer,
   inputState,
   dimensions,
-}: Omit<RenderInputOptions, "syntax" | "historyBrowsing" | "historyCollapsed">):
-  Pick<InputRenderPlan, "lines" | "cursorRow" | "cursorCol" | "sourceLineMap" | "promptKinds"> {
+}: Omit<RenderInputOptions, "historyBrowsing" | "historyCollapsed">):
+  WindowedRenderPlan {
   const continuationPromptLen = getContinuationPromptLength(
     renderer.continuationPromptText
   );
