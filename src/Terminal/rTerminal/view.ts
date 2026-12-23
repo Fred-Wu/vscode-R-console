@@ -4,7 +4,7 @@ import {
   buildCollapsedRenderPlan,
   buildWindowedRenderPlan,
   getContinuationPromptLength,
-  getRenderedRowCount,
+  needsInputWindow,
   shouldRenderCollapsed,
   type WindowedRenderPlan,
 } from "../rendering/inputViewport";
@@ -71,8 +71,9 @@ export function buildInputRenderPlan({
   const continuationPromptLen = getContinuationPromptLength(
     renderer.continuationPromptText
   );
-  const totalRows = getRenderedRowCount(
+  const windowed = needsInputWindow(
     lines,
+    maxRows,
     dimensions.columns,
     renderer.promptLen,
     continuationPromptLen,
@@ -82,7 +83,7 @@ export function buildInputRenderPlan({
   let plan: WindowedRenderPlan;
 
   if (
-    totalRows > maxRows &&
+    windowed &&
     shouldRenderCollapsed(
       historyBrowsing,
       historyCollapsed,
@@ -92,7 +93,7 @@ export function buildInputRenderPlan({
     )
   ) {
     plan = buildCollapsedInputRenderPlan({ renderer, inputState, dimensions });
-  } else if (totalRows > maxRows) {
+  } else if (windowed) {
     plan = buildWindowedInputRenderPlan({ renderer, inputState, dimensions });
   } else {
     plan = {

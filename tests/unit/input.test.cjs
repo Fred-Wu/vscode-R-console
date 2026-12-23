@@ -113,6 +113,56 @@ test("vertical edits use the terminal's configured width for supplementary chara
   }
 });
 
+test("vertical edits target the visible character on clipped lines in both completion modes", t => {
+  for (const completionUI of ["inline", "quickPick"]) {
+    const { terminal, screen } = createTerminal(t, 20, 5, "tab", { completionUI });
+    const buffer = screen.buffer.active;
+    const underCaret = () => buffer.getLine(buffer.baseY + buffer.cursorY).getCell(buffer.cursorX).getChars();
+    for (const [prefix, suffix, start] of [
+      ['"ab', '漢字漢字漢字"', "123"],
+      ['"🙂', '1234567890123456"', "123"],
+      ["\t", "1234567890123456", "12345"],
+      ['"e\u0301', '1234567890123456"', "12"],
+    ]) {
+      const line = prefix + "x" + suffix;
+      const source = ["1", start, line, start].join("\n");
+      for (const [setup, move] of [["", "\x1b[A"], ["\x10\x10", "\x0e"]]) {
+        terminal.inputState.reset();
+        terminal.handleInput("\x1b[200~" + source + "\x1b[201~");
+        if (setup) terminal.handleInput(setup);
+        assert.equal(buffer.getLine(2).getCell(buffer.cursorX).getChars(), "x");
+        terminal.handleInput(move);
+        assert.equal(buffer.cursorY, 2);
+        assert.equal(underCaret(), "x");
+        assert.equal(terminal.inputState.cursorPosition, source.indexOf("x"));
+        terminal.handleInput("\x1b[3~");
+        assert.equal(terminal.inputState.text, source.replace("x", ""));
+      }
+    }
+  }
+});
+
+test("clipped navigation preserves the full source column and resumes wrapping after resize", t => {
+  const { terminal, screen } = createTerminal(t, 20, 5, "tab");
+  const line = "a\tb" + "漢字".repeat(6) + "\tend";
+  const source = "first\nsecond\nshort\n" + line;
+  terminal.handleInput("\x1b[200~" + source + "\x1b[201~");
+  terminal.handleInput("\x1b[A");
+  assert.equal(terminal.inputState.currentLine, "short");
+  terminal.handleInput("\x1b[B");
+  assert.equal(terminal.inputState.cursorPosition, source.length);
+  terminal.rProcess = {};
+  terminal.isSessionProtocolActive = () => false;
+  screen.resize(20, 12);
+  terminal.setDimensions({ columns: 20, rows: 12 });
+  const before = screen.buffer.active.cursorY;
+  terminal.handleInput("\x1b[A");
+  assert.equal(screen.buffer.active.cursorY, before - 1);
+  assert.equal(terminal.inputState.currentLine, line);
+  terminal.handleInput("\x1b[B");
+  assert.equal(terminal.inputState.cursorPosition, source.length);
+});
+
 test("window markers count every hidden source line and preserve the caret row", () => {
   const { buildWindowedRenderPlan } = loadSource("src/Terminal/rendering/inputViewport.ts");
   const lines = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];

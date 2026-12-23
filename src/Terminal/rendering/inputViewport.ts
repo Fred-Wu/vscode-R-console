@@ -35,11 +35,13 @@ export function getWrappedLineLayout(
   promptLen: number,
   widthOf: (text: string) => number,
   cursorCol = line.length,
-  visit?: VisitCell
+  visit?: VisitCell,
+  clipped = false
 ) {
   const width = Math.max(1, columns);
   let row = Math.max(0, Math.ceil(promptLen / width) - 1);
   let col = promptLen - row * width;
+  let offset = 0;
   let index = 0;
   let firstInputRow = row;
   let cursorRow = -1;
@@ -53,29 +55,32 @@ export function getWrappedLineLayout(
       : widthOf(char);
     // A wide character leaves the final cell empty if it cannot fit there.
     if (size > 0 && col + size > width) {
-      row++;
+      // Clipping keeps one source line per row. Retain the original tab
+      // stops but count cells across the whole line for vertical movement.
+      if (clipped) offset += col;
+      else row++;
       col = 0;
     }
     if (index === 0) firstInputRow = row;
     if (cursorRow < 0 && index >= cursorCol) {
       cursorRow = row;
-      cursorColumn = col;
+      cursorColumn = offset + col;
     }
-    visit?.(index, row, col, size);
+    visit?.(index, row, offset + col, size);
     col += size;
     // The character after the caret can wrap onto a new physical row.
-    if (index < cursorCol) anchorColumn = col;
+    if (index < cursorCol) anchorColumn = offset + col;
     index += char.length;
   }
   // Keep the boundary after the last cell distinct from the cell itself.
   // Only the terminal cursor command needs to clamp this position.
-  visit?.(index, row, col, 0);
+  visit?.(index, row, offset + col, 0);
   return {
     rows: row + 1,
     firstInputRow,
     anchorColumn,
     cursorRow: cursorRow < 0 ? row : cursorRow,
-    cursorColumn: cursorRow < 0 ? col : cursorColumn,
+    cursorColumn: cursorRow < 0 ? offset + col : cursorColumn,
   };
 }
 
@@ -88,16 +93,22 @@ export function getContinuationPromptLength(
     : continuationPad;
 }
 
-export function getRenderedRowCount(
+export function needsInputWindow(
   lines: string[],
+  availableRows: number,
   columns: number,
   promptLen: number,
   continuationPromptLen: number,
-  widthOf: (text: string) => number = text => text.length
-): number {
-  return lines.reduce((sum, line, index) => sum + getWrappedLineLayout(
-    line, columns, index === 0 ? promptLen : continuationPromptLen, widthOf
-  ).rows, 0);
+  widthOf: (text: string) => number
+): boolean {
+  if (lines.length > availableRows) return true;
+  for (const [index, line] of lines.entries()) {
+    availableRows -= getWrappedLineLayout(
+      line, columns, index === 0 ? promptLen : continuationPromptLen, widthOf
+    ).rows;
+    if (availableRows < 0) return true;
+  }
+  return false;
 }
 
 // Windowed rows reserve room for at least one full-width character.
@@ -113,14 +124,16 @@ export function moveCursorByRenderedRows(
   { columns, rows, promptLen, continuationPromptLen, displayWidth = text => text.length }: InputRenderMetrics,
   preferredColumn?: number
 ): WrappedCursorMove {
-  if (rows !== undefined && Math.max(promptLen, continuationPromptLen) + 2 > columns &&
-      getRenderedRowCount(lines, columns, promptLen, continuationPromptLen, displayWidth) > Math.max(1, rows - 1)) {
+  const clipped = rows !== undefined && needsInputWindow(
+    lines, Math.max(1, rows - 1), columns, promptLen, continuationPromptLen, displayWidth
+  );
+  if (clipped) {
     promptLen = windowPromptLength(promptLen, columns);
     continuationPromptLen = windowPromptLength(continuationPromptLen, columns);
   }
   const layout = (row: number, cursor?: number, visit?: VisitCell) =>
     getWrappedLineLayout(lines[row], columns, row === 0 ? promptLen : continuationPromptLen,
-      displayWidth, cursor, visit);
+      displayWidth, cursor, visit, clipped);
   const current = layout(cursorRow, cursorCol);
   const column = preferredColumn ?? current.cursorColumn;
   let targetRow = cursorRow;
@@ -368,15 +381,14 @@ export function buildSubmissionRenderPlan(
 ): DisplayRenderPlan {
   const safeLines = allLines.length > 0 ? allLines : [""];
   const safeBudget = Math.max(1, visibleRowBudget);
-  const totalRows = getRenderedRowCount(
+  if (!needsInputWindow(
     safeLines,
+    safeBudget,
     columns,
     promptLen,
     continuationPromptLen,
     widthOf
-  );
-
-  if (totalRows <= safeBudget) {
+  )) {
     return {
       lines: [...safeLines],
       sourceLineMap: safeLines.map((_, index) => index),

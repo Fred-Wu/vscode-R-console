@@ -31,6 +31,29 @@ test("a wrapped emoji below the caret stays aligned through completion and dismi
   assert.deepEqual([buffer.cursorY, buffer.cursorX], [0, 8]);
 });
 
+test("Up and Delete after dismissing completions edit the cell above the original caret", t => {
+  for (const [columns, first, target] of [[12, "x <- pri4", "4"], [80, 'x <- "🙂x"', "x"]]) {
+    const { terminal, screen } = createTerminal(t, columns, 10, "tab");
+    const source = first + "\ny <- pri";
+    terminal.lang.handleAutocomplete = ({ onInlineEntries }) =>
+      onInlineEntries([item("print"), item("print.Date")]);
+    terminal.handleInput("\x1b[200~" + source + "\x1b[201~");
+    const buffer = screen.buffer.active;
+    const column = buffer.cursorX;
+    assert.equal(buffer.getLine(0).getCell(column).getChars(), target);
+    terminal.handleInput("\t\x1b[B");
+    assert.ok(buffer.getLine(2).translateToString(true).includes("╭"));
+    terminal.handleInput("\x1b");
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], [1, column]);
+    terminal.handleInput("\x1b[A");
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], [0, column]);
+    assert.equal(terminal.inputState.currentChar, target);
+    terminal.handleInput("\x1b[3~");
+    const position = first.lastIndexOf(target);
+    assert.equal(terminal.inputState.text, source.slice(0, position) + source.slice(position + 1));
+  }
+});
+
 test("the input and panel follow Unicode setting changes after clearing the terminal", t => {
   const { terminal, screen, setUnicodeVersion } = createTerminal(t, 80, 12, "tab", { unicodeVersion: "6" });
   terminal.rHistory.resetIndex = () => {};
@@ -121,6 +144,42 @@ test("Enter after overlay dismissal submits the original tabbed Unicode source a
     assert.deepEqual(rows(), []);
     terminal.restoreTerminalState();
     assert.deepEqual(rows(), ["R> print(", echo]);
+  }
+});
+
+test("saved replay distinguishes wide-character wrap padding from a real space", t => {
+  for (const unicodeVersion of ["6", "11"]) {
+    const { terminal } = createTerminal(t, 20, 10, "tab", { unicodeVersion });
+    const { terminal: restored, screen } = createTerminal(t, 80, 10, "tab", { unicodeVersion });
+    const lines = ["🙂", " 🙂", "漢", " 漢", "e\u0301漢"].map(value => 'R> x <- "1234567890' + value + 'foo"');
+    terminal.writeEmitter.fire(lines.join("\r\n") + "\r\n");
+    const { ui } = terminal.exportPersistentState({ options: terminal.options, runtime: {} });
+    assert.deepEqual(ui.replay.lines, [...lines, ""]);
+    assert.equal(ui.replay.cursorRow, 2 * lines.length);
+    assert.equal(ui.replay.finalRow, ui.replay.cursorRow);
+    restored.applyPersistedUiSnapshot(ui);
+    restored.restoreTerminalState();
+    const buffer = screen.buffer.active;
+    assert.deepEqual(lines.map((_, i) => buffer.getLine(i).translateToString(true)), lines);
+    assert.deepEqual([buffer.cursorY, buffer.cursorX], [lines.length, 0]);
+  }
+});
+
+test("replaying narrow tab stops and wrapped Unicode output restores the cursor cell", t => {
+  const { terminal, screen } = createTerminal(t, 12, 8);
+  const buffer = screen.buffer.active;
+  for (const text of ["R> abcdef\tx\r\n", "R> abcdef\tx", "漢字".repeat(4) + "abc", "e\u0301".repeat(14) + "z"]) {
+    terminal.terminalState.reset();
+    screen.reset();
+    terminal.writeEmitter.fire(text);
+    const snapshot = () => [
+      buffer.cursorY, Math.min(screen.cols - 1, buffer.cursorX),
+      ...Array.from({ length: screen.rows }, (_, i) => buffer.getLine(i).translateToString(true)),
+    ];
+    const before = snapshot();
+    screen.reset();
+    terminal.restoreTerminalState();
+    assert.deepEqual(snapshot(), before, text);
   }
 });
 
@@ -2259,9 +2318,10 @@ test("windowed clipping preserves supplementary characters and mixed Unicode cel
   }
 });
 
-test("manually opened completion keeps the input tail and caret visible while editing clipped wide text", t => {
-  for (const columns of [25, 27]) {
-    const { terminal, screen } = createTerminal(t, columns, 6);
+test("manual completion keeps wide input editable across clipped and wrapped layouts", t => {
+  for (const [columns, rows] of [[25, 6], [27, 6], [25, 7], [27, 7]]) {
+    const { terminal, screen } = createTerminal(t, columns, rows);
+    const caretRow = rows === 6 ? 0 : 2;
     const input = "漢".repeat(29) + "終";
     const entry = { ...item("candidate"), snapshotInput: input, snapshotCursor: input.length };
     terminal.inlineCompletionExplicit = true;
@@ -2271,17 +2331,18 @@ test("manually opened completion keeps the input tail and caret visible while ed
     for (const action of [undefined, { type: "text", text: "末" }, { type: "backspace" }]) {
       if (action) terminal.applyKeyAction(action);
       const buffer = screen.buffer.active;
-      const line = buffer.getLine(buffer.baseY).translateToString(true);
+      const line = buffer.getLine(buffer.baseY + caretRow).translateToString(true);
       assert.ok(line.endsWith(terminal.inputState.text.at(-1)), line);
-      assert.equal(buffer.cursorY, 0);
-      assert.equal(buffer.cursorX, columns - 1, "caret follows the final wide character");
-      assert.ok(buffer.getLine(buffer.baseY + 1).translateToString(true).includes("╭"));
-      assert.equal(buffer.getLine(buffer.baseY + 1).isWrapped, false);
+      assert.equal(buffer.cursorY, caretRow);
+      assert.equal(buffer.cursorX, caretRow === 0 ? columns - 1 : 2 * line.length);
+      const border = buffer.getLine(buffer.baseY + caretRow + 1);
+      assert.ok(border.translateToString(true).includes("╭"));
+      assert.equal(border.isWrapped, false);
       terminal.renderInput();
-      assert.equal(buffer.getLine(buffer.baseY).translateToString(true), line);
+      assert.equal(buffer.getLine(buffer.baseY + caretRow).translateToString(true), line);
     }
-    terminal.applyKeyAction({ type: "mouse", pressed: true, row: 3, col: 4 });
-    terminal.applyKeyAction({ type: "mouse", pressed: false, row: 3, col: 4 });
+    terminal.applyKeyAction({ type: "mouse", pressed: true, row: caretRow + 3, col: 4 });
+    terminal.applyKeyAction({ type: "mouse", pressed: false, row: caretRow + 3, col: 4 });
     assert.equal(terminal.accepted, entry);
   }
 });

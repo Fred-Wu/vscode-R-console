@@ -212,7 +212,6 @@ export class RTerminal implements vscode.Pseudoterminal {
   private pendingPromptToken = false;
   private lastWriteEndedWithNewline = true;
   private hasReceivedOutput = false;
-  private replayStartAbsoluteRow = 0;
   private terminalState: ReplayTerminal;
   private suppressTerminalStateCapture = false;
   private static readonly TERMINAL_SCROLLBACK = 5000;
@@ -268,7 +267,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       restoreState.ui.replayRows > 0
     ) {
       this.dimensions = {
-        columns: Math.max(20, restoreState.ui.replayColumns),
+        columns: Math.max(2, restoreState.ui.replayColumns),
         rows: Math.max(5, restoreState.ui.replayRows),
       };
     }
@@ -414,7 +413,7 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   private createReplayTerminal(): ReplayTerminal {
     const terminal = new HeadlessTerminal({
-      cols: Math.max(20, this.dimensions.columns || 80),
+      cols: Math.max(2, this.dimensions.columns || 80),
       rows: Math.max(5, this.dimensions.rows || 24),
       scrollback: RTerminal.TERMINAL_SCROLLBACK,
       allowProposedApi: true,
@@ -443,7 +442,7 @@ export class RTerminal implements vscode.Pseudoterminal {
 
   private syncReplayTerminalSize(): void {
     this.terminalState.resize(
-      Math.max(20, this.dimensions.columns || 80),
+      Math.max(2, this.dimensions.columns || 80),
       Math.max(5, this.dimensions.rows || 24)
     );
   }
@@ -1460,7 +1459,6 @@ export class RTerminal implements vscode.Pseudoterminal {
         // output cannot reappear on resize or terminal reattach.
         this.terminalState.dispose();
         this.terminalState = this.createReplayTerminal();
-        this.replayStartAbsoluteRow = 0;
         this.lastWriteEndedWithNewline = true;
         this.pendingInitialPromptGap = false;
         this.renderer.renderedLineCount = 1;
@@ -2490,84 +2488,38 @@ export class RTerminal implements vscode.Pseudoterminal {
     });
   }
 
-  private buildTerminalReplay(): {
-    lines: string[];
-    finalRow: number;
-    cursorRow: number;
-    cursorCol: number;
-  } {
+  private buildTerminalReplay(): PersistedReplaySnapshot {
     const buffer = this.terminalState.buffer.active;
     const rawRows = Array.from({ length: buffer.length }, (_, index) =>
-      this.serializeReplayRow(buffer.getLine(index))
+      this.serializeReplayRow(buffer.getLine(index), buffer.getLine(index + 1))
     );
     const cursorAbsoluteRow = buffer.baseY + buffer.cursorY;
-    const baselineRow = Math.max(0, Math.min(this.replayStartAbsoluteRow, rawRows.length));
-    const firstContentOffset = rawRows
-      .slice(baselineRow)
-      .findIndex((row) => row.plainText.trimEnd().length > 0);
-    const firstContentRow =
-      firstContentOffset === -1 ? -1 : baselineRow + firstContentOffset;
-    let lastContentRow = -1;
-    for (let index = rawRows.length - 1; index >= baselineRow; index -= 1) {
-      if (rawRows[index]?.plainText.trimEnd().length) {
-        lastContentRow = index;
-        break;
-      }
-    }
-    const rowStart = Math.max(
-      baselineRow,
-      firstContentRow === -1 ? cursorAbsoluteRow : Math.min(firstContentRow, cursorAbsoluteRow)
-    );
-    const rowEnd = Math.max(lastContentRow, cursorAbsoluteRow);
-
-    if (rowEnd < rowStart) {
-      return { lines: [], finalRow: 0, cursorRow: 0, cursorCol: 0 };
-    }
+    let rowStart = 0;
+    let rowEnd = rawRows.length - 1;
+    while (rowStart < cursorAbsoluteRow && !rawRows[rowStart].plainText.trimEnd()) rowStart++;
+    while (rowEnd > cursorAbsoluteRow && !rawRows[rowEnd].plainText.trimEnd()) rowEnd--;
 
     const rows = rawRows.slice(rowStart, rowEnd + 1);
-    const adjustedCursorRow = cursorAbsoluteRow - rowStart;
-    const lines: Array<{ plainText: string; styledText: string }> = [];
-    const rowOffsets: Array<{ lineIndex: number; offset: number }> = [];
-
-    rows.forEach((row, index) => {
-      if (index === 0 || !row.wrapped || lines.length === 0) {
-        lines.push({
-          plainText: row.plainText,
-          styledText: row.styledText,
-        });
-        rowOffsets[index] = { lineIndex: lines.length - 1, offset: 0 };
-        return;
+    const lines: string[] = [];
+    for (const row of rows) {
+      if (row.wrapped && lines.length > 0) {
+        lines[lines.length - 1] += row.styledText;
+      } else {
+        lines.push(row.styledText);
       }
+    }
 
-      const offset = lines[lines.length - 1]?.plainText.length ?? 0;
-      lines[lines.length - 1] = {
-        plainText: `${lines[lines.length - 1]?.plainText ?? ""}${row.plainText}`,
-        styledText: `${lines[lines.length - 1]?.styledText ?? ""}${row.styledText}`,
-      };
-      rowOffsets[index] = { lineIndex: lines.length - 1, offset };
-    });
-
-    const cursorOffset = rowOffsets[adjustedCursorRow] ?? {
-      lineIndex: Math.max(0, lines.length - 1),
-      offset: 0,
-    };
-    const absoluteCursorCol = cursorOffset.offset + buffer.cursorX;
-    const safeColumns = Math.max(1, this.dimensions.columns || 80);
-    const wrapRows = lines.map((line) => Math.max(1, Math.ceil(line.plainText.length / safeColumns)));
-    const finalRow = wrapRows.reduce((sum, count) => sum + count, 0) - 1;
-    const cursorRow =
-      wrapRows.slice(0, cursorOffset.lineIndex).reduce((sum, count) => sum + count, 0) +
-      Math.floor(absoluteCursorCol / safeColumns);
-
+    // The replay terminal already tracks physical rows and display cells at
+    // the saved width, including wide glyphs, combining marks and tab stops.
     return {
-      lines: lines.map((line) => this.trimReplayLineRight(line.styledText)),
-      finalRow,
-      cursorRow,
-      cursorCol: absoluteCursorCol % safeColumns,
+      lines: lines.map(line => this.trimReplayLineRight(line)),
+      finalRow: rows.length - 1,
+      cursorRow: cursorAbsoluteRow - rowStart,
+      cursorCol: Math.min(buffer.cursorX, this.terminalState.cols - 1),
     };
   }
 
-  private serializeReplayRow(line: IBufferLine | undefined): SerializedReplayRow {
+  private serializeReplayRow(line: IBufferLine | undefined, next: IBufferLine | undefined): SerializedReplayRow {
     if (!line) {
       return {
         plainText: "",
@@ -2594,6 +2546,11 @@ export class RTerminal implements vscode.Pseudoterminal {
       }
 
       const chars = cell.getChars();
+      // A wide glyph wrapping from the final cell leaves an empty slot in
+      // xterm. An explicitly typed space has getChars() === " " and survives.
+      if (!chars && index === length - 1 && next?.isWrapped && next.getCell(0)?.getWidth() === 2) {
+        break;
+      }
       const text = chars.length > 0 ? chars : " ";
       plainText += text;
 

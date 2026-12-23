@@ -356,7 +356,6 @@ test('Ctrl+L saves cleared replay at the next lifecycle save and preserves the d
   terminal.options = { ...terminal.options, ...entry.terminal.options };
   terminal.runtimeBackend.getReconnectInfo = () => entry.terminal.runtime;
   terminal.backendChildPid = process.pid;
-  terminal.replayStartAbsoluteRow = 0;
   const initialReplay = terminal.terminalState = terminal.createReplayTerminal();
   t.after(() => { initialReplay.dispose(); terminal.terminalState.dispose(); });
   const display = terminal.writeEmitter.fire;

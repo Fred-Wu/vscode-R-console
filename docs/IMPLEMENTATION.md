@@ -917,10 +917,12 @@ The terminal draws the suggestion panel over the rows below the caret. The input
 keeps its layout whenever four rows fit below the caret, including the bottom
 margin. Input, suggestions and replay share the xterm width tables selected by
 `terminal.integrated.unicodeVersion`. Wrapping, clipping and vertical navigation
-use display cells and eight-column tab stops. Navigation skips prompt-only rows
-and distinguishes the last cell from the insertion point after it. Editing
-preserves whole Unicode code points and uses UTF-16 offsets for completion.
-Pasted tabs remain intact in the R source.
+use display cells and eight-column tab stops. Up and Down follow physical rows
+when input wraps. When the viewport clips long lines, each source line occupies
+one row and navigation preserves the preferred column across the full line.
+Navigation skips prompt-only rows and distinguishes the last cell from the
+insertion point after it. Editing preserves whole Unicode code points and uses
+UTF-16 offsets for completion. Pasted tabs remain intact in the R source.
 
 Dismissing the panel, including during a package refresh, redraws the visible
 prompt and restores covered input. The panel respects configured suggestion colors.
@@ -1121,6 +1123,10 @@ behavior. Each replay file holds encrypted UI replay: output, dimensions, prompt
 state, terminal name and panel or editor location. Editable input and its cursor
 are excluded from new snapshots. Non-secret session UUID and PID fields identify
 the runtime associated with each record.
+
+Replay uses xterm's physical cursor position at the saved terminal width.
+Joining wrapped rows preserves explicit spaces and skips the empty cell left
+when a wide character has to start on the next row.
 
 `PersistentSessionStorage` discovers live runtimes by enumerating protected Unix
 socket directories or the Windows named-pipe namespace. Each candidate supplies
