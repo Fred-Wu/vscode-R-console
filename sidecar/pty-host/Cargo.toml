@@ -31,5 +31,5 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [build-dependencies]
-cc = "=1.13.0"
+cc = "=1.15.0"
 winresource = "0.1"
