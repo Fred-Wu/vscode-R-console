@@ -14,6 +14,9 @@ async function until(check, description = "condition") {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
+// Ordinary worker operations use the coordinator's production deadline.
+// Only tests that intentionally stall a worker need a short deadline.
+const stallDeadlineMs = 150;
 function fixture(t, options = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "rconsole-workers-")));
   const libraries = ["first", "second"].map(name => path.join(root, name));
@@ -23,7 +26,7 @@ function fixture(t, options = {}) {
     const verified = await change.revalidate();
     if (verified.isCurrent()) changes.push(verified);
   }, message => logs.push(message), review => reviews.push(review), {
-    workerPath: path.resolve(__dirname, "../../dist/packageInventoryWorker.js"), waitMs: 150,
+    workerPath: path.resolve(__dirname, "../../dist/packageInventoryWorker.js"),
     ...options,
     createWorker(file, workerOptions) {
       const worker = options.createWorker ? options.createWorker(file, workerOptions) : new Worker(file, workerOptions);
@@ -48,7 +51,7 @@ for (const operation of ["lstatSync", "watch", "opendirSync", "metadata"]) {
   test(`a blocked ${operation} keeps the extension thread and healthy library responsive`, async t => {
     const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
     // Real synchronous worker call, not a delayed promise on the host thread.
-    const f = fixture(t, { createWorker(file, options) {
+    const f = fixture(t, { waitMs: stallDeadlineMs, createWorker(file, options) {
       return new Worker(`
         const fs = require('node:fs'), { workerData } = require('node:worker_threads');
         const method = workerData.operation === 'metadata' ? 'lstatSync' : workerData.operation;
@@ -108,7 +111,7 @@ test("worker enumeration and metadata inspection never use the shared async file
 test("a failed initial scan reports its unknown count and later recovery", async t => {
   const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
   t.after(() => { Atomics.store(flags, 0, 1); Atomics.notify(flags, 0); });
-  const f = fixture(t, { createWorker(file, options) {
+  const f = fixture(t, { waitMs: stallDeadlineMs, createWorker(file, options) {
     return new Worker(`
       const {workerData} = require('node:worker_threads');
       const flags = new Int32Array(workerData.gate);
@@ -198,7 +201,7 @@ test("a worker suspends a retargeted alias until the reviewed location is approv
 test("a stalled validation excludes only its library and keeps its command queue bounded", async t => {
   const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
   t.after(() => { Atomics.store(flags, 0, 3); Atomics.notify(flags, 0); });
-  const f = fixture(t, { createWorker(file, options) {
+  const f = fixture(t, { waitMs: stallDeadlineMs, createWorker(file, options) {
     return new Worker(`
       const fs = require('node:fs'), {workerData} = require('node:worker_threads');
       const original = fs.lstatSync, gate = new Int32Array(workerData.gate);
@@ -417,7 +420,7 @@ test("ready worker observations advance the startup deadline without later offer
 });
 
 test("a superseded worker publication resumes normally without claiming failure recovery", async t => {
-  const f = fixture(t, { waitMs: 5000 });
+  const f = fixture(t);
   const [library] = f.libraries;
   f.install(library, "existing");
   let entered = false, release;
@@ -516,7 +519,7 @@ test("late higher-priority discovery preserves the baseline of an already observ
 test("an isolated library detects a post-discovery stall and recovers its retained inventory", async t => {
   const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
   t.after(() => { Atomics.store(flags, 0, 3); Atomics.notify(flags, 0); });
-  const f = fixture(t, { createWorker(file, options) {
+  const f = fixture(t, { waitMs: stallDeadlineMs, createWorker(file, options) {
     return new Worker(`
       const fs = require('node:fs'), path = require('node:path'), {workerData} = require('node:worker_threads');
       const original = fs.lstatSync, gate = new Int32Array(workerData.gate);
@@ -683,7 +686,7 @@ test("a quiet runtime pause does not create an outstanding filesystem observatio
 test("an ancestor notification detects a stalled identity check before inventory invalidation", async t => {
   const gate = new SharedArrayBuffer(4), flags = new Int32Array(gate);
   t.after(() => { Atomics.store(flags, 0, 3); Atomics.notify(flags, 0); });
-  const f = fixture(t, { createWorker(file, options) {
+  const f = fixture(t, { waitMs: stallDeadlineMs, createWorker(file, options) {
     return new Worker(`
       const fs = require('node:fs'), path = require('node:path'), {workerData, parentPort} = require('node:worker_threads');
       let ancestorEvent;
