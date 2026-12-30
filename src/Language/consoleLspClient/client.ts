@@ -9,7 +9,6 @@ import * as path from "path";
 import * as readline from "readline";
 import type { Readable, Writable } from "stream";
 import { URL } from "url";
-import { setTimeout as delay } from "timers/promises";
 import * as vscode from "vscode";
 import {
   CancellationTokenSource,
@@ -108,7 +107,6 @@ export class ConsoleLspClient implements CompletionProvider {
   private readonly outputChannel: vscode.OutputChannel;
   private readonly workingDirectory: string;
   private readonly inputDocument: VirtualRDocument;
-  private readonly packageDocument: VirtualRDocument;
 
   private client: ConsoleLanguageClient | undefined;
   private startPromise: Promise<void> | undefined;
@@ -129,6 +127,7 @@ export class ConsoleLspClient implements CompletionProvider {
     stateKey: string;
     staticAnalysis: boolean;
     startupPackages: string[];
+    documents: Map<string, vscode.TextDocument>;
     pending: Promise<void>;
   } | undefined;
   private readonly packageInventory: PackageInventoryCoordinator;
@@ -156,7 +155,6 @@ export class ConsoleLspClient implements CompletionProvider {
 
   constructor(private readonly options: ConsoleLspClientOptions) {
     this.inputDocument = new VirtualRDocument(options.consoleId);
-    this.packageDocument = new VirtualRDocument(`${options.consoleId}-packages`);
     this.outputChannel = new SilentOutputChannel("R Console");
     // Keep the LSP workspace isolated from project indexing.
     this.workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-lsp-"));
@@ -484,24 +482,25 @@ export class ConsoleLspClient implements CompletionProvider {
           }
         }
         if (!isCurrent()) return undefined;
-        const request = async () => {
+        const request = async (target = params) => {
           const cancellation = signal ? new CancellationTokenSource() : undefined;
           const cancel = () => cancellation?.cancel();
           signal?.addEventListener("abort", cancel, { once: true });
           try {
-            return await client.sendRequest(CompletionRequest.type, params, cancellation?.token);
+            return await client.sendRequest(CompletionRequest.type, target, cancellation?.token);
           } finally {
             signal?.removeEventListener("abort", cancel);
             cancellation?.dispose();
           }
         };
         let result = await request();
-        // Attached-package indexes are prepared asynchronously. Retry a cold
-        // index within this request's lifetime, reusing its guarded snapshot.
-        for (const wait of [150, 300, 600, 1200, 2400, 4800, 4800]) {
-          if (!runtimeSchema || !isCurrent() ||
-              (result as CompletionResult | null)?.rConsoleStaticUnavailableReason !== "analysis-pending") break;
-          await delay(wait, undefined, { signal });
+        const owner = runtimeSchema && this.preparedPackages?.documents.get(runtimeSchema.packageName);
+        if (owner && isCurrent() &&
+            (result as CompletionResult | null)?.rConsoleStaticUnavailableReason === "analysis-pending") {
+          // The native queue promotes a member request on this package's document
+          // and releases it when its metadata is ready. Only show the real input's reply.
+          await request(createCompletionParams(client, owner, owner.positionAt(owner.getText().length),
+            { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined }, true));
           if (!isCurrent()) return undefined;
           result = await request();
         }
@@ -853,21 +852,21 @@ export class ConsoleLspClient implements CompletionProvider {
       await previous.pending;
       return;
     }
-    // Namespace references start languageserver's own asynchronous metadata
-    // tasks without attaching packages in its workers. The sentinel needs no
-    // matching export: this document requests metadata, never completions or
-    // evaluation. Keep it stable to reuse native tasks and disk caches.
+    // The server publishes one metadata result per document. Separate namespace
+    // references let each package finish independently. The member expression
+    // gives the native completion queue a position to wait on without evaluation.
     const packages = staticAnalysis
       ? [...new Set(state.attachedPackages)].filter(name =>
         !this.startupPackages.includes(name) && /^[A-Za-z][A-Za-z0-9.]*$/.test(name)).reverse()
       : [];
-    this.packageDocument.update(packages.map(name => `${name}::\`.__r_console_metadata__\``).join("\n"));
-    const prepared = { client, stateKey, staticAnalysis, startupPackages: this.startupPackages,
+    const documents = new Map(packages.map((name, i) => [name, new VirtualRDocument(
+      `${this.options.consoleId}-packages-${i}`, `${name}::\`.__r_console_metadata__\`$ready`) as unknown as vscode.TextDocument]));
+    const prepared = { client, stateKey, staticAnalysis, startupPackages: this.startupPackages, documents,
       pending: Promise.resolve() };
     this.preparedPackages = prepared;
-    prepared.pending = (packages.length
-      ? this.syncDocument(client, this.packageDocument as unknown as vscode.TextDocument)
-      : this.closeCompletionDocuments(client, this.packageDocument.uri.toString()))
+    prepared.pending = (documents.size
+      ? Promise.all([...documents.values()].map(doc => this.syncDocument(client, doc))).then(() => {})
+      : this.closeCompletionDocuments(client, true))
       .catch(error => {
         if (this.preparedPackages === prepared) this.preparedPackages = undefined;
         throw error;
@@ -875,10 +874,10 @@ export class ConsoleLspClient implements CompletionProvider {
     await prepared.pending;
   }
 
-  private closeCompletionDocuments(client: ConsoleLanguageClient, uri?: string): Promise<void> {
+  private closeCompletionDocuments(client: ConsoleLanguageClient, packagesOnly = false): Promise<void> {
     const close = this.documentSyncPromise.then(async () => {
       for (const [key, { document }] of this.syncedDocuments) {
-        if (uri !== undefined && key !== uri) continue;
+        if (packagesOnly && key === this.inputDocument.uri.toString()) continue;
         if (this.client !== client) return;
         await client.sendNotification(DidCloseTextDocumentNotification.type,
           client.code2ProtocolConverter.asCloseTextDocumentParams(document));

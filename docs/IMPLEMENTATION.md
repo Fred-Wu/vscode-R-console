@@ -941,9 +941,12 @@ executable, normalized launch environment, configured arguments and project work
 directory. R processes its normal user and project startup files on every launch.
 A temporary LSP workspace avoids project indexing. In-memory `r-console://`
 documents hold editable input; diagnostics are disabled. A silent initial
-completion prepares caches. Static mode also prepares attached-package metadata
-through a namespace-only document, leaving metadata construction and limits to
-`languageserver`. Version 0.3.23 handles virtual document closure and pending
+completion prepares caches. Static mode gives each attached package outside
+the startup set its own virtual document. When a live object's package index
+is still loading, a member request on that document waits on the native
+`languageserver` queue. Once it returns, the client requests completion again
+for the current console input if the original request is still active.
+Version 0.3.23 handles virtual document closure and pending
 request cancellation directly. The 0.3.22 adapter handles closing documents
 without a filesystem path.
 
