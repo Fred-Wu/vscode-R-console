@@ -98,9 +98,8 @@ function dataReceiver(object: Pick<QualifiedCompletionContext, "objectName" | "h
 
 /** Resolve only active data scopes. Completed calls and earlier statements
  * cannot contribute columns; delimiters in literals and comments are inert. */
-export function getDataCompletionScope(code: string, sourceTokens: Token[],
-  getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined,
-  receiver?: Receiver): DataScope | null | undefined {
+export function getDataScopes(code: string, sourceTokens: Token[],
+  getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined) {
   type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; lastPipeIndex?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
@@ -155,10 +154,11 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
   // Resolve placeholders from the inside out, including an outer dot used
   // as the input of a nested native pipe. Undefined means an ordinary name,
   // null means a bound placeholder whose input cannot be inspected.
-  const resolvePlaceholder = (object: Receiver): QualifiedCompletionContext | null | undefined => {
+  const resolvePlaceholder = (object: Omit<Receiver, "operator">) => {
     let resolved: QualifiedCompletionContext | undefined;
+    let dotRoot: { start: number; suffix: string } | undefined;
     for (let i = frames.length - 1; i >= 0; i--) {
-      const current: Receiver = resolved ?? object;
+      const current = resolved ?? object;
       const dot = current.baseObject === ".";
       if (!dot && current.baseObject !== "_") break;
       const { pipe, lastPipeIndex } = frames[i];
@@ -171,11 +171,23 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
       // A bare dot on the left of %>% creates a functional sequence.
       if (!input || (dot && input.objectName === ".")) return null;
       const suffix = current.objectName.slice(current.baseObject.length);
+      // A nested native pipe can consume .$field. Expand just the dot
+      // and leave both the field and native extraction in the source.
+      if (dot) dotRoot ??= { start: current.basePosition, suffix };
       resolved = { ...input, objectName: input.objectName + suffix,
         hasSubscript: input.hasSubscript || suffix.includes("[") };
     }
-    return resolved;
+    if (!resolved) return;
+    const projection = dotRoot && { start: dotRoot.start,
+      text: resolved.objectName.slice(0, resolved.objectName.length - dotRoot.suffix.length) };
+    return { ...resolved, projection };
   };
+  return { code, tokens, frames, getQualifiedCompletionContext, objectBefore, resolvePlaceholder };
+}
+
+export function getDataCompletionScope(scopes: NonNullable<ReturnType<typeof getDataScopes>>,
+  receiver?: Receiver): DataScope | null | undefined {
+  const { code, tokens, frames, getQualifiedCompletionContext, objectBefore, resolvePlaceholder } = scopes;
   if (receiver) {
     const input = resolvePlaceholder(receiver);
     if (input === null) return null;

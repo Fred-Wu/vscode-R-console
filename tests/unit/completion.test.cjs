@@ -628,6 +628,29 @@ test('large projections preserve positions through stored-source and package ins
   assert.deepEqual(projection.toConsolePosition(new Position(50003, 16)), new Position(50000, 9));
 });
 
+test("pipe receiver projections preserve cursor and edit positions alongside package qualifications", () => {
+  const input = 'x <- "😀"\nbox[["items"]] %>% { filter(.$search(ign)) }';
+  const document = new VirtualRDocument("pipe");
+  select(document, input, input.indexOf("filter"), "filter()", "stats");
+  const cursor = document.positionAt(input.indexOf("ign") + 3);
+  for (const staticAnalysis of [true, false]) {
+    const projection = document.project(input, staticAnalysis, cursor);
+    const projected = projection.document.getText();
+    assert.ok(projected.endsWith('stats::filter(box[["items"]]$search(ign)) ' + (staticAnalysis ? '}' : ' ')), projected);
+    for (let i = 0; i <= input.length; i++) {
+      const position = document.positionAt(i);
+      assert.deepEqual(projection.toConsolePosition(projection.toServerPosition(position)), position);
+    }
+    assert.deepEqual(projection.toConsolePosition(projection.document.positionAt(projected.indexOf("ign"))),
+      document.positionAt(input.indexOf("ign")));
+  }
+  for (const text of ['box |> _$sea', 'box %>% { obj$.$sea', 'box %>% { .input$sea',
+    'box %>% { .$run() }; .$sea', 'box %>% { f(".$sea']) {
+    assert.equal(document.project(text).document.getText(), text);
+  }
+  assert.equal(document.project('factory() %>% { .$run(').unresolvedPlaceholder, true);
+});
+
 test("selected packages qualify only virtual calls and map multiline UTF-16 positions", () => {
   const selections = new VirtualRDocument("test");
   const input = 'x <- "😀"; filter(\n  filter(x)\n)';

@@ -1,15 +1,16 @@
 import { TokenType, continuesExpressionLine, isAccessorNamePrefix, isNameAccessor } from "../../syntax/lexer";
 import { getCompletionSyntax, type CompletionSyntax } from "../context/contextParser";
-import { decodeRArgumentName } from "../context/runtimeMembers";
+import { decodeRArgumentName, parseRuntimeMemberQuery } from "../context/runtimeMembers";
 import type { CompletionContext, RuntimeFunctionSourceTarget } from "../types";
 
 // One delimiter scan and one backwards walk classify the receiver's root.
 // Downstream accessors, subscripts and calls do not change that identity.
 // Leave inference of those operations to the language server.
 export function storedCompletionReceiver(
-  context: CompletionContext, input: string, cursor: number,
+  context: Pick<CompletionContext, "kind" | "functionOperator" | "bracketOperator">, input: string, cursor: number,
   syntax: CompletionSyntax = getCompletionSyntax(input, cursor)
-): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string; groupedPath?: string } | undefined {
+): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string; groupedPath?: string;
+  projection?: { start: number; text: string } } | null | undefined {
   const methodArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
   if (!methodArguments && context.kind !== "member" && context.kind !== "bracket") {
@@ -87,22 +88,32 @@ export function storedCompletionReceiver(
     if (target === "source-value" && decoded &&
         (decoded === "..." || /^\.\.[0-9]+$/.test(decoded))) return undefined;
     if (decoded === undefined) return undefined;
-    const receiver = { name: decoded, start: tokens[index].position, target };
+    const base = tokens[index];
+    const pipe = target === "binding" && (base.value === "." || base.value === "_")
+      ? syntax.pipeReceiver(base.value, base.position) : undefined;
+    // A bound placeholder never denotes a same-named global. Keep computed
+    // inputs out of the stored callable and class lookups.
+    if (pipe === null) return null;
+    const root = pipe ? parseRuntimeMemberQuery(pipe.objectName)?.root : decoded;
+    if (root === undefined) return null;
+    const receiver = { name: root, start: base.position, target,
+      ...(pipe?.projection ? { projection: pipe.projection } : {}) };
     if (target !== "binding" || (methodAccessor !== undefined && tokens[methodAccessor]?.value !== "$")) return receiver;
     // Parentheses enclosing the root can close after any selector. Retain
     // their exact source for matching and strip only these pairs for native
     // inspection. Calls and computed indices must still fail the stored grammar.
     const end = methodAccessor ?? receiverEnd + 1;
     let first = index;
+    const spelling = (token: typeof base) => token === base && pipe ? pipe.objectName : token.value;
     const path: string[] = [];
     for (let i = index; i < end; i++) {
       const opening = openings.get(i);
       if (tokens[i].type === TokenType.RightParen && opening !== undefined && opening < index) {
         first = opening;
-      } else path.push(tokens[i].value);
+      } else path.push(spelling(tokens[i]));
     }
     return { ...receiver, storedPath: path.join(""),
-      ...(first < index ? { groupedPath: tokens.slice(first, end).map(t => t.value).join("") } : {}) };
+      ...(first < index ? { groupedPath: tokens.slice(first, end).map(spelling).join("") } : {}) };
   };
   for (let index = receiverEnd; index >= 0;) {
     const token = tokens[index];
@@ -157,4 +168,18 @@ export function storedCompletionReceiver(
     } else return undefined;
   }
   return undefined;
+}
+
+// R's parser resolves native extraction itself. For magrittr the language
+// server needs the same receiver that the console inspected, even inside
+// braces where runtime-only projection hides the left-hand expression.
+export function magrittrReceiver(input: string, cursor: number) {
+  if (!input.includes("%>%")) return;
+  const syntax = getCompletionSyntax(input, cursor);
+  const context = syntax.memberSuffix ? { kind: "member" as const } :
+    syntax.bracket ? { kind: "bracket" as const, bracketOperator: syntax.bracket.operator } :
+      { kind: "argument" as const, functionOperator: syntax.call?.operator };
+  const receiver = storedCompletionReceiver(context, input, cursor, syntax);
+  if (receiver === null) return null;
+  return receiver?.projection;
 }

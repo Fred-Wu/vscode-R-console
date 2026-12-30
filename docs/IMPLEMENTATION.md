@@ -833,17 +833,24 @@ The inspector resolves scalar positions, names and stored scalar selectors.
 For a data.table, row filters preserve the column names for member,
 bracket, pipe and data-mask completion. For example, `DT[1]$`,
 `DT[1:100]$` and `DT[amount > 0]$` offer the same columns as `DT$`.
+For `DT[idx]`, the inspector recognizes stored, unclassed integer, double
+and logical row selectors by type alone, including compact sequences.
 For a computed filter, the console resolves the stored input using the
 same scope as `with()`. A single live bracket inspection verifies the
-table's indexing method and returns its names without evaluating the
-filter or constructing the selected rows. Member traversal stops at character joins
+table's indexing method and the final accessor binding before returning
+names without evaluating the filter or constructing the selected rows.
+Member traversal stops at character joins
 and requests for values from the selected rows. A pipe placeholder can
 reuse column names directly, as in `DT[2] |> _$code`. Nested extraction
 through a placeholder requires the full input path, including row filters.
 The native pipe uses `_` for extraction. Completing a callable there
 inserts its name and preserves its function or method icon. The magrittr
 pipe binds `.` throughout its right-hand expression, including nested
-arguments, subscripts and braced blocks.
+arguments, subscripts and braced blocks. Both placeholders resolve to
+the same stored input path for live inspection and method lookup.
+The language server sees that path in place of the bound dot, with edits
+mapped back to the original console input. A direct magrittr call supplies
+the implicit first argument, while braces allow explicit argument matching.
 Wide named vectors and lists provide suggestions from the first 1,000
 entries. The inspector
 requires complete storage evidence before adding virtual methods.

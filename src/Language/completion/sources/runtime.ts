@@ -48,7 +48,7 @@ async function selectedData(
   context: CompletionContext,
   data: RuntimeWorkspace | undefined,
   inspect: RuntimeMemberCompletionRequester | undefined
-): Promise<{ object: string; names?: string[] } | undefined> {
+): Promise<{ object: string; names?: string[] } | null | undefined> {
   const object = context.dataObjectName;
   if (!object) return;
   const receiver = parseRuntimeMemberQuery(object);
@@ -66,7 +66,12 @@ async function selectedData(
   } else {
     // The snapshot has no width. A one-column data frame drops to its
     // column on [i, ], while a data.table keeps its column scope.
-    const bracket = await Promise.resolve(inspect?.(object, "[")).catch(() => undefined);
+    // Request both operators in one inspection so a masked final accessor
+    // cannot borrow the row filter's columns.
+    const target = rowSelection && context.operator === "$" ? "row-dollar" :
+      rowSelection && context.bracketOperator === "[[" ? "row-double-bracket" : "[";
+    const bracket = await Promise.resolve(inspect?.(object, target)).catch(() => undefined);
+    if (rowSelection && bracket?.status === "suppressed") return null;
     if (bracket?.status !== "available") return;
     if (bracket.bracketKind === "data.table") return explicit ? undefined : { object, names: bracket.names };
     if (rowSelection) return;
@@ -85,6 +90,7 @@ export async function resolveColumnReceiver(
   staticEnabled = false
 ): Promise<CompletionContext> {
   const selected = await selectedData(context, data, inspect);
+  if (selected === null) return { ...context, suppressAutomatic: true };
   const original = context.columnSlice?.rowSelection;
   if (original) {
     if (!selected?.names) {

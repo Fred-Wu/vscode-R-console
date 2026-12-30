@@ -173,6 +173,8 @@ suite("Completion in the VS Code extension host", () => {
         staticMode = mode;
         for (const [marked, expected] of [
           ['task$levels(│)', ['cols = ']], ['task$levels(co│)', ['cols = ']],
+          ['task %>% { .$levels(co│) }', ['cols = ']],
+          ['task %>% .$levels(│)', []],
           ['task$levels(NULL, │)', []],
           ['task <- list(levels = function(source_arg) NULL)\ntask$levels(│)', mode ? ['source_arg = '] : ['cols = ']],
           ['task <- unknown_factory()\ntask$levels(│)', mode ? [] : ['cols = ']],

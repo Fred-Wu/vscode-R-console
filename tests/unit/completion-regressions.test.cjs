@@ -203,7 +203,9 @@ test("row filters expose only names verified on the stored table", async () => {
         requests.push([object, target]);
         return { status: 'available', bracketKind: 'data.table', names: columns };
       });
-    assert.deepEqual(requests, [[base, '[']], marked);
+    const target = marked.includes('$│') || marked.includes('$be') ? 'row-dollar' :
+      marked.includes('[["be') ? 'row-double-bracket' : '[';
+    assert.deepEqual(requests, [[base, target]], marked);
     assert.deepEqual(entries.map(item => item.insertText), expected, marked);
   }
   for (const result of [{ status: 'available', bracketKind: 'data.frame', names: columns },

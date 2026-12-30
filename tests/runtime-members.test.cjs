@@ -878,7 +878,13 @@ test("real embedded R completion inspects nested storage without running user co
   // Numeric data.table subscripts preserve column names, including on nested
   // receivers. Compare with the names R returns for the same row selection.
   await submit('slice_dt <- data.table::data.table(alpha = 1:3, beta = 4:6); slice_df <- as.data.frame(slice_dt); slice_list <- list(alpha = list(child = 1), beta = 2); slice_nested <- list(tbl = slice_dt); slice_index <- 2L; slice_name <- "alpha"; stopifnot(identical(names(slice_dt[1]), c("alpha", "beta")), identical(names(slice_dt[2]), c("alpha", "beta")))');
+  await submit('slice_int <- c(1L, 3L); slice_real <- c(2, 3); slice_seq <- 1:2; slice_keep <- slice_dt$beta > 4; ' +
+    'slice_class <- structure(slice_int, class="custom"); slice_hits <- 0L; ' +
+    'makeActiveBinding("slice_active", function() { slice_hits <<- slice_hits + 1L; slice_int }, .GlobalEnv); ' +
+    'delayedAssign("slice_lazy", { slice_hits <<- slice_hits + 1L; slice_int }); ' +
+    'stopifnot(identical(names(slice_dt[slice_keep]), names(slice_dt[slice_int])))');
   for (const expression of ["slice_dt[1]", "slice_dt[2L]", "slice_dt[3]",
+    "slice_dt[slice_int]", "slice_nested$tbl[slice_real]", "slice_dt[slice_seq]", "slice_dt[slice_keep]", "slice_dt[1][slice_int]",
     "slice_dt[slice_index]", "slice_nested$tbl[1]", "slice_dt[2][1]"]) {
     for (const target of ["$", "dollar-class", "[", "[[", "columns"]) {
       const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
@@ -895,9 +901,19 @@ test("real embedded R completion inspects nested storage without running user co
       assert.deepEqual(entries.map(item => item.insertText), [expected], input);
     }
   }
+  for (const [name, reason] of [["slice_active", "active-binding"], ["slice_lazy", "deferred-binding"],
+    ["slice_class", "unsafe-dispatch"]]) {
+    assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(`slice_dt[${name}]`)),
+      { status: "suppressed", reason });
+  }
+  await submit('stopifnot(slice_hits == 0L); cat("ROW_SELECTORS_VERIFIED\\n")');
+  assert.match(output, /ROW_SELECTORS_VERIFIED/);
+  for (const expression of ["slice_df[slice_int]", "slice_list[slice_real]", "slice_dt[[slice_int]]"]) {
+    assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression)), available([]), expression);
+  }
   // Joins and further extraction need more than the row selection's schema.
   for (const expression of ['slice_dt["alpha"]', "slice_dt[slice_name]", "slice_dt[1][[1]]",
-    "slice_dt[1]$alpha", 'slice_dt[1]["alpha"]']) {
+    "slice_dt[1]$alpha", 'slice_dt[1]["alpha"]', "slice_dt[slice_keep]$alpha", "slice_dt[slice_seq][[1]]"]) {
     for (const target of ["$", "[", "[["]) {
       const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
       assert.deepEqual(result, { status: "suppressed", reason: "unsafe-dispatch" }, expression + target);
@@ -1021,6 +1037,9 @@ test("real embedded R completion inspects nested storage without running user co
     // override. This also tests both target metadata and intermediate steps.
     const queries = [
       ...receivers.map(receiver => parseRuntimeMemberQuery(receiver)),
+      ...["row-dollar", "row-double-bracket"].filter(target =>
+        operator === "[" || operator === (target === "row-dollar" ? "$" : "[["))
+        .map(target => parseRuntimeMemberQuery("slice_dt", target)),
       ...['mask_plain', 'mask_env', 'mask_frame', 's4'].map(root =>
         parseRuntimeMemberQuery(root, operator)),
     ];
@@ -1238,7 +1257,7 @@ bind_receiver <- function(fn, self) {
     },
   });
   lang.getOrOpenCompletionDocument = async (text) => ({ getText: () => text, uri: client.inputDocument.uri });
-  const complete = async (text, quickPick = false, { cursor = text.length, expectedInsert } = {}) => {
+  const complete = async (text, quickPick = false, { cursor = text.length, expectedInsert, suppressed = false } = {}) => {
     const lines = text.split("\n"), textBeforeCursor = text.slice(0, cursor);
     const before = textBeforeCursor.split("\n"), cursorRow = before.length - 1;
     const input = { text, lines, currentLine: lines[cursorRow], cursorRow,
@@ -1249,8 +1268,12 @@ bind_receiver <- function(fn, self) {
       let hide;
       currentPick = { items: [], value: "", activeItems: [], selectedItems: [],
         onDidChangeValue() {}, onDidAccept() {}, onDidHide(fn) { hide = fn; },
-        show() {}, hide() { hide?.(); }, dispose() {} };
+        show() { assert.ok(!suppressed, 'unexpected picker for ' + text); }, hide() { hide?.(); }, dispose() {} };
       const showing = lang.handleAutocomplete({ ...options, force: true });
+      if (suppressed) {
+        await showing;
+        return [];
+      }
       try {
         // A staged list can contain the same labels before the method edits arrive.
         await until(() => currentPick.items.some(item => "insertText" in item &&
@@ -1261,7 +1284,9 @@ bind_receiver <- function(fn, self) {
         await showing;
       }
     } else {
-      await lang.handleAutocomplete({ ...options, onInlineEntries: items => { entries = items; } });
+      let published = false;
+      await lang.handleAutocomplete({ ...options, onInlineEntries: items => { entries = items; published = true; } });
+      if (suppressed) assert.ok(published, 'missing suppression for ' + text);
       if (expectedInsert) await until(() => entries.some(item => item.insertText === expectedInsert), "inline " + text);
     }
     return entries.filter((x) => "insertText" in x).map((x) => ({ label: x.label, insert: x.insertText }));
@@ -1445,13 +1470,16 @@ bind_receiver <- function(fn, self) {
   assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
   assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
   await submit('df <- data.table::as.data.table(iris); computed_index <- function() { review_hits <<- review_hits + 1L; 1:100 }');
-  await submit('pipe_box <- list(run = function(x) x, nested = list(run = function(x) x)); . <- list(apply_box = function(x) names(x))');
+  await submit('library(magrittr); pipe_box <- list(run = function(actual_arg, option) actual_arg, nested = list(run = function(inner) inner)); ' +
+    '. <- list(apply_box = function(x) names(x), run = function(unrelated_arg) NULL); ' +
+    'indices <- c(1L, 2L); selected <- df$Sepal.Width > 3; tables <- list(data = df)');
   await submit('row_table <- data.table::data.table(code = c("a", "b"), nested = list(list(first=1), list(second=2)), key = "code"); ' +
     'row_frame <- as.data.frame(row_table); row_number <- 2L; one <- data.frame(alpha = 1:3)');
   await submit('guarded_table <- structure(df, class = c("review_table", class(df))); ' +
     '`[.review_table` <- function(x, ...) { review_hits <<- review_hits + 1L; stop("indexing ran") }');
   lang.refreshWorkspace();
   await lang.workspaceRequest;
+  await client.syncSessionState(lang.sessionState);
   for (staticMode of [false, true]) for (const picker of [false, true]) {
     const columns = ['Petal.Length', 'Petal.Width', 'Sepal.Length', 'Sepal.Width', 'Species'];
     for (const input of ['df$', 'df[1]$', 'df[1:100]$', 'df[Sepal.Width > 3]$', 'df[computed_index()]$']) {
@@ -1460,6 +1488,8 @@ bind_receiver <- function(fn, self) {
     }
     assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     for (const input of ['df[1:100]$Sepal.Wi', 'df[1:100][["Sepal.Wi', 'df[1:100][, Sepal.Wi',
+      'df[indices]$Sepal.Wi', 'df[selected][["Sepal.Wi', 'tables$data[indices][, Sepal.Wi',
+      'df[selected] |> _$Sepal.Wi', 'df[indices] %>% { .$Sepal.Wi',
       'df[1:100][, Sepal.Length + Sepal.Wi', 'df[1:100][Sepal.Length > 5 & Sepal.Wi',
       'with(df[1:100], Sepal.Wi']) {
       const entries = await complete(input, picker, { expectedInsert: 'Sepal.Width' });
@@ -1473,8 +1503,19 @@ bind_receiver <- function(fn, self) {
       assert.match(entries[0].label, /symbol-function/);
     }
     assert.deepEqual((await complete('pipe_box$ru', picker)).map(x => x.insert), ['run()']);
-    assert.deepEqual((await complete('pipe_box |> .$', picker)).map(x => x.insert), ['apply_box()']);
+    assert.deepEqual((await complete('pipe_box |> .$', picker)).map(x => x.insert).sort(), ['apply_box()', 'run()']);
     assert.deepEqual((await complete('pipe_box %>% .$ru', picker)).map(x => x.insert), ['run()']);
+    for (const [input, expected] of [
+      ['pipe_box %>% { .$run(', ['actual_arg = ', 'option = ']],
+      ['pipe_box %>% .$run(', ['option = ']],
+      ['pipe_box %>% { .$nested$run(', ['inner = ']],
+      ['pipe_box$nested %>% { .$run(', ['inner = ']],
+      ['pipe_box %>% { .[["nested"]]$run(', ['inner = ']],
+      ['pipe_box %>% { .$nested %>% { .$run(', ['inner = ']],
+      ['pipe_box %>% { .$run(1) }; .$run(', ['unrelated_arg = ']],
+    ]) {
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert), expected, input);
+    }
     for (const input of ['df %>% { .[["', 'df %>% { sum(.[["', 'df %>% with(.[["', 'df %>% transform(x = .[["',
       'df %>% .[.[["', 'df %>% .[!is.na(.[["']) {
       const entries = await complete(input, picker, { expectedInsert: 'Species' });
@@ -1482,7 +1523,7 @@ bind_receiver <- function(fn, self) {
     }
     for (const input of ['df |> transform(x = .[["', 'df %>% .[1, ] + .[["']) {
       const globalDot = await complete(input, picker, { expectedInsert: 'apply_box' });
-      assert.deepEqual(globalDot.map(x => x.insert), ['apply_box'], input);
+      assert.deepEqual(globalDot.map(x => x.insert).sort(), ['apply_box', 'run'], input);
     }
     assert.deepEqual((await complete('df %>% .[.$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     for (const input of ['df %>% { .[, sum(Sepal.Wi', 'df %>% { with(., Sepal.Wi',
@@ -1491,17 +1532,26 @@ bind_receiver <- function(fn, self) {
       assert.ok(entries.some(x => x.insert === 'Sepal.Width'), input);
     }
     for (const input of ['df %>% .$Sepal.Length + .$', 'df |> _$Sepal.Length + .$']) {
-      assert.deepEqual((await complete(input, picker)).map(x => x.insert), ['apply_box()'], input);
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert).sort(), ['apply_box()', 'run()'], input);
     }
     assert.deepEqual((await complete('df %>% { row_frame %>% .$code + .$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     assert.deepEqual((await complete('df[2] %>% { .$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     if (staticMode) {
       const entries = await complete('live |> _$sea', picker, { expectedInsert: 'search' });
       assert.match(entries.find(x => x.insert === 'search').label, /symbol-method/);
+      const nested = await complete('live %>% { . |> _$sea', picker, { expectedInsert: 'search' });
+      assert.match(nested.find(x => x.insert === 'search').label, /symbol-method/);
+      for (const input of ['live %>% .$sea', 'live %>% { .$sea', 'live %>% { .$limit(2)$sea']) {
+        const methods = await complete(input, picker, { expectedInsert: 'search()' });
+        assert.match(methods.find(x => x.insert === 'search()').label, /symbol-method/, input);
+      }
+      assert.ok((await complete('live %>% { .$search(ign', picker)).some(x => x.insert === 'ignore_case = '));
+      assert.deepEqual((await complete('live %>% { .$search("x")$', picker)).map(x => x.insert), ['result']);
     }
     assert.deepEqual((await complete('one[1, , drop = FALSE] |> _$al', picker)).map(x => x.insert), ['alpha']);
     assert.deepEqual((await complete('row_frame[1, ][1] |> _$co', picker)).map(x => x.insert), ['code']);
     if (!picker) {
+      assert.deepEqual(await complete('pipe_box %>% tail(1) %>% { .$run('), []);
       assert.deepEqual(await complete('row_table[j = .(nested)] |> _$co'), []);
       assert.ok(!(await complete('with(row_table[j = .(nested)], cod')).some(x => x.insert === 'code'));
       assert.deepEqual(await complete('one[1, ] |> _$al'), []);
@@ -1519,8 +1569,16 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual((await complete('row_table |> _[[2]][[1]]$')).map(x => x.insert), ['first']);
     }
   }
-  await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); ' +
-    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number, one, pipe_box, computed_index, .); cat("ROW_INSPECTION_VERIFIED\\n")');
+  for (const [operator, input] of [['$', 'df[1:2]$Sepal.Wi'], ['[[', 'df[1:2][["Sepal.Wi'], ['[', 'df[1:2]$Sepal.Wi']]) {
+    await submit(`assign("${operator}", function(...) { review_hits <<- review_hits + 1L; 100 }, .GlobalEnv)`);
+    for (staticMode of [false, true]) for (const picker of [false, true]) {
+      assert.deepEqual(await complete(input, picker, { suppressed: true }), [], input);
+    }
+    await submit(`rm(list="${operator}", envir=.GlobalEnv)`);
+    assert.deepEqual((await complete(input, false, { expectedInsert: 'Sepal.Width' })).map(x => x.insert), ['Sepal.Width']);
+  }
+  await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); detach("package:magrittr"); ' +
+    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number, one, pipe_box, computed_index, indices, selected, tables, .); cat("ROW_INSPECTION_VERIFIED\\n")');
   assert.match(output, /ROW_INSPECTION_VERIFIED/);
   await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
   await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');

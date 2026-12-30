@@ -1,6 +1,6 @@
 import type * as vscode from "vscode";
 import type { CallCompletionContext } from "./context/contextParser";
-import type { DollarClass, MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
+import type { DollarClass, MemberInspectionResult, MemberInspectionTarget } from "../../Runtime/backend/backendProtocol";
 import type { CompletionSuppressionReason, StaticCompletionUnavailableReason } from "./diagnostics/diagnostics";
 export type CompletionContext = {
   kind: "member" | "package" | "bracket" | "argument" | "default" | "static";
@@ -178,7 +178,7 @@ export type RuntimeFunctionArgumentsRequester = (expression: string) =>
 
 export type RuntimeMemberCompletionRequester = (
   expression: string,
-  operator: "$" | "dollar-class" | "@" | "[" | "[[" | "workspace" | "columns"
+  operator: Exclude<MemberInspectionTarget, RuntimeFunctionSourceTarget | "arguments">
 ) => Promise<
   MemberInspectionResult | undefined
 > | undefined;

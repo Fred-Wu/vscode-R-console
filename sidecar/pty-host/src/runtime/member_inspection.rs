@@ -53,6 +53,9 @@ pub(crate) enum Target {
     Workspace,
     // Stored names for a data mask. Only the path to the object has accessors.
     Columns,
+    // A computed row selection needs both [ and the final accessor.
+    RowDollar,
+    RowDoubleBracket,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +72,15 @@ pub(crate) enum Step {
 
 impl Target {
     fn accessor(self) -> &'static str {
-        match self { Self::Dollar | Self::DollarClass => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::FunctionBinding | Self::Workspace | Self::Columns => "" }
+        match self {
+            Self::Dollar | Self::DollarClass | Self::RowDollar => "$",
+            Self::Slot => "@",
+            Self::Bracket => "[",
+            Self::DoubleBracket | Self::RowDoubleBracket => "[[",
+            Self::FunctionSourceValue => "(",
+            Self::FunctionSource | Self::FunctionArguments | Self::Binding |
+            Self::FunctionBinding | Self::Workspace | Self::Columns => "",
+        }
     }
 }
 
@@ -115,6 +126,8 @@ impl MemberQuery {
             9 if bytes[0] == 0x69 => Target::DollarClass,
             10 if depth == 0 && bytes[0] & 0x80 == 0 => Target::Workspace,
             11 => Target::Columns,
+            12 => Target::RowDollar,
+            13 => Target::RowDoubleBracket,
             _ => return None,
         };
         if depth > MAX_DEPTH { return None; }
@@ -865,7 +878,9 @@ impl Native {
     // cannot accidentally bypass it. S3/storage checks still run afterward.
     unsafe fn validate_accessors(&self, query: &MemberQuery) -> Result<(), Suppression> {
         let mut checked = HashSet::new();
+        let rows = matches!(query.target, Target::RowDollar | Target::RowDoubleBracket);
         for accessor in query.steps.iter().map(Step::accessor)
+            .chain(rows.then_some("["))
             .chain(std::iter::once(query.target.accessor())) {
             if accessor.is_empty() { continue; }
             if !checked.insert(accessor) { continue; }
@@ -1473,6 +1488,23 @@ impl Native {
 
     unsafe fn step(&self, view: View, step: &Step) -> Result<Option<View>, Suppression> {
         self.check_deadline()?;
+        if let Step::VariableSlice(name) = step {
+            let table = match view {
+                View::Rows(source) => Some(source),
+                View::Object(value) if (self.type_of)(value) == VECTOR &&
+                    self.bracket_kind(value)? == 2 => Some(value),
+                _ => None,
+            };
+            if let Some(source) = table {
+                let Some(index) = self.binding(self.global, name)? else { return Ok(None); };
+                // The column schema is independent of which rows survive.
+                // Reading only the type also leaves ALTREP indices untouched.
+                if (self.is_object)(index) == 0 && matches!((self.type_of)(index), LOGICAL | INTEGER | REAL) {
+                    return Ok(Some(View::Rows(source)));
+                }
+                return Err(Suppression::UnsafeDispatch);
+            }
+        }
         let checked = match step {
             Step::VariableIndex(name) => self.scalar_index(name)?,
             Step::VariableSlice(name) => self.scalar_index(name)?.map(|index| match index {
@@ -1730,6 +1762,8 @@ impl Native {
                             // A failed optional check must leave ordinary storage available.
                             let _ = self.dollar_class(query, root, value, &mut members);
                             Ok(members)
+                        } else if matches!(query.target, Target::RowDollar | Target::RowDoubleBracket) {
+                            self.names_for(value, Target::Bracket)
                         } else {
                             self.names_for(value, query.target)
                         }
@@ -1913,6 +1947,10 @@ mod tests {
         let columns = MemberQuery::decode(&root).unwrap();
         assert_eq!(columns.target, Target::Columns);
         assert_eq!(columns.target.accessor(), "");
+        for (code, accessor) in [(0x6c, "$"), (0x6d, "[[")] {
+            root[0] = code;
+            assert_eq!(MemberQuery::decode(&root).unwrap().target.accessor(), accessor);
+        }
         workspace[1] = 1;
         workspace.push(0);
         name("obj", &mut workspace);

@@ -325,6 +325,7 @@ export class ConsoleLspClient implements CompletionProvider {
   getCallContext(doc: vscode.TextDocument, position: vscode.Position) {
     const projection = this.inputDocument.project(doc.getText(),
       this.options.getStaticAnalysisEnabled?.() === true, position);
+    if (projection.unresolvedPlaceholder) return;
     return getEnclosingCall(projection.document.getText(),
       projection.document.offsetAt(projection.toServerPosition(position)));
   }
@@ -375,6 +376,7 @@ export class ConsoleLspClient implements CompletionProvider {
         const input = doc.getText();
         let projection = this.inputDocument.project(input, staticAnalysis, position,
           staticAnalysis ? sourceBinding : undefined);
+        if (projection.unresolvedPlaceholder) return { items: [] };
         await this.syncDocument(client, projection.document, signal);
         if (signal?.aborted) return undefined;
         const context: vscode.CompletionContext = triggerCharacter

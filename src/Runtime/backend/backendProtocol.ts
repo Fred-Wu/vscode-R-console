@@ -102,7 +102,9 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "dollar-class" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "function-binding" | "workspace" | "columns";
+export type MemberInspectionTarget =
+  | "$" | "dollar-class" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value"
+  | "function-binding" | "workspace" | "columns" | "row-dollar" | "row-double-bracket";
 
 export type RuntimeBinding = { type: string; class: string[]; str?: string };
 
@@ -790,7 +792,10 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "function-binding": 8, "dollar-class": 9, workspace: 10, columns: 11 };
+  const targetCodes: Record<MemberInspectionTarget, number> = {
+    "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7,
+    "function-binding": 8, "dollar-class": 9, workspace: 10, columns: 11, "row-dollar": 12, "row-double-bracket": 13,
+  };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,
