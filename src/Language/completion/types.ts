@@ -1,6 +1,6 @@
 import type * as vscode from "vscode";
 import type { CallCompletionContext } from "./context/contextParser";
-import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
+import type { DollarClass, MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import type { WorkspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import type { CompletionSuppressionReason, StaticCompletionUnavailableReason } from "./diagnostics/diagnostics";
 export type CompletionContext = {
@@ -129,6 +129,7 @@ export interface GuardedBindingResolver {
 
 export type StaticCompletionAccess = {
   bindings: GuardedBindingResolver;
+  runtimeSchema?: DollarClass & { root: string; kind: "member" | "chain" | "argument"; names?: string[]; storedNames: string[] };
   runtimePackage?: { expression: string; packageName: string };
   runtimeRefusal?: { expression: string; reason: CompletionSuppressionReason };
 };
@@ -170,7 +171,7 @@ export type RuntimeFunctionArgumentsRequester = (expression: string) =>
 
 export type RuntimeMemberCompletionRequester = (
   expression: string,
-  operator: "$" | "@" | "[" | "[["
+  operator: "$" | "dollar-class" | "@" | "[" | "[["
 ) => Promise<
   MemberInspectionResult | undefined
 > | undefined;

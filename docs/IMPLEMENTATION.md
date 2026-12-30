@@ -357,7 +357,7 @@ The Rust host binds a TCP listener on `127.0.0.1:0` and publishes its connection
 information in the protected runtime broker. The `RCI1` request returns:
 
 ```json
-{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","pid":67890,"port":12345,"protocolVersion":4,"runtimeVersion":"0.2.15"}
+{"sessionId":"01234567-89ab-cdef-0123-456789abcdef","pid":67890,"port":12345,"protocolVersion":4,"runtimeVersion":"0.2.16"}
 ```
 
 A bounded anonymous pipe reports startup identity and whether persistence is
@@ -836,6 +836,21 @@ methods and callback-bearing values stop inspection. The C error boundary catche
 R errors and interrupts before they can cross Rust frames. Function-formal queries
 read names without evaluating bodies or defaults. The resolver exposes no
 expression-evaluation operation.
+
+With static analysis enabled, the console uses the top-level class from
+`sess` and the live names returned by the host. The
+`member-inspection-dollar-class` capability identifies the registered
+package accessor and its installation. The adapter passes the matching
+class to `languageserver` for the current request. Its package index
+can supply virtual methods even when `sess` omits member names.
+Live fields take precedence. Older hosts retain ordinary live completion.
+
+For method chains the host can supply the classes of immediate stored
+fields. For R6 methods bound to the instance it can supply formal names.
+These optional hints share a 64 KiB limit. The host skips active bindings,
+promises and ALTREP values. A custom `$` accessor may return a different
+value at execution time. The server infers return types from the editable
+expression and package metadata without running the expression.
 
 Live results, including empty results, remain authoritative. A safety refusal
 can use optional source inference only when the provider supplies evidence for

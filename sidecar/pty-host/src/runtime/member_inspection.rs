@@ -36,6 +36,8 @@ const MAX_ENV_BINDINGS: c_int = MAX_NAMES as c_int;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Dollar,
+    // Top-level $ request from a peer that can consume verified dispatch metadata.
+    DollarClass,
     Slot,
     Bracket,
     DoubleBracket,
@@ -64,7 +66,7 @@ pub(crate) enum Step {
 
 impl Target {
     fn accessor(self) -> &'static str {
-        match self { Self::Dollar => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::FunctionBinding => "" }
+        match self { Self::Dollar | Self::DollarClass => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::FunctionBinding => "" }
     }
 }
 
@@ -107,6 +109,7 @@ impl MemberQuery {
             6 if depth == 0 && search_path => Target::Binding,
             7 if depth == 0 && bytes[0] & 0xc0 == 0x40 => Target::FunctionSourceValue,
             8 if depth == 0 && bytes[0] == 0x68 => Target::FunctionBinding,
+            9 if depth == 0 && bytes[0] == 0x69 => Target::DollarClass,
             _ => return None,
         };
         if depth > MAX_DEPTH { return None; }
@@ -314,11 +317,17 @@ pub(crate) struct Members {
     pub(crate) bracket_kind: u8,
     // The root is absent, rather than a stored object with zero members.
     pub(crate) root_missing: bool,
+    // Namespace, version, installation path and ordered class vector for a registered $ accessor.
+    pub(crate) dollar_class: Vec<String>,
+    pub(crate) dispatch_index: u8,
+    // Indices into names. Kind 1 carries bound formals, kind 0 an ordered class vector.
+    pub(crate) field_metadata: Vec<(u32, Vec<String>)>,
 }
 
 impl Members {
     fn empty() -> Self {
-        Self { names: Vec::new(), kinds: Vec::new(), bracket_kind: 0, root_missing: false }
+        Self { names: Vec::new(), kinds: Vec::new(), bracket_kind: 0, root_missing: false,
+            dollar_class: Vec::new(), dispatch_index: 0, field_metadata: Vec::new() }
     }
 
     fn missing() -> Self {
@@ -879,42 +888,153 @@ impl Native {
     // by string: get(method, envir = home). Recognize only that exact AST and
     // already-forced method/home bindings, and verify get itself resolves to
     // base::get. No promise expression or arbitrary call is evaluated here.
-    unsafe fn registered_forwarder(&self, value: Sexp, installed: Sexp) -> Result<bool, Suppression> {
-        if (self.type_of)(value) != PROMISE { return Ok(false); }
-        let Some(car) = self.car else { return Ok(false); };
+    unsafe fn registered_forwarder(&self, value: Sexp) -> Result<Option<(Sexp, Sexp)>, Suppression> {
+        if (self.type_of)(value) != PROMISE { return Ok(None); }
+        let Some(car) = self.car else { return Ok(None); };
         let expr = (self.promise_expression)(value);
-        if (self.type_of)(expr) != LANGUAGE || Some(car(expr)) != self.symbol("get") { return Ok(false); }
+        if (self.type_of)(expr) != LANGUAGE || Some(car(expr)) != self.symbol("get") { return Ok(None); }
         let first = (self.cdr)(expr);
         if (self.type_of)(first) != LIST || (self.tag)(first) != self.nil ||
-            Some(car(first)) != self.symbol("method") { return Ok(false); }
+            Some(car(first)) != self.symbol("method") { return Ok(None); }
         let second = (self.cdr)(first);
         if (self.type_of)(second) != LIST || Some((self.tag)(second)) != self.symbol("envir") ||
-            Some(car(second)) != self.symbol("home") || (self.cdr)(second) != self.nil { return Ok(false); }
+            Some(car(second)) != self.symbol("home") || (self.cdr)(second) != self.nil { return Ok(None); }
         let env = (self.promise_environment)(value);
-        if (self.type_of)(env) != ENV { return Ok(false); }
+        if (self.type_of)(env) != ENV { return Ok(None); }
         let cached_binding = |name| -> Result<Option<Sexp>, Suppression> {
             Ok(self.stored_binding(env, name)?.and_then(|value| self.cached_value(value)))
         };
-        let (Some(method), Some(home)) = (cached_binding("method")?, cached_binding("home")?) else { return Ok(false); };
+        let (Some(method), Some(home)) = (cached_binding("method")?, cached_binding("home")?) else { return Ok(None); };
         if (self.type_of)(method) != STRING || (self.altrep)(method) != 0 ||
-            (self.xlength)(method) != 1 || (self.type_of)(home) != ENV { return Ok(false); }
-        let Some(name) = self.text((self.string_elt)(method, 0)) else { return Ok(false); };
+            (self.xlength)(method) != 1 || (self.type_of)(home) != ENV { return Ok(None); }
+        let Some(name) = self.text((self.string_elt)(method, 0)) else { return Ok(None); };
         let target = self.stored_binding(home, &name)?
             .map(|value| self.cached_value(value).unwrap_or(value));
-        if target != Some(installed) { return Ok(false); }
+        let Some(target) = target else { return Ok(None); };
         let canonical_get = self.stored_binding(self.base_namespace, "get")?
             .and_then(|value| self.cached_value(value));
         let mut cursor = env;
         for _ in 0..128 {
             self.check_deadline()?;
             if cursor == self.empty_env { break; }
-            if (self.type_of)(cursor) != ENV { return Ok(false); }
+            if (self.type_of)(cursor) != ENV { return Ok(None); }
             if let Some(get) = self.stored_binding(cursor, "get")? {
-                return Ok(canonical_get.is_some() && self.cached_value(get) == canonical_get);
+                return Ok((canonical_get.is_some() && self.cached_value(get) == canonical_get)
+                    .then_some((home, target)));
             }
             cursor = (self.enclosing_env)(cursor);
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    // Installed virtual methods require an exact first-class match. Public R6
+    // closures carry their own receiver even when the accessor is inherited.
+    unsafe fn dollar_class(&self, query: &MemberQuery, value: Sexp, members: &mut Members)
+        -> Result<(), Suppression> {
+        let unknown = Suppression::UnsafeDispatch;
+        if !matches!((self.type_of)(value), ENV | VECTOR) || (self.is_s4)(value) != 0 ||
+            self.stored_binding(self.global, &query.root)? != Some(value) {
+            return Err(unknown);
+        }
+        let classes = self.classes(value)?;
+        if classes.is_empty() || classes.iter().any(String::is_empty) { return Err(unknown); }
+        let r6 = (self.type_of)(value) == ENV && classes.iter().any(|c| c == "R6");
+        for (index, class) in classes.iter().enumerate() {
+            if index > 0 && !r6 { break; }
+            let Some((owner, version, path)) = self.dollar_owner(class)? else { continue; };
+            members.dollar_class = vec![owner, version, path];
+            members.dollar_class.extend(classes);
+            members.dispatch_index = index as u8;
+            self.field_metadata(value, members, r6);
+            break;
+        }
+        Ok(())
+    }
+
+    // Capture immediate field classes and bound method formals. No accessor,
+    // method body, argument default or nested field is evaluated.
+    unsafe fn field_metadata(&self, value: Sexp, members: &mut Members, r6: bool) {
+        let mut remaining = 64 * 1024;
+        let env = (self.type_of)(value) == ENV;
+        let mut pos = 0;
+        for (i, name) in members.names.iter().enumerate() {
+            if self.check_deadline().is_err() { break; }
+            let field = if env {
+                self.binding(value, name)
+            } else {
+                // The names list omits duplicate and invalid entries.
+                while pos < MAX_NAMES && self.name_at(value, pos).ok().flatten().as_ref() != Some(name) {
+                    if self.check_deadline().is_err() { return; }
+                    pos += 1;
+                }
+                if pos >= MAX_NAMES { break; }
+                pos += 1;
+                self.item(value, pos - 1)
+            };
+            let Ok(Some(field)) = field else { continue; };
+            if field.is_null() { continue; }
+            let metadata = match (self.type_of)(field) {
+                CLOSURE if r6 && !name.starts_with('.') => {
+                    let Some(enclosing) = self.closure_env else { continue; };
+                    let scope = enclosing(field);
+                    if scope.is_null() || (self.type_of)(scope) != ENV ||
+                        self.binding(scope, "self") != Ok(Some(value)) { continue; }
+                    let Ok(formals) = self.function_arguments(field) else { continue; };
+                    formals.names
+                }
+                ENV | VECTOR if (self.is_s4)(field) == 0 && (self.altrep)(field) == 0 => {
+                    let Ok(classes) = self.classes(field) else { continue; };
+                    if classes.is_empty() || classes.iter().any(String::is_empty) { continue; }
+                    classes
+                }
+                _ => continue,
+            };
+            let bytes = 8 + metadata.iter().map(|s| s.len() + 4).sum::<usize>();
+            if bytes > remaining { continue; }
+            remaining -= bytes;
+            if (self.type_of)(field) == CLOSURE { members.kinds[i] = 1; }
+            members.field_metadata.push((i as u32, metadata));
+        }
+    }
+
+    // None proves absence on both the search path and the method table.
+    // An unknown or masked implementation always returns a suppression.
+    unsafe fn dollar_owner(&self, class: &str) -> Result<Option<(String, String, String)>, Suppression> {
+        let unknown = Suppression::UnsafeDispatch;
+        let method = format!("$.{class}");
+        if method.len() > MAX_NAME_BYTES || self.stored_function(self.global, &method)?.is_some() {
+            return Err(unknown);
+        }
+        let registry = self.stored_binding(self.base_namespace, ".__S3MethodsTable__.")?
+            .and_then(|obj| self.cached_value(obj)).ok_or(unknown)?;
+        if (self.type_of)(registry) != ENV { return Err(unknown); }
+        let Some(raw) = self.stored_binding(registry, &method)? else { return Ok(None); };
+        let (namespace, target) = if let Some(target) = self.cached_value(raw) {
+            if (self.type_of)(target) != CLOSURE { return Err(unknown); }
+            ((self.closure_env.ok_or(unknown)?)(target), target)
+        } else {
+            self.registered_forwarder(raw)?.ok_or(unknown)?
+        };
+        if namespace.is_null() || (self.type_of)(namespace) != ENV { return Err(unknown); }
+        let installed = self.stored_binding(namespace, &method)?.ok_or(unknown)?;
+        if self.cached_value(installed).unwrap_or(installed) != target { return Err(unknown); }
+        let info = self.binding(namespace, ".__NAMESPACE__.")?.ok_or(unknown)?;
+        if (self.type_of)(info) != ENV { return Err(unknown); }
+        let spec = self.binding(info, "spec")?.ok_or(unknown)?;
+        if (self.type_of)(spec) != STRING || (self.altrep)(spec) != 0 || (self.xlength)(spec) != 2 {
+            return Err(unknown);
+        }
+        let owner = self.text((self.string_elt)(spec, 0)).ok_or(unknown)?;
+        let version = self.text((self.string_elt)(spec, 1)).ok_or(unknown)?;
+        if owner.is_empty() || version.is_empty() ||
+            self.binding(self.namespace_registry, &owner)? != Some(namespace) { return Err(unknown); }
+        let path = self.binding(info, "path")?.ok_or(unknown)?;
+        if (self.type_of)(path) != STRING || (self.altrep)(path) != 0 || (self.xlength)(path) != 1 {
+            return Err(unknown);
+        }
+        let path = self.text((self.string_elt)(path, 0)).ok_or(unknown)?;
+        if path.is_empty() { return Err(unknown); }
+        Ok(Some((owner, version, path)))
     }
 
     unsafe fn ordinary_environment_dispatch(&self, value: Sexp, accessor: &str)
@@ -951,7 +1071,7 @@ impl Native {
                 if installed.is_none() || (self.active)(*symbol, env) != 0 { return Ok(false); }
                 let raw = (self.find)(env, *symbol);
                 let candidate = self.cached_value(raw).unwrap_or(raw);
-                if Some(candidate) != *installed && !self.registered_forwarder(raw, installed.unwrap())? {
+                if Some(candidate) != *installed && self.registered_forwarder(raw)?.map(|(_, target)| target) != *installed {
                     return Ok(false);
                 }
             }
@@ -1116,7 +1236,7 @@ impl Native {
             if index % 32 == 0 { self.check_deadline()?; }
             kinds.push(self.member_kind(value, target, name)?);
         }
-        Ok(Members { names, kinds, bracket_kind: 0, root_missing: false })
+        Ok(Members { names, kinds, ..Members::empty() })
     }
 
     unsafe fn bracket_kind(&self, value: Sexp) -> Result<u8, Suppression> {
@@ -1181,7 +1301,7 @@ impl Native {
                     // Names remain safe storage metadata, like a custom list.
                     // A stored function need not be callable through its method.
                     let kinds = vec![0; names.len()];
-                    Ok(Members { names, kinds, bracket_kind: 0, root_missing: false })
+                    Ok(Members { names, kinds, ..Members::empty() })
                 } else {
                     self.classify_unindexed(value, target, names)
                 }
@@ -1478,7 +1598,14 @@ impl Native {
                 match current {
                     View::Object(value) => {
                         if (self.type_of)(value) == PROMISE { return Err(Suppression::DeferredBinding); }
-                        self.names_for(value, query.target)
+                        if query.target == Target::DollarClass {
+                            let mut members = self.names_for(value, Target::Dollar)?;
+                            // A failed optional check must leave ordinary storage available.
+                            let _ = self.dollar_class(query, value, &mut members);
+                            Ok(members)
+                        } else {
+                            self.names_for(value, query.target)
+                        }
                     }
                     View::Slice { source, index } => {
                         if query.target == Target::FunctionArguments { return Err(Suppression::InspectionLimit); }
@@ -1499,7 +1626,7 @@ impl Native {
                         let bracket_kind = if query.target == Target::Bracket {
                             self.bracket_kind(source)?
                         } else { 0 };
-                        Ok(Members { names, kinds, bracket_kind, root_missing: false })
+                        Ok(Members { names, kinds, bracket_kind, ..Members::empty() })
                     }
                 }
             }
@@ -1602,6 +1729,8 @@ mod tests {
         assert!(MemberQuery::decode(&bytes).unwrap().utf8_byte_escapes);
         bytes[0] = 4;
         assert_eq!(MemberQuery::decode(&bytes), None, "function source cannot traverse selectors");
+        bytes[0] = 0x69;
+        assert_eq!(MemberQuery::decode(&bytes), None, "class evidence is top-level only");
         bytes[0] = 0xc3;
         assert!(MemberQuery::decode(&bytes).unwrap().search_path);
         bytes[0] = 0x20;
@@ -1629,6 +1758,14 @@ mod tests {
         assert_eq!(MemberQuery::decode(&root), None);
         root[0] = 0x68;
         assert_eq!(MemberQuery::decode(&root).unwrap().target, Target::FunctionBinding);
+        for flags in [9, 0x49, 0xe9] {
+            root[0] = flags;
+            assert_eq!(MemberQuery::decode(&root), None);
+        }
+        root[0] = 0x69;
+        let query = MemberQuery::decode(&root).unwrap();
+        assert_eq!(query.target, Target::DollarClass);
+        assert_eq!(query.target.accessor(), "$");
         root[0] = 7;
         assert_eq!(MemberQuery::decode(&root), None, "value source requires search-path lookup");
         root[0] = 0xc7;

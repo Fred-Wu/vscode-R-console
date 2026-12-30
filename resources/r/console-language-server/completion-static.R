@@ -307,3 +307,121 @@ console_member_function <- function(uri, workspace, document, point, root, sourc
     }
     c(console_native_formals(symbol, resolved$index), list(source_binding = source_binding))
 }
+
+# Join a published top-level schema to the matching installed namespace.
+# Use only the server's prepared index and request-local bindings. No accessor
+# or constructor is evaluated and nothing is added to the user's document.
+console_workspace_member <- function(schema, uri, workspace, document, point) {
+    pkg <- schema$packageName
+    classes <- unlist(schema$classes, use.names = FALSE)
+    if (!length(classes)) return(NULL)
+    arguments <- identical(schema$kind, "argument")
+    location <- if (arguments) languageserver:::member_call_location(document, point) else
+        list(point = point, cursor = languageserver:::member_cursor(document, point))
+    cursor <- location$cursor
+    if (!identical(cursor$accessor, "$") ||
+        !is.null(console_source_binding(schema$root, uri, workspace, document, point, location))) return(NULL)
+    recovered <- languageserver:::member_recover_scope(document, location$point, cursor,
+        document$parse_data$member_data)
+    path <- languageserver:::member_cursor_path(recovered$parsed, recovered$sentinel, "$")
+    if (!length(path)) return(NULL)
+    receiver <- recovered$parsed[[path]][[2L]]
+
+    direct <- identical(schema$kind, "member")
+    root <- identical(receiver, as.name(schema$root))
+    primary <- classes[[1L]]
+    # An instance-bound closure already supplies its own formal names,
+    # including when the installed accessor belongs to a parent class.
+    if (arguments && root) for (method in schema$boundMethods) {
+        if (identical(method$name, cursor$token)) {
+            return(list(signature = console_stored_formals(method$parameters), token = cursor$token))
+        }
+    }
+    if (!is.null(schema$dispatchIndex) || !pkg %in% workspace$startup_packages) return(NULL)
+    metadata <- workspace$member_metadata
+    if (is.function(metadata$has) && !metadata$has(pkg)) return(list(pending = TRUE))
+    owner <- if (is.function(metadata$view)) metadata$view(pkg) else metadata$get(pkg)
+    if (!identical(owner$package, pkg) ||
+        !identical(as.character(package_version(owner$identity$version)), as.character(package_version(schema$version))) ||
+        !identical(owner$classes[[primary]], classes) ||
+        !identical(normalizePath(owner$identity$path, mustWork = TRUE),
+            normalizePath(schema$packagePath, mustWork = TRUE))) return(NULL)
+
+    methods <- owner$members[[primary]]
+    # Some snapshots omit virtual names. The verified package index can
+    # supply them, subject to overrides on this particular instance.
+    stored <- unlist(schema$storedNames, use.names = FALSE)
+    allowed <- if (is.null(schema$names)) setdiff(names(methods), stored) else
+        unlist(schema$names, use.names = FALSE)
+    methods <- methods[names(methods) %in% allowed]
+    if (direct) {
+        # The direct list already has every published field. Apply the
+        # provider's completion limit only to eligible method edits.
+        methods <- methods[!is.na(methods)]
+    } else {
+        methods[union(stored, setdiff(allowed, names(methods)))] <- NA_character_
+    }
+
+    # Supply the current instance to the server for this request only.
+    index <- list2env(as.list(owner), parent = emptyenv())
+    index$cache <- new.env(parent = emptyenv())
+    instance <- paste0(".__r_console_instance__.", primary)
+    index$members[[instance]] <- methods
+    index$classes[[instance]] <- classes
+    budget <- languageserver:::member_request_budget()
+    value <- languageserver:::member_value(type = instance, classes = classes, member_package = pkg)
+    # Supply immediate field types to the package's method bodies. Only the
+    # owner index can interpret the ordered class vector from the live snapshot.
+    if (!root) for (field in schema$fieldClasses) {
+        field_classes <- unlist(field$classes, use.names = FALSE)
+        type <- field_classes[[1L]]
+        if (identical(owner$classes[[type]], field_classes)) {
+            value$fields[[field$name]] <- languageserver:::member_value(type = type,
+                classes = field_classes, member_package = pkg)
+        }
+    }
+    bindings <- setNames(list(value), schema$root)
+    if (!root) value <- languageserver:::member_infer(receiver, index, bindings, budget = budget)
+    if (!length(value$type) || isTRUE(budget$exhausted)) return(NULL)
+    if (arguments) {
+        index <- languageserver:::member_package_context(index, value$member_package)
+        members <- languageserver:::member_members(value, index, bindings)
+        if (!cursor$token %in% names(members)) return(NULL)
+        key <- members[[cursor$token]]
+        shape <- value$fields[[cursor$token]]
+        if (!is.na(key)) shape$function_key <- key
+        symbol <- languageserver:::member_symbol_info(cursor$token, shape, key, index)
+        signature <- console_native_formals(symbol, index)
+        if (!isTRUE(signature$unknown)) return(list(signature = signature, token = cursor$token))
+        return(NULL)
+    }
+    resolved <- list(value = value, index = index, bindings = bindings, budget = budget)
+    limit <- languageserver:::lsp_settings$get("max_completions")
+    items <- if ("resolved" %in% names(formals(languageserver:::member_completion))) {
+        languageserver:::member_completion(uri, workspace, document, point, TRUE, limit,
+            cursor = cursor, resolved = resolved)
+    } else {
+        # 0.3.22 exposes the member table and symbol information separately.
+        # Use the console's ordinary replacement range for this token.
+        index <- languageserver:::member_package_context(index, value$member_package)
+        members <- languageserver:::member_members(value, index, bindings)
+        labels <- names(members)
+        matches <- labels[languageserver:::fuzzy_find(labels, cursor$token)]
+        keep <- languageserver:::completion_select_indices(matches, matches, cursor$token, limit)
+        following <- substring(document$line0(point$row), cursor$end + 1L)
+        lapply(matches[keep], function(label) {
+            key <- members[[label]]
+            symbol <- languageserver:::member_symbol_info(label, value$fields[[label]], key, index)
+            method <- !is.na(key) || !is.null(symbol$signature)
+            spelling <- languageserver:::quote_completion_name(label)
+            list(label = label, kind = if (method) languageserver:::CompletionItemKind$Method else
+                languageserver:::CompletionItemKind$Field, detail = symbol$signature,
+                insertText = if (method && !startsWith(trimws(following), "(")) paste0(spelling, "()") else spelling,
+                data = list(type = "member", package = pkg))
+        })
+    }
+    incomplete <- isTRUE(attr(items, "truncated")) || isTRUE(budget$exhausted) || length(items) >= limit
+    if (direct) items <- Filter(function(item) item$label %in% allowed &&
+        identical(item$kind, languageserver:::CompletionItemKind$Method), items)
+    list(items = items, incomplete = incomplete)
+}

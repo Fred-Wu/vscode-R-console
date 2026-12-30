@@ -2173,7 +2173,11 @@ export class RTerminal implements vscode.Pseudoterminal {
     if (this.inlineCompletionMode() !== "inline") return;
     const settings = vscode.workspace.getConfiguration("r.console");
     const typing = settings.get<string>("inlineCompletion.trigger", "tab") === "typing";
-    if (!this.inlineCompletion.visible && !typing) return;
+    if (!this.inlineCompletion.visible && !typing) {
+      // Editing ends an empty Tab request, including its snapshot subscription.
+      this.dismissInlineCompletion(false);
+      return;
+    }
     const input = this.getInputSnapshot();
     const staticEnabled = settings.get<boolean>("completion.staticAnalysis", false);
     const context = this.inlineCompletionContext(input);
@@ -2229,6 +2233,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       getWorkspaceData: () => getCachedRuntimeWorkspaceData(this.runtimeHost()),
       force,
       applyCompletion: selection => this.applyCompletion(selection),
+      refreshInline: () => this.requestInlineCompletion(false),
       onInlineEntries: items => {
         if (this.mode !== "ready" || this.inlineCompletionMode() !== "inline" ||
             token !== this.inlineCompletion.token) return;

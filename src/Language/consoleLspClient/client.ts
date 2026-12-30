@@ -9,6 +9,7 @@ import * as path from "path";
 import * as readline from "readline";
 import type { Readable, Writable } from "stream";
 import { URL } from "url";
+import { setTimeout as delay } from "timers/promises";
 import * as vscode from "vscode";
 import {
   CancellationTokenSource,
@@ -29,7 +30,7 @@ import {
 } from "vscode-languageclient/node";
 import type {
   CompletionAnalysisMode, CompletionPickItem, CompletionProvider, CompletionResult,
-  GuardedBindingResolver, RuntimeFunctionArgumentsRequester,
+  GuardedBindingResolver, RuntimeFunctionArgumentsRequester, StaticCompletionAccess,
 } from "../completion";
 import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
 import { VirtualRDocument } from "./virtualRDocument";
@@ -341,7 +342,7 @@ export class ConsoleLspClient implements CompletionProvider {
     return provideNativeStaticCompletion(async binding => {
       if (!await ready || !request.bindings.isCurrent()) return undefined;
       return this.provideCompletionItems(request.document, request.position, request.triggerCharacter,
-        undefined, "static", binding, request.bindings);
+        undefined, "static", binding, request.bindings, request.runtimeSchema);
     }, request);
   }
 
@@ -352,7 +353,8 @@ export class ConsoleLspClient implements CompletionProvider {
     runtimeBracketKind?: "data.frame" | "data.table" | null,
     analysisMode?: CompletionAnalysisMode,
     sourceBinding?: NativeSourceBinding,
-    bindings?: GuardedBindingResolver
+    bindings?: GuardedBindingResolver,
+    runtimeSchema?: StaticCompletionAccess["runtimeSchema"]
   ): Promise<CompletionResult | undefined> {
     const signal = bindings?.signal;
     // A transport restart can retry this request only before live arguments
@@ -392,6 +394,7 @@ export class ConsoleLspClient implements CompletionProvider {
         const parameters = (binding?: NativeSourceBinding) => createCompletionParams(client, projection.document,
           projection.toServerPosition(position), context, staticAnalysis, binding);
         let params = parameters(sourceBinding);
+        if (staticAnalysis && runtimeSchema) Object.assign(params, { rConsoleRuntimeSchema: runtimeSchema });
         const uri = projection.document.uri.toString();
         let documentVersion = projection.document.version;
         const sessionState = this.sessionState;
@@ -493,6 +496,15 @@ export class ConsoleLspClient implements CompletionProvider {
           }
         };
         let result = await request();
+        // Attached-package indexes are prepared asynchronously. Retry a cold
+        // index within this request's lifetime, reusing its guarded snapshot.
+        for (const wait of [150, 300, 600, 1200, 2400, 4800, 4800]) {
+          if (!runtimeSchema || !isCurrent() ||
+              (result as CompletionResult | null)?.rConsoleStaticUnavailableReason !== "analysis-pending") break;
+          await delay(wait, undefined, { signal });
+          if (!isCurrent()) return undefined;
+          result = await request();
+        }
         if (signal?.aborted) return undefined;
         if (this.client !== client || revision !== this.packageRevision) continue;
         if (!isCurrent()) return undefined;

@@ -386,6 +386,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     const searchPath = state.capabilities.has("member-inspection-search-path");
     const packageOwner = searchPath && state.capabilities.has("member-inspection-package-owner");
     if (query.target === "function-binding" && !packageOwner) return undefined;
+    if (query.target === "dollar-class" && (!packageOwner || !state.capabilities.has("member-inspection-dollar-class"))) {
+      query = { ...query, target: "$" };
+    }
     return new Promise<MemberInspectionResult>(resolve => {
       const requestId = ++state.nextRequestId;
       const timeout = setTimeout(() => {

@@ -20,6 +20,7 @@ import {
   toCompletionQuickPickItems,
 } from "../../Language/completion";
 import { ConsoleLspClient } from "../../Language/consoleLspClient";
+import { workspaceReceiver, verifiedWorkspaceSchema } from "../../Language/completion/static/workspaceMembers";
 import { createGuardedBindingResolver } from "../../Language/completion/static/bindings";
 import { clearCompletionDiagnosticsScope, logConsoleCompletionDecision, noteConsoleCompletionContext } from "../../Language/completion/diagnostics/outputChannel";
 import { completionDecisionContext } from "../../Language/completion/diagnostics/diagnostics";
@@ -55,6 +56,7 @@ type AutocompleteRequest = {
   getWorkspaceData: () => WorkspaceData | undefined;
   force?: boolean;
   applyCompletion: (selection: CompletionPickItem) => void;
+  refreshInline?: () => void;
   onInlineEntries?: (items: import("../../Language/completion").CompletionQuickPickItem[]) => void;
 };
 
@@ -76,6 +78,7 @@ export class RTermLang {
   private runtimeBusy = false;
   private workspaceRevision: number | undefined;
   private cachedSessionData: WorkspaceData | undefined;
+  private workspaceMember?: { root: string; refresh: () => void };
   private silentCompletionRequest: Promise<void> | undefined;
   private disposed = false;
   private disposePromise: Promise<void> | undefined;
@@ -119,6 +122,7 @@ export class RTermLang {
     getWorkspaceData,
     force = false,
     applyCompletion,
+    refreshInline,
     onInlineEntries,
   }: AutocompleteRequest): Promise<void> {
     if (this.disposed) {
@@ -128,6 +132,7 @@ export class RTermLang {
     if (this.lastStaticAnalysisEnabled !== undefined &&
         this.lastStaticAnalysisEnabled !== staticEnabled) this.cancelCompletion();
     this.lastStaticAnalysisEnabled = staticEnabled;
+    this.workspaceMember = undefined;
     this.bindingAbort?.abort();
     let requestBindings = new AbortController();
     this.bindingAbort = requestBindings;
@@ -182,6 +187,13 @@ export class RTermLang {
       const runtimeMember = context.kind === "member" && !context.staticFallback &&
         this.options.requestRuntimeMemberCompletions !== undefined &&
         (!staticEnabled || !!(context.objectName && parseRuntimeMemberQuery(context.objectName)));
+      // A new object can reach the prompt before its workspace notification.
+      // Refresh only the active top-level member query when its schema arrives.
+      const query = staticEnabled && runtimeMember && context.operator === "$" && context.objectName
+        ? parseRuntimeMemberQuery(context.objectName) : undefined;
+      const watchMember = query && !query.steps.length && !query.utf8ByteEscapes
+        ? (refresh: () => void) => { this.workspaceMember = { root: query.root, refresh }; } : undefined;
+      if (refreshInline) watchMember?.(refreshInline);
       const prefetchedBracketMembers = this.prefetchBracketMembers(context);
       // Publish guarded bracket names as soon as they arrive. Do not hold
       // columns hostage to a slow or restarting language server; its method
@@ -190,12 +202,17 @@ export class RTermLang {
         staticEnabled && (result?.status === "suppressed" || result?.status === "missing" || result?.status === "package")
           ? undefined : collectCompletionEntries(
           context, undefined, undefined,
-          getWorkspaceData() ?? cachedSessionData,
+          getWorkspaceData() ?? this.cachedSessionData,
           latestInput.lines.slice(0, latestInput.cursorRow),
           recentEntries, undefined, undefined, latestInput.text,
           Promise.resolve(result)
         )
       );
+      // If package indexing is slow, keep verified live names usable in both
+      // frontends. A warm lookup publishes the final method edits in one pass.
+      let stageMember: ((items?: CompletionEntries) => void) | undefined;
+      const stagedRuntimeEntries = stagedBracketEntries ?? (watchMember && (force || onInlineEntries)
+        ? new Promise<CompletionEntries | undefined>(resolve => { stageMember = resolve; }) : undefined);
       const documentRequest = runtimeMember
         ? Promise.resolve(undefined) : this.getOrOpenCompletionDocument(latestInput.text);
       const fullEntriesPromise = (async () => {
@@ -214,12 +231,12 @@ export class RTermLang {
         );
         const linesBefore = latestInput.lines.slice(0, latestInput.cursorRow);
         const sessionData =
-          getWorkspaceData() ?? cachedSessionData;
+          getWorkspaceData() ?? this.cachedSessionData;
         return await this.collectRoutedEntries(
           context, document, position, sessionData, linesBefore, recentEntries,
-          completionProvider, latestInput.text, prefetchedBracketMembers, requestId, true, bindingSignal
+          completionProvider, latestInput.text, prefetchedBracketMembers, requestId, true, bindingSignal, stageMember
         );
-      })();
+      })().finally(() => stageMember?.());
       // Argument candidates must await LSP parameters; early session-only
       // results would select an unrelated runtime variable.
       const stagedEntries = context.kind === "default"
@@ -240,7 +257,7 @@ export class RTermLang {
       }
 
       const opensBeforeFullResults = (force && !onInlineEntries && context.kind !== "argument") ||
-        !!stagedEntries?.length || !!stagedBracketEntries;
+        !!stagedEntries?.length || !!stagedBracketEntries || !!(stageMember && onInlineEntries);
       const entries = stagedEntries?.length
         ? stagedEntries
         : opensBeforeFullResults
@@ -271,10 +288,13 @@ export class RTermLang {
           onInlineEntries(toCompletionQuickPickItems(rankCompletionEntries(results, context.prefix, context), context));
         };
         if (initialEntries.length || !opensBeforeFullResults) publish(initialEntries, 0);
-        void stagedBracketEntries?.then(results => {
+        void stagedRuntimeEntries?.then(results => {
           if (results) publish(results, 1);
         }).catch(() => undefined);
-        if (opensBeforeFullResults) {
+        if (stageMember) {
+          const results = await fullEntriesPromise;
+          if (results) publish(results, 2);
+        } else if (opensBeforeFullResults) {
           void fullEntriesPromise.then(results => {
             if (results) publish(results, 2);
           }).catch(() => undefined);
@@ -288,7 +308,7 @@ export class RTermLang {
       const selection = await pickCompletion({
         context, latestInput, initialEntries,
         signal: pickerAbort.signal,
-        stagedEntries: stagedBracketEntries,
+        stagedEntries: stagedRuntimeEntries, watchMember,
         delayedEntries: opensBeforeFullResults ? fullEntriesPromise : undefined,
         force, isCurrent: () => this.isCurrentCompletionRequest(requestId),
         cancelPending: () => requestBindings.abort(),
@@ -317,7 +337,7 @@ export class RTermLang {
           void nextBracketMembers?.then(result => staticEnabled &&
             (result?.status === "suppressed" || result?.status === "missing" || result?.status === "package")
             ? undefined : collectCompletionEntries(
-            nextContext, undefined, undefined, getWorkspaceData() ?? cachedSessionData,
+            nextContext, undefined, undefined, getWorkspaceData() ?? this.cachedSessionData,
             lines.slice(0, latestInput.cursorRow), recentEntries, undefined, undefined,
             nextInputText, Promise.resolve(result)
           )).then(entries => { if (entries) onStagedEntries(entries); }).catch(() => undefined);
@@ -331,19 +351,22 @@ export class RTermLang {
             return;
           }
           const refinedSessionData =
-            getWorkspaceData() ?? cachedSessionData;
+            getWorkspaceData() ?? this.cachedSessionData;
           return await this.collectRoutedEntries(
             nextContext, nextDocument, new vscode.Position(latestInput.cursorRow, cursorCol),
             refinedSessionData, lines.slice(0, latestInput.cursorRow),
             recentEntries, completionProvider, nextInputText, nextBracketMembers,
-            requestId, false, refinementSignal
+            requestId, false, refinementSignal, onStagedEntries
           );
         },
       }).finally(() => {
         // Each picker owns its initial and refined requests. Closing an older
         // picker must leave a newer completion's controller intact.
         requestBindings.abort();
-        if (this.bindingAbort === requestBindings) this.bindingAbort = undefined;
+        if (this.bindingAbort === requestBindings) {
+          this.bindingAbort = undefined;
+          this.workspaceMember = undefined;
+        }
         if (this.completionPickerAbort === pickerAbort) this.completionPickerAbort = undefined;
       });
 
@@ -368,9 +391,8 @@ export class RTermLang {
   }
 
   /**
-   * Preserve native completion for stored receivers. Only a definitive safety
-   * refusal is routed to static source inference, never a successful empty
-   * result or a transiently unavailable R session.
+   * Native inspection owns live names. Static metadata can enrich published
+   * virtual members when the backend verifies the class and accessor owner.
    */
   private async collectRoutedEntries(
     context: CompletionContext,
@@ -384,23 +406,32 @@ export class RTermLang {
     bracketInspection: Promise<MemberInspectionResult | undefined> | undefined,
     requestId: number,
     logOutcome = true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    stage?: (items: CompletionEntries) => void
   ): Promise<CompletionEntries | undefined> {
     const staticEnabled = this.options.getStaticAnalysisEnabled?.() === true;
     const isCurrent = () => !signal?.aborted && this.isCurrentCompletionRequest(requestId);
     if (!isCurrent()) return undefined;
-    const diagnosticContext = () => completionDecisionContext(inputText.slice(0,
-      linesBefore.reduce((offset, line) => offset + line.length + 1, position.character)), context);
+    const cursor = linesBefore.reduce((offset, line) => offset + line.length + 1, position.character);
+    const diagnosticContext = () => completionDecisionContext(inputText.slice(0, cursor), context);
     const access: StaticCompletionAccess = { bindings: createGuardedBindingResolver(
       this.options.requestRuntimeFunctionSource, {
         signal,
         isCurrent,
       }) };
+    const requester = this.options.requestRuntimeMemberCompletions;
+    const receiver = staticEnabled && requester && sessionData
+      ? workspaceReceiver(context, inputText, cursor, sessionData) : undefined;
+    const inspected = receiver && requester
+      ? await Promise.resolve(requester(receiver.expression, "dollar-class")).catch(() => undefined)
+      : undefined;
+    if (!isCurrent()) return undefined;
+    if (receiver) access.runtimeSchema = verifiedWorkspaceSchema(receiver, inspected);
     const fallback = async (inspection?: Extract<MemberInspectionResult,
       { status: "missing" | "package" | "suppressed" }>): Promise<CompletionEntries | undefined> => {
       const runtimeReason = inspection?.status === "suppressed" ? inspection.reason : undefined;
       const packageName = inspection?.status === "package" ? inspection.packageName : undefined;
-      const logUnresolved = !inspection || inspection.status === "suppressed";
+      const logUnresolved = access.runtimeSchema?.kind !== "member" && (!inspection || inspection.status === "suppressed");
       const lsp = provider ?? await this.getCompletionProvider(false);
       if (!isCurrent()) return undefined;
       const doc = document ?? await this.getOrOpenCompletionDocument(inputText);
@@ -425,7 +456,7 @@ export class RTermLang {
       // Generic providers can decline ordinary literals and comments. That is
       // an expected empty typing result; service and safety failures still log.
       const unsupported = context.kind === "static" && entries.staticUnavailableReason === "unsupported-context";
-      if (isCurrent() && logOutcome && !unsupported &&
+      if (isCurrent() && logOutcome && !unsupported && access.runtimeSchema?.kind !== "member" &&
           (entries.staticResolved || logUnresolved)) {
         logConsoleCompletionDecision(entries.staticResolved ? { kind: "StaticInferred" } : {
           kind: "StaticUnavailable", reason: entries.staticUnavailableReason,
@@ -436,20 +467,37 @@ export class RTermLang {
     };
 
     if (context.staticFallback) return staticEnabled ? fallback() : [];
-    const requester = this.options.requestRuntimeMemberCompletions;
     // A cached workspace snapshot may be stale or unavailable. Only the
     // native inspector's explicit missing-root status authorizes source
     // inference for an unsubmitted definition; available([]) stays live.
     if (staticEnabled && context.kind === "member" && requester &&
         context.objectName && parseRuntimeMemberQuery(context.objectName)) {
-      const result = await Promise.resolve(requester(context.objectName, context.operator ?? "$"))
-        .catch(() => undefined);
+      const result = receiver?.kind === "member" ? inspected :
+        await Promise.resolve(requester(context.objectName, context.operator ?? "$")).catch(() => undefined);
       if (!isCurrent()) return undefined;
       if (result?.status === "suppressed" || result?.status === "missing" || result?.status === "package") {
         return fallback(result);
       }
-      return collectCompletionEntries(context, undefined, undefined, sessionData,
+      const entries = await collectCompletionEntries(context, undefined, undefined, sessionData,
         linesBefore, recentEntries, undefined, () => Promise.resolve(result), inputText);
+      const schema = access.runtimeSchema;
+      if (!schema || (!entries.length && schema.names) || !isCurrent()) return entries;
+      const timer = stage && entries.length > 0 ? setTimeout(() => {
+        if (isCurrent()) stage(Object.assign([...entries], { isIncomplete: true }));
+      }, 150) : undefined;
+      const inferred = await fallback().finally(() => clearTimeout(timer));
+      if (!isCurrent()) return undefined;
+      if (inferred?.isIncomplete) entries.isIncomplete = true;
+      const methods = inferred?.filter(item => item.kind === vscode.CompletionItemKind.Method) ?? [];
+      if (schema.names) {
+        const allowed = new Set(schema.names);
+        const edits = new Map(methods.filter(item => allowed.has(item.label)).map(item => [item.label, item]));
+        for (let i = 0; i < entries.length; i++) entries[i] = edits.get(entries[i].label) ?? entries[i];
+      } else {
+        const stored = new Set(schema.storedNames);
+        entries.push(...methods.filter(item => !stored.has(item.label)));
+      }
+      return entries;
     }
     if (staticEnabled && context.kind === "bracket" && bracketInspection) {
       const result = await bracketInspection.catch(() => undefined);
@@ -486,6 +534,8 @@ export class RTermLang {
       this.cancelCompletion();
       return undefined;
     }
+    const watched = this.workspaceMember;
+    this.workspaceMember = undefined;
     this.bindingAbort?.abort();
     this.completionRequestId++;
     const cached = this.inlineCache;
@@ -500,6 +550,8 @@ export class RTermLang {
     if (!context) return undefined;
     const safeEntries = refineCompletionEntries(cached, input, context);
     if (!safeEntries) return undefined;
+    // Local prefix filtering keeps the same receiver and its pending snapshot.
+    this.workspaceMember = watched;
     return toCompletionQuickPickItems(rankCompletionEntries(safeEntries, context.prefix, context), context);
   }
 
@@ -514,6 +566,7 @@ export class RTermLang {
   }
 
   cancelCompletion(): void {
+    this.workspaceMember = undefined;
     this.bindingAbort?.abort();
     this.completionRequestId++;
     this.inlineCache = undefined;
@@ -589,27 +642,34 @@ export class RTermLang {
 
   updateSessionData(data: WorkspaceData | undefined): boolean {
     if (this.disposed || !data) return false;
+    const previous = this.cachedSessionData;
     this.cachedSessionData = data;
-
-    // sess includes a stable revision in unchanged workspace responses.
-    // Avoid cancelling suggestions on every ordinary completion-time poll.
-    if (typeof data.revision === "number" && data.revision !== this.workspaceRevision) {
+    const watched = this.workspaceMember;
+    const revisionChanged = typeof data.revision === "number" && data.revision !== this.workspaceRevision;
+    // Older sess versions publish snapshots without a revision. Compare only
+    // the watched receiver so identical polls leave the current request intact.
+    const schema = (snapshot?: WorkspaceData) => {
+      const globals = snapshot?.globalenv;
+      if (!watched || !globals || !Object.hasOwn(globals, watched.root)) return;
+      const item = globals[watched.root];
+      return item && JSON.stringify([item.type, item.class, item.names]);
+    };
+    const refresh = watched && (revisionChanged || schema(previous) !== schema(data));
+    if (revisionChanged) {
       this.workspaceRevision = data.revision;
-      this.cancelCompletion();
+      if (!refresh) this.cancelCompletion();
       this.consoleLsp?.invalidateRuntimeCompletion?.();
     }
     const nextState = this.toSessionState(data);
-    if (this.sessionState &&
-        this.arraysEqual(nextState.attachedPackages, this.sessionState.attachedPackages)) {
-      return false;
+    const changed = !this.sessionState ||
+      !this.arraysEqual(nextState.attachedPackages, this.sessionState.attachedPackages);
+    if (changed || refresh) this.inlineCache = undefined;
+    if (changed) {
+      this.sessionState = nextState;
+      void this.consoleLsp?.syncSessionState(nextState).catch(() => undefined);
     }
-    this.inlineCache = undefined;
-
-    this.sessionState = nextState;
-    if (this.consoleLsp) {
-      void this.consoleLsp.syncSessionState(nextState).catch(() => undefined);
-    }
-    return true;
+    if (refresh) watched.refresh();
+    return changed;
   }
 
   private getOrUpdateCompletionDocument(

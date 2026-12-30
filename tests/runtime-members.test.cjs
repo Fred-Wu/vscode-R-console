@@ -1152,37 +1152,74 @@ test("static routing preserves search-path identity, opaque callables and stored
   };
   const library = path.join(cwd, 'library');
   fs.mkdirSync(library);
-  const install = (name, exports, body) => {
+  const install = (name, exports, body, namespace = '') => {
     const pkg = path.join(cwd, name);
     fs.mkdirSync(path.join(pkg, 'R'), { recursive: true });
     fs.writeFileSync(path.join(pkg, 'DESCRIPTION'), [
       'Package: ' + name, 'Version: 1.0', 'Title: Binding Inspection Test',
       'Description: A test package.', 'Author: Test', 'Maintainer: Test <test@example.org>', 'License: MIT', '',
     ].join('\n'));
-    fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(' + exports + ')\n');
+    fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(' + exports + ')\n' + namespace);
     fs.writeFileSync(path.join(pkg, 'R', 'api.R'), body);
     execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
       { stdio: 'pipe', timeout: 30000 });
   };
-  install('rconsolebindingtest', 'api, catalog, build_item',
+  install('rconsolebindingtest', 'api, catalog, build_item, make_catalog',
     'build_item <- function() list(run = function(resource) NULL)\n' +
     'api <- list(scan = function(path) NULL, build = function() list(run = function(input) NULL, fields = list(id = 1)))\n' +
-    'catalog <- structure(list(scan = function(path) NULL, options = list(delimiter = ",")), class = "review_catalog")\n');
+    'catalog <- structure(list(scan = function(path) NULL, options = list(delimiter = ",")), class = "review_catalog")\n' +
+    `make_catalog <- function() {
+  obj <- new.env(parent = emptyenv())
+  class(obj) <- c("item_catalog", "collection")
+  obj[["internal"]] <- 1
+  makeActiveBinding("size", function() writeLines("read", "active-called"), obj)
+  obj
+}
+catalog_methods <- new.env(parent = emptyenv())
+catalog_methods$search <- function(pattern, ignore_case = TRUE) list(result = pattern)
+catalog_methods$limit <- function(rows) make_catalog()
+make_result <- function() {
+  obj <- new.env(parent = emptyenv())
+  class(obj) <- "result_table"
+  obj
+}
+result_methods <- new.env(parent = emptyenv())
+result_methods$show <- function(n) make_catalog()
+\`$.result_table\` <- function(x, name) {
+  if (name %in% names(result_methods)) return(result_methods[[name]])
+}
+catalog_methods$hidden <- function(secret) NULL
+catalog_methods$filter_rows <- function(predicate) self$internal$show(predicate)
+bind_receiver <- function(fn, self) {
+  environment(fn) <- list2env(list(self = self), parent = environment(fn))
+  fn
+}
+\`$.item_catalog\` <- function(x, name) {
+  writeLines("accessed", "accessor-called")
+  if (name %in% ls(x, all.names = TRUE)) return(get(name, envir = x))
+  if (name %in% names(catalog_methods)) return(bind_receiver(catalog_methods[[name]], x))
+  NextMethod()
+}
+`, 'S3method("$",item_catalog)\nS3method("$",result_table)\n');
   install('rconsolebindingother', 'catalog',
     'catalog <- structure(list(scan = function(otherarg) NULL, options = list(otherfield = 1)), class = "review_catalog")\n');
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     libraries: [library], requestRuntimeFunctionArguments: (e) => inspect(e, "arguments"),
   });
-  const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => true, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
+  let snapshot, staticMode = true;
+  const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => staticMode, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
   lang.getCompletionProvider = async () => ({ provideStaticCompletion: async request => {
     const outcome = await client.provideStaticCompletion(request);
     const r = outcome.completion;
     return { ...outcome, completion: r && { ...r, items: r.items.map(x => ({ ...x, kind: x.kind - 1 })) } };
   } });
   lang.getOrOpenCompletionDocument = async (text) => ({ getText: () => text, uri: client.inputDocument.uri });
-  const complete = async (text, quickPick = false) => {
-    const lines = text.split("\n"), input = { text, lines, currentLine: lines.at(-1), cursorRow: lines.length - 1, cursorCol: lines.at(-1).length, textBeforeCursor: text };
-    const options = { input, getCurrentInput: () => input, getWorkspaceData: () => void 0, applyCompletion() {} };
+  const complete = async (text, quickPick = false, { cursor = text.length, expectedInsert } = {}) => {
+    const lines = text.split("\n"), textBeforeCursor = text.slice(0, cursor);
+    const before = textBeforeCursor.split("\n"), cursorRow = before.length - 1;
+    const input = { text, lines, currentLine: lines[cursorRow], cursorRow,
+      cursorCol: before.at(-1).length, textBeforeCursor };
+    const options = { input, getCurrentInput: () => input, getWorkspaceData: () => snapshot, applyCompletion() {} };
     let entries = [];
     if (quickPick) {
       let hide;
@@ -1191,7 +1228,9 @@ test("static routing preserves search-path identity, opaque callables and stored
         show() {}, hide() { hide?.(); }, dispose() {} };
       const showing = lang.handleAutocomplete({ ...options, force: true });
       try {
-        await until(() => currentPick.items.some(item => "insertText" in item), "Quick Pick for " + text);
+        // A staged list can contain the same labels before the method edits arrive.
+        await until(() => currentPick.items.some(item => "insertText" in item &&
+          (!expectedInsert || item.insertText === expectedInsert)), "Quick Pick for " + text);
         entries = currentPick.items;
       } finally {
         currentPick.hide();
@@ -1294,6 +1333,109 @@ test("static routing preserves search-path identity, opaque callables and stored
   for (const picker of [false, true]) {
     assert.deepEqual((await complete('api$build()$run(', picker)).map(x => x.insert), ['input = ']);
   }
+  // Execute the constructor in R, then use a fresh input containing only
+  // the live receiver. The published schema omits storage and hidden methods.
+  assert.equal(backend.hasCapability(session, 'member-inspection-dollar-class'), true);
+  await submit('live <- make_catalog()');
+  const classes = ['item_catalog', 'collection'];
+  const metadata = { type: 'environment', class: classes, names: ['size', 'limit', 'search'] };
+  snapshot = { search: attachedPackages.map(pkg => 'package:' + pkg), globalenv: { live: metadata } };
+  lang.updateSessionData(snapshot);
+  const evidence = await inspect('live', 'dollar-class');
+  const { packagePath, ...identityFields } = evidence.dollarClass;
+  assert.deepEqual(identityFields, { packageName: 'rconsolebindingtest', version: '1.0', classes });
+  assert.equal(fs.realpathSync(packagePath), fs.realpathSync(path.join(library, 'rconsolebindingtest')));
+  assert.deepEqual(evidence.names.sort(), ['internal', 'size']);
+  await expectPackageMember('live$', 'search()');
+  // vscode-R's bundled sess omits names for environments. A fresh prompt
+  // must still resolve methods, including prefixes with no storage matches.
+  snapshot.globalenv.live = { type: 'environment', class: classes, length: 2, has_children: true };
+  for (const picker of [false, true]) {
+    const entries = await complete('live$', picker, { expectedInsert: 'search()' });
+    assert.ok(entries.some(item => item.insert === 'size'));
+    assert.match(entries.find(item => item.insert === 'search()').label, /symbol-method/);
+    assert.deepEqual((await complete('live$sea', picker)).map(x => x.insert), ['search()']);
+    assert.ok((await complete('live$search(ignore', picker)).some(x => x.insert === 'ignore_case = '));
+    assert.deepEqual((await complete('live$search("abc")$', picker)).map(x => x.insert), ['result']);
+  }
+  // Method inference can use the class of an ordinary stored field without
+  // evaluating the accessor, predicate, active fields or lazy bindings.
+  await submit('assign("internal", rconsolebindingtest:::make_result(), envir=live); ' +
+    'delayedAssign("later", {review_hits <<- review_hits + 1L; live}, assign.env=live)');
+  assert.deepEqual((await inspect('live', 'dollar-class')).dollarClass.fieldClasses,
+    [{ name: 'internal', classes: ['result_table'] }]);
+  for (const picker of [false, true]) {
+    for (const expr of ['live$filter_rows(1 > 0)', 'live$filter_rows(api$scan("x") > 2)',
+      'live$filter_rows(live$size > 0)', 'live$filter_rows(settings$limit > 0)']) {
+      assert.deepEqual((await complete(expr + '$sea', picker)).map(x => x.insert), ['search()'], expr);
+      assert.ok((await complete(expr + '$search(pat', picker)).some(x => x.insert === 'pattern = '), expr);
+    }
+    assert.deepEqual((await complete('print(1); live$sea', picker, { expectedInsert: 'search()' }))
+      .map(x => x.insert), ['search()']);
+  }
+  await submit('stopifnot(review_hits == 0L); rm(list="later", envir=live); assign("internal", 1, envir=live)');
+  assert.deepEqual(await complete('live$filter_rows(TRUE)$sea'), []);
+  // An inherited package accessor can coexist with bound R6 methods.
+  // Method labels and formals use stored closure metadata.
+  await submit('Parent <- R6::R6Class("item_catalog", public=list(parent_method=function(x={ review_hits <<- review_hits + 1L; 1 }) NULL)); ' +
+    'Child <- R6::R6Class("Child", inherit=Parent, public=list(read_record=function(key) NULL), ' +
+    'active=list(count=function() { review_hits <<- review_hits + 1L; 1 })); reader <- Child$new()');
+  snapshot.globalenv.reader = { type: 'environment', class: ['Child', 'item_catalog', 'R6'] };
+  const reader = await inspect('reader', 'dollar-class');
+  assert.equal(reader.dollarClass.dispatchIndex, 1);
+  assert.equal(reader.kinds[reader.names.indexOf('count')], 0);
+  assert.equal((await inspect('reader$read_record', 'arguments')).status, 'suppressed');
+  for (const picker of [false, true]) {
+    const methods = (await complete('reader$', picker)).map(x => x.insert);
+    assert.ok(methods.includes('read_record()') && methods.includes('parent_method()'));
+    assert.ok(methods.includes('count'));
+    assert.deepEqual((await complete('reader$read_record(', picker)).map(x => x.insert), ['key = ']);
+    assert.deepEqual((await complete('reader$parent_method(', picker)).map(x => x.insert), ['x = ']);
+  }
+  staticMode = false;
+  assert.deepEqual((await complete('reader$read_rec')).map(x => x.insert), ['read_record']);
+  assert.deepEqual(await complete('reader$read_record('), []);
+  staticMode = true;
+  await submit('stopifnot(review_hits == 0L); rm(reader, Parent, Child)');
+  delete snapshot.globalenv.reader;
+  snapshot.globalenv.live = metadata;
+  for (const picker of [false, true]) {
+    const entries = await complete('live$', picker, { expectedInsert: 'search()' });
+    assert.deepEqual(entries.map(x => x.insert).sort(), ['limit()', 'search()', 'size']);
+    assert.match(entries.find(x => x.insert === 'search()').label, /symbol-method/);
+    assert.deepEqual((await complete('live$sea', picker)).map(x => x.insert), ['search()']);
+    assert.ok((await complete('live$search(ignore', picker)).some(x => x.insert === 'ignore_case = '));
+    assert.deepEqual((await complete('live$search("abc")$', picker)).map(x => x.insert), ['result']);
+    assert.ok((await complete('live$limit(2)$search(patt', picker)).some(x => x.insert === 'pattern = '));
+  }
+  assert.deepEqual(await complete('live$hidden('), []);
+  assert.deepEqual((await complete('live <- list(search=function(draft)NULL)\nlive$search(')).map(x => x.insert),
+    ['draft = ']);
+  assert.deepEqual(await complete('live <- unknown_factory()\nlive$limit(2)$'), []);
+  staticMode = false;
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
+  staticMode = true;
+  snapshot.globalenv.live = { ...metadata, class: ['item_catalog', 'different'] };
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
+  snapshot.globalenv.live = metadata;
+  await submit('assign("search", 42, envir=live)');
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
+  assert.deepEqual(await complete('live$search('), []);
+  assert.deepEqual(await complete('live$search("abc")$'), []);
+  assert.deepEqual((await complete('live$limit(2)$sea')).map(x => x.insert), ['search()']);
+  assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
+  assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
+  await submit('rm(list="search",envir=live); invisible(live$search)');
+  assert.deepEqual((await inspect('live', 'dollar-class')).dollarClass, evidence.dollarClass,
+    'a forced package registration still supplies the same accessor');
+  await submit('registerS3method("$","item_catalog",function(x,name) { review_hits <<- review_hits+1L; 42 },envir=asNamespace("base"))');
+  assert.equal((await inspect('live', 'dollar-class')).dollarClass, undefined);
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
+  assert.deepEqual(await complete('live$search('), []);
+  await submit('rm(live)');
+  snapshot = { ...snapshot, globalenv: {} };
+  lang.updateSessionData(snapshot);
+
   // Once the export is materialized, native traversal stops at the custom
   // accessor. Its verified package identity still permits static completion.
   await submit('invisible(catalog); `$.review_catalog` <- function(x, name) { review_hits <<- review_hits+1L; unclass(x)[[name]] }');

@@ -338,7 +338,7 @@ mod unix_host {
 
         let session_transport = session_transport_config().is_some();
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-package-owner"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-package-owner", "member-inspection-dollar-class"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }
@@ -2341,7 +2341,7 @@ mod windows_host {
             }
         })?;
         let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-package-owner"]); }
+        if api.inspector_api.is_some() { capabilities.extend(["member-inspection", "member-inspection-utf8-escapes", "member-inspection-search-path", "member-inspection-package-owner", "member-inspection-dollar-class"]); }
         if api.inspector_api.is_some_and(|inspector| inspector.supports_function_arguments()) {
             capabilities.push("function-arguments");
         }

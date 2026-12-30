@@ -10,7 +10,7 @@ const entries = (labels, incomplete = false) => Object.assign(labels.map(label =
 })), { isIncomplete: incomplete });
 
 async function openPicker(t, text, initialEntries, collect, delayedEntries, cursor = text.length, staticAnalysis = false) {
-  let change, hide;
+  let change, hide, refresh;
   const pick = { items: [], value: '', activeItems: [],
     onDidChangeValue(fn) { change = fn; }, onDidAccept() {}, onDidHide(fn) { hide = fn; },
     show() {}, hide() { hide(); }, dispose() {} };
@@ -22,12 +22,29 @@ async function openPicker(t, text, initialEntries, collect, delayedEntries, curs
     kind: 'default', prefix: '', replaceStart: 0, snapshotInput: text, snapshotCursor: text.length,
   };
   const showing = pickCompletion({ context, initialEntries, delayedEntries, force: true, isCurrent: () => true, collect,
+    watchMember: listener => { refresh = listener; },
     latestInput: { text, currentLine: text, lines: [text], cursorRow: 0, cursorCol: cursor, textBeforeCursor: text.slice(0, cursor) },
   });
   t.after(async () => { pick.hide(); await showing; });
-  return { pick, async type(value) { pick.value = value; change(value); await tick(); },
+  return { pick, refresh, async type(value) { pick.value = value; change(value); await tick(); },
     labels() { return pick.items.filter(item => 'insertText' in item).map(item => item.insertText); } };
 }
+
+test('clearing a local member filter preserves the in-flight workspace refresh', async t => {
+  let release;
+  const picker = await openPicker(t, 'obj$', entries(['size', 'old']),
+    () => new Promise(resolve => { release = resolve; }));
+  await picker.type('s');
+  assert.deepEqual(picker.labels(), ['size']);
+  picker.refresh();
+  assert.deepEqual(picker.labels(), []);
+  assert.deepEqual(picker.pick.activeItems, []);
+  await picker.type('');
+  assert.deepEqual(picker.labels(), []);
+  release(entries(['new', 'size']));
+  await tick();
+  assert.deepEqual(picker.labels(), ['new', 'size']);
+});
 
 test('Quick Pick re-queries incomplete results in every completion context', async t => {
   for (const text of ['f(', 'obj$', 'df[[', 'al', 'pkg::']) {

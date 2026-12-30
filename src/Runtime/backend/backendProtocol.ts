@@ -64,6 +64,7 @@ export type BackendCapability =
   | "member-inspection-utf8-escapes"
   | "member-inspection-search-path"
   | "member-inspection-package-owner"
+  | "member-inspection-dollar-class"
   | "function-source"
   | "function-source-value"
   | "function-arguments";
@@ -100,10 +101,20 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "function-binding";
+export type MemberInspectionTarget = "$" | "dollar-class" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "function-binding";
+
+export type DollarClass = {
+  packageName: string;
+  version: string;
+  packagePath: string;
+  classes: string[];
+  dispatchIndex?: number;
+  fieldClasses?: { name: string; classes: string[] }[];
+  boundMethods?: { name: string; parameters: string[] }[];
+};
 
 export type MemberInspectionResult =
-  | { status: "available"; names: string[]; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
+  | { status: "available"; names: string[]; dollarClass?: DollarClass; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
   | { status: "missing" }
   | { status: "not-callable" }
   | { status: "package"; packageName?: string }
@@ -225,6 +236,7 @@ function isBackendCapability(value: string): value is BackendCapability {
     value === "member-inspection-utf8-escapes" ||
     value === "member-inspection-search-path" ||
     value === "member-inspection-package-owner" ||
+    value === "member-inspection-dollar-class" ||
     value === "function-source" ||
     value === "function-source-value" ||
     value === "function-arguments"
@@ -380,7 +392,7 @@ function parseControlFrame(
     case FrameKind.OutputFlush:
       return { type: "output-flush" };
     case FrameKind.MemberNamesResult: {
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 15) {
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 17) {
         throw new Error("invalid member inspection result");
       }
       if (payload[0] === 15) {
@@ -408,7 +420,7 @@ function parseControlFrame(
         }
         return { type: "member-names-result", requestId, result: { status: "source", text } };
       }
-      if (payload[0] !== 1 && payload[0] !== 7 && payload[0] !== 8) {
+      if (payload[0] !== 1 && payload[0] !== 7 && payload[0] !== 8 && payload[0] !== 16 && payload[0] !== 17) {
         if (payload.length !== 1) throw new Error("invalid member inspection status");
         if (payload[0] === 9) {
           return { type: "member-names-result", requestId, result: { status: "missing" } };
@@ -428,17 +440,62 @@ function parseControlFrame(
           result: payload[0] === 0 ? { status: "unavailable" } :
             { status: "suppressed", reason: reasons[payload[0] as keyof typeof reasons] } };
       }
-      const count = parseU32(payload, 1);
+      let offset = 1;
+      let dollarClass: DollarClass | undefined;
+      const fields = new Map<number, string[]>();
+      if (payload[0] === 16 || payload[0] === 17) {
+        const readMetadata = (prefix = 0) => {
+          const size = parseU32(payload, offset) - prefix;
+          if (size < (prefix ? 1 : 0) || size > 128) throw new Error("invalid member metadata size");
+          const descriptor = parseStringArray(payload, offset, true);
+          if (descriptor.values.some(s => !s || s.includes("\0") || Buffer.byteLength(s) > 4096)) {
+            throw new Error("invalid dollar class descriptor");
+          }
+          offset = descriptor.offset;
+          return descriptor.values;
+        };
+        const [packageName, version, packagePath, ...classes] = readMetadata(3);
+        dollarClass = { packageName, version, packagePath, classes };
+        if (payload[0] === 17) {
+          const dispatchIndex = payload[offset++];
+          if (dispatchIndex >= classes.length) throw new Error("invalid dollar dispatch index");
+          if (dispatchIndex) dollarClass.dispatchIndex = dispatchIndex;
+          const count = parseU32(payload, offset);
+          if (!count || count > 1000) throw new Error("invalid field metadata count");
+          offset += 4;
+          const start = offset;
+          for (let i = 0; i < count; i++) {
+            const index = parseU32(payload, offset);
+            if (fields.has(index)) throw new Error("duplicate field metadata");
+            offset += 4;
+            fields.set(index, readMetadata());
+            if (offset - start > 65536) throw new Error("field metadata exceeds inspection limit");
+          }
+        }
+      }
+      const count = parseU32(payload, offset);
       if (count > 1000) throw new Error("too many inspected members");
-      const parsed = parseStringArray(payload, 1);
+      const parsed = parseStringArray(payload, offset, fields.size > 0);
       const trailing = payload.subarray(parsed.offset);
       if ((trailing.length !== 0 && trailing.length !== parsed.values.length) ||
           trailing.some(kind => kind > 3) ||
           parsed.values.some(name => Buffer.byteLength(name, "utf8") > 4096)) {
         throw new Error("invalid inspected member names");
       }
+      if (dollarClass) {
+        for (const [index, values] of fields) {
+          const name = parsed.values[index];
+          if (!name || name.includes("\0")) throw new Error("invalid inspected field");
+          if (trailing[index] === 1 && new Set(values).size === values.length) {
+            (dollarClass.boundMethods ??= []).push({ name, parameters: values });
+          } else if (trailing[index] === 0 && values.length) {
+            (dollarClass.fieldClasses ??= []).push({ name, classes: values });
+          } else throw new Error("invalid field metadata");
+        }
+      }
       return { type: "member-names-result", requestId, result: {
         status: "available", names: parsed.values,
+        ...(dollarClass ? { dollarClass } : {}),
         ...(trailing.length ? { kinds: [...trailing] } : {}),
         ...(payload[0] === 7 ? { bracketKind: "data.frame" as const } :
           payload[0] === 8 ? { bracketKind: "data.table" as const } : {}),
@@ -674,11 +731,11 @@ export function encodeShutdownFrame(): Buffer {
 }
 
 export function encodeMemberNamesRequestFrame(requestId: number, query: MemberInspectionQuery): Buffer {
-  if (query.steps.length > 12 || (["source", "source-value", "binding", "function-binding"].includes(query.target) && (query.steps.length !== 0 || query.utf8ByteEscapes)) || query.root.length === 0 ||
+  if (query.steps.length > 12 || (["source", "source-value", "binding", "function-binding", "dollar-class"].includes(query.target) && (query.steps.length !== 0 || query.utf8ByteEscapes)) || query.root.length === 0 ||
       Buffer.byteLength(query.root, "utf8") > 4096) {
     throw new Error("invalid member inspection request");
   }
-  if ((query.packageOwner && !query.searchPath) || (query.target === "function-binding" && !query.packageOwner)) {
+  if ((query.packageOwner && !query.searchPath) || ((query.target === "function-binding" || query.target === "dollar-class") && !query.packageOwner)) {
     throw new Error("package owner inspection requires negotiated search-path lookup");
   }
   if (query.target === "source-value" && !query.searchPath) {
@@ -692,7 +749,7 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "function-binding": 8 };
+  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "function-binding": 8, "dollar-class": 9 };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,

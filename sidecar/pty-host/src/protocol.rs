@@ -272,13 +272,30 @@ impl OutputSink {
                 members.kinds.len() == members.names.len() &&
                 members.names.iter().all(|name| name.len() <= 4096) &&
                 members.names.iter().map(|name| name.len() + 5).sum::<usize>() <= 1024 * 1024 - 5 => {
-                    // Normal names use 1; 7/8 carry the safe [ insertion
-                    // rules for nested data.frames and data.tables.
-                    payload.push(match members.bracket_kind {
-                        1 => 7,
-                        2 => 8,
-                        _ => 1,
-                    });
+                    // Omit optional metadata if it would exceed the frame budget.
+                    let extra = 4 + members.dollar_class.iter().map(|s| 4 + s.len()).sum::<usize>();
+                    let size = 5 + extra + members.names.iter().map(|s| 5 + s.len()).sum::<usize>();
+                    let fields = !members.field_metadata.is_empty() && size + 5 + 64 * 1024 <= 1024 * 1024;
+                    // Inherited R6 methods require the dispatch index in the field descriptor.
+                    if !members.dollar_class.is_empty() && size <= 1024 * 1024 &&
+                        (members.dispatch_index == 0 || fields) {
+                        payload.push(if fields { 17 } else { 16 });
+                        encode_string_array(&members.dollar_class, &mut payload);
+                        if fields {
+                            payload.push(members.dispatch_index);
+                            payload.extend_from_slice(&(members.field_metadata.len() as u32).to_le_bytes());
+                            for (index, metadata) in &members.field_metadata {
+                                payload.extend_from_slice(&index.to_le_bytes());
+                                encode_string_array(metadata, &mut payload);
+                            }
+                        }
+                    } else {
+                        payload.push(match members.bracket_kind {
+                            1 => 7,
+                            2 => 8,
+                            _ => 1,
+                        });
+                    }
                     encode_string_array(&members.names, &mut payload);
                     payload.extend_from_slice(&members.kinds);
                 }
