@@ -1460,6 +1460,7 @@ bind_receiver <- function(fn, self) {
     }
     assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     for (const input of ['df[1:100]$Sepal.Wi', 'df[1:100][["Sepal.Wi', 'df[1:100][, Sepal.Wi',
+      'df[1:100][, Sepal.Length + Sepal.Wi', 'df[1:100][Sepal.Length > 5 & Sepal.Wi',
       'with(df[1:100], Sepal.Wi']) {
       const entries = await complete(input, picker, { expectedInsert: 'Sepal.Width' });
       assert.deepEqual(entries.map(x => x.insert), ['Sepal.Width'], input);

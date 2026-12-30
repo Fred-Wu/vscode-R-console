@@ -6,7 +6,8 @@ import { parseRuntimeMemberQuery } from "./runtimeMembers";
 /** An unfinished subscript on an unsupported receiver must not fall back
  * to unrelated global symbols. Valid bracket contexts return earlier.
  */
-function hasUnsupportedBracketReceiver(before: string, tokens: ReturnType<typeof getCompletionSyntax>["prefixTokens"]): boolean {
+function hasUnsupportedBracketReceiver(before: string, tokens: CompletionSyntax["prefixTokens"],
+  scope: CompletionSyntax["dataScope"]): boolean {
   if (!before.includes("[")) return false;
   const openings: { delimiter: string; position: number }[] = [];
   const matching: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
@@ -23,6 +24,9 @@ function hasUnsupportedBracketReceiver(before: string, tokens: ReturnType<typeof
   }
   const active = openings.at(-1);
   if (active?.delimiter !== "[") return false;
+  // Inside a compound [ expression the column scope owns the lookup.
+  // An element index in [[ still needs a stored receiver.
+  if (scope?.subscriptScope && !before.startsWith("[[", active.position)) return false;
   // Resolve only the receiver, excluding enclosing calls, assignments and
   // earlier statements. The synthetic accessor is parsed, never evaluated.
   const receiver = getQualifiedCompletionContext(before.slice(0, active.position) + "$");
@@ -138,7 +142,7 @@ export function getCompletionContext(
 
   // If the bracket parser refused an executable receiver, do not reinterpret
   // its unfinished index as an unrelated global-symbol completion.
-  if (!inLiteral && hasUnsupportedBracketReceiver(textForDataContext, syntax.prefixTokens)) {
+  if (!inLiteral && hasUnsupportedBracketReceiver(textForDataContext, syntax.prefixTokens, dataScope)) {
     return {
       kind: "member",
       prefix: "",

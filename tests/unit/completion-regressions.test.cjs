@@ -215,6 +215,23 @@ test("row filters expose only names verified on the stored table", async () => {
   }
 });
 
+test("compound index expressions keep the row filter's column scope", async () => {
+  for (const marked of ['DT[1:2][, a + vei│]', 'DT[1:2][a > 1 & vei│]',
+    'DT[a > 1][, sum(vei│)]', 'box$tbl[1:2][, a + vei│]']) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      undefined, [], [], undefined, async (object, target) => {
+        requests.push([object, target]);
+        return { status: 'available', bracketKind: 'data.table', names: ['a', 'vein'] };
+      });
+    assert.deepEqual(requests, [[marked.startsWith('box') ? 'box$tbl' : 'DT', '[']], marked);
+    assert.deepEqual(entries.map(item => item.insertText), ['vein'], marked);
+  }
+  for (const marked of ['DT[1:2][[a + vei│]]', 'DT[1:2, .(a)][, a + vei│]', 'obj[[f()]][, a + vei│]']) {
+    assert.equal(contextAt(marked)?.rejectionReason, 'executable-receiver', marked);
+  }
+});
+
 test("subscript options do not change the indexing dimensions", () => {
   for (const marked of ["df[│, drop = FALSE]", "df[drop = FALSE, │]",
     'df[│, "drop" = FALSE]', "df[[│, exact = TRUE]]", "df[[exact = TRUE, │]]"]) {
