@@ -59,7 +59,9 @@ async function selectedData(
   if (context.columnSlice === undefined) return { object };
   const { path, explicit, drop, rowSelection } = context.columnSlice;
   const binding = snapshotBinding(data?.globalenv, receiver);
-  if (binding && !drop && !rowSelection) {
+  // A lexical data mask can use the cached class. Extracting a member
+  // from a pipe input also requires a live check of the subscript.
+  if (binding && !drop && !context.objectName) {
     const classes = binding.class;
     if (binding.type === "list" && classes?.length === 2 &&
         classes[0] === "data.table" && classes[1] === "data.frame") return explicit ? undefined : { object };

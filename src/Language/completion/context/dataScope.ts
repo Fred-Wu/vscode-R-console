@@ -194,12 +194,18 @@ export function getDataCompletionScope(scopes: NonNullable<ReturnType<typeof get
     const objectName = input?.objectName ?? receiver.objectName;
     // Keep stored paths on the native traversal. For a computed row filter,
     // use the same input as with() and require live evidence of row indexing.
-    if (receiver.objectName.endsWith("]") && ["$", "[", "[["].includes(receiver.operator) &&
-        !parseRuntimeMemberQuery(objectName)) {
+    if (objectName.endsWith("]") && ["$", "[", "[["].includes(receiver.operator)) {
+      if (parseRuntimeMemberQuery(objectName)) return input ? { dataObjectName: objectName } : undefined;
       const scope = dataReceiver({ objectName, hasSubscript: true });
+      if (scope && input && receiver.objectName === receiver.baseObject) {
+        // A projected frame can keep a stored column path even though
+        // the row dimension was removed. Verify [ before using that path.
+        if (scope.columnSlice?.path) return scope;
+        if (!scope.columnSlice) return { ...scope, columnSlice: { path: scope.dataObjectName, explicit: false } };
+      }
       if (scope && !scope.columnSlice?.explicit) {
         return { dataObjectName: scope.dataObjectName,
-          columnSlice: { explicit: false, rowSelection: receiver.objectName } };
+          columnSlice: { explicit: false, rowSelection: objectName } };
       }
     }
     if (!input) return;

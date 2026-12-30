@@ -113,7 +113,7 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     df: { type: 'list', class: ['data.frame'] },
     DT: { type: 'list', class: ['data.table', 'data.frame'] },
   };
-  for (const [marked, expected] of [
+  for (const [marked, expected, labels = expected.length ? ['alpha'] : []] of [
     ['df[1] |> _[[│]]', [['df[1]', '[[']]],
     ['DT[1] |> _[[│]]', [['DT[1]', '[[']]],
     ['DT[amount > 1] %>% .[, │]', [['DT', '[']]],
@@ -155,7 +155,12 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     ['DT[2] |> .$al│', [['.', '$']]],
     ['DT[2] |> .[[│]]', [['.', '[[']]],
     ['DT[2] |> .input$al│', [['.input', '$']]],
-    ['DT[i = amount > 1] |> _$al│', [['DT', '$']]],
+    ['DT[i = amount > 1] |> _$al│', [['DT', 'row-dollar']]],
+    ['DT[1:2] |> _$al│', [['DT', 'row-dollar']]],
+    ['DT[1:2] %>% { .$al│ }', [['DT', 'row-dollar']]],
+    ['DT[1:2] %>% .[["al│"]]', [['DT', 'row-double-bracket']]],
+    ['DT[rows] %>% .$al│', [['DT[rows]', '$']]],
+    ['DT[1:2, , drop = FALSE] |> _$al│', [['DT', '['], ['DT', '$']]],
     ['DT[j = .(beta)] |> _$al│', []],
     ['DT[`j` = .(beta), ] |> _[["al│"]]', []],
     ['DT["j" = .(beta)] %>% .$al│', []],
@@ -168,7 +173,7 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     ['df[2, ] |> _[[2]][[1]]$│', []],
     ['DT |> tail(1) |> _[[2]][[1]]$│', []],
     ['box[["df"]][rows, ][1] %>% .[[1]]$│', []],
-    ['df[choose()] |> _[[│]]', []], ['df[, 1] %>% .[[│]]', []],
+    ['df[choose()] |> _[[│]]', [['df', 'row-double-bracket']], []], ['df[, 1] %>% .[[│]]', []],
   ]) {
     const requests = [];
     const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
@@ -178,7 +183,7 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
           bracketKind: object === 'DT' || object === 'box$tbl' ? 'data.table' : 'data.frame' };
       });
     assert.deepEqual(requests, expected, marked);
-    assert.deepEqual(entries.map(item => item.label), expected.length ? ['alpha'] : [], marked);
+    assert.deepEqual(entries.map(item => item.label), labels, marked);
   }
 });
 

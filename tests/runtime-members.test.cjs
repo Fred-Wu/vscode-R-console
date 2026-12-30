@@ -1569,13 +1569,18 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual((await complete('row_table |> _[[2]][[1]]$')).map(x => x.insert), ['first']);
     }
   }
-  for (const [operator, input] of [['$', 'df[1:2]$Sepal.Wi'], ['[[', 'df[1:2][["Sepal.Wi'], ['[', 'df[1:2]$Sepal.Wi']]) {
+  const filteredMembers = ['df[1:2]$Sepal.Wi', 'df[1:2] |> _$Sepal.Wi', 'df[1:2] %>% .$Sepal.Wi'];
+  const filteredKeys = ['df[1:2][["Sepal.Wi', 'df[1:2] |> _[["Sepal.Wi', 'df[1:2] %>% { .[["Sepal.Wi'];
+  for (const [operator, inputs] of [['$', filteredMembers], ['[[', filteredKeys],
+    ['[', [...filteredMembers, ...filteredKeys, 'df[1:2, , drop = FALSE] |> _$Sepal.Wi']]]) {
     await submit(`assign("${operator}", function(...) { review_hits <<- review_hits + 1L; 100 }, .GlobalEnv)`);
-    for (staticMode of [false, true]) for (const picker of [false, true]) {
+    for (const input of inputs) for (staticMode of [false, true]) for (const picker of [false, true]) {
       assert.deepEqual(await complete(input, picker, { suppressed: true }), [], input);
     }
     await submit(`rm(list="${operator}", envir=.GlobalEnv)`);
-    assert.deepEqual((await complete(input, false, { expectedInsert: 'Sepal.Width' })).map(x => x.insert), ['Sepal.Width']);
+    for (const input of inputs) {
+      assert.deepEqual((await complete(input, false, { expectedInsert: 'Sepal.Width' })).map(x => x.insert), ['Sepal.Width']);
+    }
   }
   await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); detach("package:magrittr"); ' +
     'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number, one, pipe_box, computed_index, indices, selected, tables, .); cat("ROW_INSPECTION_VERIFIED\\n")');
