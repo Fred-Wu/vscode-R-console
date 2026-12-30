@@ -9,7 +9,7 @@ import type { CompletionContext, RuntimeFunctionSourceTarget } from "../types";
 export function storedCompletionReceiver(
   context: CompletionContext, input: string, cursor: number,
   syntax: CompletionSyntax = getCompletionSyntax(input, cursor)
-): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string } | undefined {
+): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string; grouped?: boolean } | undefined {
   const methodArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
   if (!methodArguments && context.kind !== "member" && context.kind !== "bracket") {
@@ -94,7 +94,7 @@ export function storedCompletionReceiver(
     let end = methodAccessor ?? receiverEnd + 1;
     while (end > index && tokens[end - 1].type === TokenType.RightParen &&
         (openings.get(end - 1) ?? index) < index) end--;
-    return { ...receiver, storedPath: tokens.slice(index, end).map(t => t.value).join("") };
+    return { ...receiver, storedPath: tokens.slice(index, end).map(t => t.value).join(""), grouped: groups.length > 0 };
   };
   for (let index = receiverEnd; index >= 0;) {
     const token = tokens[index];

@@ -319,16 +319,31 @@ console_member_function <- function(uri, workspace, document, point, root, sourc
     c(console_native_formals(symbol, resolved$index), list(source_binding = source_binding))
 }
 
-# Locate the inspected path on the receiver side of calls and selectors.
-# Never substitute a matching expression in an argument or index.
-console_receiver_path <- function(receiver, inspected) {
+# Follow only the receiver side of calls and selectors. Check each binding
+# that determines the inspected value. Field labels and literal indices do
+# not look up variables, even when their spelling matches a draft binding.
+console_receiver_path <- function(receiver, inspected, root) {
     path <- integer()
+    selected <- NULL
+    bindings <- "$"
     for (i in seq_len(64L)) {
-        if (identical(receiver, inspected)) return(path)
+        if (identical(receiver, inspected)) selected <- path
+        if (is.symbol(receiver)) {
+            if (is.null(selected) || !identical(receiver, as.name(root))) return(NULL)
+            return(list(path = selected, bindings = unique(c(root, bindings))))
+        }
         if (!is.call(receiver)) return(NULL)
         head <- receiver[[1L]]
-        next_index <- if (is.call(head)) 1L else if (is.symbol(head) &&
-            as.character(head) %in% c("$", "@", "[[", "[", "(")) 2L else return(NULL)
+        if (is.call(head)) {
+            next_index <- 1L
+        } else {
+            if (!is.symbol(head) || !as.character(head) %in% c("$", "@", "[[", "[", "(")) return(NULL)
+            operator <- as.character(head)
+            bindings <- c(bindings, operator)
+            if (!is.null(selected) && operator %in% c("[[", "[") && is.symbol(receiver[[3L]]))
+                bindings <- c(bindings, as.character(receiver[[3L]]))
+            next_index <- 2L
+        }
         path <- c(path, next_index)
         receiver <- receiver[[next_index]]
     }
@@ -346,8 +361,7 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
     location <- if (arguments) languageserver:::member_call_location(document, point) else
         list(point = point, cursor = languageserver:::member_cursor(document, point))
     cursor <- location$cursor
-    if (!identical(cursor$accessor, "$") ||
-        !is.null(console_source_binding(schema$root, uri, workspace, document, point, location))) return(NULL)
+    if (!identical(cursor$accessor, "$")) return(NULL)
     recovered <- languageserver:::member_recover_scope(document, location$point, cursor,
         document$parse_data$member_data)
     path <- languageserver:::member_cursor_path(recovered$parsed, recovered$sentinel, "$")
@@ -356,9 +370,12 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
 
     direct <- identical(schema$kind, "member")
     inspected <- str2lang(schema$expression)
-    receiver_path <- console_receiver_path(receiver, inspected)
-    if (is.null(receiver_path)) return(NULL)
-    root <- !length(receiver_path)
+    selection <- console_receiver_path(receiver, inspected, schema$root)
+    if (is.null(selection)) return(NULL)
+    for (binding in selection$bindings) {
+        if (!is.null(console_source_binding(binding, uri, workspace, document, point, location))) return(NULL)
+    }
+    root <- !length(selection$path)
     if (direct && !root) return(NULL)
     primary <- classes[[1L]]
     # An instance-bound closure already supplies its own formal names,
@@ -414,7 +431,7 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
     name <- schema$root
     if (!root && !is.symbol(inspected)) {
         name <- tail(make.unique(c(all.names(receiver), ".__r_console_receiver__")), 1L)
-        receiver[[receiver_path]] <- as.name(name)
+        receiver[[selection$path]] <- as.name(name)
     }
     bindings <- setNames(list(value), name)
     if (!root) value <- languageserver:::member_infer(receiver, index, bindings, budget = budget)

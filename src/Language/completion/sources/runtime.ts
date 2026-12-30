@@ -54,9 +54,9 @@ export async function getDataColumnCompletions(
   if (!object || !inspect) return [];
   const receiver = parseRuntimeMemberQuery(object);
   if (!receiver) return [];
-  // A data-mask call can name a search-path object. For ordinary expression
-  // typing (including index variables), keep probes local to known globals.
-  if (context.kind === "default" && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return [];
+  // Keep ordinary index-variable probes local to known globals. Grouping
+  // within a data-mask call preserves that call's search-path scope.
+  if (context.subscriptScope && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return [];
   const result = await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
   if (result?.status !== "available") return [];
 

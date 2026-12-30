@@ -28,6 +28,7 @@ export type CompletionContext = {
   // Source tags from the lexer, available only at an argument-name position.
   argumentTags?: CallCompletionContext["argumentTags"];
   dataObjectName?: string;
+  subscriptScope?: boolean;
   snapshotInput: string;
   snapshotCursor: number;
 };

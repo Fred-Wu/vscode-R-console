@@ -418,6 +418,13 @@ export class RTermLang {
       : undefined;
     if (!isCurrent()) return undefined;
     if (receiver) access.runtimeSchema = verifiedWorkspaceSchema(receiver, inspected);
+    // Grouping surrounds the stored path in the draft. Native traversal
+    // validates the selectors inside that path, so verify this operator here.
+    if (receiver?.grouped && access.runtimeSchema) {
+      const group = await access.bindings.resolve({ name: "(", lookup: "function-identity" });
+      if (!isCurrent()) return undefined;
+      if (group.status !== "package" || group.packageName !== "base") access.runtimeSchema = undefined;
+    }
     const fallback = async (inspection?: Extract<MemberInspectionResult,
       { status: "missing" | "package" | "suppressed" }>): Promise<CompletionEntries | undefined> => {
       const runtimeReason = inspection?.status === "suppressed" ? inspection.reason : undefined;

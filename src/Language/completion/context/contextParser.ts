@@ -1,5 +1,5 @@
 import { TokenType, tokenize, continuesExpressionLine, isMemberAccessor, isNameAccessor, isAccessorNamePrefix, isCompleteIdentifier, type Token } from "../../syntax/lexer";
-import { getDataCompletionObject } from "./dataScope";
+import { getDataCompletionScope } from "./dataScope";
 import { decodeRArgumentName, parseRuntimeMemberQuery } from "./runtimeMembers";
 
 // Retain only the latest completion input. Adjacent tokens can merge after an
@@ -82,7 +82,7 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
   const bracket = lazy(() => code.includes("[") ? getBracketCompletionContext(code, cursor, all()) : undefined);
   const pipe = lazy(() => before.includes("|>") || before.includes("%>%") ? getPipeCompletionContext(before, prefix()) : undefined);
   const call = lazy(() => before.includes("(") ? getEnclosingCall(code, cursor, all()) : undefined);
-  const dataObject = lazy(() => /[([|%]/.test(before) ? getDataCompletionObject(before, prefix(), getQualifiedCompletionContext) : undefined);
+  const dataScope = lazy(() => /[([|%]/.test(before) ? getDataCompletionScope(before, prefix(), getQualifiedCompletionContext) : undefined);
   return {
     get tokens() { return all(); },
     get prefixTokens() { return prefix(); },
@@ -93,7 +93,7 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
     get bracket() { return bracket(); },
     get pipe() { return pipe(); },
     get call() { return call(); },
-    get dataObject() { return dataObject(); },
+    get dataScope() { return dataScope(); },
   };
 }
 

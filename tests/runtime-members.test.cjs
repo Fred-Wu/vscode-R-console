@@ -1391,7 +1391,13 @@ bind_receiver <- function(fn, self) {
       const matches = (await complete(input, picker)).map(x => x.insert);
       assert.ok(matches.includes('unique_nested') && !matches.includes('unique_parent'), input);
     }
-    assert.deepEqual((await complete('with(remote_frame, unique_rem', picker)).map(x => x.insert), ['unique_remote']);
+    for (staticMode of [false, true]) {
+      for (const input of ['with(remote_frame, unique_rem', 'with(remote_frame, (unique_rem',
+        'with(remote_frame, { unique_rem', 'remote_frame |> subset((unique_rem']) {
+        const entries = await complete(input, picker, { expectedInsert: 'unique_remote' });
+        assert.deepEqual(entries.map(x => x.insert), ['unique_remote'], input);
+      }
+    }
     assert.deepEqual((await complete('`test f`(', picker)).map(x => x.insert), ['correct = ']);
     assert.deepEqual((await complete('`test\\x20f`(', picker)).map(x => x.insert), ['correct = ']);
     assert.deepEqual((await complete('`test$special`(choice = "', picker)).map(x => x.insert), ['alpha', 'beta']);
@@ -1484,6 +1490,29 @@ bind_receiver <- function(fn, self) {
     assert.deepEqual((await complete(path + '$sea')).map(x => x.insert), ['search()'], path);
     assert.ok((await complete(path + '$limit(2)$search(pat')).some(x => x.insert === 'pattern = '), path);
   }
+  // The native selector reads global key. A draft binding changes the
+  // selected value, including when the draft only declares a formal.
+  for (const prefix of ['key <- "other"\n', 'function(key) ']) {
+    for (const suffix of ['$sea', '$search(', '$limit(2)$sea', '$limit(2)$search(']) {
+      const input = prefix + 'box[[key]]' + suffix;
+      assert.deepEqual(await complete(input), [], input);
+    }
+    for (const path of ['box$item', 'box[["item"]]']) {
+      assert.deepEqual((await complete(prefix + path + '$sea')).map(x => x.insert), ['search()']);
+    }
+  }
+  assert.deepEqual(await complete('`[[` <- function(x, i) list()\nbox[[key]]$sea'), []);
+  assert.deepEqual(await complete('`(` <- function(x) list()\n(live)$sea'), []);
+  await submit('assign("(", function(x) {review_hits <<- review_hits + 1L; list()}, .GlobalEnv)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  for (const input of ['(live)$sea', '(live)$search(', '(live$limit(1))$sea', '(box$item)$limit(1)$sea']) {
+    assert.deepEqual(await complete(input), [], input);
+  }
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search()']);
+  await submit('rm(list="(", envir=.GlobalEnv); stopifnot(review_hits == 0L)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
   assert.deepEqual(await complete('box[[unknown()]]$sea'), []);
   assert.deepEqual(await complete('box <- unknown_factory()\nbox$item$limit(2)$sea'), []);
   // Method inference can use the class of an ordinary stored field without

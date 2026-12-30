@@ -865,7 +865,9 @@ expression and package metadata without running the expression.
 Live results, including empty results, remain authoritative. A safety refusal
 can use optional source inference only when the provider supplies evidence for
 the requested receiver. Opaque bindings block unrelated package or global
-namesakes. The console checks draft bindings at the receiver's location.
+namesakes. The console checks the root, selector variables and operators
+against draft bindings at the receiver's location. Grouped receivers also
+require the base R grouping operator on the live search path.
 When the server has already inferred members or a method signature, a known
 draft type can validate that result even while other package metadata loads.
 After a traversal refusal, a guarded identity lookup can still verify an

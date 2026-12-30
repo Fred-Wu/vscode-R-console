@@ -50,7 +50,8 @@ export function getCompletionContext(
   const inLiteral = syntax.inLiteral;
   const identifierEnd = syntax.identifierEnd;
   const replacement = identifierEnd === undefined ? {} : { replaceEnd: identifierEnd - relativeOffset };
-  const dataObjectName = syntax.dataObject;
+  const dataScope = syntax.dataScope;
+  const dataObjectName = dataScope?.dataObjectName;
   // Completion starts are columns in the current line. A literal name begun
   // on an earlier line cannot be represented by that edit contract; suppress
   // it rather than letting the terminal clamp a negative column and corrupt
@@ -178,7 +179,7 @@ export function getCompletionContext(
       functionOperator: call.operator,
       argumentTags: call.argumentTags,
       argumentValue: value,
-      dataObjectName,
+      ...dataScope,
       snapshotInput,
       snapshotCursor,
     };
@@ -193,7 +194,7 @@ export function getCompletionContext(
         suppressAutomatic: inLiteral,
         prefix: "",
         replaceStart: beforeCursor.length,
-        dataObjectName,
+        ...dataScope,
         snapshotInput,
         snapshotCursor,
       };
@@ -208,7 +209,7 @@ export function getCompletionContext(
     prefix,
     replaceStart: beforeCursor.length - prefix.length,
     ...replacement,
-    dataObjectName,
+    ...dataScope,
     snapshotInput,
     snapshotCursor,
   };

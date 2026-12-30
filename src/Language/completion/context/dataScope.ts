@@ -39,7 +39,9 @@ function dataReceiver(object: QualifiedCompletionContext | undefined): string | 
 
 /** Resolve only active data scopes. Completed calls and earlier statements
  * cannot contribute columns; delimiters in literals and comments are inert. */
-export function getDataCompletionObject(code: string, sourceTokens: Token[], getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined): string | undefined {
+export function getDataCompletionScope(code: string, sourceTokens: Token[], getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined) {
+  const scope = (dataObjectName: string | undefined, subscript = false) =>
+    dataObjectName ? { dataObjectName, ...(subscript ? { subscriptScope: true } : {}) } : undefined;
   type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
@@ -93,12 +95,12 @@ export function getDataCompletionObject(code: string, sourceTokens: Token[], get
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
     if (frame.pipe !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
-      return objectBefore(frame.pipe);
+      return scope(objectBefore(frame.pipe));
     }
     // A direct pipe target receives its data before explicitly written
     // arguments. A nested data-mask call can establish its own object instead.
     if (frame.pipeInput !== undefined) {
-      if (frame.dataArgument) return objectBefore(frame.pipeInput);
+      if (frame.dataArgument) return scope(objectBefore(frame.pipeInput));
       // Passing an object as the first argument does not expose its columns.
       ordinaryCallPipes.add(frame.pipeInput);
     }
@@ -107,8 +109,7 @@ export function getDataCompletionObject(code: string, sourceTokens: Token[], get
       const placeholder = previous?.type === TokenType.Identifier &&
         (previous.value === "_" || previous.value === ".") && !isNameAccessor(tokens[frame.index - 2]);
       if (placeholder) continue;
-      const object = objectBefore(tokens[frame.index].position);
-      return object;
+      return scope(objectBefore(tokens[frame.index].position), true);
     }
     if (frame.dataArgument) {
       let start = frame.index + 1, depth = 0;
@@ -136,7 +137,7 @@ export function getDataCompletionObject(code: string, sourceTokens: Token[], get
           .filter(token => token.type !== TokenType.Newline && token.type !== TokenType.Comment && token.type !== TokenType.EOF);
         if (object && receiverTokens?.length === argument.length &&
             receiverTokens.every((token, index) => token.value === argument[index].value)) {
-          return dataReceiver(object);
+          return scope(dataReceiver(object));
         }
         return undefined;
       }

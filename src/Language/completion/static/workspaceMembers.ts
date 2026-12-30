@@ -3,7 +3,7 @@ import type { MemberInspectionResult, RuntimeWorkspace } from "../../../Runtime/
 import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
 import { storedCompletionReceiver } from "./sourceReceiver";
 
-type Receiver = { root: string; expression: string; classes?: string[]; kind: "member" | "chain" | "argument" };
+type Receiver = { root: string; expression: string; grouped?: boolean; classes?: string[]; kind: "member" | "chain" | "argument" };
 
 // The native snapshot supplies classes for top-level bindings only.
 export function workspaceReceiver(context: CompletionContext, input: string, cursor: number,
@@ -12,11 +12,12 @@ export function workspaceReceiver(context: CompletionContext, input: string, cur
   if (!workspace || (context.kind === "argument" ? context.functionOperator !== "$" :
     context.kind !== "member" || context.operator !== "$")) return;
   const direct = context.kind === "member" && !context.staticFallback;
-  let expression = context.objectName;
+  let expression = context.objectName, grouped = false;
   if (!direct) {
     const receiver = storedCompletionReceiver(context, input, cursor);
     if (receiver?.target !== "binding") return;
     expression = receiver.storedPath;
+    grouped = !!receiver.grouped;
   }
   if (!expression) return;
   const query = parseRuntimeMemberQuery(expression);
@@ -29,7 +30,7 @@ export function workspaceReceiver(context: CompletionContext, input: string, cur
   const classes = metadata?.class;
   if (metadata && ((metadata.type !== "environment" && metadata.type !== "list") ||
       !classes?.length || classes[0] === metadata.type || classes.includes("data.frame"))) return;
-  return { root, expression, classes,
+  return { root, expression, grouped, classes,
     kind: direct ? "member" : context.kind === "argument" ? "argument" : "chain" };
 }
 
