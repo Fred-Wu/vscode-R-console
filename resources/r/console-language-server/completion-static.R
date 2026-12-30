@@ -86,6 +86,14 @@ console_draft_dependencies <- function(uri, workspace, document, point, method =
     if (!length(recovered$parsed)) return(FALSE)
     position <- c(point$row, point$col)
     index <- languageserver:::member_context_index(workspace, uri, document, position, recovered$parsed)
+    block <- as.call(c(list(as.name("{")), as.list(recovered$parsed)))
+    console_expression_dependencies(block, index, position, document, workspace)
+}
+
+# Use the same bounded dependency walk for a draft and for the part of a
+# method chain inferred from a live value. The latter uses the owner's index
+# and an already verified instance binding.
+console_expression_dependencies <- function(expr, index, position, document, workspace, instance = NULL) {
     dependencies <- list()
     provider <- asNamespace("languageserver")
     history_at <- get0("member_history_at", provider, inherits = FALSE)
@@ -123,6 +131,10 @@ console_draft_dependencies <- function(uri, workspace, document, point, method =
             }
             root <- if (is.null(attached_root)) index$attached_roots[[key]] else attached_root(index, key, at)
             owner <- if (length(root$member_package)) root$member_package else root$metadata
+            if (!is.null(instance)) {
+                if (callable && key %in% c("(", "[", "[[", "@")) owner <- "base"
+                else if (!is.null(index$definitions[[key]])) owner <- index$package
+            }
             # Native constructors can be inferred without a namespace snapshot.
             if (is.null(owner) && key %in% languageserver:::member_base_intrinsics) {
                 if (exists(key, baseenv(), inherits = FALSE)) owner <- "base"
@@ -132,7 +144,7 @@ console_draft_dependencies <- function(uri, workspace, document, point, method =
             if (is.null(owner)) return(TRUE)
             id <- paste0(if (callable) "f" else "v", key)
             dependency <- list(name = key, packageName = owner, callable = callable)
-            if (is.null(dependencies[[id]]) || !is.null(dependencies[[id]]$draftImport))
+            if (is.null(instance) && (is.null(dependencies[[id]]) || !is.null(dependencies[[id]]$draftImport)))
                 dependency$draftImport <- console_draft_import(owner, at, index, document, workspace)
             dependencies[[id]] <<- dependency
             return(length(dependencies) <= 16L)
@@ -140,7 +152,11 @@ console_draft_dependencies <- function(uri, workspace, document, point, method =
         if (!is.call(expr)) return(TRUE)
         op <- if (is.symbol(expr[[1L]])) as.character(expr[[1L]]) else ""
         if (op %in% c("::", ":::", "quote", "expression")) return(TRUE)
-        if (op %in% c("$", "@")) return(visit(expr[[2L]], at, locals, depth = depth + 1L))
+        if (op %in% c("$", "@")) {
+            # Native dollar-class inspection already validated the final $.
+            if (!is.null(instance) && op == "@" && !visit(expr[[1L]], at, locals, TRUE, depth + 1L)) return(FALSE)
+            return(visit(expr[[2L]], at, locals, depth = depth + 1L))
+        }
         if (op == "{") {
             if (length(expr) - 1L > remaining) return(FALSE)
             # The provider distinguishes complete local redefinitions from
@@ -169,8 +185,7 @@ console_draft_dependencies <- function(uri, workspace, document, point, method =
         }
         TRUE
     }
-    block <- as.call(c(list(as.name("{")), as.list(recovered$parsed)))
-    if (!visit(block, position)) return(FALSE)
+    if (!visit(expr, position, as.character(instance))) return(FALSE)
     if (length(dependencies)) unname(dependencies)
 }
 
@@ -434,7 +449,21 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
         receiver[[selection$path]] <- as.name(name)
     }
     bindings <- setNames(list(value), name)
-    if (!root) value <- languageserver:::member_infer(receiver, index, bindings, budget = budget)
+    dependencies <- NULL
+    if (!root) {
+        dependencies <- console_expression_dependencies(receiver, index,
+            c(location$point$row, location$point$col), document, workspace, name)
+        if (identical(dependencies, FALSE)) return(NULL)
+        # Draft bindings (including the client's retry with masked names)
+        # are opaque inputs. Re-infer to retain results independent of them.
+        for (dependency in dependencies) {
+            key <- dependency$name
+            if (!is.null(console_source_binding(key, uri, workspace, document, point, location)))
+                bindings[[key]] <- languageserver:::member_value(reason = "unsupported")
+        }
+        dependencies <- Filter(function(dep) !dep$name %in% names(bindings), dependencies)
+        value <- languageserver:::member_infer(receiver, index, bindings, budget = budget)
+    }
     if (!length(value$type) || isTRUE(budget$exhausted)) return(NULL)
     if (arguments) {
         index <- languageserver:::member_package_context(index, value$member_package)
@@ -445,7 +474,8 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
         if (!is.na(key)) shape$function_key <- key
         symbol <- languageserver:::member_symbol_info(cursor$token, shape, key, index)
         signature <- console_native_formals(symbol, index)
-        if (!isTRUE(signature$unknown)) return(list(signature = signature, token = cursor$token))
+        if (!isTRUE(signature$unknown)) return(list(signature = signature, token = cursor$token,
+            dependencies = dependencies))
         return(NULL)
     }
     resolved <- list(value = value, index = index, bindings = bindings, budget = budget)
@@ -476,5 +506,5 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
     incomplete <- isTRUE(attr(items, "truncated")) || isTRUE(budget$exhausted) || length(items) >= limit
     if (direct) items <- Filter(function(item) item$label %in% allowed &&
         identical(item$kind, languageserver:::CompletionItemKind$Method), items)
-    list(items = items, incomplete = incomplete)
+    list(items = items, incomplete = incomplete, dependencies = dependencies)
 }

@@ -89,6 +89,7 @@ console_supplement_completion <- function(reply, self, params) {
     if (isTRUE(schema$pending)) return(console_unverified_completion(reply, "analysis-pending"))
     if (!is.null(schema$items)) {
         reply$result <- list(items = schema$items, isIncomplete = schema$incomplete, rConsoleMemberResolved = TRUE)
+        reply$result$rConsoleDependencies <- schema$dependencies
         return(reply)
     }
     if (identical(params$rConsoleRuntimeSchema$kind, "member"))
@@ -225,8 +226,9 @@ console_supplement_completion <- function(reply, self, params) {
     if (!is.null(call) && !member_call && !native_arguments && is.null(source)) {
         signature <- console_package_signature(reply$result, call, document, point, uri, workspace)
     }
-    if (source_method_root && !workspace_method && !is.null(signature))
-        reply$result$rConsoleDependencies <- console_draft_dependencies(uri, workspace, document, point, method = TRUE)
+    if (source_method_root && !is.null(signature))
+        reply$result$rConsoleDependencies <- if (workspace_method) schema$dependencies else
+            console_draft_dependencies(uri, workspace, document, point, method = TRUE)
     if (member_call || source_is_static) {
         reply$result$rConsoleArgumentsResolved <- !is.null(signature)
         reply$result$rConsoleStaticUnavailableReason <- if (is.null(signature))

@@ -1515,6 +1515,35 @@ bind_receiver <- function(fn, self) {
   await lang.workspaceRequest;
   assert.deepEqual(await complete('box[[unknown()]]$sea'), []);
   assert.deepEqual(await complete('box <- unknown_factory()\nbox$item$limit(2)$sea'), []);
+  // The stored path ends at live. The inferred suffix can depend on
+  // operators and constructors that are independently masked in the session.
+  const inferred = [
+    ['live$search(1)[1]$res', 'result'],
+    ['live$search(list(inner=1))[[1]]$inn', 'inner'],
+    ['live$search(list(run=function(secret) NULL))[[1]]$run(sec', 'secret = '],
+    ['live$search(data.frame(real=1))$result$re', 'real'],
+  ];
+  for (const [input, expected] of inferred) {
+    assert.ok((await complete(input)).some(entry => entry.insert === expected), input);
+  }
+  // Native 0.3.22 cannot infer every namespace-qualified constructor.
+  // A masked bare function must leave the qualified provider result intact.
+  const qualifiedInput = 'live$search(base::data.frame(real=1))$result$re';
+  const qualifiedResult = await complete(qualifiedInput);
+  await submit('`[` <- `[[` <- data.frame <- function(...) {review_hits <<- review_hits + 1L; list(otherfield=3L)}');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  for (const [input, unexpected] of inferred) {
+    assert.ok(!(await complete(input)).some(entry => entry.insert === unexpected), input);
+  }
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('live$limit(data.frame(x=1))$sea', picker)).map(x => x.insert), ['search()']);
+    assert.deepEqual((await complete('live$search(list(real=1))$result$re', picker)).map(x => x.insert), ['real']);
+  }
+  assert.deepEqual(await complete(qualifiedInput), qualifiedResult);
+  await submit('rm(`[`, `[[`, data.frame); stopifnot(review_hits == 0L)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
   // Method inference can use the class of an ordinary stored field without
   // evaluating the accessor, predicate, active fields or lazy bindings.
   await submit('assign("internal", rconsolebindingtest:::make_result(), envir=live); ' +
