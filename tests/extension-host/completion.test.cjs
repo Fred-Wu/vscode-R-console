@@ -213,6 +213,12 @@ suite("Completion in the VS Code extension host", () => {
       // These legacy cases deliberately exercise the opt-in source analyzer.
       getStaticAnalysisEnabled: () => staticMode,
       requestRuntimeFunctionSource: staticFixtureBinding,
+      requestRuntimeMemberCompletions: async receiver => {
+        if (receiver === 'df') return { status: 'available', names: ['alpha'], bracketKind: 'data.frame' };
+        if (receiver === 'lst') return { status: 'available', names: ['alpha', 'beta'] };
+        if (receiver === 'test') return { status: 'available', names: ['col.name'], bracketKind: 'data.table' };
+        return { status: 'missing' };
+      },
     });
     const snapshot = (text, cursor = text.length) => {
       const lines = text.split("\n"), before = text.slice(0, cursor);
@@ -222,12 +228,15 @@ suite("Completion in the VS Code extension host", () => {
     };
     let lastGroupedItems;
     const complete = async (text, session, cursor = text.length, force = false) => {
+      lang.updateSessionData({ search: ["package:stats", "package:utils", "package:base"], ...session });
       const input = snapshot(text, cursor);
       let items;
       await lang.handleAutocomplete({ input, force, getCurrentInput: () => input,
-        getWorkspaceData: () => session, applyCompletion() {},
+        applyCompletion() {},
         onInlineEntries: result => { items = result; } });
-      assert.ok(Array.isArray(items), `completion results for ${text}`);
+      // Live bracket results can arrive before installed method symbols.
+      await waitFor(() => Array.isArray(items) && (!text.startsWith('test[, .') ||
+        items.some(item => item.insertText === '.N')), `completion results for ${text}`);
       lastGroupedItems = items;
       return items.filter(item => "insertText" in item);
     };
@@ -268,16 +277,16 @@ suite("Completion in the VS Code extension host", () => {
       const arithmetic = await complete('stats::cor(method = x + pea');
       assert.ok(arithmetic.every(item => !item.detail?.startsWith('value for ')));
       for (const text of ['with(data = df, ', 'subset(x = df, ', 'transform(`_data` = df, ']) {
-        const items = await complete(text, { globalenv: { df: { names: ['alpha'] } } });
+        const items = await complete(text, { globalenv: { df: { type: 'list', class: ['data.frame'] } } });
         assert.ok(items.some(item => item.insertText === 'alpha'), text);
       }
       const indexText = 'lst <- list(alpha = 10, beta = 20)\nindex <- "beta"\nlst[[ind]]';
       const indexItems = await complete(indexText, { globalenv: {
-        lst: { names: ['alpha', 'beta'] }, index: { type: 'character' },
+        lst: { type: 'list' }, index: { type: 'character' },
       } }, indexText.length - 2);
       assert.deepEqual(indexItems.map(item => item.insertText), ['index']);
       const indexSession = { globalenv: {
-        lst: { names: ['alpha', 'beta'] }, index: { type: 'character' },
+        lst: { type: 'list' }, index: { type: 'character' },
         unrelated_function: { type: 'closure' },
       } };
       const emptyIndex = await complete('lst[[', indexSession);
@@ -414,7 +423,7 @@ suite("Completion in the VS Code extension host", () => {
       try {
         const panel = new InlineCompletion(screen._core.unicodeService);
         const session = { search: ['package:data.table', 'package:stats', 'package:base'], globalenv: {
-          test: { class: ['data.table', 'data.frame'], names: ['col.name'] },
+          test: { type: 'list', class: ['data.table', 'data.frame'] },
         } };
         lang.updateSessionData(session);
         const broad = await complete('test[, .', session);
@@ -472,12 +481,16 @@ suite("Subscript completion in the VS Code extension host", () => {
       // These legacy cases deliberately exercise the opt-in source analyzer.
       getStaticAnalysisEnabled: () => true,
       requestRuntimeFunctionSource: staticFixtureBinding,
-      requestRuntimeMemberCompletions: async expression => { inspectedReceivers.push(expression); return undefined; },
+      requestRuntimeMemberCompletions: async expression => {
+        inspectedReceivers.push(expression);
+        return { status: 'available', names: ['zebra', 'alpha'],
+          bracketKind: expression === 'DT' ? 'data.table' : 'data.frame' };
+      },
     });
-    const session = { search: [], loaded_namespaces: [], globalenv: {
-      DT: { type: 'list', class: ['data.table', 'data.frame'], names: ['zebra', 'alpha'] },
-      df: { type: 'list', class: ['data.frame'], names: ['zebra', 'alpha'] },
-    } };
+    lang.updateSessionData({ search: [], globalenv: {
+      DT: { type: 'list', class: ['data.table', 'data.frame'] },
+      df: { type: 'list', class: ['data.frame'] },
+    } });
     const complete = async text => {
       const lines = text.split('\n'), currentLine = lines.at(-1);
       const input = { text, currentLine, lines, cursorRow: lines.length - 1,
@@ -485,7 +498,7 @@ suite("Subscript completion in the VS Code extension host", () => {
       let items, publish;
       const ready = new Promise(resolve => { publish = resolve; });
       await lang.handleAutocomplete({ input, getCurrentInput: () => input,
-        getWorkspaceData: () => session, applyCompletion() {}, onInlineEntries: result => { items = result; publish(); } });
+        applyCompletion() {}, onInlineEntries: result => { items = result; publish(); } });
       await ready;
       assert.ok(Array.isArray(items));
       return items;
@@ -504,7 +517,7 @@ suite("Subscript completion in the VS Code extension host", () => {
       // language server enough information to infer S3 method arguments.
       const sourced = await complete('df <- data.frame(zebra = 1, alpha = 2)\nsubset(df, ');
       const groups = sourced.filter(item => !('insertText' in item)).map(item => item.label);
-      assert.ok(groups.includes('Fields'), 'cached columns remain available in the data mask');
+      assert.ok(groups.includes('Fields'), 'live columns remain available in the data mask');
       assert.ok(groups.includes('Arguments'), 'native S3 arguments remain available');
       assert.ok(groups.indexOf('Fields') < groups.indexOf('Arguments'));
       assert.ok(sourced.some(item => item.insertText === 'drop = '));

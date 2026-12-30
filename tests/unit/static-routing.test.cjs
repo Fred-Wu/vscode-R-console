@@ -39,7 +39,7 @@ test('the static provider contract types candidate provenance without native met
   ], { cwd: path.resolve(__dirname, '../..'), encoding: 'utf8' });
 });
 
-function harness({ staticAnalysis = true, inspected, lspItems, sessionData, storedSources, staticProvider, createQuickPick } = {}) {
+function harness({ staticAnalysis = true, inspected, lspItems, sessionData, runtimeWorkspace, storedSources, staticProvider, createQuickPick } = {}) {
   const logs = [], native = [], requests = [], sourceRequests = [], sourceTargets = [];
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
     vscode: { ...vscode, window: { createQuickPick, createOutputChannel: () => ({
@@ -63,6 +63,7 @@ function harness({ staticAnalysis = true, inspected, lspItems, sessionData, stor
         inspected ?? { status: "available", names: [] });
     },
   });
+  lang.runtimeWorkspace = runtimeWorkspace ?? sessionData;
   const provider = nativeProvider({ provideCompletionItems: async (doc, position, trigger, bracket, mode, sourceDefinition) => {
     requests.push({ text: doc.getText(), position, mode, sourceDefinition });
     return typeof lspItems === "function" ? lspItems(mode, sourceDefinition) : lspItems ?? {
@@ -83,7 +84,7 @@ function harness({ staticAnalysis = true, inspected, lspItems, sessionData, stor
     const input = snapshot(text, cursor);
     let entries;
     await lang.handleAutocomplete({ input, force, getCurrentInput: () => input,
-      getWorkspaceData: () => sessionData, applyCompletion() {},
+      applyCompletion() {},
       onInlineEntries: value => { entries = value; } });
     // A bracket request can publish staged native data asynchronously.
     await new Promise(resolve => setImmediate(resolve));
@@ -94,7 +95,7 @@ function harness({ staticAnalysis = true, inspected, lspItems, sessionData, stor
 
 test('explicit inline completion retains live symbols at blank expression positions in both analysis modes', async () => {
   for (const staticAnalysis of [false, true]) {
-    const h = harness({ staticAnalysis, sessionData: { globalenv: { my_value: { type: 'double' } } },
+    const h = harness({ staticAnalysis, runtimeWorkspace: { globalenv: { my_value: { type: 'double' } } },
       lspItems: { items: [] } });
     for (const marked of ['result <- │', '1 + │', 'result <- (│)', 'if (TRUE) │',
       'f <- function() { │}', 'first <- 1; │', 'first <- 1\nresult <- │']) {
@@ -1251,74 +1252,115 @@ test('transient provider metadata survives collection in ordinary symbols, calls
   }
 });
 
-test('late workspace metadata refreshes an open inline list and Quick Pick for the same input', async () => {
-  for (const picker of [false, true]) {
-    let hide;
-    const panel = { items: [], value: '', onDidChangeValue() {}, onDidAccept() {},
-      onDidHide(fn) { hide = fn; }, show() {}, hide() { hide?.(); }, dispose() {} };
-    const schemas = [];
-    const h = harness({
-      createQuickPick: () => panel,
-      inspected: (_, target) => ({ status: 'available', names: ['internal', 'size', 'override'],
-        dollarClass: target === 'dollar-class' ? {
-          packageName: 'catalog', version: '1.0', packagePath: '/lib/catalog', classes: ['collection'],
-        } : undefined }),
-      staticProvider: async request => {
-        schemas.push(request.runtimeSchema);
-        return { status: 'resolved', completion: { items: ['run', 'hidden', 'size', 'override'].map(label =>
-          ({ role: 'member', kind: 1, label, insertText: label + '()' })) } };
-      },
-    });
-    const input = snapshot('obj$');
-    const initial = { globalenv: {}, search: ['package:catalog'] };
-    h.lang.updateSessionData(initial);
-    const requestCompletion = () => h.lang.handleAutocomplete({ input, getCurrentInput: () => input,
-      getWorkspaceData: () => undefined, force: true, applyCompletion() {},
-      refreshInline: picker ? undefined : requestCompletion,
-      onInlineEntries: picker ? undefined : entries => { panel.items = entries; } });
-    const request = requestCompletion();
-    try {
-      await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(labels(panel.items).sort(), ['internal', 'override', 'size']);
-      const obj = { type: 'environment', class: 'collection', names: ['run', 'size', 'override'] };
-      h.lang.updateSessionData({ ...initial, globalenv: { obj } });
-      await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(labels(panel.items).sort(), ['override', 'run()', 'size']);
-      assert.deepEqual(schemas, [{ root: 'obj', kind: 'member', packageName: 'catalog',
-        version: '1.0', packagePath: '/lib/catalog', classes: ['collection'], names: ['run'], storedNames: ['size', 'override'] }]);
-      h.lang.updateSessionData({ ...initial, globalenv: { obj: { ...obj }, other: {} } });
-      assert.deepEqual(h.native, [['obj', '$'], ['obj', 'dollar-class']]);
-    } finally {
-      panel.hide();
-      await request;
-      h.lang.cancelCompletion();
-    }
-    h.lang.updateSessionData(initial);
-    assert.equal(h.native.length, 2, 'closed completions cannot restart after a new snapshot');
-  }
+test('static completion shares one console snapshot at a prompt and drops superseded replies', async () => {
+  const pending = [];
+  const h = harness({
+    inspected: (_, target) => target === 'workspace' ? new Promise(resolve => pending.push(resolve)) :
+      { status: 'available', names: ['size'], dollarClass: {
+        packageName: 'catalog', version: '1.0', packagePath: '/lib/catalog', classes: ['collection'],
+      } },
+    staticProvider: async request => {
+      assert.equal(request.runtimeSchema.root, 'obj');
+      return { status: 'resolved', completion: { items: [
+        { role: 'member', kind: 1, label: 'run', insertText: 'run()' },
+      ] } };
+    },
+  });
+  const current = { status: 'workspace', workspace: { search: ['package:catalog', 'package:base'],
+    globalenv: { obj: { type: 'environment', class: ['collection'] } } } };
+  h.lang.refreshWorkspace();
+  const first = h.complete('obj$');
+  assert.deepEqual(h.native, [['.GlobalEnv', 'workspace']]);
+  pending.shift()(current);
+  assert.ok(labels(await first).includes('run()'));
+  assert.deepEqual(labels(await h.complete('obj$ru')), ['run()']);
+  assert.deepEqual(h.native.slice(1), [['obj', 'dollar-class'], ['obj', 'dollar-class']]);
+  assert.deepEqual(h.lang.sessionState.attachedPackages, ['catalog', 'base']);
+  h.lang.refreshWorkspace();
+  pending.shift()({ status: 'unavailable' });
+  await h.lang.workspaceRequest;
+  assert.deepEqual(h.lang.sessionState.attachedPackages, ['catalog', 'base']);
+  assert.equal(h.lang.runtimeWorkspace, undefined);
+  h.lang.refreshWorkspace();
+  const obsolete = h.lang.workspaceRequest;
+  h.lang.updateRuntimeBusy(true);
+  h.lang.updateRuntimeBusy(false);
+  h.lang.refreshWorkspace();
+  pending.pop()({ status: 'workspace', workspace: { search: ['package:base'], globalenv: {} } });
+  await h.lang.workspaceRequest;
+  pending.pop()(current);
+  await obsolete;
+  assert.deepEqual(h.lang.sessionState.attachedPackages, ['base']);
+  assert.deepEqual(labels(await h.complete('obj$')), ['size']);
+  assert.deepEqual(h.native.at(-1), ['obj', '$']);
+  h.lang.updateRuntimeBusy(true);
+  assert.equal(h.lang.runtimeWorkspace, undefined);
+  assert.deepEqual(pending, []);
+});
+
+for (const staticAnalysis of [false, true]) test(`native workspace supplies globals and package order (static=${staticAnalysis})`, async () => {
+  const workspace = { search: ['package:catalog'], globalenv: {
+    current: { type: 'double', class: [] }, my_function: { type: 'closure', class: [] },
+  } };
+  const h = harness({ staticAnalysis, lspItems: { items: [] }, inspected: { status: 'workspace', workspace } });
+  h.lang.refreshWorkspace();
+  assert.deepEqual(labels(await h.complete('curre')), ['current']);
+  assert.deepEqual(labels(await h.complete('my_func')), ['my_function()']);
+  assert.deepEqual(h.lang.sessionState.attachedPackages, ['catalog']);
+  assert.deepEqual(h.native, [['.GlobalEnv', 'workspace']]);
 });
 
 test('unverified and nested receivers keep the ordinary live member route', async () => {
-  const sessionData = { globalenv: { obj: { type: 'environment', class: 'collection', names: 'run' } } };
   const mismatched = { packageName: 'catalog', version: '1.0', classes: ['other'] };
   for (const dollarClass of [undefined, mismatched]) {
-    const h = harness({ sessionData, inspected: { status: 'available', names: ['internal'], dollarClass } });
-    assert.deepEqual(labels(await h.complete('obj$')), ['run']);
+    const h = harness({ runtimeWorkspace: { globalenv: { obj: { type: 'environment', class: ['collection'] } } },
+      inspected: { status: 'available', names: ['internal'], dollarClass } });
+    assert.deepEqual(labels(await h.complete('obj$')), ['internal']);
     assert.deepEqual(labels(await h.complete('obj$child$')), ['internal']);
     assert.deepEqual(h.native, [['obj', 'dollar-class'], ['obj$child', '$']]);
     assert.deepEqual(h.requests, []);
   }
-  const disabled = harness({ sessionData, staticAnalysis: false });
+  const disabled = harness({ inspected: { status: 'available', names: ['run'] }, staticAnalysis: false });
   assert.deepEqual(labels(await disabled.complete('obj$')), ['run']);
   assert.deepEqual(disabled.native, [['obj', '$']]);
 });
 
+test('Tab offers stored fields while class methods are pending', { timeout: 3000 }, async () => {
+  let hide, finish, show;
+  const shown = new Promise(resolve => { show = resolve; });
+  const pending = new Promise(resolve => { finish = resolve; });
+  const picker = { value: '', items: [], onDidChangeValue() {}, onDidAccept() {},
+    onDidHide(fn) { hide = fn; }, hide() { hide(); }, dispose() {}, show };
+  const h = harness({
+    createQuickPick: () => picker,
+    runtimeWorkspace: { globalenv: { obj: { type: 'environment', class: ['collection'] } } },
+    inspected: { status: 'available', names: ['size'], dollarClass: {
+      packageName: 'catalog', version: '1.0', packagePath: '/lib/catalog', classes: ['collection'],
+    } },
+    staticProvider: () => pending,
+  });
+  const input = snapshot('obj$');
+  const completion = h.lang.handleAutocomplete({ input, getCurrentInput: () => input, applyCompletion() {} });
+  await shown;
+  try {
+    assert.deepEqual(labels(picker.items), ['size']);
+    finish({ status: 'resolved', completion: { items: [
+      { role: 'member', kind: 1, label: 'search', insertText: 'search()' },
+    ] } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(labels(picker.items).sort(), ['search()', 'size']);
+  } finally {
+    picker.hide();
+    await completion;
+  }
+});
+
 test('class-only snapshots add verified methods without replacing live storage', async () => {
   const dollarClass = { packageName: 'catalog', version: '1.0', packagePath: '/lib/catalog', classes: ['collection'] };
-  const sessionData = { revision: 1, search: ['package:catalog'], globalenv: {} };
+  const runtimeWorkspace = { search: ['package:catalog'], globalenv: {} };
   const inspected = { status: 'available', names: ['size'], dollarClass };
   const schemas = [];
-  const h = harness({ sessionData, inspected, staticProvider: async request => {
+  const h = harness({ runtimeWorkspace, inspected, staticProvider: async request => {
     schemas.push(request.runtimeSchema);
     return { status: 'resolved', completion: { items: [
       { role: 'member', kind: 1, label: 'search', insertText: 'search()' },
@@ -1326,65 +1368,18 @@ test('class-only snapshots add verified methods without replacing live storage',
       { role: 'member', kind: 4, label: 'unverified', insertText: 'unverified' },
     ] } };
   } });
-  for (const obj of [{ type: 'environment', class: 'collection' },
-    { type: 'list', class: 'collection', names: 'size' }]) {
-    sessionData.globalenv.obj = obj;
+  for (const type of ['environment', 'list']) {
+    runtimeWorkspace.globalenv.obj = { type, class: ['collection'] };
     assert.deepEqual(labels(await h.complete('obj$')).sort(), ['search()', 'size']);
     assert.deepEqual(schemas.at(-1), { ...dollarClass, kind: 'member', root: 'obj', storedNames: ['size'] });
     assert.deepEqual(labels(await h.complete('obj$sea')), ['search()']);
   }
-  sessionData.globalenv.obj = { type: 'environment', class: 'collection' };
+  runtimeWorkspace.globalenv.obj = { type: 'environment', class: ['collection'] };
   inspected.names = [];
   assert.deepEqual(labels(await h.complete('obj$')), ['search()', 'size()']);
-  sessionData.globalenv.obj = { type: 'list', class: 'collection', names: [] };
+  runtimeWorkspace.globalenv.obj = { type: 'list', class: ['collection'] };
   assert.deepEqual(labels(await h.complete('obj$sea')), ['search()']);
   inspected.dollarClass = undefined;
   assert.deepEqual(labels(await h.complete('obj$')), []);
   assert.equal(schemas.length, 6);
-});
-
-test('inline schema refresh uses the current keyboard edit and panel token after local filtering', async t => {
-  const { createTerminal } = require('../helpers/inline-terminal.cjs');
-  const { terminal } = createTerminal(t, 80, 24, 'tab', { 'completion.staticAnalysis': true });
-  const h = harness({
-    inspected: (_, target) => ({ status: 'available', names: ['internal', 'size'],
-      dollarClass: target === 'dollar-class' ? {
-        packageName: 'catalog', version: '1.0', packagePath: '/lib/catalog', classes: ['collection'],
-      } : undefined }),
-    staticProvider: async () => ({ status: 'resolved', completion: {
-      items: [{ role: 'member', kind: 1, label: 'search', insertText: 'search()' }],
-    } }),
-  });
-  terminal.lang = h.lang;
-  h.lang.updateSessionData({ globalenv: {}, search: ['package:catalog'] });
-  terminal.inputState.insertText('obj$');
-  terminal.requestInlineCompletion(true);
-  await new Promise(resolve => setImmediate(resolve));
-  terminal.applyKeyAction({ type: 'text', text: 's' });
-  assert.deepEqual(labels(terminal.inlineCompletion.items), ['size']);
-  assert.equal(terminal.inlineCompletionTimer, undefined);
-  const obj = { type: 'environment', class: 'collection', names: ['size', 'search'] };
-  h.lang.updateSessionData({ globalenv: { obj }, search: ['package:catalog'] });
-  await new Promise(resolve => setImmediate(resolve));
-  const results = terminal.inlineCompletion.items;
-  assert.deepEqual(labels(results).sort(), ['search()', 'size']);
-  assert.equal(results.find(item => item.insertText === 'search()').snapshotInput, 'obj$s');
-});
-
-test('a closed Tab-only member request cannot reopen for a different input', async t => {
-  const { createTerminal } = require('../helpers/inline-terminal.cjs');
-  const { terminal } = createTerminal(t, 80, 24, 'tab', { 'completion.staticAnalysis': true });
-  const h = harness({ inspected: name => ({ status: 'available', names: name === 'other' ? ['new'] : [] }) });
-  terminal.lang = h.lang;
-  h.lang.updateSessionData({ search: [], globalenv: {} });
-  terminal.inputState.insertText('obj$');
-  terminal.requestInlineCompletion(true);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(terminal.inlineCompletion.visible, false);
-  terminal.applyKeyAction({ type: 'text', text: 'unused; other$' });
-  const obj = { type: 'environment', class: 'collection', names: ['size', 'search'] };
-  h.lang.updateSessionData({ search: [], globalenv: { obj } });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(terminal.inlineCompletion.visible, false);
-  assert.deepEqual(h.native, [['obj', '$']]);
 });

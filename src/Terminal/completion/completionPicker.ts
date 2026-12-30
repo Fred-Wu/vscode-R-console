@@ -11,7 +11,7 @@ import type { InputSnapshot } from "../rTerminal/lang";
 
 /** Quick Pick presentation and preview lifecycle, independent of LSP processes. */
 export async function pickCompletion({
-  context, latestInput, initialEntries, stagedEntries, delayedEntries, force, isCurrent, collect, signal, cancelPending, watchMember,
+  context, latestInput, initialEntries, stagedEntries, delayedEntries, force, isCurrent, collect, signal, cancelPending,
 }: {
   context: CompletionContext;
   latestInput: InputSnapshot;
@@ -21,7 +21,6 @@ export async function pickCompletion({
   force: boolean;
   signal?: AbortSignal;
   cancelPending?: () => void;
-  watchMember?: (refresh: () => void) => void;
   isCurrent: () => boolean;
   collect: (context: CompletionContext, text: string, lines: string[], cursorCol: number,
     onStagedEntries: (entries: CompletionEntries) => void) => Promise<CompletionEntries | undefined>;
@@ -146,7 +145,6 @@ export async function pickCompletion({
         const wasRefined = refinedPrefix !== undefined;
         if (wasRefined) cancelPending?.();
         refinedPrefix = undefined;
-        // Clearing a local filter keeps the pending snapshot refresh alive.
         const currentRequest = wasRefined ? ++request : request;
         sourceEntries = baselineEntries;
         sourceIncomplete = baselineIncomplete || !baselineReady;
@@ -167,15 +165,6 @@ export async function pickCompletion({
         await requestRefinedEntries(value, currentRequest);
       }
     };
-    watchMember?.(() => {
-      if (!active || !isCurrent()) return;
-      baselineEntries = sourceEntries = [];
-      baselineIncomplete = sourceIncomplete = true;
-      pick.activeItems = [];
-      pick.items = [];
-      refinedPrefix = undefined;
-      void requestBaseline(++request).catch(() => undefined);
-    });
     pick.onDidChangeValue(value => void changeValue(value).catch(() => undefined));
     const requestRefinedEntries = async (
       value: string,

@@ -2,9 +2,6 @@ import * as vscode from "vscode";
 import * as path from "path";
 import type { RuntimeHost } from "../../../Terminal/rTerminal/runtime";
 import { BaseVscodeRSessionIntegration } from "../integration";
-import type {
-  WorkspaceData,
-} from "../types";
 import { SessProxy } from "./sessProxy";
 import { PipeSecuritySelection, type PipeMember } from "../../sessions/windowsHelper";
 import { SessionFailure, sessionFailure, captureNativeHostRetry, retryNativeHost } from "../../sessions/sessionFailure";
@@ -480,10 +477,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.flushActivation();
   }
 
-  override getCachedWorkspaceData(): WorkspaceData | undefined {
-    return this.proxy?.getWorkspaceData();
-  }
-
   override filterRuntimeOutput(text: string): string {
     let filtered = text.replace(SESS_ASYNC_PROMPT_PATTERN, "$1\r\n");
     if (this.reconnectPending || this.reconnectNoiseUntil > Date.now()) {
@@ -517,7 +510,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     this.setTerminal(undefined);
     this.connectionEvents?.dispose();
     this.connectionEvents = undefined;
-    this.proxy?.setWorkspaceDataListener(undefined);
     this.proxy?.setConnectionListener(undefined);
   }
 
@@ -548,7 +540,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
   }
 
   private bindProxyListeners(proxy: SessProxy): void {
-    proxy.setWorkspaceDataListener((data) => this.handleWorkspaceData(data));
     proxy.setConnectionListener((state) => {
       if (this.proxy !== proxy || this.disposed || this.host.attachment?.closing) { return; }
       if (state === "attached") {
@@ -688,12 +679,6 @@ export class SessVscodeRIntegration extends BaseVscodeRSessionIntegration {
     }
     await this.connectionRefresh;
     return this.connection;
-  }
-
-  private handleWorkspaceData(data: WorkspaceData): void {
-    this.host.onSessionDataChanged(data);
-    // Workspace data can precede acceptance of the attach handshake.
-    this.flushActivation();
   }
 
   private canSubmitHiddenCommand(): boolean {

@@ -206,13 +206,13 @@ test("completion supplement failures never deliver unvalidated native candidates
 
 test("accepting a column completion inserts R source that selects the original field", async () => {
   const names = ["total\rUSD", "total\\rUSD", "total\nUSD", "total\tUSD", "total\u0085USD", "total'\"\x7f`USD"];
-  const workspace = { globalenv: { sales: { names, type: "list" } } };
   const cases = [];
   for (const marked of ['sales[["tot│"]]', "sales[['tot│']]", 'sales[[tot│]]', 'sales$tot│']) {
     const cursor = marked.indexOf('│');
     const text = marked.replace('│', '');
     const context = completion.getCompletionContext(text, cursor);
-    const entries = await completion.collectCompletionEntries(context, undefined, undefined, workspace, [], []);
+    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
+      undefined, [], [], undefined, async () => ({ status: "available", names }));
     for (const [index, name] of names.entries()) {
       const entry = entries.find(entry => entry.label === name);
       assert.ok(entry, marked);
@@ -284,11 +284,6 @@ test("typing and accepting package functions opens real argument suggestions wit
     const { terminal, screen } = createTerminal(t);
     delete terminal.applyCompletion;
     terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
-    const handle = terminal.lang.handleAutocomplete.bind(terminal.lang);
-    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], loaded_namespaces: [], globalenv: {
-      df: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.frame'], type: 'list' },
-      dt: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.table', 'data.frame'], type: 'list' },
-    } }) });
     const choices = () => terminal.inlineCompletion.items.filter(item => "insertText" in item);
     for (const text of typed) terminal.applyKeyAction({ type: "text", text });
     await waitFor(() => terminal.inlineCompletion.visible, `automatic popup after ${typed}`);
@@ -395,12 +390,16 @@ test("typing and accepting package functions opens real argument suggestions wit
     client.updateInput("");
     const { terminal } = createTerminal(t);
     delete terminal.applyCompletion;
-    terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
-    const handle = terminal.lang.handleAutocomplete.bind(terminal.lang);
-    terminal.lang.handleAutocomplete = request => handle({ ...request, getWorkspaceData: () => ({ search: [], loaded_namespaces: [], globalenv: {
-      df: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.frame'], type: 'list' },
-      dt: { names: ['zebra', 'alpha', 'beta', 'a b'], class: ['data.table', 'data.frame'], type: 'list' },
-    } }) });
+    terminal.lang = new RTermLang({ extensionPath: "", rPath: "", env: {},
+      requestRuntimeMemberCompletions: async object => ({
+        status: "available", names: ['zebra', 'alpha', 'beta', 'a b'],
+        bracketKind: object === "dt" ? "data.table" : "data.frame",
+      }),
+    });
+    terminal.lang.updateSessionData({ search: ["package:stats", "package:utils", "package:base"], globalenv: {
+      df: { class: ['data.frame'], type: 'list' },
+      dt: { class: ['data.table', 'data.frame'], type: 'list' },
+    } });
     const cursor = marked.indexOf("│");
     terminal.inputState.insertText(marked.replace("│", ""));
     terminal.inputState.cursorPosition = cursor;
@@ -806,8 +805,6 @@ test("accepting a console-defined function opens its live arguments and values",
     assert.deepEqual(displayed.map(item => item.label), expected, text);
     if (expected.includes('my_function')) assert.equal(displayed[0].source, 'session');
   }
-  const handleAutocomplete = lang.handleAutocomplete.bind(lang);
-  lang.handleAutocomplete = request => handleAutocomplete({ ...request, getWorkspaceData: () => session });
   const { terminal } = require("./helpers/inline-terminal.cjs").createTerminal(t);
   delete terminal.applyCompletion;
   terminal.lang = lang;
@@ -1365,7 +1362,7 @@ test("subscript options and adjacent nested closers preserve native R indexing",
     const text = marked.replace('│', ''), cursor = marked.indexOf('│');
     const context = completion.getCompletionContext(text, cursor);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      { globalenv: { df: { names: ['alpha', 'beta'], class: ['data.frame'], type: 'list' } } }, []);
+      undefined, [], [], undefined, async () => ({ status: 'available', names: ['alpha', 'beta'], bracketKind: 'data.frame' }));
     assert.deepEqual(entries.filter(item => item.kind === 4).map(item => item.label), expected, marked);
     if (!expected.length) continue;
     const selected = entries.find(item => item.label === expected[0]);
@@ -1965,7 +1962,7 @@ test("unquoted list indices prioritize matching index variables", { timeout: 900
   const text = 'lst <- list(alpha = 10, beta = 20)\nindex <- "beta"\nlst[[ind]]';
   const line = text.split('\n').at(-1), col = line.indexOf(']]');
   const context = completion.getCompletionContext(line, col, text.slice(0, -2), ']]');
-  const session = { globalenv: { lst: { names: ['alpha', 'beta'] }, index: { type: 'character' } } };
+  const session = { globalenv: { lst: { type: 'list' }, index: { type: 'character' } } };
   const entries = await collectStaticEntries(client, context,
     { getText: () => text, uri: client.inputDocument.uri }, { line: 2, character: col }, session,
     text.split('\n').slice(0, 2), []);
@@ -2002,16 +1999,18 @@ test("completion sources stay inside every R cursor context", { timeout: 90000 }
   const { client } = require('./helpers/console-lsp.cjs').createConsoleLsp(t);
   const session = { globalenv: {
     global_function: { type: 'closure' }, global_value: { type: 'double' },
-    df: { class: ['data.frame'], names: ['zebra', 'alpha', 'beta'] },
-    object: { names: ['alpha', 'beta'] }, slot_object: { slots: ['slot_alpha', 'slot_beta'] },
+    df: { type: 'list', class: ['data.frame'] },
+    object: { type: 'list' }, slot_object: { type: 'S4' },
   } };
+  const fields = { df: ['zebra', 'alpha', 'beta'], object: ['alpha', 'beta'], slot_object: ['slot_alpha', 'slot_beta'] };
   const collect = async marked => {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const before = text.slice(0, cursor), lines = text.split('\n');
     const row = before.split('\n').length - 1, col = before.split('\n').at(-1).length;
     const context = completion.getCompletionContext(lines[row], col, before, text.slice(cursor));
     return collectStaticEntries(client, context, { getText: () => text, uri: client.inputDocument.uri },
-      { line: row, character: col }, session, lines.slice(0, row), ['global_history']);
+      { line: row, character: col }, session, lines.slice(0, row), ['global_history'],
+      async receiver => fields[receiver] && ({ status: 'available', names: fields[receiver] }));
   };
   const labels = entries => entries.map(item => item.label);
   for (const [marked, expected] of [
@@ -2098,12 +2097,11 @@ test("variadic completion retains dots after supplied arguments without leaking 
   }
 });
 
-test("workspace subscript columns respect receiver class and dimensions without sess expressions", async () => {
-  const workspace = { globalenv: {
-    DT: { class: ['data.table', 'data.frame'], names: ['alpha', 'beta'], type: 'list' },
-    df: { class: ['data.frame'], names: ['alpha', 'beta'], type: 'list' },
-    lst: { names: ['alpha', 'beta'], type: 'list' },
-  } };
+test("live subscript columns respect receiver class and dimensions", async () => {
+  const inspect = async receiver => ['DT', 'df', 'lst'].includes(receiver) && ({
+    status: 'available', names: ['alpha', 'beta'],
+    bracketKind: receiver === 'DT' ? 'data.table' : receiver === 'df' ? 'data.frame' : undefined,
+  });
   for (const [marked, expected] of [
     ['DT[, │]', ['alpha', 'beta']], ['df[, │]', ['"alpha"', '"beta"']],
     ['lst[[│]]', ['"alpha"', '"beta"']], ['df[│, ]', []], ['DT[, by = │]', ['alpha', 'beta']],
@@ -2111,7 +2109,7 @@ test("workspace subscript columns respect receiver class and dimensions without 
   ]) {
     const cursor = marked.indexOf('│'), text = marked.replace('│', '');
     const entries = await completion.collectCompletionEntries(completion.getCompletionContext(text, cursor),
-      undefined, undefined, workspace, []);
+      undefined, undefined, undefined, [], [], undefined, inspect);
     assert.deepEqual(entries.filter(item => item.kind === 4).map(item => item.insertText), expected, marked);
   }
 });
@@ -2119,9 +2117,9 @@ test("workspace subscript columns respect receiver class and dimensions without 
 test("safe runtime bracket completion retains installed method arguments and specials without attaching data.table", { timeout: 90000 }, async t => {
   const { client, instances } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, { staticAnalysis: false });
   const workspace = { globalenv: {
-    test: { type: "list", class: ["data.table", "data.frame"], names: ["xtest"] },
-    df: { type: "list", class: "data.frame", names: "xtest" },
-    custom: { type: "list", class: ["custom", "data.table"], names: ["xtest"] },
+    test: { type: "list", class: ["data.table", "data.frame"] },
+    df: { type: "list", class: ["data.frame"] },
+    custom: { type: "list", class: ["custom", "data.table"] },
   } };
   client.options.getCachedWorkspaceData = () => workspace;
   await client.syncSessionState({ attachedPackages: ["stats", "base"] });

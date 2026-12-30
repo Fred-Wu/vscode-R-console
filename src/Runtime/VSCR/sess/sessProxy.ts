@@ -4,23 +4,12 @@ import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
 import * as os from "os";
-import type {
-  WorkspaceData,
-} from "../types";
-
-type PendingRequest = {
-  resolve: (value: unknown | undefined) => void;
-  timeout: NodeJS.Timeout;
-};
-
 type SessProxyOptions = {
   upstreamPipePath: string;
   runtimeHostPath?: string;
   security?: PipeMember;
 };
 
-const REQUEST_TIMEOUT_MS = 2000;
-const R_SOCKET_WAIT_TIMEOUT_MS = 1200;
 const MAX_SESS_LINE_BYTES = 16 * 1024 * 1024;
 // Bound resources held by clients that have not sent an attach message.
 // These guards do not apply to established session traffic or R execution.
@@ -45,12 +34,7 @@ export class SessProxy {
   private pendingRSockets = new Set<net.Socket>();
   private rBuffer = "";
   private upstreamBuffer = "";
-  private pendingRequests = new Map<string, PendingRequest>();
-  private forwardedRequests = new Map<string, string>();
-  private rSocketWaiters: Array<(socket: net.Socket | undefined) => void> = [];
-  private workspaceData: WorkspaceData | undefined;
   private sessionId: string | undefined;
-  private onWorkspaceData: ((data: WorkspaceData) => void) | undefined;
   private onConnectionChange: ((state: "attached" | "disconnected") => void) | undefined;
 
   constructor(private readonly options: SessProxyOptions) {}
@@ -100,13 +84,6 @@ export class SessProxy {
   }
 
   dispose(): void {
-    for (const pending of this.pendingRequests.values()) {
-      clearTimeout(pending.timeout);
-      pending.resolve(undefined);
-    }
-    this.pendingRequests.clear();
-    this.forwardedRequests.clear();
-    this.resolveRSocketWaiters(undefined);
     for (const socket of this.pendingRSockets) socket.destroy();
     this.pendingRSockets.clear();
     this.rSocket?.destroy();
@@ -115,7 +92,6 @@ export class SessProxy {
     this.upstreamSocket = undefined;
     this.rBuffer = "";
     this.upstreamBuffer = "";
-    this.workspaceData = undefined;
     this.sessionId = undefined;
 
     const server = this.server;
@@ -131,31 +107,6 @@ export class SessProxy {
     const directory = this.socketDirectory;
     this.socketDirectory = undefined;
     if (directory) void fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
-  }
-
-  async requestWorkspace(): Promise<WorkspaceData | undefined> {
-    const socket = this.rSocket;
-    const result = await this.request("workspace", {});
-    if (!isWorkspaceData(result)) {
-      return this.workspaceData;
-    }
-    // Do not restore data from a previous R socket after it disconnects.
-    if (socket && (this.rSocket !== socket || socket.destroyed)) {
-      return this.workspaceData;
-    }
-    this.setWorkspaceData(result);
-    return result;
-  }
-
-  getWorkspaceData(): WorkspaceData | undefined {
-    return this.workspaceData;
-  }
-
-  setWorkspaceDataListener(listener: ((data: WorkspaceData) => void) | undefined): void {
-    this.onWorkspaceData = listener;
-    if (listener && this.workspaceData) {
-      listener(this.workspaceData);
-    }
   }
 
   setConnectionListener(listener: ((state: "attached" | "disconnected") => void) | undefined): void {
@@ -250,11 +201,8 @@ export class SessProxy {
   private attachRSocket(socket: net.Socket, initialData: string): void {
     this.rSocket?.destroy();
     this.upstreamSocket?.destroy();
-    this.resolvePendingRequests();
-    this.forwardedRequests.clear();
     // A new attach can replace an old R socket during sess recovery.
     this.sessionId = undefined;
-    this.workspaceData = undefined;
     this.rSocket = socket;
     const upstream = net.createConnection({ path: this.options.upstreamPipePath });
     this.upstreamSocket = upstream;
@@ -263,7 +211,6 @@ export class SessProxy {
     upstream.setEncoding("utf8");
     this.rBuffer = "";
     this.upstreamBuffer = "";
-    this.resolveRSocketWaiters(socket);
 
     socket.on("data", (chunk) => {
       if (this.rSocket !== socket) {
@@ -284,7 +231,7 @@ export class SessProxy {
       this.upstreamBuffer = this.forwardLines(
         this.upstreamBuffer,
         chunk,
-        (line) => this.handleUpstreamLine(line),
+        undefined,
         socket,
         upstream
       );
@@ -296,7 +243,7 @@ export class SessProxy {
     });
     socket.on("drain", () => {
       if (this.rSocket !== socket || socket.destroyed || upstream.destroyed) return;
-      this.upstreamBuffer = this.forwardLines(this.upstreamBuffer, "", (line) => this.handleUpstreamLine(line), socket, upstream);
+      this.upstreamBuffer = this.forwardLines(this.upstreamBuffer, "", undefined, socket, upstream);
       if (!socket.writableNeedDrain && !socket.destroyed) upstream.resume();
     });
 
@@ -312,11 +259,7 @@ export class SessProxy {
       upstream.destroy();
       const wasAttached = Boolean(this.sessionId);
       this.sessionId = undefined;
-      this.workspaceData = undefined;
       if (wasAttached) { this.onConnectionChange?.("disconnected"); }
-      this.forwardedRequests.clear();
-      this.resolveRSocketWaiters(undefined);
-      this.resolvePendingRequests();
     };
     socket.on("close", close);
     socket.on("error", close);
@@ -328,7 +271,7 @@ export class SessProxy {
   private forwardLines(
     buffer: string,
     chunk: string | Buffer,
-    handleLine: (line: string) => boolean,
+    handleLine: ((line: string) => boolean) | undefined,
     target: net.Socket | undefined,
     source?: net.Socket
   ): string {
@@ -355,7 +298,7 @@ export class SessProxy {
       if (!line) {
         continue;
       }
-      if (handleLine(line)) {
+      if (!handleLine || handleLine(line)) {
         if (!this.writeToSocket(target, `${line}\n`, source)) return "";
       }
     }
@@ -380,26 +323,6 @@ export class SessProxy {
       return true;
     }
 
-    const id = getMessageId(message);
-    if (id && !message.method) {
-      const pending = this.pendingRequests.get(id);
-      if (pending) {
-        this.pendingRequests.delete(id);
-        clearTimeout(pending.timeout);
-        pending.resolve(message.error ? undefined : message.result);
-        return false;
-      }
-
-      const forwardedMethod = this.forwardedRequests.get(id);
-      if (forwardedMethod) {
-        this.forwardedRequests.delete(id);
-        if (forwardedMethod === "workspace" && isWorkspaceData(message.result)) {
-          this.setWorkspaceData(message.result);
-        }
-      }
-      return true;
-    }
-
     if (message.method === "attach") {
       const params = message.params;
       if (params && typeof params === "object" && !Array.isArray(params)) {
@@ -409,89 +332,8 @@ export class SessProxy {
           this.onConnectionChange?.("attached");
         }
       }
-      void this.requestWorkspace();
-    } else if (message.method === "workspace_updated") {
-      void this.requestWorkspace();
     }
     return true;
-  }
-
-  private handleUpstreamLine(line: string): boolean {
-    const message = parseJsonObject(line);
-    const id = message ? getMessageId(message) : undefined;
-    if (id && typeof message?.method === "string") {
-      this.forwardedRequests.set(id, message.method);
-    }
-    return true;
-  }
-
-  private async request(
-    method: string,
-    params: Record<string, unknown>
-  ): Promise<unknown | undefined> {
-    const socket = await this.waitForRSocket();
-    // Optional workspace/completion probes must not bypass stream backpressure
-    // or accumulate requests that will time out before they can be sent.
-    if (!socket || socket.destroyed || socket.writableNeedDrain) {
-      return undefined;
-    }
-
-    return new Promise((resolve) => {
-      const id = `r-console-${randomUUID()}`;
-      const timeout = setTimeout(() => {
-        const pending = this.pendingRequests.get(id);
-        if (!pending) {
-          return;
-        }
-        this.pendingRequests.delete(id);
-        pending.resolve(undefined);
-      }, REQUEST_TIMEOUT_MS);
-      this.pendingRequests.set(id, { resolve, timeout });
-      if (!this.writeToSocket(socket, `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)) {
-        this.pendingRequests.delete(id);
-        clearTimeout(timeout);
-        resolve(undefined);
-      }
-    });
-  }
-
-  private waitForRSocket(): Promise<net.Socket | undefined> {
-    const socket = this.rSocket;
-    if (socket && !socket.destroyed) {
-      return Promise.resolve(socket);
-    }
-
-    return new Promise((resolve) => {
-      const done = (nextSocket: net.Socket | undefined): void => {
-        clearTimeout(timer);
-        resolve(nextSocket && !nextSocket.destroyed ? nextSocket : undefined);
-      };
-      const timer = setTimeout(() => {
-        this.rSocketWaiters = this.rSocketWaiters.filter((waiter) => waiter !== done);
-        resolve(undefined);
-      }, R_SOCKET_WAIT_TIMEOUT_MS);
-      this.rSocketWaiters.push(done);
-    });
-  }
-
-  private resolveRSocketWaiters(socket: net.Socket | undefined): void {
-    const waiters = this.rSocketWaiters.splice(0);
-    for (const waiter of waiters) {
-      waiter(socket);
-    }
-  }
-
-  private setWorkspaceData(data: WorkspaceData): void {
-    this.workspaceData = data;
-    this.onWorkspaceData?.(data);
-  }
-
-  private resolvePendingRequests(): void {
-    for (const pending of this.pendingRequests.values()) {
-      clearTimeout(pending.timeout);
-      pending.resolve(undefined);
-    }
-    this.pendingRequests.clear();
   }
 }
 
@@ -504,23 +346,4 @@ function parseJsonObject(line: string): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
-}
-
-function getMessageId(message: Record<string, unknown>): string | undefined {
-  const id = message.id;
-  return typeof id === "string" || typeof id === "number" ? String(id) : undefined;
-}
-
-function isWorkspaceData(value: unknown): value is WorkspaceData {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  const data = value as WorkspaceData;
-  return (
-    Array.isArray(data.search) &&
-    Array.isArray(data.loaded_namespaces) &&
-    !!data.globalenv &&
-    typeof data.globalenv === "object" &&
-    !Array.isArray(data.globalenv)
-  );
 }

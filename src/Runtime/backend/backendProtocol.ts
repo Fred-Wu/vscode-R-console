@@ -65,6 +65,7 @@ export type BackendCapability =
   | "member-inspection-search-path"
   | "member-inspection-package-owner"
   | "member-inspection-dollar-class"
+  | "member-inspection-workspace"
   | "function-source"
   | "function-source-value"
   | "function-arguments";
@@ -101,7 +102,16 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "dollar-class" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "function-binding";
+export type MemberInspectionTarget = "$" | "dollar-class" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "function-binding" | "workspace" | "columns";
+
+export type RuntimeBinding = { type: string; class: string[]; str?: string };
+
+export type RuntimeWorkspace = {
+  search: string[];
+  // Absent when enumeration exceeded the inspector's budget. An empty map
+  // is a successful inspection of an empty global environment.
+  globalenv?: Record<string, RuntimeBinding>;
+};
 
 export type DollarClass = {
   packageName: string;
@@ -114,6 +124,7 @@ export type DollarClass = {
 };
 
 export type MemberInspectionResult =
+  | { status: "workspace"; workspace: RuntimeWorkspace }
   | { status: "available"; names: string[]; dollarClass?: DollarClass; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
   | { status: "missing" }
   | { status: "not-callable" }
@@ -237,6 +248,7 @@ function isBackendCapability(value: string): value is BackendCapability {
     value === "member-inspection-search-path" ||
     value === "member-inspection-package-owner" ||
     value === "member-inspection-dollar-class" ||
+    value === "member-inspection-workspace" ||
     value === "function-source" ||
     value === "function-source-value" ||
     value === "function-arguments"
@@ -392,8 +404,32 @@ function parseControlFrame(
     case FrameKind.OutputFlush:
       return { type: "output-flush" };
     case FrameKind.MemberNamesResult: {
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 17) {
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 18) {
         throw new Error("invalid member inspection result");
+      }
+      if (payload[0] === 18) {
+        const { values: search, offset } = parseStringArray(payload, 2, true);
+        if (payload[1] > 1 || (!payload[1] && offset !== payload.length) ||
+            search.length > 128 || search.some(name => !/^package:[A-Za-z][A-Za-z0-9.]*$/.test(name))) {
+          throw new Error("invalid workspace search path");
+        }
+        const globalenv: NonNullable<RuntimeWorkspace["globalenv"]> = Object.create(null);
+        let pos = offset;
+        for (let count = 0; pos < payload.length; count++) {
+          const row = parseStringArray(payload, pos, true);
+          const [name, type, ...classes] = row.values;
+          const callable = type === "closure" || type === "builtin" || type === "special";
+          const signature = callable ? classes.shift() : undefined;
+          if (count >= 1000 || !name || !type || classes.length > 128 || Object.hasOwn(globalenv, name) ||
+              (callable && (signature === undefined || (signature && !signature.startsWith("function(")))) ||
+              row.values.some(value => value.includes("\0") || Buffer.byteLength(value) > 4096)) {
+            throw new Error("invalid workspace binding");
+          }
+          globalenv[name] = { type, class: classes, ...(signature ? { str: signature } : {}) };
+          pos = row.offset;
+        }
+        const workspace = payload[1] ? { search, globalenv } : { search };
+        return { type: "member-names-result", requestId, result: { status: "workspace", workspace } };
       }
       if (payload[0] === 15) {
         const packageName = payload.subarray(1).toString("utf8");
@@ -731,6 +767,9 @@ export function encodeShutdownFrame(): Buffer {
 }
 
 export function encodeMemberNamesRequestFrame(requestId: number, query: MemberInspectionQuery): Buffer {
+  if (query.target === "workspace" && (query.root !== ".GlobalEnv" || query.steps.length || query.utf8ByteEscapes)) {
+    throw new Error("invalid workspace inspection request");
+  }
   if (query.steps.length > 12 || (["source", "source-value", "binding", "function-binding", "dollar-class"].includes(query.target) && (query.steps.length !== 0 || query.utf8ByteEscapes)) || query.root.length === 0 ||
       Buffer.byteLength(query.root, "utf8") > 4096) {
     throw new Error("invalid member inspection request");
@@ -749,7 +788,7 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "function-binding": 8, "dollar-class": 9 };
+  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "function-binding": 8, "dollar-class": 9, workspace: 10, columns: 11 };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,

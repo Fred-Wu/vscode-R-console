@@ -20,7 +20,6 @@ import {
 } from "../../Runtime/backend/runtimeBackend";
 import {
   getVscodeRIntegration,
-  type WorkspaceData,
 } from "../../Runtime/VSCR";
 import type {
   VscodeRSessionIntegration,
@@ -67,6 +66,7 @@ export type Submission = {
   editCursor?: number;
   parsing?: {
     generation: number;
+    refreshWorkspace?: boolean;
     sourceOffset?: number;
     previous?: Promise<void>;
     done?: Promise<void>;
@@ -80,6 +80,14 @@ const pendingParseReadiness = new WeakMap<RuntimeHost, { promise: Promise<void>;
 
 function runtimeIsReady(host: RuntimeHost): boolean {
   return host.mode === "ready" && host.promptReady && host.activeSubmission === null;
+}
+
+function refreshPromptWorkspace(host: RuntimeHost): void {
+  if (!runtimeIsReady(host) || host.promptKind !== "main") return;
+  // Parsing may restore an incomplete tail without another prompt event.
+  const pending = latestParsing.get(host);
+  if (pending?.generation === host.submissionGeneration) pending.refreshWorkspace = true;
+  else host.lang.refreshWorkspace();
 }
 
 // One lazy waiter per console, shared by readiness and cancellation. No polling
@@ -166,7 +174,6 @@ export type RuntimeHost = {
   getDisplayPid(): number | undefined;
   getTerminalName(): string;
   notifyDisplayPidChanged(): void;
-  onSessionDataChanged(data: WorkspaceData | undefined): void;
 };
 
 export function getRuntimeTerminalName(host: Pick<RuntimeHost, "getDisplayPid">): string {
@@ -221,12 +228,6 @@ export function setRuntimeVscodeRSessionActive(
   terminal?: vscode.Terminal
 ): void {
   vscodeRIntegration(host).setActive(active, terminal);
-}
-
-export function getCachedRuntimeWorkspaceData(
-  host: RuntimeHost
-): WorkspaceData | undefined {
-  return vscodeRIntegration(host).getCachedWorkspaceData();
 }
 
 export function disposeRuntimeVscodeRIntegrationUi(host: RuntimeHost): void {
@@ -411,6 +412,7 @@ export function handleRuntimeControl(
     case "prompt":
       handleBackendPrompt(host, event.kind);
       if (event.kind === "main") {
+        refreshPromptWorkspace(host);
         vscodeRIntegration(host).handleMainPrompt();
       }
       return;
@@ -519,6 +521,7 @@ function applyRuntimeSessionState(
         host.pendingPromptToken = true;
       }
       if (event.wait.prompt === "main") {
+        refreshPromptWorkspace(host);
         vscodeRIntegration(host).handleMainPrompt();
       }
       wakeRuntimeParser(host);
@@ -1349,6 +1352,7 @@ export async function enqueueRuntimeSubmission(
     }
     slot.parsing?.finish?.();
     if (latestParsing.get(host) === slot.parsing) latestParsing.delete(host);
+    if (slot.parsing?.refreshWorkspace && generation === host.submissionGeneration) refreshPromptWorkspace(host);
     slot.parsing = undefined;
   }
   void host.lang.refreshCompletionContextDocument(host.inputState.text);

@@ -1,17 +1,17 @@
 import * as vscode from "vscode";
-import type { CompletionContext, CompletionEntry, WorkspaceData, GlobalEnvItem } from "../types";
-import { getFieldInsertText, bracketFieldMode } from "../presentation/candidates";
+import type { CompletionContext, CompletionEntry, RuntimeMemberCompletionRequester } from "../types";
+import type { RuntimeWorkspace, RuntimeBinding } from "../../../Runtime/backend/backendProtocol";
 import { backtickRName, quoteRNameIfNeeded } from "../context/rText";
-import { allowsSymbolCompletions } from "../policy";
+import { getFieldInsertText } from "../presentation/candidates";
 import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
-import { workspaceStrings } from "../../../Runtime/VSCR/workspaceMetadata";
+import { allowsSymbolCompletions } from "../policy";
 
-function isSessionFunction(item: GlobalEnvItem): boolean {
+function isSessionFunction(item: RuntimeBinding): boolean {
   return item.type === "closure" || item.type === "builtin" || item.type === "special" ||
     /^\s*function\s*\(/.test(item.str || "");
 }
 
-export function isSessionFunctionCall(context: CompletionContext, data: WorkspaceData | undefined): boolean {
+export function isSessionFunctionCall(context: CompletionContext, data: RuntimeWorkspace | undefined): boolean {
   if (context.functionOperator || !context.functionName) return false;
   const globals = data?.globalenv;
   if (!globals) return false;
@@ -23,32 +23,10 @@ export function isSessionFunctionCall(context: CompletionContext, data: Workspac
 
 export function getSessionCompletions(
   context: CompletionContext,
-  data: WorkspaceData | undefined
+  data: RuntimeWorkspace | undefined
 ): CompletionEntry[] {
   if (!data || !data.globalenv) {
     return [];
-  }
-
-  if (context.kind === "member" && context.objectName) {
-    const receiver = parseRuntimeMemberQuery(context.objectName);
-    // Workspace snapshots cannot establish R's current locale for byte escapes.
-    if (!receiver || receiver.utf8ByteEscapes || receiver.steps.length || !Object.hasOwn(data.globalenv, receiver.root)) {
-      return [];
-    }
-    const obj = data.globalenv[receiver.root];
-    if (!obj) {
-      return [];
-    }
-    const members = context.operator === "@"
-      ? workspaceStrings(obj.slots)
-      : workspaceStrings(obj.names);
-    return members.map((name) => ({
-      label: name,
-      insertText: getFieldInsertText(name, context),
-      kind: vscode.CompletionItemKind.Field,
-      detail: context.objectName,
-      source: "session",
-    }));
   }
 
   if (!allowsSymbolCompletions(context)) {
@@ -70,31 +48,25 @@ export function getSessionCompletions(
   });
 }
 
-export function getDataColumnCompletions(
+// Request only the object already selected by the console's data-scope parser.
+export async function getDataColumnCompletions(
   context: CompletionContext,
-  data: WorkspaceData | undefined
-): CompletionEntry[] {
-  if (!context.dataObjectName || !data?.globalenv) {
-    return [];
-  }
+  data: RuntimeWorkspace | undefined,
+  inspect: RuntimeMemberCompletionRequester | undefined
+): Promise<CompletionEntry[]> {
+  const object = context.dataObjectName;
+  if (!object || !inspect) return [];
+  const receiver = parseRuntimeMemberQuery(object);
+  if (!receiver || (data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root))) return [];
+  const result = await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
+  if (result?.status !== "available") return [];
 
-  const obj = data.globalenv[context.dataObjectName];
-  const classes = workspaceStrings(obj?.class);
-  const kind = classes?.length === 2 && classes[0] === "data.table" && classes[1] === "data.frame"
-    ? "data.table" : classes?.length === 1 && classes[0] === "data.frame" ? "data.frame" : undefined;
-  const mode = bracketFieldMode(context, kind);
-  if (mode === undefined) return [];
-  const bare = context.kind === "bracket" ? mode === "bare" : classes.includes("data.table");
-  const names = workspaceStrings(obj?.names);
-  if (names.length === 0) {
-    return [];
-  }
-
-  return names.map((name) => ({
+  const bare = data?.globalenv?.[object]?.class?.includes("data.table") ?? false;
+  return result.names.map((name) => ({
     label: name,
     insertText: getFieldInsertText(name, context, bare),
     kind: vscode.CompletionItemKind.Field,
-    detail: context.dataObjectName,
+    detail: object,
     source: "session" as const,
   }));
 }

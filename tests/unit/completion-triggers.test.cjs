@@ -208,7 +208,7 @@ test("bracket insertions distinguish ordinary indexing, data.table expressions a
     ["df[, '│']", ["data.table", "data.frame"], "a b"],
   ]) {
     const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
-      { globalenv: { df: { class: classes, names: ["a b"] } } }, []);
+      undefined, [], [], undefined, async () => ({ status: "available", names: ["a b"], bracketKind: classes[0] }));
     assert.equal(entries.find(item => item.label === "a b").insertText, expected, marked);
   }
 });
@@ -233,9 +233,9 @@ test("quoted completions replace the existing value through its closing quote", 
     const cursor = marked.indexOf("│");
     const entries = await completion.collectCompletionEntries(context, { getText: () => text },
       { line: text.slice(0, cursor).split("\n").length - 1, character: context.snapshotCursor },
-      { globalenv: { obj: { names: [label] } } }, [], [], {
+      undefined, [], [], {
         provideCompletionItems: async () => [{ label, insertText: `"${label}"`, kind: 11, detail: "value for method" }],
-      });
+      }, async () => ({ status: "available", names: [label] }));
     const selection = completion.toCompletionPick(entries.find(entry => entry.label === label), context);
     terminal.inputState.text = text;
     terminal.inputState.cursorPosition = cursor;

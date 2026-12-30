@@ -567,7 +567,6 @@ begins after a request is sent to a ready R session.
 | Detached backend output | 1,000,000 bytes or 4,096 frames | Retains a rolling backlog until a frontend connects. |
 | Session proxy admission | 8 pending clients; 3 seconds to send attach | Bounds incomplete attachments. Active sessions are replaced only after an attach message, independently of these resource guards. |
 | Session proxy messages | 16 MiB per JSON line | Bounds a complete message. Forwarding follows writable stream backpressure. |
-| Optional workspace requests | 1.2 seconds waiting for an R socket; 2 seconds for a response | Resolves unavailable workspace data when the request expires. |
 | Native parse query | 150 milliseconds after sending | Falls back to the local parser; submission readiness is checked before sending. |
 | Backend startup and reconnect | 5 seconds for the startup pipe; 3 connection attempts with per-operation timeouts | A 100 ms pause separates attempts. Persistent runtimes remain available after failure. The native host has a 60-second initial connection grace and unlimited persistent reconnect grace. |
 | Managed shutdown | 2-second detached socket inactivity timeout; up to 5 seconds waiting for process exit | Records remain available if authenticated shutdown or process-exit confirmation fails. |
@@ -580,8 +579,8 @@ file locking, and close waits coordinate storage and shutdown.
 
 ## 3. `vscode-R` Integration
 
-R Console uses vscode-R's public session APIs to attach its embedded R session
-and obtain workspace metadata. vscode-R manages
+R Console uses vscode-R's public session APIs to attach its embedded R session.
+vscode-R manages
 the shared session services, including plots, data viewers, help, and addins.
 
 Implementation files:
@@ -597,7 +596,7 @@ Implementation files:
 
 The terminal and shared runtime depend only on `VscodeRSessionIntegration`.
 `src/Runtime/VSCR/index.ts` is the factory boundary that selects the disabled
-or `sess` implementation. Session transport, startup, workspace metadata,
+or `sess` implementation. Session transport, startup,
 activation, reconnect, output filtering, and disposal stay inside the selected
 implementation directory. Live inspection belongs to the runtime backend;
 completion routing and source inference belong to the language-service layer.
@@ -650,9 +649,8 @@ are JSON-RPC 2.0 objects framed as newline-delimited JSON.
 
 The `SessProxy` is a transparent IPC proxy. The embedded R session connects to
 the console-owned proxy endpoint, and the proxy connects to vscode-R's endpoint.
-Raw newline-delimited JSON-RPC messages are forwarded in both directions. R
-Console observes workspace responses and can request a workspace snapshot outside
-the completion path. It never injects `completion` or `hover` requests while typing. It uses vscode-R's
+Raw newline-delimited JSON-RPC messages are forwarded in both directions.
+R Console tracks the session identifier from `attach` and uses vscode-R's
 public API for connection discovery, attachment preparation, terminal
 registration, connection references, and session activation.
 
@@ -684,8 +682,7 @@ On Unix the socket resides in a private directory with owner-only permissions.
 Forwarding follows Node's [stream backpressure contract](https://nodejs.org/api/stream.html#event-drain):
 after a write returns false, the proxy pauses the source and retains the
 unprocessed remainder of the current batch. On drain, it forwards that remainder
-before resuming reads. Optional local workspace requests resolve as
-unavailable while the destination is blocked. Each JSON line is limited to
+before resuming reads. Each JSON line is limited to
 16 MiB, and stream drain events govern forwarding to slow receivers.
 
 The proxy is scoped to the embedded backend runtime session and is indexed by
@@ -761,11 +758,7 @@ vscode-R prepares the `sess` bootstrap.
 ### 3.3 Session Metadata
 
 The `SessProxy` forwards the JSON-RPC session connection between R and vscode-R.
-It observes attachment, detachment and workspace updates, caches forwarded
-workspace responses, and requests a fresh workspace snapshot after attachment
-or a workspace-update notification. The snapshot contains the search path,
-loaded namespaces and global-environment summary. Disconnecting the R socket
-clears its cached identity and workspace state.
+It observes attachment and disconnection for session lifecycle management.
 
 After a window reload, the console obtains a new endpoint through vscode-R's
 public session API and reconnects at an empty main prompt. A console detached
@@ -773,10 +766,8 @@ within the same window reuses its proxy connection.
 
 ### 3.4 Metadata Consumers
 
-Cached workspace snapshots supply search-path synchronization, workspace symbols,
-column names and available function signatures. Console completion uses the
-native guarded inspector for stored members and formals; it does not issue `sess`
-`completion`, `hover` or `workspace_children` requests while typing.
+The console reads its workspace snapshot, stored members and function
+formals through the native inspector in both completion modes.
 
 vscode-R manages plot, data, help, browser, httpgd and addin session lifecycles.
 
@@ -830,20 +821,34 @@ captured local or namespace environments remain unavailable because the projecti
 cannot preserve their scope.
 
 Live inspection runs while R is idle and reads stored names and function formals.
-It supports safe member and literal-index chains, with published workspace schemas
-where appropriate. Active bindings, unforced user promises, custom extraction
+It supports safe member and literal-index chains. Data-mask calls such as
+`with(df, …)` and `subset(df, …)` read stored names on demand for the object
+selected by the console's existing data scope. For example, a completion in
+`with(DT[amount > 1], …)` requests the names of `DT` without running the filter.
+For S4 extensions of basic types, the inspector reads declared slots from
+the stored class definition. User-defined `.DollarNames()` methods stay
+unevaluated. Active bindings, unforced user promises, custom extraction
 methods and callback-bearing values stop inspection. The C error boundary catches
 R errors and interrupts before they can cross Rust frames. Function-formal queries
 read names without evaluating bodies or defaults. The resolver exposes no
 expression-evaluation operation.
 
-With static analysis enabled, the console uses the top-level class from
-`sess` and the live names returned by the host. The
-`member-inspection-dollar-class` capability identifies the registered
-package accessor and its installation. The adapter passes the matching
-class to `languageserver` for the current request. Its package index
-can supply virtual methods even when `sess` omits member names.
-Live fields take precedence. Older hosts retain ordinary live completion.
+The console requests a workspace snapshot through
+`member-inspection-workspace` at each idle main prompt, including reattachment.
+The host reads attached packages in search order and the names, storage types
+and explicit classes of top-level global bindings. For closures it also reads
+bounded formal syntax to preserve literal choices without evaluating defaults.
+Aliases of primitive functions use matching stored prototypes from base R.
+Active bindings and unforced promises contribute only their names.
+The console synchronizes the attached
+packages with `languageserver` and can complete global symbols with the vscode-R
+session watcher disabled. When reading globals exceeds the time budget,
+1,000 bindings or 1 MiB, the host sends the package order alone.
+
+With static analysis enabled, `member-inspection-dollar-class` verifies the current
+class, registered package accessor and installation. The adapter passes the
+matching class to `languageserver` for the current request. Its package index
+can supply virtual methods. Live fields take precedence.
 
 For method chains the host can supply the classes of immediate stored
 fields. For R6 methods bound to the instance it can supply formal names.
@@ -879,8 +884,8 @@ When a binding conflicts, the console requests inference once more with the
 conflicting names as unknown parameters in a temporary function scope. The
 provider can still infer independent fields and signatures. The console
 checks the new dependencies, excludes artificial scope suggestions and maps
-edits back to the original input. Cached workspace data supplies symbols,
-search paths, schemas and available signatures.
+edits back to the original input. The native snapshot supplies symbols,
+attached packages, classes and available signatures.
 
 Guarded reads share a per-request count, byte limit, cache and time budget.
 Only outstanding reads consume that budget. The provider deadline covers

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::Instant;
 
@@ -50,6 +50,9 @@ pub(crate) enum Target {
     // Check a computed receiver's root identity without traversing its value.
     Binding,
     FunctionBinding,
+    Workspace,
+    // Stored names for a data mask. Only the path to the object has accessors.
+    Columns,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +69,7 @@ pub(crate) enum Step {
 
 impl Target {
     fn accessor(self) -> &'static str {
-        match self { Self::Dollar | Self::DollarClass => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::FunctionBinding => "" }
+        match self { Self::Dollar | Self::DollarClass => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::FunctionBinding | Self::Workspace | Self::Columns => "" }
     }
 }
 
@@ -110,11 +113,14 @@ impl MemberQuery {
             7 if depth == 0 && bytes[0] & 0xc0 == 0x40 => Target::FunctionSourceValue,
             8 if depth == 0 && bytes[0] == 0x68 => Target::FunctionBinding,
             9 if depth == 0 && bytes[0] == 0x69 => Target::DollarClass,
+            10 if depth == 0 && bytes[0] & 0x80 == 0 => Target::Workspace,
+            11 => Target::Columns,
             _ => return None,
         };
         if depth > MAX_DEPTH { return None; }
         let mut at = 2;
         let root = read_name(bytes, &mut at)?;
+        if target == Target::Workspace && root != ".GlobalEnv" { return None; }
         let mut steps = Vec::with_capacity(depth);
         for _ in 0..depth {
             let kind = *bytes.get(at)?;
@@ -293,6 +299,8 @@ impl InspectorApi {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Inspection {
     Available(Members),
+    // Rows hold name, storage type, a signature for functions, then the class vector.
+    Workspace { search: Vec<String>, globals: Option<Vec<Vec<String>>> },
     NotCallable,
     PackageBinding(Option<String>),
     Opaque,
@@ -710,7 +718,7 @@ impl Native {
     }
 
     unsafe fn ordinary_dispatch(&self, value: Sexp, accessor: &str) -> Result<bool, Suppression> {
-        if (self.is_s4)(value) != 0 { return Ok(false); }
+        if accessor.is_empty() || (self.is_s4)(value) != 0 { return Ok(false); }
         if (self.is_object)(value) == 0 { return Ok(true); }
         let classes = self.classes(value)?;
         // Only the exact built-in storage layouts are eligible for direct
@@ -745,11 +753,8 @@ impl Native {
         if value.is_null() || value == self.unbound { None } else { Some(value) }
     }
 
-    // An attached package and its namespace share stored export bindings,
-    // including unforced lazy-load promises. Verify that identity before using
-    // installed metadata. An environment's display name alone proves nothing.
-    unsafe fn package_binding(&self, env: Sexp, name: &str, raw: Sexp) -> Result<Option<String>, Suppression> {
-        let (namespace, owner) = if env == self.base_env {
+    unsafe fn attached_namespace(&self, env: Sexp) -> Result<Option<(Sexp, String)>, Suppression> {
+        Ok(Some(if env == self.base_env {
             (self.base_namespace, "base".to_owned())
         } else {
             let label = (self.get_attrib)(env, self.symbol("name").ok_or(Suppression::InspectionLimit)?);
@@ -761,7 +766,14 @@ impl Native {
             let Some(namespace) = self.stored_binding(self.namespace_registry, package)? else { return Ok(None); };
             if (self.type_of)(namespace) != ENV { return Ok(None); }
             (namespace, package.to_owned())
-        };
+        }))
+    }
+
+    // An attached package and its namespace share stored export bindings,
+    // including unforced lazy-load promises. Verify that identity before using
+    // installed metadata. An environment's display name alone proves nothing.
+    unsafe fn package_binding(&self, env: Sexp, name: &str, raw: Sexp) -> Result<Option<String>, Suppression> {
+        let Some((namespace, owner)) = self.attached_namespace(env)? else { return Ok(None); };
         let same = |candidate: Sexp| candidate == raw ||
             self.cached_value(raw).is_some_and(|value| self.cached_value(candidate) == Some(value));
         // Re-exported bindings may live in the namespace's imports chain.
@@ -1111,7 +1123,9 @@ impl Native {
         if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
         let length = (self.xlength)(names);
         if length < 0 { return Ok(Members::empty()); }
-        if length as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
+        // Data masks consume a bounded list of suggestions. Member queries
+        // need the complete set to establish absence and shadowing.
+        if target != Target::Columns && length as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
         let type_ = (self.type_of)(value);
         let direct = matches!(type_, VECTOR | EXPRESSION) && self.ordinary_dispatch(value, target.accessor())?;
         let mut members = Members::empty();
@@ -1188,6 +1202,30 @@ impl Native {
         }
         if cursor != self.nil { return Err(Suppression::InspectionLimit); }
         Ok(names)
+    }
+
+    // Basic S4 extensions keep .Data in the underlying storage. Only the
+    // stored class definition distinguishes declared slots from attributes.
+    unsafe fn declared_slots(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
+        let unavailable = Suppression::InspectionLimit;
+        let classes = self.classes(value)?;
+        let [name] = classes.as_slice() else { return Err(unavailable); };
+        let class = (self.get_attrib)(value, self.class);
+        let package = (self.get_attrib)(class, self.symbol("package").ok_or(unavailable)?);
+        if (self.type_of)(package) != STRING || (self.altrep)(package) != 0 || (self.xlength)(package) != 1 {
+            return Err(unavailable);
+        }
+        let owner = self.text((self.string_elt)(package, 0)).ok_or(unavailable)?;
+        let env = if owner == ".GlobalEnv" { self.global } else {
+            self.binding(self.namespace_registry, &owner)?.ok_or(unavailable)?
+        };
+        if (self.type_of)(env) != ENV { return Err(unavailable); }
+        let definition = self.stored_binding(env, &format!(".__C__{name}"))?
+            .and_then(|raw| self.cached_value(raw)).ok_or(unavailable)?;
+        if (self.is_s4)(definition) == 0 { return Err(unavailable); }
+        let slots = (self.get_attrib)(definition, self.symbol("slots").ok_or(unavailable)?);
+        if (self.type_of)(slots) != VECTOR || (self.altrep)(slots) != 0 { return Err(unavailable); }
+        Ok(self.vector_members(slots, Target::Slot)?.names)
     }
 
     unsafe fn environment_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
@@ -1282,18 +1320,18 @@ impl Native {
         if value == self.nil { return Ok(Members::empty()); }
         let kind = (self.type_of)(value);
         if target == Target::Slot {
-            // S4 extensions of basic storage have an implicit .Data slot,
-            // and attributes such as dim are not necessarily declared slots.
-            // Without evaluating class definitions this is not a full schema;
-            // let the frontend retain its already-published slot metadata.
             if (self.is_s4)(value) != 0 && kind != S4 {
-                return Err(Suppression::InspectionLimit);
+                return self.classify_unindexed(value, target, self.declared_slots(value)?);
             }
             return if (self.is_s4)(value) != 0 || self.is_s7(value)? {
                 self.classify_unindexed(value, target, self.slot_names(value)?)
             } else { Ok(Members::empty()) };
         }
         if kind == ENV {
+            if target == Target::Columns {
+                let names = self.environment_names(value)?;
+                return Ok(Members { kinds: vec![0; names.len()], names, ..Members::empty() });
+            }
             return if matches!(target, Target::Dollar | Target::DoubleBracket) {
                 let names = self.environment_names(value)?;
                 let accessor = if target == Target::Dollar { "$" } else { "[[" };
@@ -1558,8 +1596,87 @@ impl Native {
         Ok(self.stored_kind(stored))
     }
 
+    // R stores formal lists for primitives in base. Match aliases by the
+    // primitive's identity, using only materialized bindings in those tables.
+    unsafe fn primitive_formals(&self) -> Result<HashMap<Sexp, Sexp>, Suppression> {
+        let mut prototypes = HashMap::new();
+        for table in [".ArgsEnv", ".GenericArgsEnv"] {
+            let Some(env) = self.stored_binding(self.base_namespace, table)?
+                .and_then(|v| self.cached_value(v)) else { continue; };
+            if (self.type_of)(env) != ENV { continue; }
+            for name in self.environment_names(env)? {
+                let Some(primitive) = self.stored_binding(self.base_namespace, &name)?
+                    .and_then(|v| self.cached_value(v)) else { continue; };
+                let Some(prototype) = self.stored_binding(env, &name)?
+                    .and_then(|v| self.cached_value(v)) else { continue; };
+                if (self.type_of)(prototype) == CLOSURE { prototypes.insert(primitive, prototype); }
+            }
+        }
+        Ok(prototypes)
+    }
+
+    unsafe fn workspace(&self) -> Result<Inspection, Suppression> {
+        let mut search = Vec::new();
+        let mut env = (self.enclosing_env)(self.global);
+        for _ in 0..128 {
+            self.check_deadline()?;
+            if env == self.empty_env { break; }
+            if env.is_null() || (self.type_of)(env) != ENV { return Err(Suppression::UnsafeEnvironment); }
+            if let Ok(Some((_, package))) = self.attached_namespace(env) {
+                search.push(format!("package:{package}"));
+            }
+            if env == self.base_env { break; }
+            env = (self.enclosing_env)(env);
+        }
+
+        if env != self.base_env { return Err(Suppression::InspectionLimit); }
+
+        // Keep package order even when the global frame exceeds the inspection limit.
+        // Only read stored metadata. Active bindings and unforced promises contribute
+        // a name without a value, and fields are inspected on demand as usual.
+        let Ok(names) = self.environment_names(self.global) else {
+            return Ok(Inspection::Workspace { search, globals: None });
+        };
+        let mut globals = Vec::with_capacity(names.len());
+        let mut primitives = None;
+        let mut size = 6 + search.iter().map(|s| 4 + s.len()).sum::<usize>();
+        for name in names {
+            if self.check_deadline().is_err() {
+                return Ok(Inspection::Workspace { search, globals: None });
+            }
+            let value = self.stored_binding(self.global, &name).ok().flatten()
+                .and_then(|raw| self.cached_value(raw));
+            let kind = match value.map(|v| (self.type_of)(v)) {
+                Some(0) => "NULL", Some(1) => "symbol", Some(LIST) => "pairlist",
+                Some(CLOSURE) => "closure", Some(ENV) => "environment", Some(LANGUAGE) => "language",
+                Some(SPECIAL) => "special", Some(BUILTIN) => "builtin", Some(LOGICAL) => "logical",
+                Some(INTEGER) => "integer", Some(REAL) => "double", Some(COMPLEX) => "complex",
+                Some(STRING) => "character", Some(VECTOR) => "list", Some(EXPRESSION) => "expression",
+                Some(22) => "externalptr", Some(RAW) => "raw", Some(S4) => "S4", _ => "unknown",
+            };
+            let mut row = vec![name, kind.to_owned()];
+            if let Some(value) = value {
+                if matches!(kind, "closure" | "builtin" | "special") {
+                    let prototype = if kind == "closure" { Some(value) } else {
+                        primitives.get_or_insert_with(|| self.primitive_formals().unwrap_or_default()).get(&value).copied()
+                    };
+                    row.push(prototype.and_then(|function| self.stored_signature(function).ok())
+                        .filter(|text| text.len() <= MAX_NAME_BYTES).unwrap_or_default());
+                }
+                if (self.is_object)(value) != 0 {
+                    row.extend(self.classes(value).unwrap_or_default());
+                }
+            }
+            size += 4 + row.iter().map(|s| 4 + s.len()).sum::<usize>();
+            if size > 1024 * 1024 { return Ok(Inspection::Workspace { search, globals: None }); }
+            globals.push(row);
+        }
+        Ok(Inspection::Workspace { search, globals: Some(globals) })
+    }
+
     unsafe fn inspect(&self, query: &MemberQuery) -> Result<Inspection, Suppression> {
         self.check_deadline()?;
+        if query.target == Target::Workspace { return self.workspace(); }
         self.validate_accessors(query)?;
         let root = match self.root_binding(query)? {
             RootBinding::Missing => return Ok(Inspection::Available(Members::missing())),
@@ -1766,6 +1883,19 @@ mod tests {
         let query = MemberQuery::decode(&root).unwrap();
         assert_eq!(query.target, Target::DollarClass);
         assert_eq!(query.target.accessor(), "$");
+        root[0] = 0x6a;
+        assert_eq!(MemberQuery::decode(&root), None);
+        let mut workspace = vec![0x6a, 0];
+        name(".GlobalEnv", &mut workspace);
+        assert_eq!(MemberQuery::decode(&workspace).unwrap().target, Target::Workspace);
+        root[0] = 0x6b;
+        let columns = MemberQuery::decode(&root).unwrap();
+        assert_eq!(columns.target, Target::Columns);
+        assert_eq!(columns.target.accessor(), "");
+        workspace[1] = 1;
+        workspace.push(0);
+        name("obj", &mut workspace);
+        assert_eq!(MemberQuery::decode(&workspace), None);
         root[0] = 7;
         assert_eq!(MemberQuery::decode(&root), None, "value source requires search-path lookup");
         root[0] = 0xc7;

@@ -31,15 +31,13 @@ import type {
   CompletionAnalysisMode, CompletionPickItem, CompletionProvider, CompletionResult,
   GuardedBindingResolver, RuntimeFunctionArgumentsRequester, StaticCompletionAccess,
 } from "../completion";
-import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
+import type { MemberInspectionResult, RuntimeWorkspace } from "../../Runtime/backend/backendProtocol";
 import { VirtualRDocument } from "./virtualRDocument";
 import { getEnclosingCall } from "../completion/context/contextParser";
 import { createCompletionParams } from "../completion/sources/protocol";
 import { backtickRName } from "../completion/context/rText";
 import { parseRuntimeMemberQuery } from "../completion/context/runtimeMembers";
 import { PackageInventoryCoordinator, LibraryMonitoringNotices, type PackageInventoryChange } from "../packageInventory";
-import type { WorkspaceData } from "../../Runtime/VSCR/types";
-import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import { lifecycleOutputChannel } from "../completion/diagnostics/outputChannel";
 import { staticCompletionUnavailableReason } from "../completion/diagnostics/diagnostics";
 import { packageSourceBinding, provideNativeStaticCompletion, type NativeSourceBinding } from "../completion/static/nativeStaticProvider";
@@ -65,7 +63,7 @@ type ConsoleLspClientOptions = {
   env: NodeJS.ProcessEnv;
   cwd?: string;
   onPackagesChanged?: () => void;
-  getCachedWorkspaceData?: () => WorkspaceData | undefined;
+  getCachedWorkspaceData?: () => RuntimeWorkspace | undefined;
   getStaticAnalysisEnabled?: () => boolean;
   requestRuntimeFunctionArguments?: RuntimeFunctionArgumentsRequester;
 };
@@ -409,11 +407,9 @@ export class ConsoleLspClient implements CompletionProvider {
           // argument snapshot and any refusal for this request.
           params = { ...params, ...parameters(binding) };
         };
-        // Use the already-published workspace snapshot; completion must not
-        // query sess to resolve or inspect runtime objects.
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
-        // A verified native result supplies the actual stored receiver class,
-        // even without a sess workspace snapshot (including nested receivers).
+        // A verified native result supplies the current stored receiver class,
+        // including nested receivers.
         // Without it, only an existing cached top-level binding may contribute.
         // The receiver grammar never evaluates calls, indices or assignments.
         const bracketReceiver = !staticAnalysis && params.rConsoleSubscriptOperator === "[" &&
@@ -422,7 +418,7 @@ export class ConsoleLspClient implements CompletionProvider {
           const primaryClass = runtimeBracketKind !== undefined ? runtimeBracketKind :
             bracketReceiver.steps.length === 0 && globals &&
               Object.hasOwn(globals, bracketReceiver.root)
-              ? workspaceStrings(globals[bracketReceiver.root].class)[0] : undefined;
+              ? globals[bracketReceiver.root].class?.[0] : undefined;
           if (primaryClass === "data.table" || primaryClass === "data.frame") {
             (params as typeof params & { rConsoleSubscriptClass?: "data.table" | "data.frame" })
               .rConsoleSubscriptClass = primaryClass;
@@ -435,7 +431,7 @@ export class ConsoleLspClient implements CompletionProvider {
             ? params.rConsoleCall
             : Object.keys(globals).find(key => backtickRName(key) === params.rConsoleCall);
           const item = name === undefined ? undefined : globals[name];
-          if (item && ["closure", "builtin", "special"].includes(item.type) &&
+          if (item?.type && ["closure", "builtin", "special"].includes(item.type) &&
               typeof item.str === "string" && /^\s*function\s*\(/.test(item.str)) {
             cachedSignature = item.str;
             (params as typeof params & { rConsoleRuntimeSignature?: string }).rConsoleRuntimeSignature = cachedSignature;

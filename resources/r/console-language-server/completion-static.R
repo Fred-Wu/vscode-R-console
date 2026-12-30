@@ -348,18 +348,16 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
             normalizePath(schema$packagePath, mustWork = TRUE))) return(NULL)
 
     methods <- owner$members[[primary]]
-    # Some snapshots omit virtual names. The verified package index can
-    # supply them, subject to overrides on this particular instance.
+    # Live storage takes precedence over virtual methods from the package.
     stored <- unlist(schema$storedNames, use.names = FALSE)
-    allowed <- if (is.null(schema$names)) setdiff(names(methods), stored) else
-        unlist(schema$names, use.names = FALSE)
+    allowed <- setdiff(names(methods), stored)
     methods <- methods[names(methods) %in% allowed]
     if (direct) {
-        # The direct list already has every published field. Apply the
+        # The direct list already has the live fields. Apply the
         # provider's completion limit only to eligible method edits.
         methods <- methods[!is.na(methods)]
     } else {
-        methods[union(stored, setdiff(allowed, names(methods)))] <- NA_character_
+        methods[stored] <- NA_character_
     }
 
     # Supply the current instance to the server for this request only.

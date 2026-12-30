@@ -188,6 +188,17 @@ test("search-path outcomes are negotiated and older absence results remain unkno
   assert.equal(backend.inspectMemberNames(session, callable), undefined);
   state.capabilities.add('member-inspection-package-owner');
   const members = { ...binding, target: 'dollar-class' };
+  const workspace = { root: '.GlobalEnv', steps: [], target: 'workspace' };
+  assert.equal(backend.inspectMemberNames(session, workspace), undefined);
+  assert.equal(backend.inspectMemberNames(session, { ...binding, target: 'columns' }), undefined);
+  state.capabilities.add('member-inspection-workspace');
+  const pending = backend.inspectMemberNames(session, workspace);
+  assert.equal(frames.at(-1)[12], 0x6a);
+  const result = { status: 'workspace', workspace: { search: ['package:base'], globalenv: {} } };
+  backend.handleSessionControlEvent(state, { type: 'member-names-result', requestId: state.nextRequestId, result });
+  assert.deepEqual(await pending, result);
+  assert.throws(() => encodeMemberNamesRequestFrame(1, { ...workspace, root: 'obj' }));
+  assert.throws(() => encodeMemberNamesRequestFrame(1, { ...workspace, steps: [{ kind: 'field', name: 'x' }] }));
   for (const code of [0x60, 0x69]) {
     if (code === 0x69) state.capabilities.add('member-inspection-dollar-class');
     const request = backend.inspectMemberNames(session, members);
@@ -262,7 +273,7 @@ test("native results distinguish silent empty from unavailable and unsafe access
   for (const name of ['', 'a::b', 'x\0', [0xff], 'a'.repeat(4097)]) {
     assert.match(owner(name).error, /invalid member inspection result/);
   }
-  assert.match(parseBackendFrames(frame(Buffer.from([18]))).error, /invalid member inspection result/);
+  assert.match(parseBackendFrames(frame(Buffer.from([19]))).error, /invalid member inspection result/);
   assert.throws(() => encodeMemberNamesRequestFrame(43, {
     root: 'api', steps: [], target: 'binding', packageOwner: true,
   }), /requires negotiated search-path lookup/);

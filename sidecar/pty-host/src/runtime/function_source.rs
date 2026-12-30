@@ -42,6 +42,15 @@ impl Source {
 }
 
 impl Native {
+    // Preserve literal argument choices without evaluating defaults or reading the body.
+    pub(super) unsafe fn stored_signature(&self, value: Sexp) -> Result<String, Suppression> {
+        let formals = self.formals.ok_or(Suppression::InspectionLimit)?;
+        let mut source = Source { text: "function(".to_owned(), remaining: MAX_SCANNED_ENTRIES };
+        self.source_arguments(formals(value), true, 1, &mut source)?;
+        source.push(")")?;
+        Ok(source.text)
+    }
+
     pub(super) unsafe fn inspect_function_source(&self, query: &MemberQuery) -> Result<Inspection, Suppression> {
         self.check_deadline()?;
         if !query.steps.is_empty() { return Err(Suppression::InspectionLimit); }
@@ -154,6 +163,12 @@ impl Native {
                 // Reuse the decoded head while retaining its node/depth budget.
                 self.source_step(depth + 1, source)?;
                 source.quote(&name, '`')?;
+                source.push("(")?;
+            } else if (self.type_of)(head) == LANGUAGE && (self.type_of)(car(head)) == SYMBOL &&
+                matches!(self.source_symbol(car(head))?.as_str(), "::" | ":::") {
+                // Grouping a qualified call head adds a '(' node to the
+                // parsed default and hides literal choices from languageserver.
+                self.source_node(head, depth + 1, source)?;
                 source.push("(")?;
             } else {
                 source.push("(")?;

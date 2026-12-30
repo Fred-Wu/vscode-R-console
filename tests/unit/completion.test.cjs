@@ -10,61 +10,17 @@ const completion = loadSource("src/Language/completion.ts", {
   },
 });
 
-test("cached S4 slot schemas survive incomplete native attributes and retain guarded kinds", async () => {
-  const workspace = { globalenv: { obj: { slots: [".Data", "inner", "method"] } } };
+test("native S4 slots retain declared order and stored method kinds", async () => {
   const context = completion.getCompletionContext("obj@", 4);
   const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-    workspace, [], [], undefined, async () => ({ status: "available",
-      names: ["inner", "method", "dim"], kinds: [0, 1, 0] }));
-  assert.deepEqual(entries.map(item => item.label), [".Data", "inner", "method"]);
-  assert.equal(entries[0].insertText, ".Data");
-  assert.equal(entries[2].insertText, "method()");
-  const filtered = await completion.collectCompletionEntries(
-    completion.getCompletionContext("obj@.D", 6), undefined, undefined,
-    workspace, [], [], undefined, async () => ({ status: "available", names: ["inner"] }));
-  assert.deepEqual(filtered.map(item => item.label), [".Data"]);
-  const nested = await completion.collectCompletionEntries(
-    completion.getCompletionContext("obj@inner@", 10), undefined, undefined,
-    workspace, [], [], undefined, async () => ({ status: "available", names: ["child"] }));
-  assert.deepEqual(nested.map(item => item.label), ["child"], "a nested object must not inherit its root's slots");
-  for (const [root, receiver] of [["a b", "`a b`"], ["变量", "变量"], ["a\nb", "`a\\nb`"]]) {
-    const input = receiver + "@";
-    const entries = await completion.collectCompletionEntries(
-      completion.getCompletionContext(input, input.length), undefined, undefined,
-      { globalenv: { [root]: { slots: [".Data", "inner"] } } }, [], [], undefined,
-      async () => ({ status: "unavailable" }));
-    assert.deepEqual(entries.map(item => item.label), [".Data", "inner"], receiver);
-  }
+    undefined, [], [], undefined, async () => ({ status: "available",
+      names: [".Data", "inner", "method"], kinds: [0, 0, 1] }));
+  assert.deepEqual(entries.map(item => item.insertText), [".Data", "inner", "method()"]);
 });
 
-test("custom top-level member metadata survives storage inspection without leaking into nested objects", async () => {
-  for (const [type, classes, expected] of [
-    ["list", ["custom"], ["public"]],
-    ["environment", ["R6Thing", "R6"], ["public"]],
-    ["environment", ["python.builtin.object"], ["public"]],
-    ["list", ["list"], ["storage"]],
-    ["list", ["data.frame"], ["storage"]],
-    ["list", ["data.table", "data.frame"], ["storage"]],
-    ["list", ["custom", "data.frame"], ["public"]],
-  ]) {
-    const data = { globalenv: { obj: { type, class: classes, names: ["public"] } } };
-    for (const [input, labels] of [["obj$", expected], ["obj$child$", ["storage"]]]) {
-      const entries = await completion.collectCompletionEntries(
-        completion.getCompletionContext(input, input.length), undefined, undefined,
-        data, [], [], undefined, async () => ({ status: "available", names: ["storage"] }));
-      assert.deepEqual(entries.map(entry => entry.label), labels, classes.join("/") + input);
-    }
-  }
-  const cleared = await completion.collectCompletionEntries(
-    completion.getCompletionContext("obj$", 4), undefined, undefined,
-    { globalenv: { obj: { type: "list", class: ["list"], names: ["stale"] } } },
-    [], [], undefined, async () => ({ status: "available", names: [] }));
-  assert.deepEqual(cleared, [], "fresh empty storage still clears stale ordinary names");
-});
-
-test("safety refusals cannot fall back to cached receiver schemas or installed indexing methods", async () => {
+test("safety refusals exclude inferred receiver fields and installed indexing methods", async () => {
   const workspace = { globalenv: { obj: {
-    type: 'list', class: ['custom'], names: ['stale'], slots: ['stale'],
+    type: 'list', class: ['custom'],
   }, index: { type: 'integer' } } };
   for (const reason of ['unsafe-dispatch', 'active-binding', 'deferred-binding', 'unsafe-altrep', 'unsafe-environment']) {
     for (const input of ['obj$', 'obj@', 'obj[', 'obj[[', 'obj[ind', 'obj[[ind', 'obj[["']) {
@@ -281,18 +237,18 @@ test("default bracket completion preserves method parameters alongside prefetche
     "stale inferred field names must not override the live result");
 });
 
-test("runtime-only member lookup falls back to cached names when inspection is unavailable", async () => {
+test("unavailable live member inspection stays retryable and ignores source-only fields", async () => {
   const input = "obj$";
   const entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(input, input.length),
     { getText: () => input }, { line: 0, character: input.length },
-    { globalenv: { obj: { type: "list", names: ["cached"] } } }, [], [],
+    { globalenv: { obj: { type: "list", class: [] } } }, [], [],
     { provideCompletionItems: async () => ({
       rConsoleRuntimeOnly: true, rConsoleMemberResolved: true,
       items: [{ label: "source_only", kind: 4, data: { type: "member" } }],
     }) },
     async () => ({ status: "unavailable" }));
-  assert.deepEqual(entries.map(item => item.label), ["cached"]);
+  assert.deepEqual(entries.map(item => item.label), []);
   assert.equal(entries.isIncomplete, true);
 });
 
@@ -593,24 +549,25 @@ test("completion recognizes member, namespace, argument, and bracket contexts", 
   }
 });
 
-test("cached column completions work without LSP and quote non-syntactic names", async () => {
-  const workspace = { search: [], loaded_namespaces: [], globalenv: { df: { names: ["a b", "alpha"] } } };
+test("live column completions work without LSP and quote non-syntactic names", async () => {
+  const inspect = async () => ({ status: "available", names: ["a b", "alpha"], bracketKind: "data.frame" });
   for (const [input, expected] of [["df[", '"a b"'], ["df[[", '"a b"'], ['df[["', "a b"]]) {
     const context = completion.getCompletionContext(input, input.length);
-    const entries = await completion.collectCompletionEntries(context, undefined, undefined, workspace, []);
+    const entries = await completion.collectCompletionEntries(context, undefined, undefined, undefined, [], [], undefined, inspect);
     assert.equal(entries.find((entry) => entry.label === "a b").insertText, expected);
     assert.equal(entries.filter((entry) => entry.label === "alpha").length, 1);
   }
 });
 
 test("unquoted subscripts retain variable indices while quoted subscripts suggest only names", async () => {
-  const workspace = { globalenv: { lst: { names: ["indigo", "beta"] }, index: { type: "integer" } } };
+  const workspace = { globalenv: { lst: { type: "list" }, index: { type: "integer" } } };
   for (const operator of ["[", "[["]) {
     for (const quote of ["", '"', "'"]) {
       const input = `lst${operator}${quote}ind`;
       const context = completion.getCompletionContext(input, input.length);
       const entries = await completion.collectCompletionEntries(
-        context, undefined, undefined, workspace, [], ["index_from_history <- 1"]
+        context, undefined, undefined, workspace, [], ["index_from_history <- 1"], undefined,
+        async () => ({ status: "available", names: ["indigo", "beta"] })
       );
       assert.deepEqual(entries.map(entry => entry.insertText), quote
         ? ["indigo"]
@@ -924,20 +881,24 @@ test("terminal completion uses one provider lookup per input and filters complet
   }
 });
 
-test("argument completion with no cached columns never inspects runtime data", async () => {
-  for (const marked of [
-    'filter(df, │)', 'with(old_df, x)\nnew_fun(│)', 'old_df |> identity()\nnew_df |> subset(│)',
-    'old_df |> subset(new_df, │)', 'old_df %>% subset(., │)', 'with(old_df, subset(new_df, │))',
-    'with(new_df, text = ")", │)', 'obj$data |> subset(│)', 'with(old_df, stop("must not execute") |> subset(│))',
+test("data-mask completion inspects only the current stored receiver without a snapshot", async () => {
+  for (const [marked, receiver] of [
+    ['filter(df, │)', 'df'], ['with(old_df, x)\nnew_fun(│)'],
+    ['old_df |> identity()\nnew_df |> subset(│)', 'new_df'],
+    ['old_df |> subset(new_df, │)', 'old_df'], ['old_df %>% subset(., │)', 'old_df'],
+    ['with(old_df, subset(new_df, │))', 'new_df'], ['with(new_df, text = ")", │)', 'new_df'],
+    ['obj$data |> subset(│)', 'obj$data'], ['with(old_df, stop("must not execute") |> subset(│))'],
+    ['with(box[[i + 1]], │)', 'box'], ['with(box$data[rows, ], │)', 'box'],
+    ['with(DT[amount > 1], │)', 'DT'], ['DT[rows] |> subset(│)', 'DT'],
   ]) {
     const text = marked.replace('│', ''), before = marked.split('│')[0], lines = text.split('\n');
     const row = before.split('\n').length - 1, column = before.split('\n').at(-1).length;
     const context = completion.getCompletionContext(lines[row], column, before, text.slice(before.length));
-    let probes = 0;
+    const probes = [];
     const entries = await completion.collectCompletionEntries(context, { getText: () => text },
-      new Position(row, column), { globalenv: { df: { names: [] } } }, lines.slice(0, row), [],
-      { provideCompletionItems: async () => [] }, async () => { probes++; });
-    assert.equal(probes, 0, marked);
+      new Position(row, column), undefined, lines.slice(0, row), [],
+      { provideCompletionItems: async () => [] }, async (name, target) => { probes.push([name, target]); });
+    assert.deepEqual(probes, receiver ? [[receiver, 'columns']] : [], marked);
     assert.ok(!entries.some(item => item.kind === 4), marked);
   }
 });
@@ -1344,7 +1305,8 @@ test("data contexts retain column order while ordinary symbols remain alphabetic
   for (const input of ["df[", "df[[", "df[, ", "subset(df, ", "df |> subset("]) {
     const context = completion.getCompletionContext(input, input.length, input);
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      { globalenv: { df: { names }, zvar: {}, avar: {} } }, []);
+      { globalenv: { df: { type: "list" }, zvar: {}, avar: {} } }, [], [], undefined,
+      async () => ({ status: "available", names, bracketKind: "data.frame" }));
     for (const query of ["", "a", "b"]) {
       const ranked = completion.rankCompletionEntries(entries, query, context);
       assert.deepEqual(ranked.filter(e => e.kind === 4).map(e => e.label),
@@ -1356,13 +1318,13 @@ test("data contexts retain column order while ordinary symbols remain alphabetic
   }
 });
 
-test("dollar and slot members retain cached workspace order without R extraction", async () => {
+test("dollar and slot members retain native order before filtering", async () => {
   for (const operator of ["$", "@"]) {
     const input = `obj${operator}`;
     const context = completion.getCompletionContext(input, input.length);
     const names = ["zebra", "alpha", "beta"];
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      { globalenv: { obj: operator === "$" ? { names, slots: ["other"] } : { names: ["other"], slots: names } } }, []);
+      undefined, [], [], undefined, async () => ({ status: "available", names }));
     for (const query of ["", "a", "b"]) {
       assert.deepEqual(completion.rankCompletionEntries(entries, query, context).map(e => e.label),
         query === "b" ? ["beta", "zebra"] : query === "a" ? ["alpha", "zebra", "beta"] : names);
@@ -1397,7 +1359,7 @@ test("only exact, prefix, and contiguous matches survive ranking and member coll
     ["rdcsv", "rdcsvLong", "other_rdcsv"]);
   const context = completion.getCompletionContext("df$rdcsv", 8, "df$rdcsv");
   const result = await completion.collectCompletionEntries(context, undefined, undefined,
-    { globalenv: { df: { names: ["read.csv", "wrong"] } } }, []);
+    undefined, [], [], undefined, async () => ({ status: "available", names: ["read.csv", "wrong"] }));
   assert.deepEqual(result.map(entry => entry.label), [], "a skipped-character query leaves no members");
 });
 
@@ -1570,10 +1532,10 @@ test("function argument completion awaits parameters before offering runtime var
     cursorRow: 0, lines: ["mean(na"], textBeforeCursor: "mean(na",
   };
   let completed = false;
+  lang.updateSessionData({ search: [], globalenv: { naive: { type: "double", class: [] } } });
   const request = lang.handleAutocomplete({
     input,
     getCurrentInput: () => input,
-    getWorkspaceData: () => ({ globalenv: { naive: {} } }),
     applyCompletion: () => {},
     onInlineEntries: entries => published.push(entries),
   }).then(() => { completed = true; });
@@ -1649,12 +1611,30 @@ test("language-server state sync failures do not reject terminal workspace updat
   await new Promise((resolve) => setImmediate(resolve));
 });
 
+test("data-mask calls read stored columns through the console in both modes", async () => {
+  const workspace = { globalenv: { df: { type: "list", class: ["data.frame"] } } };
+  for (const mode of ["runtime", "static"]) {
+    for (const input of ["with(df, al", "with(df, { al", "with(df, (al", "subset(df, al", "df |> subset(al",
+      "with(df[amount > 1], al", "df[rows, ] |> subset(al"]) {
+      const queries = [];
+      const context = completion.getCompletionContext(input, input.length);
+      const entries = await completion.collectCompletionEntries(context, undefined, undefined,
+        workspace, [], [], undefined, async (receiver, target) => {
+          queries.push([receiver, target]);
+          return { status: "available", names: ["alpha", "beta"] };
+        }, input, undefined, mode);
+      assert.deepEqual(queries, [["df", "columns"]], input);
+      assert.deepEqual(entries.map(item => item.insertText), ["alpha"], input);
+    }
+  }
+});
+
 test("native scope fields suppress data-mask runtime probes", async () => {
   const input = 'with(df, al';
   let probes = 0;
   const context = completion.getCompletionContext(input, input.length);
   const entries = await completion.collectCompletionEntries(context, { getText: () => input },
-    { line: 0, character: input.length }, undefined, [], [], {
+    { line: 0, character: input.length }, { globalenv: { df: { type: "list", class: ["data.frame"] } } }, [], [], {
       provideCompletionItems: async () => [{ label: 'alpha', kind: 4, detail: '[scope]', data: { type: 'scope' } }],
     }, async () => { probes++; });
   assert.deepEqual(entries.map(item => item.label), ['alpha']);
@@ -1743,7 +1723,7 @@ test("bracket methods preserve native parameter suggestions and column fields", 
   const input = "DT[, keyb";
   const context = completion.getCompletionContext(input, input.length);
   const entries = await completion.collectCompletionEntries(context, { getText: () => input },
-    { line: 0, character: input.length }, { globalenv: { DT: { names: ["keyboard"], class: ["data.table"] } } }, [], [], {
+    { line: 0, character: input.length }, { globalenv: { DT: { type: "list", class: ["data.table", "data.frame"] } } }, [], [], {
       provideCompletionItems: async () => ({ items: [
         { label: "keyby", insertText: "keyby = ", detail: "parameter",
           data: { type: "subscript_parameter" }, kind: 5 },

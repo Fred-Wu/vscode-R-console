@@ -1,7 +1,6 @@
 import type * as vscode from "vscode";
 import type { CallCompletionContext } from "./context/contextParser";
 import type { DollarClass, MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
-import type { WorkspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import type { CompletionSuppressionReason, StaticCompletionUnavailableReason } from "./diagnostics/diagnostics";
 export type CompletionContext = {
   kind: "member" | "package" | "bracket" | "argument" | "default" | "static";
@@ -129,7 +128,7 @@ export interface GuardedBindingResolver {
 
 export type StaticCompletionAccess = {
   bindings: GuardedBindingResolver;
-  runtimeSchema?: DollarClass & { root: string; kind: "member" | "chain" | "argument"; names?: string[]; storedNames: string[] };
+  runtimeSchema?: DollarClass & { root: string; kind: "member" | "chain" | "argument"; storedNames: string[] };
   runtimePackage?: { expression: string; packageName: string };
   runtimeRefusal?: { expression: string; reason: CompletionSuppressionReason };
 };
@@ -171,22 +170,7 @@ export type RuntimeFunctionArgumentsRequester = (expression: string) =>
 
 export type RuntimeMemberCompletionRequester = (
   expression: string,
-  operator: "$" | "dollar-class" | "@" | "[" | "[["
+  operator: "$" | "dollar-class" | "@" | "[" | "[[" | "workspace" | "columns"
 ) => Promise<
   MemberInspectionResult | undefined
 > | undefined;
-
-export type GlobalEnvItem = {
-  class?: WorkspaceStrings;
-  type?: string;
-  length?: number;
-  str?: string;
-  size?: number;
-  dim?: number[];
-  names?: WorkspaceStrings;
-  slots?: WorkspaceStrings;
-};
-
-export type WorkspaceData = {
-  globalenv?: Record<string, GlobalEnvItem>;
-};

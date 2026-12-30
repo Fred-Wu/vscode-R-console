@@ -78,6 +78,8 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     ['with(data = df, │)', 'df'], ['subset(x = df, │)', 'df'],
     ['transform(`_data` = df, │)', 'df'], ['dplyr::filter(.data = df, │)', 'df'],
     ['with(obj$data, │)', 'obj$data'], ['with(data = obj$data, │)', 'obj$data'],
+    ['with(obj[["data"]], │)', 'obj'], ['obj[[1]] |> subset(│)', 'obj'],
+    ['with(DT[amount > 1], │)', 'DT'], ['DT[1:2] |> subset(│)', 'DT'],
     ['with(expr = df, │)', undefined],
     ['with(factory(), │)', undefined],
     ['with(a + a, │)', undefined], ['with(data = factory(), df, │)', undefined],
@@ -151,7 +153,7 @@ test("R completion identities preserve case and session variables use valid R na
   assert.deepEqual(entries.map(entry => entry.insertText), ["alpha", "Alpha", "`a b`", "`a$1`"]);
   const member = completion.getCompletionContext("obj$", 4);
   const fields = await completion.collectCompletionEntries(member, undefined, undefined,
-    { globalenv: { obj: { names: ["alpha", "Alpha"] } } }, []);
+    undefined, [], [], undefined, async () => ({ status: "available", names: ["alpha", "Alpha"] }));
   assert.deepEqual(fields.map(entry => entry.insertText), ["alpha", "Alpha"]);
   assert.equal(completion.rankCompletionEntries(entries, "alpha")[0].label, "alpha");
   assert.equal(completion.rankCompletionEntries(entries, "Alpha")[0].label, "Alpha");
@@ -161,7 +163,7 @@ test("trusted symbols suppress duplicate recent-input suggestions without foldin
   const input = "df[[alpha]]", cursor = input.indexOf("alpha") + 2;
   const context = completion.getCompletionContext(input, cursor);
   const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-    { globalenv: { df: { names: ["alpha"] } } }, [], ["Alpha <- 1"], undefined, undefined, input);
+    undefined, [], ["Alpha <- 1"], undefined, async () => ({ status: "available", names: ["alpha"] }), input);
   assert.deepEqual(entries.map(entry => entry.insertText), ['"alpha"', 'Alpha']);
 });
 
@@ -204,9 +206,9 @@ test("quoted values ending in parentheses keep the caret after the entire value"
   for (const marked of ['df[["lit│old"]]', 'f(method = "lit│old")']) {
     const context = contextAt(marked), text = marked.replace("│", "");
     const entries = await completion.collectCompletionEntries(context, { getText: () => text },
-      { line: 0, character: context.snapshotCursor }, { globalenv: { df: { names: ["literal()"] } } }, [], [], {
+      { line: 0, character: context.snapshotCursor }, undefined, [], [], {
         provideCompletionItems: async () => [{ label: "literal()", kind: 11, detail: "value for method" }],
-      });
+      }, async () => ({ status: "available", names: ["literal()"] }));
     const choice = completion.toCompletionPick(entries.find(item => item.label === "literal()"), context);
     assert.equal(choice.isCallable, false);
     const { terminal } = createTerminal(t, 80, 24, "typing");
@@ -534,27 +536,7 @@ test("named subscript values do not invent cached columns when inspection is una
   assert.deepEqual(requested, [['DT', '['], ['DT', '[']]);
 });
 
-test("cached top-level member names remain available when native inspection is unavailable", async () => {
-  const session = { globalenv: { obj: { names: ['alpha'], slots: ['alpha'] } } };
-  const requested = [];
-  for (const text of ['obj$', 'obj$al', 'obj@al']) {
-    const entries = await completion.collectCompletionEntries(
-      completion.getCompletionContext(text, text.length),
-      undefined, undefined, session, [], [], undefined,
-      async (expression, target) => {
-        requested.push([expression, target]);
-        return { status: 'unavailable' };
-      });
-    assert.deepEqual(entries.map(entry => entry.label), ['alpha'], text);
-  }
-  assert.deepEqual(requested, [['obj', '$'], ['obj', '$'], ['obj', '@']]);
-});
-
-test("fresh and cached bracket fields follow argument semantics and quote column selectors", async () => {
-  const workspace = { globalenv: {
-    DT: { class: ['data.table', 'data.frame'], names: ['alpha'] },
-    df: { class: ['data.frame'], names: ['alpha'] },
-  } };
+test("live bracket fields follow argument semantics and quote column selectors", async () => {
   const cases = [
     ['DT[1, mult = "│"]', undefined], ['DT[1, roll = │]', undefined],
     ['DT[1, nomatch = │]', undefined], ['DT[1, unknown_option = │]', undefined],
@@ -572,16 +554,13 @@ test("fresh and cached bracket fields follow argument semantics and quote column
   ];
   for (const [marked, expected] of cases) {
     const context = contextAt(marked);
-    for (const native of [true, false]) {
-      const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-        workspace, [], [], undefined, async () => native ? {
-          status: 'available', names: ['alpha'],
-          bracketKind: context.objectName === 'DT' ? 'data.table' : 'data.frame',
-        } : { status: 'unavailable' });
-      const fields = entries.filter(entry => entry.detail === context.objectName);
-      assert.deepEqual(fields.map(entry => entry.insertText), expected === undefined ? [] : [expected],
-        `${marked} (${native ? 'native' : 'cached'})`);
-    }
+    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
+      undefined, [], [], undefined, async () => ({
+        status: 'available', names: ['alpha'],
+        bracketKind: context.objectName === 'DT' ? 'data.table' : 'data.frame',
+      }));
+    const fields = entries.filter(entry => entry.detail === context.objectName);
+    assert.deepEqual(fields.map(entry => entry.insertText), expected === undefined ? [] : [expected], marked);
   }
 });
 

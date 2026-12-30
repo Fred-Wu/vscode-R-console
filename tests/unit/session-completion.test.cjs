@@ -6,65 +6,21 @@ const completion = loadSource("src/Language/completion.ts", { vscode: {
   CompletionItemKind: { Field: 4, Property: 9, Variable: 5, Function: 2, Text: 0 },
 } });
 
-test("workspace members and slots retain cached fallback when native inspection is unavailable", async () => {
-  const workspace = { globalenv: { obj: {
-    type: "list", class: ["tracked", "list"], names: ["inner", "field"], slots: ["slot"], length: 2,
-  } } };
-  for (const [input, expected] of [
-    ["obj$", ["inner", "field"]],
-    ["obj@", ["slot"]],
-    ["obj[[", ["inner", "field"]],
+test("literal NA field names and index variables complete from separate native reads", async () => {
+  const workspace = { globalenv: { x: { type: "list" }, idx: { type: "character" } } };
+  for (const [input, label, insertText] of [
+    ["x$", "NA", "`NA`"], ["x[[id", "idx", "idx"], ['x[["', "NA", "NA"], ["x@", "slot", "slot"],
   ]) {
-    const context = completion.getCompletionContext(input, input.length);
-    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      workspace, [], [], undefined);
-    assert.deepEqual(entries.filter(item => item.detail === "obj").map(item => item.label),
-      expected, input);
-  }
-});
-
-test("missing cached member names cannot abort member or global index completions", async () => {
-  const workspace = { globalenv: {
-    x: { type: "list", names: [null, "NA"], slots: [null, "slot"] },
-    idx: { type: "character", str: "character, length 1" },
-  } };
-  for (const available of [false, true]) {
-    for (const [input, label, insertText] of [
-      ["x$", "NA", "`NA`"], ["x[[id", "idx", "idx"],
-      ['x[["', "NA", "NA"], ["x@", "slot", "slot"],
-    ]) {
-      const entries = await completion.collectCompletionEntries(
-        completion.getCompletionContext(input, input.length), undefined, undefined,
-        workspace, [], [], undefined, async (_receiver, target) => available
-          ? { status: "available", names: target === "@" ? ["slot"] : ["NA"], kinds: [0] }
-          : { status: "unavailable" });
-      assert.equal(entries.find(entry => entry.label === label)?.insertText, insertText, input);
-      assert.ok(entries.every(entry => typeof entry.label === "string"));
-    }
-  }
-});
-
-test("unboxed workspace classes preserve native freshness and custom member schemas", async () => {
-  for (const [klass, expected] of [["list", ["fresh"]], ["data.frame", ["fresh"]],
-    ["custom", ["public"]]]) {
-    const input = "x$";
     const entries = await completion.collectCompletionEntries(
       completion.getCompletionContext(input, input.length), undefined, undefined,
-      { globalenv: { x: { type: "list", class: klass, names: [null, "public"] } } },
-      [], [], undefined, async () => ({ status: "available", names: ["fresh"], kinds: [0] }));
-    assert.deepEqual(entries.map(item => item.label), expected, klass);
-  }
-  for (const names of [null, [null], "", [null, ""], [null, 3, false, {}]]) {
-    const input = "x[[id";
-    const entries = await completion.collectCompletionEntries(
-      completion.getCompletionContext(input, input.length), undefined, undefined,
-      { globalenv: { x: { type: "list", names }, idx: { type: "character" } } }, []);
-    assert.deepEqual(entries.map(item => item.insertText), ["idx"]);
+      workspace, [], [], undefined, async (_receiver, target) =>
+        ({ status: "available", names: target === "@" ? ["slot"] : ["NA"], kinds: [0] }));
+    assert.equal(entries.find(entry => entry.label === label)?.insertText, insertText, input);
   }
 });
 
 test("nested objects cannot trigger live extraction or hover", async () => {
-  const workspace = { globalenv: { obj: { type: "list", names: ["inner"] } } };
+  const workspace = { globalenv: { obj: { type: "list", class: [] } } };
   const unavailable = async () => undefined; // No safe inspector available.
   for (const input of ["obj$inner$", "obj$inner[[", 'obj[["inner"]]$', "obj[[1]][[", "obj$inner@"]) {
     const context = completion.getCompletionContext(input, input.length);
@@ -77,7 +33,7 @@ test("nested objects cannot trigger live extraction or hover", async () => {
 test("guarded bracket names merge verified package symbols and method formals without stale scope fields", async () => {
   const input = "test[, ";
   const workspace = { globalenv: { test: {
-    type: "list", class: ["data.table", "data.frame"], names: ["xtest", "by"],
+    type: "list", class: ["data.table", "data.frame"],
   } } };
   const lsp = { provideCompletionItems: async () => ({ rConsoleRuntimeOnly: true, items: [
     { label: "xtest", kind: 4, detail: "[scope]", data: { type: "scope" } },
@@ -114,12 +70,10 @@ test("guarded bracket names merge verified package symbols and method formals wi
     completion.getCompletionContext(input, input.length),
     { getText: () => input }, { line: 0, character: input.length },
     workspace, [], [], specialsOnly, async () => ({ status: "unavailable" }));
-  assert.ok(unavailable.some(item => item.label === "xtest" && item.source === "session"),
-    "package specials must not suppress cached columns during an inspector timeout");
   assert.ok(unavailable.some(item => item.label === ".SD" && item.bracketSpecial));
 });
 
-test("bracket metadata comes from guarded inspection even when sess workspace state is unavailable", async () => {
+test("guarded bracket metadata works without a workspace snapshot", async () => {
   const observed = [];
   for (const [input, nativeKind] of [
     ['test[, xtest, key', 'data.table'],
@@ -164,30 +118,9 @@ test("stored environment fields complete through the guarded double-bracket path
   ]);
 });
 
-test("truncated workspace cache remains bounded if guarded member inspection is unavailable", async () => {
-  const names = Array.from({ length: 1501 }, (_, i) => "field" + String(i).padStart(4, "0"));
-  const workspace = { globalenv: { df: {
-    class: ["data.frame"], type: "list", length: names.length, names: names.slice(0, 1000),
-  } } };
-  const requested = [];
-  for (const [input, label, present] of [
-    ["df[[field000", "field0000", true],
-    ["df[[field1500", "field1500", false],
-  ]) {
-    const entries = await completion.collectCompletionEntries(
-      completion.getCompletionContext(input, input.length), undefined, undefined,
-      workspace, [], [], undefined, async (expression, target) => {
-        requested.push([expression, target]);
-        return { status: "unavailable" };
-      });
-    assert.equal(entries.some(item => item.label === label), present, input);
-  }
-  assert.deepEqual(requested, [["df", "[["], ["df", "[["]]);
-});
-
 test("safe existing-session nested members override runtime-only LSP and retain quoting", async () => {
   const input = "obj$inner$";
-  const workspace = { globalenv: { obj: { type: "list", names: ["inner"] } } };
+  const workspace = { globalenv: { obj: { type: "list", class: [] } } };
   const requested = [];
   const entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(input, input.length),
@@ -257,7 +190,7 @@ test("two-dimensional nested data-frame row indexing does not suggest columns", 
 
 test("source-inferred nested members remain authoritative with or without a cached root", async () => {
   const input = "obj$inner$";
-  for (const session of [undefined, { globalenv: { obj: { type: "list", names: ["inner"] } } }]) {
+  for (const session of [undefined, { globalenv: { obj: { type: "list", class: [] } } }]) {
     let inspections = 0;
     const entries = await completion.collectCompletionEntries(
       completion.getCompletionContext(input, input.length),
@@ -286,19 +219,6 @@ test("unsubmitted object declarations are not a runtime source with static analy
     async () => undefined, input);
   assert.equal(entries.length, 0);
   assert.equal(entries.isIncomplete, true, "unavailable live inspection may be retried");
-});
-
-test("custom class cached names are inert while active bindings have no cached members", async () => {
-  const workspace = { globalenv: {
-    custom_obj: { class: ["dangerous"], type: "list", names: ["inner"] },
-    active_obj: { class: ["active_binding"], type: "active_binding" },
-  } };
-  for (const [input, expected] of [["custom_obj$", ["inner"]], ["active_obj$", []]]) {
-    const context = completion.getCompletionContext(input, input.length);
-    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-      workspace, [], [], undefined);
-    assert.deepEqual(entries.map(entry => entry.label), expected, input);
-  }
 });
 
 test("escaped member selectors reach the native inspection without evaluating code", async () => {
@@ -351,9 +271,9 @@ test("native member kinds distinguish callable, active, and stored bindings gene
   }
 });
 
-test("native classification overrides cached list names without evaluating methods", async () => {
+test("native classification identifies stored list functions without evaluating methods", async () => {
   const input = "obj$";
-  const workspace = { globalenv: { obj: { type: "list", names: ["method", "field"] } } };
+  const workspace = { globalenv: { obj: { type: "list", class: [] } } };
   const entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(input, input.length),
     undefined, undefined, workspace, [], [], undefined,

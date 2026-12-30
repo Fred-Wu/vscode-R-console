@@ -34,7 +34,6 @@ import {
   type RegisterRuntime,
 } from "../Runtime/backend/runtimeBackend";
 import type { MemberInspectionResult, MemberInspectionTarget } from "../Runtime/backend/backendProtocol";
-import type { WorkspaceData } from "../Runtime/VSCR";
 import {
   InputSnapshot,
   RTermLang,
@@ -57,7 +56,6 @@ import {
   reserveRuntimeSubmission,
   wakeRuntimeParser,
   finishRuntimeSubmission,
-  getCachedRuntimeWorkspaceData,
   getRuntimeTerminalName,
   isDefaultRuntimeTerminalName,
   interruptRuntime,
@@ -356,8 +354,7 @@ export class RTerminal implements vscode.Pseudoterminal {
       return undefined;
     }
     const reportUnavailable = () => {
-      // Top-level metadata may have a cached fallback; report failures
-      // to inspect nested paths, where an empty list would be ambiguous.
+      // Report failures on nested paths, where an empty list would be ambiguous.
       if (query.steps.length) {
         logConsoleCompletionDecision({ kind: "Unavailable", reason: "runtime-unavailable" },
           expression + operator, this.lang.completionDiagnosticsScope);
@@ -699,7 +696,6 @@ export class RTerminal implements vscode.Pseudoterminal {
       getDisplayPid: () => self.getDisplayPid(),
       getTerminalName: () => self.getTerminalName(),
       notifyDisplayPidChanged: () => self.notifyDisplayPidChanged(),
-      onSessionDataChanged: (data) => self.onSessionDataChanged(data),
     };
 
     return host;
@@ -2230,10 +2226,8 @@ export class RTerminal implements vscode.Pseudoterminal {
     void this.lang.handleAutocomplete({
       input: this.getInputSnapshot(),
       getCurrentInput: () => this.getInputSnapshot(),
-      getWorkspaceData: () => getCachedRuntimeWorkspaceData(this.runtimeHost()),
       force,
       applyCompletion: selection => this.applyCompletion(selection),
-      refreshInline: () => this.requestInlineCompletion(false),
       onInlineEntries: items => {
         if (this.mode !== "ready" || this.inlineCompletionMode() !== "inline" ||
             token !== this.inlineCompletion.token) return;
@@ -2250,7 +2244,6 @@ export class RTerminal implements vscode.Pseudoterminal {
     await this.lang.handleAutocomplete({
       input: this.getInputSnapshot(),
       getCurrentInput: () => this.getInputSnapshot(),
-      getWorkspaceData: () => getCachedRuntimeWorkspaceData(this.runtimeHost()),
       force,
       applyCompletion: (selection) => {
         this.applyCompletion(selection);
@@ -2300,14 +2293,6 @@ export class RTerminal implements vscode.Pseudoterminal {
       this.scheduleInlineCompletion();
     }
     this.renderInput();
-  }
-
-  private onSessionDataChanged(data: WorkspaceData | undefined): void {
-    if (!this.lang.updateSessionData(data)) {
-      return;
-    }
-    void this.lang.refreshCompletionContextDocument(this.inputState.text);
-    this.refreshSyntax();
   }
 
   private startR(): void {
@@ -3023,10 +3008,6 @@ export class RTerminal implements vscode.Pseudoterminal {
         this.promptVisible = true;
       }
     });
-  }
-
-  private refreshSyntax(): void {
-    this.syntax.setSource(this.inputState.lines);
   }
 
   private clearPendingInputFlushTimer(): void {

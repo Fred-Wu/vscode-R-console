@@ -106,6 +106,29 @@ function pathPayload(paths) {
   return Buffer.concat(chunks);
 }
 
+test("workspace inspection preserves search order, class vectors and literal R names", () => {
+  const parse = (...rows) => protocol.parseBackendFrames(frame(26, Buffer.concat([
+    Buffer.from([18, 1]), ...rows.map(pathPayload),
+  ]), 12));
+  const search = ["package:catalog", "package:stats", "package:base"];
+  const limited = protocol.parseBackendFrames(frame(26, Buffer.concat([Buffer.from([18, 0]), pathPayload(search)])));
+  assert.deepEqual(limited.events[0].result.workspace, { search });
+  assert.deepEqual(Object.keys(parse(search).events[0].result.workspace.globalenv), []);
+  const row = ["表", "environment", "table", "collection"];
+  const { result, requestId } = parse(search, row, ["__proto__", "closure", "function(x)"]).events[0];
+  assert.equal(requestId, 12);
+  assert.equal(result.status, "workspace");
+  assert.deepEqual(result.workspace.search, search);
+  assert.deepEqual(result.workspace.globalenv["表"], { type: "environment", class: ["table", "collection"] });
+  assert.equal(Object.hasOwn(result.workspace.globalenv, "__proto__"), true);
+  assert.deepEqual(result.workspace.globalenv.__proto__, { type: "closure", class: [], str: "function(x)" });
+  assert.ok(parse(search, ["f", "closure", "invalid signature"]).error);
+  assert.ok(parse(["bogus"], row).error);
+  assert.ok(parse(search, row, row).error);
+  assert.ok(parse(search, ["missing type"]).error);
+  assert.ok(parse(search, ["name", "list", ...Array(129).fill("cls")]).error);
+});
+
 test("library-path control frames preserve ordered paths, Unicode and removals", () => {
   const snapshots = [
     ["C:/用户/library", "C:/base/library"],

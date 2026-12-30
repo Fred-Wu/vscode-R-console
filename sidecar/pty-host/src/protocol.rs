@@ -239,6 +239,14 @@ impl OutputSink {
         let mut payload = Vec::new();
         match result {
             Inspection::Unavailable => payload.push(0),
+            Inspection::Workspace { search, globals } => {
+                payload.push(18);
+                payload.push(u8::from(globals.is_some()));
+                encode_string_array(search, &mut payload);
+                for row in globals.iter().flatten() {
+                    encode_string_array(row, &mut payload);
+                }
+            }
             Inspection::NotCallable => payload.push(12),
             Inspection::PackageBinding(None) => payload.push(13),
             Inspection::PackageBinding(Some(owner)) => {

@@ -362,14 +362,11 @@ test("real embedded R completion inspects nested storage without running user co
       (receiver, target) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(receiver, target)));
     assert.deepEqual(entries.map(entry => entry.insertText), ["right"], input);
   }
-  // Combine the real native response with an R-serialized workspace snapshot.
-  // A missing name is JSON null; it must not abort either UI before native
-  // results or independent global index variables can reach the user.
-  await submit('x <- setNames(list(list(wrong = 1), list(right = 2)), c(NA_character_, "NA")); idx <- NA_character_; x$stale <- 1; cat("MISSING_NAMES_SNAPSHOT:", jsonlite::toJSON(list(globalenv = list(x = list(type = typeof(x), class = class(x), names = names(x)), idx = list(type = typeof(idx)))), auto_unbox = TRUE, null = "null", force = TRUE, digits = NA), "\\n", sep = "")');
-  const missingSnapshot = JSON.parse(output.match(/MISSING_NAMES_SNAPSHOT:([^\r\n]+)/)[1]);
-  assert.deepEqual(missingSnapshot.globalenv.x.names, [null, "NA", "stale"]);
-  assert.equal(missingSnapshot.globalenv.x.class, "list");
-  // Fresh native results must also supersede stale names for unboxed classes.
+  // Read globals and fields independently from the running console. A
+  // missing field name must not conceal the literal NA name or the index.
+  await submit('x <- setNames(list(list(wrong = 1), list(right = 2)), c(NA_character_, "NA")); literal_idx <- NA_character_; x$stale <- 1');
+  const snapshot = await backend.inspectMemberNames(session, { root: '.GlobalEnv', steps: [], target: 'workspace' });
+  assert.equal(snapshot.workspace.globalenv.literal_idx.type, 'character');
   await submit("x$stale <- NULL");
   let currentPick;
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
@@ -384,8 +381,8 @@ test("real embedded R completion inspects nested storage without running user co
   });
   for (const inline of [true, false]) {
     for (const [text, expected] of [
-      ["x$", ["`NA`"]], ["x[[id", ["idx"]], ["x[[idx", ["idx"]],
-      ['x[["NA"]]$', ["right"]], ["x[[idx]]$", []],
+      ["x$", ["`NA`"]], ["x[[literal_id", ["literal_idx"]], ["x[[literal_idx", ["literal_idx"]],
+      ['x[["NA"]]$', ["right"]], ["x[[literal_idx]]$", []],
     ]) {
       let items = [], selected, hide, accept;
       currentPick = { items: [], value: "", activeItems: [], selectedItems: [],
@@ -403,8 +400,9 @@ test("real embedded R completion inspects nested storage without running user co
       lang.getOrOpenCompletionDocument = async () => undefined;
       const input = { text, currentLine: text, cursorCol: text.length,
         cursorRow: 0, lines: [text], textBeforeCursor: text };
+      lang.updateSessionData(snapshot.workspace);
       const showing = lang.handleAutocomplete({ input, force: true,
-        getCurrentInput: () => input, getWorkspaceData: () => missingSnapshot,
+        getCurrentInput: () => input,
         applyCompletion(item) { selected = item; },
         ...(inline ? { onInlineEntries(next) { items = next; } } : {}) });
       try {
@@ -526,12 +524,12 @@ test("real embedded R completion inspects nested storage without running user co
   assert.deepEqual(await inspect("s4", [{ kind: "slot", name: "inner" }]), available(["slot_value"]));
   await submit('methods::setClass("CompletionNumeric", contains = "numeric", slots = c(inner = "list")); s4data <- methods::new("CompletionNumeric", 1:3, inner = list(child = 1)); cat("DATA_SLOTS:", paste(methods::slotNames(s4data), collapse = ","), "\\n")');
   assert.match(output, /DATA_SLOTS:\s*\.Data,inner/);
-  assert.deepEqual(await inspect("s4data", [], "@"), { status: "unavailable" },
-    "raw attributes must not masquerade as the complete schema of a data-bearing S4 class");
+  await submit('attr(s4data, "extra") <- TRUE');
+  assert.deepEqual(await inspect("s4data", [], "@"), available([".Data", "inner"]));
   const s4input = "s4data@";
   const s4entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(s4input, s4input.length), undefined, undefined,
-    { globalenv: { s4data: { slots: [".Data", "inner"] } } }, [], [], undefined,
+    (await inspectTyped(".GlobalEnv", [], "workspace")).workspace, [], [], undefined,
     (expression, target) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
   assert.deepEqual(s4entries.map(entry => entry.label), [".Data", "inner"]);
   await submit('methods::setClass("CompletionDotSlot", slots = c(.hidden = "list"), where = .GlobalEnv); s4dot <- methods::new("CompletionDotSlot", .hidden = list(child = TRUE))');
@@ -658,10 +656,10 @@ test("real embedded R completion inspects nested storage without running user co
   const virtualInput = "virtual_obj$";
   const virtualEntries = await completion.collectCompletionEntries(
     completion.getCompletionContext(virtualInput, virtualInput.length), undefined, undefined,
-    { globalenv: { virtual_obj: { type: "list", class: ["completion_virtual"], names: ["public"] } } },
+    (await inspectTyped(".GlobalEnv", [], "workspace")).workspace,
     [], [], undefined, (expression, target) =>
       backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
-  assert.deepEqual(virtualEntries.map(entry => entry.label), ["public"]);
+  assert.deepEqual(virtualEntries.map(entry => entry.label), ["storage"]);
   await submit('cat("VIRTUAL_HITS:", virtual_hits, "\\n")');
   assert.match(output, /VIRTUAL_HITS:\s*0/);
   await submit('typed <- list(method = function() { hits <<- hits + 1L }, value = list(child = 1), constant = TRUE); env$method <- function() { hits <<- hits + 1L }; env$pending <- 1L; s4function <- "CompletionInspectFunction"; methods::setClass(s4function, slots = c(method = "function", value = "numeric")); sf <- methods::new(s4function, method = function() { hits <<- hits + 1L }, value = 1)');
@@ -1206,8 +1204,9 @@ bind_receiver <- function(fn, self) {
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     libraries: [library], requestRuntimeFunctionArguments: (e) => inspect(e, "arguments"),
   });
-  let snapshot, staticMode = true;
+  let staticMode = true;
   const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => staticMode, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
+  client.options.getCachedWorkspaceData = () => lang.runtimeWorkspace;
   lang.getCompletionProvider = async () => ({ provideStaticCompletion: async request => {
     const outcome = await client.provideStaticCompletion(request);
     const r = outcome.completion;
@@ -1219,7 +1218,7 @@ bind_receiver <- function(fn, self) {
     const before = textBeforeCursor.split("\n"), cursorRow = before.length - 1;
     const input = { text, lines, currentLine: lines[cursorRow], cursorRow,
       cursorCol: before.at(-1).length, textBeforeCursor };
-    const options = { input, getCurrentInput: () => input, getWorkspaceData: () => snapshot, applyCompletion() {} };
+    const options = { input, getCurrentInput: () => input, getWorkspaceData: () => undefined, applyCompletion() {} };
     let entries = [];
     if (quickPick) {
       let hide;
@@ -1325,31 +1324,99 @@ bind_receiver <- function(fn, self) {
   await submit('rm(api)');
 
   await submit(`library(rconsolebindingtest, lib.loc=${JSON.stringify(library.replaceAll('\\', '/'))})`);
-  const attachedPackages = ['rconsolebindingtest', 'stats', 'graphics', 'grDevices', 'utils', 'datasets', 'methods', 'base'];
-  await client.syncSessionState({ attachedPackages });
+  assert.equal(backend.hasCapability(session, 'member-inspection-workspace'), true);
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  const { attachedPackages } = lang.sessionState;
+  assert.equal(attachedPackages[0], 'rconsolebindingtest');
+  assert.equal(attachedPackages.at(-1), 'base');
+  await client.syncSessionState(lang.sessionState);
   assert.deepEqual(await inspect('api$scan', 'arguments'), { status: 'package', packageName: 'rconsolebindingtest' });
   await expectPackageMember('rconsolebindingtest::api$scan(', 'path = ');
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['path = ']);
   for (const picker of [false, true]) {
     assert.deepEqual((await complete('api$build()$run(', picker)).map(x => x.insert), ['input = ']);
   }
-  // Execute the constructor in R, then use a fresh input containing only
-  // the live receiver. The published schema omits storage and hidden methods.
+  // At a fresh prompt, use only the console's snapshot and the real R host.
   assert.equal(backend.hasCapability(session, 'member-inspection-dollar-class'), true);
-  await submit('live <- make_catalog()');
+  await submit('live <- make_catalog(); aliasSum <- sum; local_fn <- function(x = c("auto", "manual"), y = {review_hits <<- review_hits + 1L}, mode = base::c("fast", "slow")) x; ' +
+    'guarded_frame <- setNames(data.frame(x=1), paste0("unique_", "column")); ' +
+    'mask_env <- list2env(list(uniqueEnvField = 1)); ' +
+    'mask_list <- list(data = data.frame(unique_nested = 1)); mask_pair <- pairlist(unique_pair = 1); ' +
+    'makeActiveBinding("active", function() {review_hits <<- review_hits + 1L}, mask_env); ' +
+    'class(guarded_frame) <- c("review_frame", "data.frame"); ' +
+    '`[.review_frame` <- function(...) {review_hits <<- review_hits + 1L; stop("unexpected indexing")}; ' +
+    'makeActiveBinding("active_obj", function() { review_hits <<- review_hits+1L; live }, .GlobalEnv); ' +
+    'delayedAssign("lazy_obj", { review_hits <<- review_hits+1L; live })');
   const classes = ['item_catalog', 'collection'];
-  const metadata = { type: 'environment', class: classes, names: ['size', 'limit', 'search'] };
-  snapshot = { search: attachedPackages.map(pkg => 'package:' + pkg), globalenv: { live: metadata } };
-  lang.updateSessionData(snapshot);
+  lang.refreshWorkspace();
+  await expectPackageMember('live$', 'search()');
+  const { globalenv } = lang.runtimeWorkspace;
+  assert.deepEqual(globalenv.live, { type: 'environment', class: classes });
+  assert.equal(globalenv.local_fn.type, 'closure');
+  assert.match(globalenv.aliasSum.str, /na\.rm/);
+  assert.match(globalenv.local_fn.str, /"auto", "manual"/);
+  for (const name of ['active_obj', 'lazy_obj']) {
+    assert.deepEqual(globalenv[name], { type: 'unknown', class: [] });
+  }
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('live$search("abc")$', picker)).map(x => x.insert), ['result']);
+    assert.ok((await complete('aliasSum(na.', picker)).some(x => x.insert === 'na.rm = '));
+    assert.ok((await complete('local_f', picker)).some(x => x.insert === 'local_fn()'));
+    assert.deepEqual((await complete('with(guarded_frame, unique_col', picker)).map(x => x.insert), ['unique_column']);
+    assert.deepEqual((await complete('with(mask_env, uniqueEnvF', picker)).map(x => x.insert), ['uniqueEnvField']);
+    assert.deepEqual((await complete('with(mask_list$data, unique_ne', picker)).map(x => x.insert), ['unique_nested']);
+    assert.deepEqual((await complete('with(mask_pair, unique_pa', picker)).map(x => x.insert), ['unique_pair']);
+    assert.deepEqual((await complete('local_fn(x = "', picker)).map(x => x.insert), ['auto', 'manual']);
+    assert.deepEqual((await complete('local_fn(mode = "', picker)).map(x => x.insert), ['fast', 'slow']);
+  }
+  await submit('stopifnot(review_hits == 0L); rm(active_obj, lazy_obj, local_fn, aliasSum, guarded_frame, mask_env, mask_list, mask_pair, `[.review_frame`)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  assert.equal(Object.hasOwn(lang.runtimeWorkspace.globalenv, 'local_fn'), false);
+  assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
+  assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
+  await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  assert.deepEqual(lang.runtimeWorkspace.globalenv.DT, { type: "list", class: ["data.table", "data.frame"] });
+  const wideNames = await inspect('wide', 'columns');
+  assert.equal(wideNames.names.length, 1000);
+  assert.equal(wideNames.names.at(-1), 'widecol1000');
+  assert.deepEqual((await complete('with(wide, widecol1000')).map(x => x.insert), ['widecol1000']);
+  await submit('`[` <- `[[` <- function(...) { review_hits <<- review_hits+1L; stop("masked") }');
+  for (const input of ['with(df, unique_co', 'subset(df, unique_co', 'with(DT[amount > 1], unique_co',
+    'DT[1:2] |> subset(unique_co', 'DT[1][, sum(unique_co']) {
+    assert.deepEqual((await complete(input)).map(x => x.insert), ['unique_column'], input);
+  }
+  await submit('rm(`[`, `[[`, wide, DT, df); stopifnot(review_hits == 0L)');
+  await submit('big_frame <- data.table::data.table(unique_big = 1); list2env(setNames(as.list(1:1001), paste0("review_var_", 1:1001)), .GlobalEnv)');
+  const limited = await inspect('.GlobalEnv', 'workspace');
+  assert.equal(limited.workspace.globalenv, undefined);
+  assert.deepEqual(limited.workspace.search, attachedPackages.map(pkg => 'package:' + pkg));
+  lang.updateSessionData(limited.workspace);
+  assert.deepEqual((await complete('with(big_frame, unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('with(big_frame[unique_big > 1], unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('big_frame[1:2] |> subset(unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('big_frame[, sum(unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search()']);
+  assert.deepEqual((await complete('live$search("abc")$')).map(x => x.insert), ['result']);
+  await submit('rm(big_frame, list=paste0("review_var_", 1:1001))');
+  // Stay below the binding cap but exhaust the byte or time budget during
+  // enumeration. Attached packages must survive either limit.
+  await submit('large_fn <- function(x) x; formals(large_fn) <- list(x=strrep("x", 3800)); ' +
+    'list2env(setNames(rep(list(large_fn), 300), paste0("review_fn_", 1:300)), .GlobalEnv)');
+  const large = await inspect('.GlobalEnv', 'workspace');
+  assert.deepEqual(large.workspace, { search: limited.workspace.search });
+  await submit('rm(large_fn, list=paste0("review_fn_", 1:300))');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
   const evidence = await inspect('live', 'dollar-class');
   const { packagePath, ...identityFields } = evidence.dollarClass;
   assert.deepEqual(identityFields, { packageName: 'rconsolebindingtest', version: '1.0', classes });
   assert.equal(fs.realpathSync(packagePath), fs.realpathSync(path.join(library, 'rconsolebindingtest')));
   assert.deepEqual(evidence.names.sort(), ['internal', 'size']);
   await expectPackageMember('live$', 'search()');
-  // vscode-R's bundled sess omits names for environments. A fresh prompt
-  // must still resolve methods, including prefixes with no storage matches.
-  snapshot.globalenv.live = { type: 'environment', class: classes, length: 2, has_children: true };
   for (const picker of [false, true]) {
     const entries = await complete('live$', picker, { expectedInsert: 'search()' });
     assert.ok(entries.some(item => item.insert === 'size'));
@@ -1380,7 +1447,8 @@ bind_receiver <- function(fn, self) {
   await submit('Parent <- R6::R6Class("item_catalog", public=list(parent_method=function(x={ review_hits <<- review_hits + 1L; 1 }) NULL)); ' +
     'Child <- R6::R6Class("Child", inherit=Parent, public=list(read_record=function(key) NULL), ' +
     'active=list(count=function() { review_hits <<- review_hits + 1L; 1 })); reader <- Child$new()');
-  snapshot.globalenv.reader = { type: 'environment', class: ['Child', 'item_catalog', 'R6'] };
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
   const reader = await inspect('reader', 'dollar-class');
   assert.equal(reader.dollarClass.dispatchIndex, 1);
   assert.equal(reader.kinds[reader.names.indexOf('count')], 0);
@@ -1397,27 +1465,17 @@ bind_receiver <- function(fn, self) {
   assert.deepEqual(await complete('reader$read_record('), []);
   staticMode = true;
   await submit('stopifnot(review_hits == 0L); rm(reader, Parent, Child)');
-  delete snapshot.globalenv.reader;
-  snapshot.globalenv.live = metadata;
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
   for (const picker of [false, true]) {
-    const entries = await complete('live$', picker, { expectedInsert: 'search()' });
-    assert.deepEqual(entries.map(x => x.insert).sort(), ['limit()', 'search()', 'size']);
-    assert.match(entries.find(x => x.insert === 'search()').label, /symbol-method/);
-    assert.deepEqual((await complete('live$sea', picker)).map(x => x.insert), ['search()']);
-    assert.ok((await complete('live$search(ignore', picker)).some(x => x.insert === 'ignore_case = '));
-    assert.deepEqual((await complete('live$search("abc")$', picker)).map(x => x.insert), ['result']);
     assert.ok((await complete('live$limit(2)$search(patt', picker)).some(x => x.insert === 'pattern = '));
   }
-  assert.deepEqual(await complete('live$hidden('), []);
   assert.deepEqual((await complete('live <- list(search=function(draft)NULL)\nlive$search(')).map(x => x.insert),
     ['draft = ']);
   assert.deepEqual(await complete('live <- unknown_factory()\nlive$limit(2)$'), []);
   staticMode = false;
-  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
+  assert.deepEqual(await complete('live$sea'), []);
   staticMode = true;
-  snapshot.globalenv.live = { ...metadata, class: ['item_catalog', 'different'] };
-  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
-  snapshot.globalenv.live = metadata;
   await submit('assign("search", 42, envir=live)');
   assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
   assert.deepEqual(await complete('live$search('), []);
@@ -1430,11 +1488,11 @@ bind_receiver <- function(fn, self) {
     'a forced package registration still supplies the same accessor');
   await submit('registerS3method("$","item_catalog",function(x,name) { review_hits <<- review_hits+1L; 42 },envir=asNamespace("base"))');
   assert.equal((await inspect('live', 'dollar-class')).dollarClass, undefined);
-  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
+  assert.deepEqual(await complete('live$sea'), []);
   assert.deepEqual(await complete('live$search('), []);
   await submit('rm(live)');
-  snapshot = { ...snapshot, globalenv: {} };
-  lang.updateSessionData(snapshot);
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
 
   // Once the export is materialized, native traversal stops at the custom
   // accessor. Its verified package identity still permits static completion.
@@ -1574,7 +1632,9 @@ bind_receiver <- function(fn, self) {
   }
   await submit('api <- list(scan=function(actual) NULL)');
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['actual = ']);
-  assert.deepEqual(await complete('api[[identity("scan")]]('), [], 'computed callable selectors cannot borrow package formals');
+  // A position accepting an expression can also suggest live global symbols.
+  assert.deepEqual((await complete('api[[identity("scan")]](')).filter(x => x.insert.endsWith(' = ')), [],
+    'computed callable selectors cannot borrow package formals');
   assert.deepEqual(await complete('api[identity(1)]$scan('), [], 'computed method receivers retain their live root');
   assert.deepEqual((await complete('api <- list(scan=function(draft) NULL)\napi[identity(1)]$scan(')).map(x => x.insert), ['draft = ']);
   await submit('rm(api); detach("package:rconsolebindingtest")');
