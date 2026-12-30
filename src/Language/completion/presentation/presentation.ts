@@ -112,12 +112,15 @@ export function toCompletionPick(
 ): CompletionPickItem {
   const icon = getCompletionIcon(entry.kind);
   const description = getCompletionDescription(entry);
+  const isCallable = isCallableCompletionKind(entry.kind);
+  // R allows extracting a function with |> _$name but rejects |> _$name().
+  const extract = context.nativePipeExtraction && isCallable && entry.insertText.endsWith("()");
   return {
     label: `${icon} ${entry.label || '""'}`,
     description,
     detail: entry.detail,
-    insertText: entry.insertText,
-    isCallable: isCallableCompletionKind(entry.kind),
+    insertText: extract ? entry.insertText.slice(0, -2) : entry.insertText,
+    isCallable,
     replaceStart: entry.replaceStart ?? context.replaceStart,
     ...((entry.replaceEnd ?? context.replaceEnd) !== undefined ? { replaceEnd: entry.replaceEnd ?? context.replaceEnd } : {}),
     snapshotInput: context.snapshotInput,

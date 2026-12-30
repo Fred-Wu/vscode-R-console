@@ -18,6 +18,7 @@ export type CompletionContext = {
   bracketArgumentName?: string;
   argumentValue?: CallCompletionContext["argumentValue"];
   pipe?: boolean;
+  nativePipeExtraction?: boolean;
   autoTrigger?: boolean;
   suppressAutomatic?: boolean;
   rejectionReason?: "executable-receiver";

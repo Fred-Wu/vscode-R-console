@@ -95,7 +95,7 @@ function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptS
 /** Resolve only active data scopes. Completed calls and earlier statements
  * cannot contribute columns; delimiters in literals and comments are inert. */
 export function getDataCompletionScope(code: string, sourceTokens: Token[], getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined): DataScope | null | undefined {
-  type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; lastPipe?: number; pipeInput?: number };
+  type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; lastPipeIndex?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
   let lineBreak = false;
@@ -112,7 +112,7 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
     tokens.push(token);
     if (token.type === TokenType.Operator && (token.value === "|>" || token.value === "%>%")) {
       frame.pipe ??= token.position;
-      frame.lastPipe = token.position;
+      frame.lastPipeIndex = index;
     } else if (token.type === TokenType.Comma || token.type === TokenType.Semicolon) {
       frame.pipe = undefined;
     } else if ([TokenType.LeftParen, TokenType.LeftBracket, TokenType.LeftBrace].includes(token.type)) {
@@ -145,10 +145,14 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
   ]);
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
-    if (frame.pipe !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
+    if (frame.pipe !== undefined && frame.lastPipeIndex !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
+      const operator = tokens[frame.lastPipeIndex];
+      // A dot is an ordinary binding on the right of the native pipe.
+      const placeholder = operator.value === "|>" ? "_" : ".";
+      if (tokens[frame.lastPipeIndex + 1]?.value !== placeholder) return;
       // A filter can preserve names while changing every row. Keep the
       // original receiver for a placeholder that extracts a value.
-      if (frame.lastPipe !== frame.pipe) return null;
+      if (operator.position !== frame.pipe) return null;
       const input = objectBefore(frame.pipe);
       const scope = dataReceiver(input);
       return input && scope ? { ...scope, pipeReceiver: input.objectName } : null;

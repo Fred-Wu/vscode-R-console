@@ -98,6 +98,7 @@ export function getCompletionContext(
       triggerCharacter: prefix.length === 0 ? operator : undefined,
       objectName: selected?.dataObjectName ?? member.objectName,
       operator,
+      ...(selected && member.baseObject === "_" ? { nativePipeExtraction: true } : {}),
       ...selected,
       snapshotInput,
       snapshotCursor,
