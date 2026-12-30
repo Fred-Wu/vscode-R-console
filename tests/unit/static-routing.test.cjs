@@ -1310,14 +1310,15 @@ for (const staticAnalysis of [false, true]) test(`native workspace supplies glob
   assert.deepEqual(h.native, [['.GlobalEnv', 'workspace']]);
 });
 
-test('unverified and nested receivers keep the ordinary live member route', async () => {
+test('unverified class evidence leaves live storage available', async () => {
   const mismatched = { packageName: 'catalog', version: '1.0', classes: ['other'] };
   for (const dollarClass of [undefined, mismatched]) {
     const h = harness({ runtimeWorkspace: { globalenv: { obj: { type: 'environment', class: ['collection'] } } },
-      inspected: { status: 'available', names: ['internal'], dollarClass } });
+      inspected: expression => ({ status: 'available', names: ['internal'],
+        dollarClass: expression === 'obj' ? dollarClass : undefined }) });
     assert.deepEqual(labels(await h.complete('obj$')), ['internal']);
     assert.deepEqual(labels(await h.complete('obj$child$')), ['internal']);
-    assert.deepEqual(h.native, [['obj', 'dollar-class'], ['obj$child', '$']]);
+    assert.deepEqual(h.native, [['obj', 'dollar-class'], ['obj$child', 'dollar-class']]);
     assert.deepEqual(h.requests, []);
   }
   const disabled = harness({ inspected: { status: 'available', names: ['run'] }, staticAnalysis: false });
@@ -1371,7 +1372,7 @@ test('class-only snapshots add verified methods without replacing live storage',
   for (const type of ['environment', 'list']) {
     runtimeWorkspace.globalenv.obj = { type, class: ['collection'] };
     assert.deepEqual(labels(await h.complete('obj$')).sort(), ['search()', 'size']);
-    assert.deepEqual(schemas.at(-1), { ...dollarClass, kind: 'member', root: 'obj', storedNames: ['size'] });
+    assert.deepEqual(schemas.at(-1), { ...dollarClass, kind: 'member', root: 'obj', expression: 'obj', storedNames: ['size'] });
     assert.deepEqual(labels(await h.complete('obj$sea')), ['search()']);
   }
   runtimeWorkspace.globalenv.obj = { type: 'environment', class: ['collection'] };

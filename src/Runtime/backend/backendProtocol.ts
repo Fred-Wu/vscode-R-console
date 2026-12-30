@@ -770,7 +770,9 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
   if (query.target === "workspace" && (query.root !== ".GlobalEnv" || query.steps.length || query.utf8ByteEscapes)) {
     throw new Error("invalid workspace inspection request");
   }
-  if (query.steps.length > 12 || (["source", "source-value", "binding", "function-binding", "dollar-class"].includes(query.target) && (query.steps.length !== 0 || query.utf8ByteEscapes)) || query.root.length === 0 ||
+  const rootOnly = ["source", "source-value", "binding", "function-binding"].includes(query.target);
+  if (query.steps.length > 12 || (rootOnly && query.steps.length !== 0) ||
+      ((rootOnly || query.target === "dollar-class") && query.utf8ByteEscapes) || query.root.length === 0 ||
       Buffer.byteLength(query.root, "utf8") > 4096) {
     throw new Error("invalid member inspection request");
   }

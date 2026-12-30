@@ -823,8 +823,11 @@ cannot preserve their scope.
 Live inspection runs while R is idle and reads stored names and function formals.
 It supports safe member and literal-index chains. Data-mask calls such as
 `with(df, …)` and `subset(df, …)` read stored names on demand for the object
-selected by the console's existing data scope. For example, a completion in
-`with(DT[amount > 1], …)` requests the names of `DT` without running the filter.
+selected by the console's data scope. Element selectors preserve the path to
+the data. For example, `with(box[["data"]][rows, ], …)` requests the names of
+`box[["data"]]` without running the row selection. Wide named vectors and
+lists provide suggestions from the first 1,000 entries. The inspector
+requires complete storage evidence before adding virtual methods.
 For S4 extensions of basic types, the inspector reads declared slots from
 the stored class definition. User-defined `.DollarNames()` methods stay
 unevaluated. Active bindings, unforced user promises, custom extraction
@@ -846,9 +849,11 @@ session watcher disabled. When reading globals exceeds the time budget,
 1,000 bindings or 1 MiB, the host sends the package order alone.
 
 With static analysis enabled, `member-inspection-dollar-class` verifies the current
-class, registered package accessor and installation. The adapter passes the
-matching class to `languageserver` for the current request. Its package index
-can supply virtual methods. Live fields take precedence.
+class, registered package accessor and installation of the selected object,
+including nested values reached through guarded selectors. The adapter
+matches this path in the parsed receiver and supplies its class to
+`languageserver` for the current request. Its package index can supply
+virtual methods. Live fields take precedence.
 
 For method chains the host can supply the classes of immediate stored
 fields. For R6 methods bound to the instance it can supply formal names.
@@ -947,7 +952,9 @@ directory. R processes its normal user and project startup files on every launch
 A temporary LSP workspace avoids project indexing. In-memory `r-console://`
 documents hold editable input; diagnostics are disabled. A silent initial
 completion prepares caches. Static mode gives each attached package outside
-the startup set its own virtual document. When a live object's package index
+the startup set its own virtual document. A verified accessor from an
+unattached namespace can request a document on demand. Its qualified
+reference preserves the session's search path. When a live object's package index
 is still loading, a member request on that document waits on the native
 `languageserver` queue. Once it returns, the client requests completion again
 for the current console input if the original request is still active.

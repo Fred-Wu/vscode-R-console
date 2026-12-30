@@ -3,6 +3,7 @@
 // Native scope fields, when available, suppress this fallback's runtime probes.
 import { TokenType, tokenize, continuesExpressionLine, isNameAccessor, isCompleteIdentifier, type Token } from "../../syntax/lexer";
 import type { QualifiedCompletionContext } from "./contextParser";
+import { parseRuntimeMemberQuery } from "./runtimeMembers";
 
 const DATA_MASK_PACKAGES: Record<string, string> = {
   with: "base", subset: "base", transform: "base", within: "base",
@@ -12,6 +13,29 @@ const DATA_MASK_PACKAGES: Record<string, string> = {
 const DATA_MASK_ARGUMENTS: Record<string, string> = {
   with: "data", within: "data", subset: "x", transform: "_data",
 };
+
+// A trailing row selection keeps the input's column scope. Preserve the
+// receiver through member and element extraction, including nested [[...]].
+// Computed element selectors have no safe parent scope to fall back to.
+function dataReceiver(object: QualifiedCompletionContext | undefined): string | undefined {
+  if (!object?.hasSubscript) return object?.objectName;
+  let end = object.objectName.length;
+  let depth = 0;
+  for (const token of tokenize(object.objectName).reverse()) {
+    if (token.type === TokenType.EOF) continue;
+    if (token.type === TokenType.RightBracket) depth += token.value.length;
+    else if (depth === 0) break;
+    else if (token.type === TokenType.LeftBracket) {
+      depth -= token.value.length;
+      if (depth === 0) {
+        if (token.value !== "[") break;
+        end = token.position;
+      }
+    }
+  }
+  const receiver = object.objectName.slice(0, end);
+  return parseRuntimeMemberQuery(receiver) ? receiver : undefined;
+}
 
 /** Resolve only active data scopes. Completed calls and earlier statements
  * cannot contribute columns; delimiters in literals and comments are inert. */
@@ -64,9 +88,7 @@ export function getDataCompletionObject(code: string, sourceTokens: Token[], get
       ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
       { type: TokenType.Operator, value: "$", position },
     ]);
-    // Preserve the base object's columns after subsetting without evaluating
-    // index expressions just to produce suggestions.
-    return object?.hasSubscript ? object.baseObject : object?.objectName;
+    return dataReceiver(object);
   };
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
@@ -114,7 +136,7 @@ export function getDataCompletionObject(code: string, sourceTokens: Token[], get
           .filter(token => token.type !== TokenType.Newline && token.type !== TokenType.Comment && token.type !== TokenType.EOF);
         if (object && receiverTokens?.length === argument.length &&
             receiverTokens.every((token, index) => token.value === argument[index].value)) {
-          return object.hasSubscript ? object.baseObject : object.objectName;
+          return dataReceiver(object);
         }
         return undefined;
       }

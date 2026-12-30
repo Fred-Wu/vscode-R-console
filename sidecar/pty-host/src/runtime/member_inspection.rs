@@ -112,7 +112,7 @@ impl MemberQuery {
             6 if depth == 0 && search_path => Target::Binding,
             7 if depth == 0 && bytes[0] & 0xc0 == 0x40 => Target::FunctionSourceValue,
             8 if depth == 0 && bytes[0] == 0x68 => Target::FunctionBinding,
-            9 if depth == 0 && bytes[0] == 0x69 => Target::DollarClass,
+            9 if bytes[0] == 0x69 => Target::DollarClass,
             10 if depth == 0 && bytes[0] & 0x80 == 0 => Target::Workspace,
             11 => Target::Columns,
             _ => return None,
@@ -321,6 +321,8 @@ enum RootBinding {
 pub(crate) struct Members {
     pub(crate) names: Vec<String>,
     pub(crate) kinds: Vec<u8>,
+    // A bounded suggestion list cannot prove that a virtual method is unshadowed.
+    truncated: bool,
     // 0 = ordinary, 1 = data.frame, 2 = data.table; only used for [ insertion.
     pub(crate) bracket_kind: u8,
     // The root is absent, rather than a stored object with zero members.
@@ -334,7 +336,7 @@ pub(crate) struct Members {
 
 impl Members {
     fn empty() -> Self {
-        Self { names: Vec::new(), kinds: Vec::new(), bracket_kind: 0, root_missing: false,
+        Self { names: Vec::new(), kinds: Vec::new(), truncated: false, bracket_kind: 0, root_missing: false,
             dollar_class: Vec::new(), dispatch_index: 0, field_metadata: Vec::new() }
     }
 
@@ -941,11 +943,11 @@ impl Native {
 
     // Installed virtual methods require an exact first-class match. Public R6
     // closures carry their own receiver even when the accessor is inherited.
-    unsafe fn dollar_class(&self, query: &MemberQuery, value: Sexp, members: &mut Members)
+    unsafe fn dollar_class(&self, query: &MemberQuery, root: Sexp, value: Sexp, members: &mut Members)
         -> Result<(), Suppression> {
         let unknown = Suppression::UnsafeDispatch;
-        if !matches!((self.type_of)(value), ENV | VECTOR) || (self.is_s4)(value) != 0 ||
-            self.stored_binding(self.global, &query.root)? != Some(value) {
+        if members.truncated || !matches!((self.type_of)(value), ENV | VECTOR) || (self.is_s4)(value) != 0 ||
+            self.stored_binding(self.global, &query.root)? != Some(root) {
             return Err(unknown);
         }
         let classes = self.classes(value)?;
@@ -1123,12 +1125,11 @@ impl Native {
         if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
         let length = (self.xlength)(names);
         if length < 0 { return Ok(Members::empty()); }
-        // Data masks consume a bounded list of suggestions. Member queries
-        // need the complete set to establish absence and shadowing.
-        if target != Target::Columns && length as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
+        let truncated = length as usize > MAX_NAMES;
+        if truncated && target == Target::Slot { return Err(Suppression::InspectionLimit); }
         let type_ = (self.type_of)(value);
         let direct = matches!(type_, VECTOR | EXPRESSION) && self.ordinary_dispatch(value, target.accessor())?;
-        let mut members = Members::empty();
+        let mut members = Members { truncated, ..Members::empty() };
         let mut seen = HashSet::new();
         for index in 0..length.min(MAX_NAMES as isize) {
             if index % 32 == 0 { self.check_deadline()?; }
@@ -1718,7 +1719,7 @@ impl Native {
                         if query.target == Target::DollarClass {
                             let mut members = self.names_for(value, Target::Dollar)?;
                             // A failed optional check must leave ordinary storage available.
-                            let _ = self.dollar_class(query, value, &mut members);
+                            let _ = self.dollar_class(query, root, value, &mut members);
                             Ok(members)
                         } else {
                             self.names_for(value, query.target)
@@ -1728,7 +1729,7 @@ impl Native {
                         if query.target == Target::FunctionArguments { return Err(Suppression::InspectionLimit); }
                         if query.target == Target::Slot { return Ok(Members::empty()); }
                         let type_ = (self.type_of)(source);
-                        if query.target == Target::Dollar && !matches!(type_, VECTOR | EXPRESSION) {
+                        if matches!(query.target, Target::Dollar | Target::DollarClass) && !matches!(type_, VECTOR | EXPRESSION) {
                             return Ok(Members::empty());
                         }
                         let names: Vec<String> = self.name_at(source, index)?.into_iter().collect();
@@ -1847,7 +1848,7 @@ mod tests {
         bytes[0] = 4;
         assert_eq!(MemberQuery::decode(&bytes), None, "function source cannot traverse selectors");
         bytes[0] = 0x69;
-        assert_eq!(MemberQuery::decode(&bytes), None, "class evidence is top-level only");
+        assert_eq!(MemberQuery::decode(&bytes).unwrap().target, Target::DollarClass);
         bytes[0] = 0xc3;
         assert!(MemberQuery::decode(&bytes).unwrap().search_path);
         bytes[0] = 0x20;

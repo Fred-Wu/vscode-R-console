@@ -35,8 +35,7 @@ import type { MemberInspectionResult, RuntimeWorkspace } from "../../Runtime/bac
 import { VirtualRDocument } from "./virtualRDocument";
 import { getEnclosingCall } from "../completion/context/contextParser";
 import { createCompletionParams } from "../completion/sources/protocol";
-import { backtickRName } from "../completion/context/rText";
-import { parseRuntimeMemberQuery } from "../completion/context/runtimeMembers";
+import { parseRuntimeMemberQuery, snapshotBinding } from "../completion/context/runtimeMembers";
 import { PackageInventoryCoordinator, LibraryMonitoringNotices, type PackageInventoryChange } from "../packageInventory";
 import { lifecycleOutputChannel } from "../completion/diagnostics/outputChannel";
 import { staticCompletionUnavailableReason } from "../completion/diagnostics/diagnostics";
@@ -416,32 +415,24 @@ export class ConsoleLspClient implements CompletionProvider {
           params.rConsoleDataObject ? parseRuntimeMemberQuery(params.rConsoleDataObject) : undefined;
         if (bracketReceiver) {
           const primaryClass = runtimeBracketKind !== undefined ? runtimeBracketKind :
-            bracketReceiver.steps.length === 0 && globals &&
-              Object.hasOwn(globals, bracketReceiver.root)
-              ? globals[bracketReceiver.root].class?.[0] : undefined;
+            snapshotBinding(globals, bracketReceiver)?.class?.[0];
           if (primaryClass === "data.table" || primaryClass === "data.frame") {
             (params as typeof params & { rConsoleSubscriptClass?: "data.table" | "data.frame" })
               .rConsoleSubscriptClass = primaryClass;
           }
         }
         let cachedSignature: string | undefined;
-        if (params.rConsoleCall && globals && !params.rConsoleCall.includes("$") &&
-            !params.rConsoleCall.includes("@") && !params.rConsoleCall.includes("::")) {
-          const name = Object.hasOwn(globals, params.rConsoleCall)
-            ? params.rConsoleCall
-            : Object.keys(globals).find(key => backtickRName(key) === params.rConsoleCall);
-          const item = name === undefined ? undefined : globals[name];
-          if (item?.type && ["closure", "builtin", "special"].includes(item.type) &&
-              typeof item.str === "string" && /^\s*function\s*\(/.test(item.str)) {
-            cachedSignature = item.str;
-            (params as typeof params & { rConsoleRuntimeSignature?: string }).rConsoleRuntimeSignature = cachedSignature;
-          }
+        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, "arguments") : undefined;
+        const item = snapshotBinding(globals, functionQuery);
+        if (item?.type && ["closure", "builtin", "special"].includes(item.type) &&
+            typeof item.str === "string" && /^\s*function\s*\(/.test(item.str)) {
+          cachedSignature = item.str;
+          Object.assign(params, { rConsoleRuntimeSignature: cachedSignature });
         }
         // Stored functions share one argument-name reader regardless of class.
         // Retain ordinary cached signatures (including literal default choices),
         // but never parse class-specific display text to recover a signature.
         // Source bindings take precedence and native snapshots stay request-local.
-        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, "arguments") : undefined;
         let functionInspection: MemberInspectionResult | undefined;
         let methodExport: NativeSourceBinding | undefined;
         if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
@@ -490,9 +481,14 @@ export class ConsoleLspClient implements CompletionProvider {
           }
         };
         let result = await request();
-        const owner = runtimeSchema && this.preparedPackages?.documents.get(runtimeSchema.packageName);
-        if (owner && isCurrent() &&
+        const prepared = this.preparedPackages;
+        if (runtimeSchema && prepared?.client === client && prepared.staticAnalysis && isCurrent() &&
             (result as CompletionResult | null)?.rConsoleStaticUnavailableReason === "analysis-pending") {
+          // A verified accessor may belong to a loaded, unattached namespace.
+          // Index it by qualified name without changing the session search path.
+          const owner = this.packageDocument(prepared.documents, runtimeSchema.packageName);
+          await this.syncDocument(client, owner, signal);
+          if (!isCurrent() || this.preparedPackages !== prepared) return undefined;
           // The native queue promotes a member request on this package's document
           // and releases it when its metadata is ready. Only show the real input's reply.
           await request(createCompletionParams(client, owner, owner.positionAt(owner.getText().length),
@@ -838,6 +834,15 @@ export class ConsoleLspClient implements CompletionProvider {
     }
   }
 
+  private packageDocument(documents: Map<string, vscode.TextDocument>, name: string): vscode.TextDocument {
+    const existing = documents.get(name);
+    if (existing) return existing;
+    const document = new VirtualRDocument(`${this.options.consoleId}-packages-${documents.size}`,
+      `${name}::\`.__r_console_metadata__\`$ready`) as unknown as vscode.TextDocument;
+    documents.set(name, document);
+    return document;
+  }
+
   private async prepareAttachedPackages(client: ConsoleLanguageClient, state: ConsoleLspSessionState): Promise<void> {
     if (this.disposed || this.client !== client || this.sessionState !== state) return;
     const stateKey = this.getSessionStateKey(state);
@@ -855,8 +860,8 @@ export class ConsoleLspClient implements CompletionProvider {
       ? [...new Set(state.attachedPackages)].filter(name =>
         !this.startupPackages.includes(name) && /^[A-Za-z][A-Za-z0-9.]*$/.test(name)).reverse()
       : [];
-    const documents = new Map(packages.map((name, i) => [name, new VirtualRDocument(
-      `${this.options.consoleId}-packages-${i}`, `${name}::\`.__r_console_metadata__\`$ready`) as unknown as vscode.TextDocument]));
+    const documents = new Map<string, vscode.TextDocument>();
+    for (const name of packages) this.packageDocument(documents, name);
     const prepared = { client, stateKey, staticAnalysis, startupPackages: this.startupPackages, documents,
       pending: Promise.resolve() };
     this.preparedPackages = prepared;

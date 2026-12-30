@@ -186,7 +186,7 @@ export class RTermLang {
         (!staticEnabled || !!(context.objectName && parseRuntimeMemberQuery(context.objectName)));
       const query = staticEnabled && runtimeMember && context.operator === "$" && context.objectName
         ? parseRuntimeMemberQuery(context.objectName) : undefined;
-      const topLevelMember = query && !query.steps.length && !query.utf8ByteEscapes;
+      const stageLiveMember = query && !query.utf8ByteEscapes;
       const prefetchedBracketMembers = this.prefetchBracketMembers(context);
       // Publish guarded bracket names as soon as they arrive. Do not hold
       // columns hostage to a slow or restarting language server; its method
@@ -204,7 +204,7 @@ export class RTermLang {
       // If package indexing is slow, keep verified live names usable in both
       // frontends. A warm lookup publishes the final method edits in one pass.
       let stageMember: ((items?: CompletionEntries) => void) | undefined;
-      const stagedRuntimeEntries = stagedBracketEntries ?? (topLevelMember
+      const stagedRuntimeEntries = stagedBracketEntries ?? (stageLiveMember
         ? new Promise<CompletionEntries | undefined>(resolve => { stageMember = resolve; }) : undefined);
       const documentRequest = runtimeMember
         ? Promise.resolve(undefined) : this.getOrOpenCompletionDocument(latestInput.text);

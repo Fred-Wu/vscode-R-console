@@ -258,8 +258,19 @@ console_call_binding <- function(document, point, name, uri, workspace,
         inferred_member = inferred_member)
 }
 
-console_source_function <- function(document, point, name, uri, workspace) {
-    binding <- console_call_binding(document, point, name, uri, workspace)
+console_source_function <- function(document, point, name, uri, workspace, params = NULL) {
+    # At a literal argument the native symbol cursor can miss a backtick name.
+    # Use the complete token selected by the console in the same document.
+    binding <- if (is.list(params$rConsoleQuotedCallStart)) {
+        start <- document$from_lsp_position(params$rConsoleQuotedCallStart)
+        line <- document$line0(start$row)
+        end <- start$col + nchar(params$rConsoleCall)
+        if (!identical(substr(line, start$col + 1L, end), params$rConsoleCall)) return(list(unknown = TRUE))
+        cursor <- list(operator_row = start$row, operator = start$col + 1L,
+            start = start$col, end = end, token = name, before = substr(line, 1L, start$col))
+        console_source_binding(name, uri, workspace, document, point,
+            list(point = list(row = start$row, col = end), cursor = cursor))
+    } else console_call_binding(document, point, name, uri, workspace)
     if (is.null(binding) || isTRUE(binding$unknown)) return(binding)
     # The provider owns aliases, closures, return shapes and catalog signatures.
     # A non-callable draft binding still shadows an older live/package function.
@@ -308,7 +319,23 @@ console_member_function <- function(uri, workspace, document, point, root, sourc
     c(console_native_formals(symbol, resolved$index), list(source_binding = source_binding))
 }
 
-# Join a published top-level schema to the matching installed namespace.
+# Locate the inspected path on the receiver side of calls and selectors.
+# Never substitute a matching expression in an argument or index.
+console_receiver_path <- function(receiver, inspected) {
+    path <- integer()
+    for (i in seq_len(64L)) {
+        if (identical(receiver, inspected)) return(path)
+        if (!is.call(receiver)) return(NULL)
+        head <- receiver[[1L]]
+        next_index <- if (is.call(head)) 1L else if (is.symbol(head) &&
+            as.character(head) %in% c("$", "@", "[[", "[", "(")) 2L else return(NULL)
+        path <- c(path, next_index)
+        receiver <- receiver[[next_index]]
+    }
+    NULL
+}
+
+# Join the inspected receiver to the matching installed namespace.
 # Use only the server's prepared index and request-local bindings. No accessor
 # or constructor is evaluated and nothing is added to the user's document.
 console_workspace_member <- function(schema, uri, workspace, document, point) {
@@ -328,7 +355,11 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
     receiver <- recovered$parsed[[path]][[2L]]
 
     direct <- identical(schema$kind, "member")
-    root <- identical(receiver, as.name(schema$root))
+    inspected <- str2lang(schema$expression)
+    receiver_path <- console_receiver_path(receiver, inspected)
+    if (is.null(receiver_path)) return(NULL)
+    root <- !length(receiver_path)
+    if (direct && !root) return(NULL)
     primary <- classes[[1L]]
     # An instance-bound closure already supplies its own formal names,
     # including when the installed accessor belongs to a parent class.
@@ -337,7 +368,7 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
             return(list(signature = console_stored_formals(method$parameters), token = cursor$token))
         }
     }
-    if (!is.null(schema$dispatchIndex) || !pkg %in% workspace$startup_packages) return(NULL)
+    if (!is.null(schema$dispatchIndex)) return(NULL)
     metadata <- workspace$member_metadata
     if (is.function(metadata$has) && !metadata$has(pkg)) return(list(pending = TRUE))
     owner <- if (is.function(metadata$view)) metadata$view(pkg) else metadata$get(pkg)
@@ -378,7 +409,14 @@ console_workspace_member <- function(schema, uri, workspace, document, point) {
                 classes = field_classes, member_package = pkg)
         }
     }
-    bindings <- setNames(list(value), schema$root)
+    # Bind only the selected instance. A reference to its container elsewhere
+    # in the method call must retain its own meaning.
+    name <- schema$root
+    if (!root && !is.symbol(inspected)) {
+        name <- tail(make.unique(c(all.names(receiver), ".__r_console_receiver__")), 1L)
+        receiver[[receiver_path]] <- as.name(name)
+    }
+    bindings <- setNames(list(value), name)
     if (!root) value <- languageserver:::member_infer(receiver, index, bindings, budget = budget)
     if (!length(value$type) || isTRUE(budget$exhausted)) return(NULL)
     if (arguments) {

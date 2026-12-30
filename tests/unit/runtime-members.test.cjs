@@ -75,7 +75,9 @@ test("native request includes only parsed selectors and target operator", () => 
 test("class-aware member frames require a bounded package, version and ordered class vector", () => {
   const query = { root: "obj", steps: [], target: "dollar-class", searchPath: true, packageOwner: true };
   assert.equal(encodeMemberNamesRequestFrame(1, query)[12], 0x69);
-  for (const extra of [{ steps: [{ kind: "field", name: "child" }] }, { utf8ByteEscapes: true }, { packageOwner: false }]) {
+  const nested = encodeMemberNamesRequestFrame(1, { ...query, steps: [{ kind: "field", name: "child" }] });
+  assert.deepEqual([...nested.subarray(12, 14)], [0x69, 1]);
+  for (const extra of [{ utf8ByteEscapes: true }, { packageOwner: false }]) {
     assert.throws(() => encodeMemberNamesRequestFrame(1, { ...query, ...extra }));
   }
   const u32 = value => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };

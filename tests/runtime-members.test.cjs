@@ -752,7 +752,7 @@ test("real embedded R completion inspects nested storage without running user co
       "an exact match does not require checking later names");
   }
   await submit('wide_limit <- as.list(seq_len(1001L)); names(wide_limit) <- paste0("column", seq_len(1001L))');
-  assert.deepEqual(await inspect("wide_limit"), { status: "unavailable" });
+  assert.deepEqual(await inspect("wide_limit"), available(Array.from({ length: 1000 }, (_, i) => "column" + (i + 1))));
   // A single oversized label must be rejected before allocating a translated
   // UTF-8 string; completion may still report the other bounded labels.
   await submit('long_label <- setNames(list(1L, 2L), c(strrep("é", 6000L), "short"))');
@@ -1237,6 +1237,7 @@ bind_receiver <- function(fn, self) {
       }
     } else {
       await lang.handleAutocomplete({ ...options, onInlineEntries: items => { entries = items; } });
+      if (expectedInsert) await until(() => entries.some(item => item.insertText === expectedInsert), "inline " + text);
     }
     return entries.filter((x) => "insertText" in x).map((x) => ({ label: x.label, insert: x.insertText }));
   };
@@ -1311,6 +1312,22 @@ bind_receiver <- function(fn, self) {
   }
   await submit('stopifnot(review_hits == 0L); rm(iris, computed_index)');
 
+  // The first lookup starts with a cold package index and an unattached namespace.
+  await submit(`.libPaths(c(${JSON.stringify(library.replaceAll('\\', '/'))}, .libPaths())); live <- rconsolebindingtest::make_catalog()`);
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  assert.ok(!lang.sessionState.attachedPackages.includes('rconsolebindingtest'));
+  await client.syncSessionState(lang.sessionState);
+  await expectPackageMember('live$sea', 'search()');
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('live$sea', picker)).map(x => x.insert), ['search()']);
+    assert.ok((await complete('live$search(ign', picker)).some(x => x.insert === 'ignore_case = '));
+  }
+  assert.deepEqual(await inspect('make_catalog', 'binding'), { status: 'missing' });
+  assert.ok(!(await complete('make_catal')).some(x => x.insert === 'make_catalog()'));
+  assert.deepEqual(await complete('make_catalog()$sea'), []);
+  await submit('rm(live)');
+
   // The draft can introduce a package before it is attached in live R.
   // Load its catalog through explicit namespace completion first.
   const imported = 'library(rconsolebindingtest)\nobj <- api$build()\nobj$fields$';
@@ -1339,10 +1356,13 @@ bind_receiver <- function(fn, self) {
   }
   // At a fresh prompt, use only the console's snapshot and the real R host.
   assert.equal(backend.hasCapability(session, 'member-inspection-dollar-class'), true);
+  await submit('assign("test f", function(correct) NULL); assign("`test f`", function(wrong) NULL); ' +
+    'assign("test$special", function(choice = c("alpha", "beta")) NULL); ' +
+    'attach(list(remote_frame = data.frame(unique_remote = 1)), name = "review_data")');
   await submit('live <- make_catalog(); aliasSum <- sum; local_fn <- function(x = c("auto", "manual"), y = {review_hits <<- review_hits + 1L}, mode = base::c("fast", "slow")) x; ' +
     'guarded_frame <- setNames(data.frame(x=1), paste0("unique_", "column")); ' +
     'mask_env <- list2env(list(uniqueEnvField = 1)); ' +
-    'mask_list <- list(data = data.frame(unique_nested = 1)); mask_pair <- pairlist(unique_pair = 1); ' +
+    'mask_list <- list(data = data.frame(unique_nested = 1), unique_parent = 2); mask_key <- "data"; mask_pair <- pairlist(unique_pair = 1); ' +
     'makeActiveBinding("active", function() {review_hits <<- review_hits + 1L}, mask_env); ' +
     'class(guarded_frame) <- c("review_frame", "data.frame"); ' +
     '`[.review_frame` <- function(...) {review_hits <<- review_hits + 1L; stop("unexpected indexing")}; ' +
@@ -1365,11 +1385,22 @@ bind_receiver <- function(fn, self) {
     assert.ok((await complete('local_f', picker)).some(x => x.insert === 'local_fn()'));
     assert.deepEqual((await complete('with(guarded_frame, unique_col', picker)).map(x => x.insert), ['unique_column']);
     assert.deepEqual((await complete('with(mask_env, uniqueEnvF', picker)).map(x => x.insert), ['uniqueEnvField']);
-    assert.deepEqual((await complete('with(mask_list$data, unique_ne', picker)).map(x => x.insert), ['unique_nested']);
+    for (const input of ['with(mask_list$data, unique_', 'with(mask_list[["data"]], unique_',
+      'with(mask_list[[mask_key]], unique_', 'mask_list[[1]] |> subset(unique_',
+      'with(mask_list$data[rows, ], unique_', 'with(mask_list[[1]][1:2, ], unique_']) {
+      const matches = (await complete(input, picker)).map(x => x.insert);
+      assert.ok(matches.includes('unique_nested') && !matches.includes('unique_parent'), input);
+    }
+    assert.deepEqual((await complete('with(remote_frame, unique_rem', picker)).map(x => x.insert), ['unique_remote']);
+    assert.deepEqual((await complete('`test f`(', picker)).map(x => x.insert), ['correct = ']);
+    assert.deepEqual((await complete('`test\\x20f`(', picker)).map(x => x.insert), ['correct = ']);
+    assert.deepEqual((await complete('`test$special`(choice = "', picker)).map(x => x.insert), ['alpha', 'beta']);
     assert.deepEqual((await complete('with(mask_pair, unique_pa', picker)).map(x => x.insert), ['unique_pair']);
     assert.deepEqual((await complete('local_fn(x = "', picker)).map(x => x.insert), ['auto', 'manual']);
     assert.deepEqual((await complete('local_fn(mode = "', picker)).map(x => x.insert), ['fast', 'slow']);
   }
+  assert.deepEqual((await complete('`test f` <- function(draft) NULL\n`test f`(')).map(x => x.insert), ['draft = ']);
+  await submit('detach("review_data"); rm(list=c("test f", "`test f`", "test$special"))');
   await submit('stopifnot(review_hits == 0L); rm(active_obj, lazy_obj, local_fn, aliasSum, guarded_frame, mask_env, mask_list, mask_pair, `[.review_frame`)');
   lang.refreshWorkspace();
   await lang.workspaceRequest;
@@ -1384,6 +1415,13 @@ bind_receiver <- function(fn, self) {
   assert.equal(wideNames.names.length, 1000);
   assert.equal(wideNames.names.at(-1), 'widecol1000');
   assert.deepEqual((await complete('with(wide, widecol1000')).map(x => x.insert), ['widecol1000']);
+  for (staticMode of [false, true]) for (const picker of [false, true]) {
+    for (const input of ['wide$widecol99', 'wide[["widecol99']) {
+      const entries = await complete(input, picker, { expectedInsert: 'widecol999' });
+      assert.equal(entries.length, 11, input);
+      assert.ok(entries.some(x => x.insert === 'widecol999'), input);
+    }
+  }
   await submit('`[` <- `[[` <- function(...) { review_hits <<- review_hits+1L; stop("masked") }');
   for (const input of ['with(df, unique_co', 'subset(df, unique_co', 'with(DT[amount > 1], unique_co',
     'DT[1:2] |> subset(unique_co', 'DT[1][, sum(unique_co']) {
@@ -1425,6 +1463,29 @@ bind_receiver <- function(fn, self) {
     assert.ok((await complete('live$search(ignore', picker)).some(x => x.insert === 'ignore_case = '));
     assert.deepEqual((await complete('live$search("abc")$', picker)).map(x => x.insert), ['result']);
   }
+  await submit('box <- list(item=live); holder <- list(box=box); key <- "item"; ' +
+    'methods::setClass("CatalogHolder", slots=c(item="ANY")); wrapped <- methods::new("CatalogHolder", item=live); ' +
+    'wide_catalog <- structure(c(as.list(setNames(1:1000,paste0("n",1:1000))),list(search=42)), class=class(live))');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  const partial = await inspect('wide_catalog', 'dollar-class');
+  assert.equal(partial.names.length, 1000);
+  assert.equal(partial.dollarClass, undefined, 'partial storage cannot establish absence of search');
+  for (const path of ['box$item', 'box[["item"]]', 'holder$box[[1]]', 'box[[key]]', 'wrapped@item']) {
+    assert.deepEqual((await inspect(path, 'dollar-class')).dollarClass, evidence.dollarClass);
+    for (const picker of [false, true]) {
+      assert.deepEqual((await complete(path + '$sea', picker)).map(x => x.insert), ['search()'], path);
+      assert.ok((await complete(path + '$search(ign', picker)).some(x => x.insert === 'ignore_case = '), path);
+      assert.deepEqual((await complete(path + '$search("abc")$', picker)).map(x => x.insert), ['result'], path);
+      assert.ok((await complete(path + '$limit(2)$search(pat', picker)).some(x => x.insert === 'pattern = '), path);
+    }
+  }
+  for (const path of ['(live)', '(box$item)']) {
+    assert.deepEqual((await complete(path + '$sea')).map(x => x.insert), ['search()'], path);
+    assert.ok((await complete(path + '$limit(2)$search(pat')).some(x => x.insert === 'pattern = '), path);
+  }
+  assert.deepEqual(await complete('box[[unknown()]]$sea'), []);
+  assert.deepEqual(await complete('box <- unknown_factory()\nbox$item$limit(2)$sea'), []);
   // Method inference can use the class of an ordinary stored field without
   // evaluating the accessor, predicate, active fields or lazy bindings.
   await submit('assign("internal", rconsolebindingtest:::make_result(), envir=live); ' +
@@ -1480,6 +1541,8 @@ bind_receiver <- function(fn, self) {
   assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
   assert.deepEqual(await complete('live$search('), []);
   assert.deepEqual(await complete('live$search("abc")$'), []);
+  assert.deepEqual((await complete('box$item$sea')).map(x => x.insert), ['search']);
+  assert.deepEqual(await complete('box$item$search('), []);
   assert.deepEqual((await complete('live$limit(2)$sea')).map(x => x.insert), ['search()']);
   assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
   assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);

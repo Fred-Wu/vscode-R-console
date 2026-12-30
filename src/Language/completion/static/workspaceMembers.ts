@@ -1,7 +1,6 @@
 import type { CompletionContext, StaticCompletionAccess } from "../types";
 import type { MemberInspectionResult, RuntimeWorkspace } from "../../../Runtime/backend/backendProtocol";
 import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
-import { backtickRName } from "../context/rText";
 import { storedCompletionReceiver } from "./sourceReceiver";
 
 type Receiver = { root: string; expression: string; classes?: string[]; kind: "member" | "chain" | "argument" };
@@ -13,23 +12,24 @@ export function workspaceReceiver(context: CompletionContext, input: string, cur
   if (!workspace || (context.kind === "argument" ? context.functionOperator !== "$" :
     context.kind !== "member" || context.operator !== "$")) return;
   const direct = context.kind === "member" && !context.staticFallback;
-  let root: string;
-  if (direct) {
-    const query = context.objectName && parseRuntimeMemberQuery(context.objectName);
-    if (!query || query.steps.length || query.utf8ByteEscapes) return;
-    root = query.root;
-  } else {
+  let expression = context.objectName;
+  if (!direct) {
     const receiver = storedCompletionReceiver(context, input, cursor);
     if (receiver?.target !== "binding") return;
-    root = receiver.name;
+    expression = receiver.storedPath;
   }
-  // A package-only snapshot can still use the verified class of this one binding.
-  const metadata = globals?.[root];
+  if (!expression) return;
+  const query = parseRuntimeMemberQuery(expression);
+  if (!query || query.utf8ByteEscapes) return;
+  const { root, steps } = query;
+  if (globals && !Object.hasOwn(globals, root)) return;
+  // The container's class says nothing about a selected value. For a nested
+  // path the native traversal supplies all class evidence for this request.
+  const metadata = steps.length ? undefined : globals?.[root];
   const classes = metadata?.class;
-  if (globals && (!Object.hasOwn(globals, root) ||
-      (metadata?.type !== "environment" && metadata?.type !== "list") ||
+  if (metadata && ((metadata.type !== "environment" && metadata.type !== "list") ||
       !classes?.length || classes[0] === metadata.type || classes.includes("data.frame"))) return;
-  return { root, expression: direct ? context.objectName! : backtickRName(root), classes,
+  return { root, expression, classes,
     kind: direct ? "member" : context.kind === "argument" ? "argument" : "chain" };
 }
 
@@ -46,7 +46,7 @@ export function verifiedWorkspaceSchema(receiver: Receiver,
   if (dispatchIndex && (receiver.kind !== "argument" || !boundMethods?.length)) return;
   if (result.names.some(name => name.includes("\0") || Buffer.byteLength(name) > 4096) ||
       result.names.reduce((n, name) => n + Buffer.byteLength(name), 0) > 65536) return;
-  return { root: receiver.root, kind: receiver.kind, packageName, version, packagePath, classes,
+  return { root: receiver.root, expression: receiver.expression, kind: receiver.kind, packageName, version, packagePath, classes,
     storedNames: result.names,
     ...(dispatchIndex ? { dispatchIndex } : {}),
     ...(!dispatchIndex && receiver.kind !== "member" && fieldClasses ? { fieldClasses } : {}),

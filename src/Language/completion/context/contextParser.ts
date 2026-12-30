@@ -104,6 +104,7 @@ export type CallCompletionContext = {
   name: string;
   operator?: "$" | "@" | "::" | ":::";
   packageLoader?: boolean;
+  quotedNameStart?: number;
   // R source tags; "" is positional, "..." is unknown forwarded dots, null is the cursor. Undefined
   // means the cursor is in a value, comment, or another non-name position.
   argumentTags?: (string | null)[];
@@ -590,6 +591,7 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
     name: parts.reverse().join(""),
     operator,
     ...(packageLoader ? { packageLoader } : {}),
+    ...(!operator && tokens[start].value.startsWith("`") ? { quotedNameStart: tokens[start].position } : {}),
     argumentTags: namePosition && !inComment ? argumentTags : undefined,
     ...(argumentValue && !inComment ? { argumentValue: { ...argumentValue,
       ...(!hasDots ? { argumentTags } : {}) } } : {}),

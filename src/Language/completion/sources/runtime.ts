@@ -1,9 +1,9 @@
 import * as vscode from "vscode";
 import type { CompletionContext, CompletionEntry, RuntimeMemberCompletionRequester } from "../types";
 import type { RuntimeWorkspace, RuntimeBinding } from "../../../Runtime/backend/backendProtocol";
-import { backtickRName, quoteRNameIfNeeded } from "../context/rText";
+import { quoteRNameIfNeeded } from "../context/rText";
 import { getFieldInsertText } from "../presentation/candidates";
-import { parseRuntimeMemberQuery } from "../context/runtimeMembers";
+import { parseRuntimeMemberQuery, snapshotBinding } from "../context/runtimeMembers";
 import { allowsSymbolCompletions } from "../policy";
 
 function isSessionFunction(item: RuntimeBinding): boolean {
@@ -13,12 +13,8 @@ function isSessionFunction(item: RuntimeBinding): boolean {
 
 export function isSessionFunctionCall(context: CompletionContext, data: RuntimeWorkspace | undefined): boolean {
   if (context.functionOperator || !context.functionName) return false;
-  const globals = data?.globalenv;
-  if (!globals) return false;
-  if (Object.hasOwn(globals, context.functionName)) return isSessionFunction(globals[context.functionName]);
-  if (!context.functionName.startsWith("`")) return false;
-  return Object.entries(globals).some(([name, item]) =>
-    isSessionFunction(item) && context.functionName === backtickRName(name));
+  const item = snapshotBinding(data?.globalenv, parseRuntimeMemberQuery(context.functionName, "arguments"));
+  return !!item && isSessionFunction(item);
 }
 
 export function getSessionCompletions(
@@ -57,14 +53,16 @@ export async function getDataColumnCompletions(
   const object = context.dataObjectName;
   if (!object || !inspect) return [];
   const receiver = parseRuntimeMemberQuery(object);
-  if (!receiver || (data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root))) return [];
+  if (!receiver) return [];
+  // A data-mask call can name a search-path object. For ordinary expression
+  // typing (including index variables), keep probes local to known globals.
+  if (context.kind === "default" && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return [];
   const result = await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
   if (result?.status !== "available") return [];
 
-  const bare = data?.globalenv?.[object]?.class?.includes("data.table") ?? false;
   return result.names.map((name) => ({
     label: name,
-    insertText: getFieldInsertText(name, context, bare),
+    insertText: getFieldInsertText(name, context),
     kind: vscode.CompletionItemKind.Field,
     detail: object,
     source: "session" as const,

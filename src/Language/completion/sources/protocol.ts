@@ -49,6 +49,8 @@ export function createCompletionParams(
     } : {}),
     ...((call?.argumentTags || call?.argumentValue)
       ? { rConsoleCall: call.name } : {}),
+    ...(staticAnalysis && call?.quotedNameStart !== undefined ?
+      { rConsoleQuotedCallStart: document.positionAt(call.quotedNameStart) } : {}),
     ...(call?.packageLoader ? { rConsolePackageLoader: call.argumentValue?.quote ? "quoted" : "bare" } : {}),
     ...(call?.argumentTags
       ? { rConsoleArgumentTags: call.argumentTags } : {}),

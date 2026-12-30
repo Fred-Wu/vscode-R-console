@@ -888,7 +888,8 @@ test("data-mask completion inspects only the current stored receiver without a s
     ['old_df |> subset(new_df, │)', 'old_df'], ['old_df %>% subset(., │)', 'old_df'],
     ['with(old_df, subset(new_df, │))', 'new_df'], ['with(new_df, text = ")", │)', 'new_df'],
     ['obj$data |> subset(│)', 'obj$data'], ['with(old_df, stop("must not execute") |> subset(│))'],
-    ['with(box[[i + 1]], │)', 'box'], ['with(box$data[rows, ], │)', 'box'],
+    ['with(box[[i + 1]], │)'], ['with(box$data[rows, ], │)', 'box$data'],
+    ['with(box[[key]], │)', 'box[[key]]'], ['box[[1]] |> subset(│)', 'box[[1]]'],
     ['with(DT[amount > 1], │)', 'DT'], ['DT[rows] |> subset(│)', 'DT'],
   ]) {
     const text = marked.replace('│', ''), before = marked.split('│')[0], lines = text.split('\n');

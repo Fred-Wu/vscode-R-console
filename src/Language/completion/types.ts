@@ -128,7 +128,7 @@ export interface GuardedBindingResolver {
 
 export type StaticCompletionAccess = {
   bindings: GuardedBindingResolver;
-  runtimeSchema?: DollarClass & { root: string; kind: "member" | "chain" | "argument"; storedNames: string[] };
+  runtimeSchema?: DollarClass & { root: string; expression: string; kind: "member" | "chain" | "argument"; storedNames: string[] };
   runtimePackage?: { expression: string; packageName: string };
   runtimeRefusal?: { expression: string; reason: CompletionSuppressionReason };
 };

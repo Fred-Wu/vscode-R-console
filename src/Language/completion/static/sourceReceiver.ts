@@ -9,7 +9,7 @@ import type { CompletionContext, RuntimeFunctionSourceTarget } from "../types";
 export function storedCompletionReceiver(
   context: CompletionContext, input: string, cursor: number,
   syntax: CompletionSyntax = getCompletionSyntax(input, cursor)
-): { name: string; start: number; target: RuntimeFunctionSourceTarget } | undefined {
+): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string } | undefined {
   const methodArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
   if (!methodArguments && context.kind !== "member" && context.kind !== "bracket") {
@@ -42,11 +42,15 @@ export function storedCompletionReceiver(
     }
   }
 
+  // The first method call separates the stored receiver path from the
+  // remainder of the chain, whose return types require static inference.
+  let methodAccessor: number | undefined;
   let receiverEnd: number;
   if (methodArguments) {
     const active = stack.at(-1);
     if (active?.type !== "(") return undefined;
     receiverEnd = active.index - 1;
+    methodAccessor = active.index - 2;
   } else if (context.kind === "member") {
     let accessor = tokens.length - 1;
     const last = tokens[accessor];
@@ -82,7 +86,15 @@ export function storedCompletionReceiver(
     const decoded = decodeRArgumentName(tokens[index].value);
     if (target === "source-value" && decoded &&
         (decoded === "..." || /^\.\.[0-9]+$/.test(decoded))) return undefined;
-    return decoded === undefined ? undefined : { name: decoded, start: tokens[index].position, target };
+    if (decoded === undefined) return undefined;
+    const receiver = { name: decoded, start: tokens[index].position, target };
+    if (target !== "binding" || (methodAccessor !== undefined && tokens[methodAccessor]?.value !== "$")) return receiver;
+    // Exclude only parentheses known to enclose this entire path. Keep
+    // computed selectors intact so the guarded grammar can decline them.
+    let end = methodAccessor ?? receiverEnd + 1;
+    while (end > index && tokens[end - 1].type === TokenType.RightParen &&
+        (openings.get(end - 1) ?? index) < index) end--;
+    return { ...receiver, storedPath: tokens.slice(index, end).map(t => t.value).join("") };
   };
   for (let index = receiverEnd; index >= 0;) {
     const token = tokens[index];
@@ -103,6 +115,7 @@ export function storedCompletionReceiver(
       const preceding = tokens[opening - 2];
       if (name?.type === TokenType.Identifier || (name?.type === TokenType.String && name.closed)) {
         if (preceding?.type === TokenType.Operator && ["$", "@"].includes(preceding.value)) {
+          methodAccessor = opening - 2;
           valueCall = false;
           index = opening - 1;
           continue;

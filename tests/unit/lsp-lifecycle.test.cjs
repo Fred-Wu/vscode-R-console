@@ -691,15 +691,16 @@ test("cached workspace functions use one LSP request without sess inspection", a
   const { client, instances } = createClient(t, {
     getCachedWorkspaceData: () => ({ globalenv: {
       f: { type: "closure", str: "function(first, second = 2)" },
+      "`f`": { type: "closure", str: "function(wrong)" },
     } }),
     completion: (_client, params) => ({ items: [], seenSignature: params.rConsoleRuntimeSignature }),
   });
-  for (const text of ["f(", "`f`("]) {
+  for (const text of ["f(", "`f`(", "`\\x66`("]) {
     const result = await client.provideCompletionItems({ getText: () => text },
       new Position(0, text.length));
     assert.equal(result.seenSignature, "function(first, second = 2)", text);
   }
-  assert.equal(instances[0].requests.filter(request => request.method === "completion").length, 2);
+  assert.equal(instances[0].requests.filter(request => request.method === "completion").length, 3);
 });
 
 test("first session snapshot keeps the running server", async (t) => {
