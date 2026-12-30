@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import type { CompletionAnalysisMode, CompletionContext, CompletionEntry, CompletionEntries, CompletionProvider, StaticCompletionAccess, RuntimeMemberCompletionRequester } from "./types";
-import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions, resolvePipeReceiver } from "./sources/runtime";
+import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions, resolveColumnReceiver } from "./sources/runtime";
 import { getConsoleBufferCompletions } from "./sources/buffer";
 import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
@@ -23,7 +23,7 @@ export async function collectCompletionEntries(
 ): Promise<CompletionEntries> {
   if (context.rejectionReason || context.suppressAutomatic) return [];
   if (context.objectName && context.columnSlice !== undefined) {
-    context = await resolvePipeReceiver(context, sessionData, requestRuntimeMemberCompletions);
+    context = await resolveColumnReceiver(context, sessionData, requestRuntimeMemberCompletions);
     if (context.suppressAutomatic) return [];
   }
   const sessionItems = getSessionCompletions(context, sessionData);
@@ -73,7 +73,7 @@ export async function collectCompletionEntries(
     !nativeMembers;
   const runtimeRequested = prefetchedBracketMembers !== undefined ||
     (shouldInspectRuntime && requestRuntimeMemberCompletions !== undefined);
-  const runtimeRequest = prefetchedBracketMembers ?? (shouldInspectRuntime
+  const runtimeRequest = context.selectedColumns ?? prefetchedBracketMembers ?? (shouldInspectRuntime
     ? requestRuntimeMemberCompletions?.(context.objectName!,
         context.kind === "bracket" ? context.bracketOperator ?? "[" : context.operator ?? "$")
     : undefined);

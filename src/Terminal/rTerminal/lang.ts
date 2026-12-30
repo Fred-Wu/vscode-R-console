@@ -1,6 +1,6 @@
 import { pickCompletion } from "../completion/completionPicker";
 import { refineCompletionEntries } from "../../Language/completion/presentation/refinement";
-import { resolvePipeReceiver } from "../../Language/completion/sources/runtime";
+import { resolveColumnReceiver } from "../../Language/completion/sources/runtime";
 import * as vscode from "vscode";
 import {
   type CompletionEntries,
@@ -92,6 +92,7 @@ export class RTermLang {
   private prefetchBracketMembers(context: CompletionContext): Promise<MemberInspectionResult | undefined> | undefined {
     const receiver = context.objectName;
     if (context.kind !== "bracket" || context.staticFallback || !receiver || !parseRuntimeMemberQuery(receiver)) return undefined;
+    if (context.selectedColumns) return Promise.resolve(context.selectedColumns);
     const requester = this.options.requestRuntimeMemberCompletions;
     if (!requester) return undefined;
     try {
@@ -169,7 +170,7 @@ export class RTermLang {
         if (!this.isCurrentCompletionRequest(requestId)) return;
       }
       if (context.objectName && context.columnSlice !== undefined) {
-        context = await resolvePipeReceiver(context, this.runtimeWorkspace, this.options.requestRuntimeMemberCompletions);
+        context = await resolveColumnReceiver(context, this.runtimeWorkspace, this.options.requestRuntimeMemberCompletions, staticEnabled);
         if (!this.isCurrentCompletionRequest(requestId)) return;
         if (context.suppressAutomatic) {
           onInlineEntries?.([]);
@@ -330,7 +331,7 @@ export class RTermLang {
           }
           if (nextContext.rejectionReason) return [];
           if (nextContext.objectName && nextContext.columnSlice !== undefined) {
-            nextContext = await resolvePipeReceiver(nextContext, this.runtimeWorkspace, this.options.requestRuntimeMemberCompletions);
+            nextContext = await resolveColumnReceiver(nextContext, this.runtimeWorkspace, this.options.requestRuntimeMemberCompletions, staticEnabled);
             if (refinementSignal.aborted || !this.isCurrentCompletionRequest(requestId)) return;
             if (nextContext.suppressAutomatic) return [];
           }
@@ -417,6 +418,9 @@ export class RTermLang {
     const staticEnabled = this.options.getStaticAnalysisEnabled?.() === true;
     const isCurrent = () => !signal?.aborted && this.isCurrentCompletionRequest(requestId);
     if (!isCurrent()) return undefined;
+    if (context.kind === "member" && context.selectedColumns) {
+      return collectCompletionEntries(context, undefined, undefined, sessionData, linesBefore);
+    }
     const cursor = linesBefore.reduce((offset, line) => offset + line.length + 1, position.character);
     const diagnosticContext = () => completionDecisionContext(inputText.slice(0, cursor), context);
     const access: StaticCompletionAccess = { bindings: createGuardedBindingResolver(

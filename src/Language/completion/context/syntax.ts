@@ -76,7 +76,7 @@ export function getCompletionContext(
     if (dataScope === null) return outsideLine();
     return {
       kind: "member",
-      ...(member.hasSubscript && !parseRuntimeMemberQuery(member.objectName) ?
+      ...(member.hasSubscript && !dataScope && !parseRuntimeMemberQuery(member.objectName) ?
         { rejectionReason: "executable-receiver" as const } : {}),
       autoTrigger: true,
       prefix,
@@ -112,13 +112,12 @@ export function getCompletionContext(
   }
 
   const bracket = syntax.bracket;
-  if (bracket && bracket.replaceStart >= relativeOffset) {
+  if (bracket && bracket.replaceStart >= relativeOffset &&
+      (dataScope !== undefined || parseRuntimeMemberQuery(bracket.objectName))) {
     if (dataScope === null) return outsideLine();
     const effectiveDataObject = dataScope?.dataObjectName ?? bracket.objectName;
     return {
       kind: "bracket",
-      ...(bracket.objectName.includes("[") && !parseRuntimeMemberQuery(bracket.objectName) ?
-        { rejectionReason: "executable-receiver" as const } : {}),
       autoTrigger: true,
       prefix: bracket.prefix,
       replaceStart: bracket.replaceStart - relativeOffset,
@@ -226,6 +225,10 @@ export function getStaticFallbackContext(
   const before = fullTextBeforeCursor ?? inputBuffer.slice(0, cursorPosition);
   syntax ??= getCompletionSyntax(before + textAfterCursor, before.length);
   runtime ??= getCompletionContext(inputBuffer, cursorPosition, fullTextBeforeCursor, textAfterCursor, syntax);
+  if (runtime?.columnSlice?.rowSelection) {
+    return { ...runtime, objectName: runtime.columnSlice.rowSelection,
+      dataObjectName: undefined, columnSlice: undefined, staticFallback: true };
+  }
   // Quoted indices on executable receivers may look like ordinary string
   // literals to the strict runtime parser, which must still reject inspection.
   const quotedIndex = runtime?.suppressAutomatic && before.includes("[");

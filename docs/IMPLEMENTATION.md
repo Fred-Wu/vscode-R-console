@@ -830,11 +830,13 @@ and `df[, 1, drop = FALSE]` restrict the scope to the first column.
 For `df[rows, ]`, the console checks whether R would drop a single
 column to a vector. An explicit `drop = FALSE` preserves the frame.
 The inspector resolves scalar positions, names and stored scalar selectors.
-For a data.table, a positive scalar row index preserves the column names
-for member, bracket, pipe and data-mask completion. For example, `DT[1]$`
-and `DT[2][1]$` offer the same columns as `DT$`. The inspector verifies
-the indexing method and reads names from the stored table without
-executing the selection. It stops member traversal at character joins
+For a data.table, row filters preserve the column names for member,
+bracket, pipe and data-mask completion. For example, `DT[1]$`,
+`DT[1:100]$` and `DT[amount > 0]$` offer the same columns as `DT$`.
+For a computed filter, the console resolves the stored input using the
+same scope as `with()`. A single live bracket inspection verifies the
+table's indexing method and returns its names without evaluating the
+filter or constructing the selected rows. Member traversal stops at character joins
 and requests for values from the selected rows. A pipe placeholder can
 reuse column names directly, as in `DT[2] |> _$code`. Nested extraction
 through a placeholder requires the full input path, including row filters.

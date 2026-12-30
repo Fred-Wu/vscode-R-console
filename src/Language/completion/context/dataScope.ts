@@ -16,7 +16,9 @@ const DATA_MASK_ARGUMENTS: Record<string, string> = {
 };
 
 type DataScope = { dataObjectName: string } & Pick<CompletionContext, "columnSlice" | "subscriptScope">;
-type Receiver = Pick<QualifiedCompletionContext, "objectName" | "baseObject" | "basePosition">;
+type Receiver = Pick<QualifiedCompletionContext, "objectName" | "baseObject" | "basePosition"> & {
+  operator: QualifiedCompletionContext["operator"] | "[" | "[[";
+};
 
 // Subscript arguments arrive right to left. Only commas at the outer
 // bracket depth separate dimensions, and drop is an option in either slot.
@@ -36,7 +38,8 @@ function columnSelection(parts: Token[][]): { slice?: string | null; explicit?: 
   return { explicit, slice: column.length === 1 ? `[${column[0].value}]` : null };
 }
 
-function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptScope = false): DataScope | undefined {
+function dataReceiver(object: Pick<QualifiedCompletionContext, "objectName" | "hasSubscript"> | undefined,
+  subscriptScope = false): DataScope | undefined {
   if (!object) return;
   if (!object.hasSubscript) return { dataObjectName: object.objectName };
   const tokens = tokenize(object.objectName).filter(token =>
@@ -175,7 +178,19 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
   };
   if (receiver) {
     const input = resolvePlaceholder(receiver);
-    if (!input) return input;
+    if (input === null) return null;
+    const objectName = input?.objectName ?? receiver.objectName;
+    // Keep stored paths on the native traversal. For a computed row filter,
+    // use the same input as with() and require live evidence of row indexing.
+    if (receiver.objectName.endsWith("]") && ["$", "[", "[["].includes(receiver.operator) &&
+        !parseRuntimeMemberQuery(objectName)) {
+      const scope = dataReceiver({ objectName, hasSubscript: true });
+      if (scope && !scope.columnSlice?.explicit) {
+        return { dataObjectName: scope.dataObjectName,
+          columnSlice: { explicit: false, rowSelection: receiver.objectName } };
+      }
+    }
+    if (!input) return;
     // A filter can preserve names while changing every row. Nested
     // extraction needs the full path to the selected values.
     if (receiver.objectName !== receiver.baseObject) {

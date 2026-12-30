@@ -182,6 +182,39 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
   }
 });
 
+test("row filters expose only names verified on the stored table", async () => {
+  const columns = ['alpha', 'beta'];
+  for (const [marked, base, expected = columns] of [
+    ['DT[1:100]$│', 'DT'],
+    ['DT[101:200]$be│', 'DT', ['beta']],
+    ['DT[alpha > 1 & !is.na(beta)]$│', 'DT'],
+    ['DT[i = alpha > 1]$│', 'DT'],
+    ['DT[which(alpha > 0), ]$│', 'DT'],
+    ['DT[1:100][alpha > 0]$│', 'DT'],
+    ['DT |> _[1:100]$│', 'DT'],
+    ['DT %>% .[1:100]$│', 'DT'],
+    ['box[["tbl"]][1:100]$│', 'box[["tbl"]]'],
+    ['DT[1:100][["be│"]]', 'DT', ['beta']],
+    ['DT[1:100][, be│]', 'DT', ['beta']],
+  ]) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      undefined, [], [], undefined, async (object, target) => {
+        requests.push([object, target]);
+        return { status: 'available', bracketKind: 'data.table', names: columns };
+      });
+    assert.deepEqual(requests, [[base, '[']], marked);
+    assert.deepEqual(entries.map(item => item.insertText), expected, marked);
+  }
+  for (const result of [{ status: 'available', bracketKind: 'data.frame', names: columns },
+    { status: 'available', names: columns }, { status: 'suppressed', reason: 'unsafe-dispatch' }]) {
+    const stale = { globalenv: { DT: { type: 'list', class: ['data.table', 'data.frame'] } } };
+    const entries = await completion.collectCompletionEntries(contextAt('DT[1:100]$│'),
+      undefined, undefined, stale, [], [], undefined, async () => result);
+    assert.deepEqual(entries, []);
+  }
+});
+
 test("subscript options do not change the indexing dimensions", () => {
   for (const marked of ["df[│, drop = FALSE]", "df[drop = FALSE, │]",
     'df[│, "drop" = FALSE]', "df[[│, exact = TRUE]]", "df[[exact = TRUE, │]]"]) {

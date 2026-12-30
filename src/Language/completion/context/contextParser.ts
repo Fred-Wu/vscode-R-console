@@ -1,6 +1,6 @@
 import { TokenType, tokenize, continuesExpressionLine, isMemberAccessor, isNameAccessor, isAccessorNamePrefix, isCompleteIdentifier, type Token } from "../../syntax/lexer";
 import { getDataCompletionScope } from "./dataScope";
-import { decodeRArgumentName, parseRuntimeMemberQuery } from "./runtimeMembers";
+import { decodeRArgumentName } from "./runtimeMembers";
 
 // Retain only the latest completion input. Adjacent tokens can merge after an
 // edit (notably r + a quote + a raw-string delimiter, or an exponent's sign).
@@ -131,11 +131,6 @@ type BracketCompletionContext = {
   argumentTags?: (string | null)[];
 };
 
-/** The bracket and member paths share a single non-evaluating selector grammar. */
-function hasOnlyLiteralSubscripts(code: string): boolean {
-  return parseRuntimeMemberQuery(code) !== undefined;
-}
-
 export function isCompletionInLiteral(code: string, cursor = code.length, tokens?: Token[]): boolean {
   if (!/["'`#]/.test(code)) return false;
   return (tokens ?? tokenize(code)).some(token => token.position < cursor &&
@@ -212,7 +207,9 @@ export function getBracketCompletionContext(code: string, cursor = code.length, 
     { type: TokenType.Operator, value: "$", position: opening.position },
     { type: TokenType.EOF, value: "", position: opening.position + 1 },
   ]);
-  if (!object || !hasOnlyLiteralSubscripts(object.objectName)) return undefined;
+  // Member and bracket completion check the same receiver after resolving
+  // the active data scope. Parsing a slot alone never permits inspection.
+  if (!object) return undefined;
   let slotStart = frame.index + 1;
   let slotOffset = opening.position + opening.value.length;
   let dimension = 0;
