@@ -19,7 +19,7 @@ type DataScope = { dataObjectName: string } & Pick<CompletionContext, "columnSli
 type Receiver = Pick<QualifiedCompletionContext, "objectName" | "baseObject" | "basePosition"> & {
   operator: QualifiedCompletionContext["operator"] | "[" | "[[";
 };
-type Pipe = { position: number; computed: boolean };
+type Pipe = { indices: number[]; computed: boolean };
 
 export function isMagrittrDot(name: string): boolean {
   return name === "." || (name.startsWith("`") && decodeRArgumentName(name) === ".");
@@ -117,7 +117,7 @@ function dataReceiver(object: Pick<QualifiedCompletionContext, "objectName" | "h
  * cannot contribute columns; delimiters in literals and comments are inert. */
 export function getDataScopes(code: string, sourceTokens: Token[],
   getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined) {
-  type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: Pipe; lastPipeIndex?: number;
+  type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: Pipe;
     pipeInput?: Pipe; computed?: boolean; dotFormal?: boolean; dotBody?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
@@ -139,8 +139,8 @@ export function getDataScopes(code: string, sourceTokens: Token[],
     const index = tokens.length;
     tokens.push(token);
     if (token.type === TokenType.Operator && (token.value === "|>" || token.value === "%>%")) {
-      frame.pipe ??= { position: token.position, computed: !!frame.computed };
-      frame.lastPipeIndex = index;
+      frame.pipe ??= { indices: [], computed: !!frame.computed };
+      frame.pipe.indices.push(index);
     } else if (bindsBeforePipe(token, previous, continues)) {
       if (token.value.startsWith("%")) frame.pipe = undefined;
       frame.computed = true;
@@ -180,10 +180,37 @@ export function getDataScopes(code: string, sourceTokens: Token[],
   if (lineBreak && !continuesExpressionLine(true, frames.at(-1)?.opening, tokens.at(-1))) {
     frames.at(-1)!.pipe = undefined;
   }
-  const objectBefore = (position: number) => getQualifiedCompletionContext(code.slice(0, position) + "$", [
-    ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
+  const objectBefore = (position: number, receiverTokens = sourceTokens.filter(token =>
+    token.position < position && token.type !== TokenType.EOF)) => getQualifiedCompletionContext(code.slice(0, position) + "$", [
+    ...receiverTokens,
     { type: TokenType.Operator, value: "$", position },
   ]);
+  // Fold completed extractions into one receiver path. A data mask can
+  // retain column hints through calls such as subset(), but a later
+  // extraction requires the exact value produced by the preceding stage.
+  const pipeReceiver = ({ indices, computed }: Pipe, dataMask = false) => {
+    if (computed) return;
+    const input = objectBefore(tokens[indices[0]].position);
+    // A bare dot on the left of %>% creates a functional sequence.
+    if (!input || (tokens[indices[0]].value === "%>%" && isMagrittrDot(input.objectName))) return;
+    let throughCall = false;
+    for (let i = 1; i < indices.length; i++) {
+      const previous = indices[i - 1];
+      const root = tokens[previous + 1];
+      const placeholder = tokens[previous].value === "|>" ? root.value === "_" : isMagrittrDot(root.value);
+      if (!placeholder) {
+        if (!dataMask) return;
+        throughCall = true;
+        continue;
+      }
+      if (throughCall) return;
+      const selection = objectBefore(tokens[indices[i]].position, tokens.slice(previous + 1, indices[i]));
+      if (!selection || selection.basePosition !== root.position || selection.objectName === selection.baseObject) return;
+      input.objectName += selection.objectName.slice(selection.baseObject.length);
+      input.hasSubscript ||= selection.hasSubscript;
+    }
+    return input;
+  };
   // Resolve placeholders from the inside out, including an outer dot used
   // as the input of a nested native pipe. Undefined means an ordinary name,
   // null means a bound placeholder whose input cannot be inspected.
@@ -194,12 +221,13 @@ export function getDataScopes(code: string, sourceTokens: Token[],
       const current = resolved ?? object;
       const dot = isMagrittrDot(current.baseObject);
       if (!dot && current.baseObject !== "_") break;
-      const { pipe, lastPipeIndex, dotBody, dotFormal } = frames[i];
+      const { pipe, dotBody, dotFormal } = frames[i];
+      const lastPipeIndex = pipe?.indices.at(-1);
       // A callback formal shadows the outer pipe. A new pipe inside
       // that callback can still introduce its own placeholder.
       const localDot = dotFormal || dotBody !== undefined;
-      if (dot && localDot && (!pipe || dotBody === undefined || lastPipeIndex === undefined ||
-          lastPipeIndex < dotBody || current.basePosition < pipe.position || tokens[lastPipeIndex].value !== "%>%")) return null;
+      if (dot && localDot && (dotBody === undefined || lastPipeIndex === undefined ||
+          lastPipeIndex < dotBody || current.basePosition < tokens[lastPipeIndex].position || tokens[lastPipeIndex].value !== "%>%")) return null;
       if (pipe === undefined || lastPipeIndex === undefined || tokens[lastPipeIndex].value !== (dot ? "%>%" : "|>")) continue;
       const direct = tokens[lastPipeIndex + 1]?.position === current.basePosition;
       const child = frames[i + 1];
@@ -209,11 +237,8 @@ export function getDataScopes(code: string, sourceTokens: Token[],
         continue;
       }
       if (!direct && !(dot && child && tokens[child.index].position < current.basePosition)) continue;
-      if (pipe.computed || tokens[lastPipeIndex].position !== pipe.position) return null;
-      const input = objectBefore(pipe.position);
-      if (input && localDot && isMagrittrDot(input.baseObject)) return null;
-      // A bare dot on the left of %>% creates a functional sequence.
-      if (!input || (dot && isMagrittrDot(input.objectName))) return null;
+      const input = pipeReceiver(pipe);
+      if (!input || (localDot && isMagrittrDot(input.baseObject))) return null;
       const suffix = current.objectName.slice(current.baseObject.length);
       // A nested native pipe can consume .$field. Expand just the dot
       // and leave both the field and native extraction in the source.
@@ -226,12 +251,12 @@ export function getDataScopes(code: string, sourceTokens: Token[],
       text: resolved.objectName.slice(0, resolved.objectName.length - dotRoot.suffix.length) };
     return { ...resolved, projection };
   };
-  return { code, tokens, frames, getQualifiedCompletionContext, objectBefore, resolvePlaceholder };
+  return { code, tokens, frames, getQualifiedCompletionContext, objectBefore, pipeReceiver, resolvePlaceholder };
 }
 
 export function getDataCompletionScope(scopes: NonNullable<ReturnType<typeof getDataScopes>>,
   receiver?: Receiver): DataScope | null | undefined {
-  const { code, tokens, frames, getQualifiedCompletionContext, objectBefore, resolvePlaceholder } = scopes;
+  const { code, tokens, frames, getQualifiedCompletionContext, objectBefore, pipeReceiver, resolvePlaceholder } = scopes;
   if (receiver) {
     const input = resolvePlaceholder(receiver);
     if (input === null) return null;
@@ -273,7 +298,7 @@ export function getDataCompletionScope(scopes: NonNullable<ReturnType<typeof get
     // A direct pipe target receives its data before explicitly written
     // arguments. A nested data-mask call can establish its own object instead.
     if (frame.pipeInput !== undefined) {
-      if (frame.dataArgument) return frame.pipeInput.computed ? undefined : scopeFor(objectBefore(frame.pipeInput.position));
+      if (frame.dataArgument) return scopeFor(pipeReceiver(frame.pipeInput, true));
       // Passing an object as the first argument does not expose its columns.
       ordinaryCallPipes.add(frame.pipeInput);
     }

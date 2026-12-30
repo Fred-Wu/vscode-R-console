@@ -904,7 +904,10 @@ test("real embedded R completion inspects nested storage without running user co
     'makeActiveBinding("slice_active", function() { slice_hits <<- slice_hits + 1L; slice_int }, .GlobalEnv); ' +
     'delayedAssign("slice_lazy", { slice_hits <<- slice_hits + 1L; slice_int }); ' +
     'stopifnot(identical(names(slice_dt[slice_keep]), names(slice_dt[slice_int])))');
+  await submit('stopifnot(identical(slice_dt[.N], slice_dt[3L])); cat("LAST_ROW_VERIFIED\\n")');
+  assert.match(output, /LAST_ROW_VERIFIED/);
   for (const expression of ["slice_dt[1]", "slice_dt[2L]", "slice_dt[3]",
+    "slice_dt[.N]", "slice_nested$tbl[.N]", "slice_dt[slice_keep][.N]",
     "slice_dt[slice_int]", "slice_nested$tbl[slice_real]", "slice_dt[slice_seq]", "slice_dt[slice_keep]", "slice_dt[1][slice_int]",
     "slice_dt[slice_index]", "slice_nested$tbl[1]", "slice_dt[2][1]"]) {
     for (const target of ["$", "dollar-class", "[", "[[", "columns"]) {
@@ -922,6 +925,16 @@ test("real embedded R completion inspects nested storage without running user co
       assert.deepEqual(entries.map(item => item.insertText), [expected], input);
     }
   }
+  // Only the verified table row method binds .N. Other receivers still
+  // use the ordinary selector, even in the same session.
+  await submit('.N <- "alpha"; stopifnot(identical(slice_dt[.N], slice_dt[3L]), identical(slice_df[.N], slice_df[1])); ' +
+    'cat("ROW_BINDING_VERIFIED\\n")');
+  assert.match(output, /ROW_BINDING_VERIFIED/);
+  for (const [expression, expected] of [["slice_dt[.N]", ["alpha", "beta"]], ["slice_df[.N]", ["alpha"]]]) {
+    const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression));
+    assert.deepEqual(result.names, expected, expression);
+  }
+  await submit('rm(.N)');
   for (const [name, reason] of [["slice_active", "active-binding"], ["slice_lazy", "deferred-binding"],
     ["slice_class", "unsafe-dispatch"]]) {
     assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(`slice_dt[${name}]`)),
@@ -934,7 +947,8 @@ test("real embedded R completion inspects nested storage without running user co
   }
   // Joins and further extraction need more than the row selection's schema.
   for (const expression of ['slice_dt["alpha"]', "slice_dt[slice_name]", "slice_dt[1][[1]]",
-    "slice_dt[1]$alpha", 'slice_dt[1]["alpha"]', "slice_dt[slice_keep]$alpha", "slice_dt[slice_seq][[1]]"]) {
+    "slice_dt[1]$alpha", 'slice_dt[1]["alpha"]', "slice_dt[slice_keep]$alpha", "slice_dt[slice_seq][[1]]",
+    "slice_dt[.N]$alpha", 'slice_dt[".N"]']) {
     for (const target of ["$", "[", "[["]) {
       const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
       assert.deepEqual(result, { status: "suppressed", reason: "unsafe-dispatch" }, expression + target);
@@ -1493,7 +1507,7 @@ bind_receiver <- function(fn, self) {
   await submit('df <- data.table::as.data.table(iris); computed_index <- function() { review_hits <<- review_hits + 1L; 1:100 }');
   await submit('library(magrittr); pipe_box <- list(run = function(actual_arg, option) actual_arg, nested = list(run = function(inner) inner)); ' +
     '. <- list(apply_box = function(x) names(x), run = function(unrelated_arg) NULL); ' +
-    'indices <- c(1L, 2L); selected <- df$Sepal.Width > 3; tables <- list(data = df)');
+    'indices <- c(1L, 2L); selected <- df$Sepal.Width > 3; tables <- list(data = df, Sepal.Width.mean = mean(df$Sepal.Width))');
   await submit('row_table <- data.table::data.table(code = c("a", "b"), nested = list(list(first=1), list(second=2)), key = "code"); ' +
     'row_frame <- as.data.frame(row_table); row_number <- 2L; one <- data.frame(alpha = 1:3); ' +
     'duplicates <- data.frame(onlythis = 1:2, onlythis = 3:4, check.names = FALSE)');
@@ -1510,6 +1524,9 @@ bind_receiver <- function(fn, self) {
     }
     assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     for (const input of ['df[1:100]$Sepal.Wi', 'df[1:100][["Sepal.Wi', 'df[1:100][, Sepal.Wi',
+      'df[.N]$Sepal.Wi', 'df[.N][["Sepal.Wi', 'df[.N][, Sepal.Wi', 'df[.N] |> _$Sepal.Wi',
+      'tables |> _$data |> with(Sepal.Wi', 'tables %>% .$data %>% with(Sepal.Wi',
+      'tables |> _[["data"]] |> subset(Sepal.Wi', 'tables %>% .$data %>% .[.N] %>% .$Sepal.Wi',
       'df[indices]$Sepal.Wi', 'df[selected][["Sepal.Wi', 'tables$data[indices][, Sepal.Wi',
       'df[selected] |> _$Sepal.Wi', 'df[indices] %>% { .$Sepal.Wi',
       'df[1:100][, Sepal.Length + Sepal.Wi', 'df[1:100][Sepal.Length > 5 & Sepal.Wi',

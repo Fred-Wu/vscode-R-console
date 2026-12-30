@@ -1513,6 +1513,9 @@ impl Native {
                 _ => None,
             };
             if let Some(source) = table {
+                // [.data.table binds .N to the row count in i. This binding
+                // takes precedence over a same-named variable in the caller.
+                if name == ".N" { return Ok(Some(View::Rows(source))); }
                 let Some(index) = self.binding(self.global, name)? else { return Ok(None); };
                 // The column schema is independent of which rows survive.
                 // Reading only the type also leaves ALTREP indices untouched.

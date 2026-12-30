@@ -837,6 +837,8 @@ data-mask completion. For example, `DT[1]$`,
 `DT[1:100]$` and `DT[amount > 0]$` offer the same columns as `DT$`.
 For `DT[idx]`, the inspector recognizes stored, unclassed integer, double
 and logical row selectors by type alone, including compact sequences.
+In `DT[.N]`, the table method binds `.N` to the row count. The inspector
+preserves the columns without reading a global `.N` binding.
 For a computed filter, the console resolves the stored input using the
 same scope as `with()`. A single live bracket inspection verifies the
 table's indexing method and the final accessor binding before returning
@@ -851,6 +853,9 @@ pipe binds `.` inside calls, subscripts and braced blocks. A parenthesized
 right-hand side uses the caller's scope, and a callback parameter named
 `.` shadows the outer placeholder. Both placeholders resolve to
 the same stored input path for live inspection and method lookup.
+Chained extractions carry that path into later data masks. For example,
+`box |> _$data |> with(` and `box %>% .$data %>% with(` both use
+the columns of `box$data`.
 The language server sees that path in place of the bound dot, with edits
 mapped back to the original console input. A direct magrittr call supplies
 the implicit first argument, while braces allow explicit argument matching.
