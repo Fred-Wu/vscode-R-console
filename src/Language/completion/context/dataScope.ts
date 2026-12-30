@@ -115,7 +115,10 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
     if (token.type === TokenType.Operator && (token.value === "|>" || token.value === "%>%")) {
       frame.pipe ??= token.position;
       frame.lastPipeIndex = index;
-    } else if (token.type === TokenType.Comma || token.type === TokenType.Semicolon) {
+    } else if (token.type === TokenType.Comma || token.type === TokenType.Semicolon || token.type === TokenType.Else ||
+        (token.type === TokenType.Operator && !isNameAccessor(token) && token.value !== ":" && token.value !== "^")) {
+      // A lower-precedence operator ends the pipe at this depth. Operators
+      // inside its arguments or indices belong to their own frames.
       frame.pipe = undefined;
     } else if ([TokenType.LeftParen, TokenType.LeftBracket, TokenType.LeftBrace].includes(token.type)) {
       const call = token.type === TokenType.LeftParen && continues && previous?.type === TokenType.Identifier
@@ -154,15 +157,13 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
     return input && scope ? { ...scope, pipeReceiver: input.objectName } : null;
   };
   // A direct extraction binds only the token immediately after the pipe.
-  // Magrittr also binds dot throughout its active right-hand call or block.
+  // Magrittr also binds dot in every nested call, index and block in its RHS.
   if (receiver?.baseObject === "." || receiver?.baseObject === "_") {
     const dot = receiver.baseObject === ".";
     for (let i = frames.length - 1; i >= 0; i--) {
       const { pipe, lastPipeIndex } = frames[i];
       if (pipe === undefined || lastPipeIndex === undefined || tokens[lastPipeIndex].value !== (dot ? "%>%" : "|>")) continue;
-      const child = frames[i + 1];
-      const nested = child?.pipeInput === pipe || (child?.opening === "{" && child.index === lastPipeIndex + 1);
-      if (tokens[lastPipeIndex + 1]?.position === receiver.basePosition || (dot && nested)) {
+      if (tokens[lastPipeIndex + 1]?.position === receiver.basePosition || (dot && i + 1 < frames.length)) {
         return pipeScope(pipe, tokens[lastPipeIndex]);
       }
     }
