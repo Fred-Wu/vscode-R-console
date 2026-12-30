@@ -3,8 +3,16 @@ import { TokenType, isAccessorNamePrefix } from "../../syntax/lexer";
 import { decodeQuotedCompletionPrefix, getCompletionSyntax, getQualifiedCompletionContext, type CompletionSyntax } from "./contextParser";
 import { parseRuntimeMemberQuery } from "./runtimeMembers";
 
-function isPipePlaceholder(name: string): boolean {
-  return name === "_" || name === ".";
+function pipeReceiver({ objectName, baseObject }: { objectName: string; baseObject: string },
+  scope: CompletionSyntax["dataScope"]): CompletionSyntax["dataScope"] {
+  if (baseObject !== "_" && baseObject !== ".") return;
+  if (scope === null) return null;
+  if (!scope?.pipeReceiver) return;
+  if (objectName === baseObject) return scope;
+  // Nested extraction requires the actual selected values. Never append
+  // the suffix to a parent used only for its column names.
+  const path = scope.pipeReceiver + objectName.slice(baseObject.length);
+  return parseRuntimeMemberQuery(path) ? { dataObjectName: path } : null;
 }
 
 /** An unfinished subscript on an unsupported receiver must not fall back
@@ -51,7 +59,6 @@ export function getCompletionContext(
   const identifierEnd = syntax.identifierEnd;
   const replacement = identifierEnd === undefined ? {} : { replaceEnd: identifierEnd - relativeOffset };
   const dataScope = syntax.dataScope;
-  const dataObjectName = dataScope?.dataObjectName;
   // Completion starts are columns in the current line. A literal name begun
   // on an earlier line cannot be represented by that edit contract; suppress
   // it rather than letting the terminal clamp a negative column and corrupt
@@ -78,9 +85,8 @@ export function getCompletionContext(
         snapshotCursor,
       };
     }
-    const placeholder = member.hasSubscript && operator === "$" && isPipePlaceholder(member.baseObject);
-    if (placeholder && dataScope === null) return outsideLine();
-    const isPlaceholderMember = placeholder && !!dataObjectName;
+    const selected = pipeReceiver(member, dataScope);
+    if (selected === null) return outsideLine();
     return {
       kind: "member",
       ...(member.hasSubscript && !parseRuntimeMemberQuery(member.objectName) ?
@@ -90,10 +96,9 @@ export function getCompletionContext(
       replaceStart,
       ...replacement,
       triggerCharacter: prefix.length === 0 ? operator : undefined,
-      objectName: isPlaceholderMember
-        ? dataObjectName + member.objectName.slice(member.baseObject.length) : member.objectName,
+      objectName: selected?.dataObjectName ?? member.objectName,
       operator,
-      ...(isPlaceholderMember ? dataScope : {}),
+      ...selected,
       snapshotInput,
       snapshotCursor,
     };
@@ -120,9 +125,9 @@ export function getCompletionContext(
 
   const bracket = syntax.bracket;
   if (bracket && bracket.replaceStart >= relativeOffset) {
-    if (isPipePlaceholder(bracket.objectName) && dataScope === null) return outsideLine();
-    const isPlaceholderBracket = isPipePlaceholder(bracket.objectName) && !!dataObjectName;
-    const effectiveDataObject = isPlaceholderBracket ? dataObjectName : bracket.objectName;
+    const selected = pipeReceiver(bracket, dataScope);
+    if (selected === null) return outsideLine();
+    const effectiveDataObject = selected?.dataObjectName ?? bracket.objectName;
     return {
       kind: "bracket",
       ...(bracket.objectName.includes("[") && !parseRuntimeMemberQuery(bracket.objectName) ?
@@ -138,7 +143,7 @@ export function getCompletionContext(
       bracketDimension: bracket.dimension,
       bracketDimensions: bracket.dimensions,
       bracketArgumentName: bracket.argumentName,
-      ...(isPlaceholderBracket ? dataScope : { dataObjectName: effectiveDataObject }),
+      ...(selected ?? { dataObjectName: effectiveDataObject }),
       operator: undefined,
       snapshotInput,
       snapshotCursor,

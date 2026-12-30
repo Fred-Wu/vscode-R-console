@@ -1445,6 +1445,8 @@ bind_receiver <- function(fn, self) {
   assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
   assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
   await submit('df <- data.table::as.data.table(iris)');
+  await submit('row_table <- data.table::data.table(code = c("a", "b"), nested = list(list(first=1), list(second=2)), key = "code"); ' +
+    'row_frame <- as.data.frame(row_table); row_number <- 2L');
   await submit('guarded_table <- structure(df, class = c("review_table", class(df))); ' +
     '`[.review_table` <- function(x, ...) { review_hits <<- review_hits + 1L; stop("indexing ran") }');
   lang.refreshWorkspace();
@@ -1456,10 +1458,19 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual(entries.map(x => x.insert).sort(), columns, input);
     }
     assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
-    if (!picker) assert.deepEqual(await complete('guarded_table[1]$'), []);
+    assert.deepEqual((await complete('row_table[2] |> _$co', picker)).map(x => x.insert), ['code']);
+    if (!picker) {
+      assert.deepEqual(await complete('guarded_table[1]$'), []);
+      for (const receiver of ['row_table[row_number]', 'row_table[code == "b"]', 'row_table["b"]',
+        'row_frame[2, ]', 'row_table |> tail(1)']) {
+        const input = receiver + ' |> _[[2]][[1]]$';
+        assert.deepEqual(await complete(input), [], input);
+      }
+      assert.deepEqual((await complete('row_table |> _[[2]][[1]]$')).map(x => x.insert), ['first']);
+    }
   }
   await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); ' +
-    'rm(guarded_table, `[.review_table`); cat("ROW_INSPECTION_VERIFIED\\n")');
+    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number); cat("ROW_INSPECTION_VERIFIED\\n")');
   assert.match(output, /ROW_INSPECTION_VERIFIED/);
   await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
   await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');

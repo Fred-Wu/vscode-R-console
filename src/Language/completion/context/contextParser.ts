@@ -115,6 +115,7 @@ export type CallCompletionContext = {
 
 type BracketCompletionContext = {
   objectName: string;
+  baseObject: string;
   operator: "[" | "[[";
   prefix: string;
   replaceStart: number;
@@ -248,7 +249,7 @@ export function getBracketCompletionContext(code: string, cursor = code.length, 
     }
   }
   if (!selected || (isCompletionInLiteral(code, cursor, sourceTokens) && !selected.quote)) return undefined;
-  return { objectName: object.objectName, operator: opening.value as "[" | "[[", ...selected,
+  return { objectName: object.objectName, baseObject: object.baseObject, operator: opening.value as "[" | "[[", ...selected,
     dimension, dimensions, argumentName, argumentTags };
 }
 

@@ -833,7 +833,9 @@ for member, bracket, pipe and data-mask completion. For example, `DT[1]$`
 and `DT[2][1]$` offer the same columns as `DT$`. The inspector verifies
 the indexing method and reads names from the stored table without
 executing the selection. It stops member traversal at character joins
-and requests for values from the selected rows.
+and requests for values from the selected rows. A pipe placeholder can
+reuse column names directly, as in `DT[2] |> _$code`. Nested extraction
+through a placeholder requires the full input path, including row filters.
 Wide named vectors and lists provide suggestions from the first 1,000
 entries. The inspector
 requires complete storage evidence before adding virtual methods.

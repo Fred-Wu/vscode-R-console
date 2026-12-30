@@ -15,7 +15,7 @@ const DATA_MASK_ARGUMENTS: Record<string, string> = {
   with: "data", within: "data", subset: "x", transform: "_data",
 };
 
-type DataScope = { dataObjectName: string } & Pick<CompletionContext, "columnSlice" | "subscriptScope">;
+type DataScope = { dataObjectName: string; pipeReceiver?: string } & Pick<CompletionContext, "columnSlice" | "subscriptScope">;
 
 // Subscript arguments arrive right to left. Only commas at the outer
 // bracket depth separate dimensions, and drop is an option in either slot.
@@ -82,8 +82,8 @@ function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptS
 
 /** Resolve only active data scopes. Completed calls and earlier statements
  * cannot contribute columns; delimiters in literals and comments are inert. */
-export function getDataCompletionScope(code: string, sourceTokens: Token[], getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined) {
-  type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; pipeInput?: number };
+export function getDataCompletionScope(code: string, sourceTokens: Token[], getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined): DataScope | null | undefined {
+  type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; lastPipe?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
   let lineBreak = false;
@@ -100,6 +100,7 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
     tokens.push(token);
     if (token.type === TokenType.Operator && (token.value === "|>" || token.value === "%>%")) {
       frame.pipe ??= token.position;
+      frame.lastPipe = token.position;
     } else if (token.type === TokenType.Comma || token.type === TokenType.Semicolon) {
       frame.pipe = undefined;
     } else if ([TokenType.LeftParen, TokenType.LeftBracket, TokenType.LeftBrace].includes(token.type)) {
@@ -126,33 +127,31 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
   if (lineBreak && !continuesExpressionLine(true, frames.at(-1)?.opening, tokens.at(-1))) {
     frames.at(-1)!.pipe = undefined;
   }
-  const objectBefore = (position: number, subscriptScope = false) => {
-    const object = getQualifiedCompletionContext(code.slice(0, position) + "$", [
-      ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
-      { type: TokenType.Operator, value: "$", position },
-    ]);
-    return dataReceiver(object, subscriptScope);
-  };
+  const objectBefore = (position: number) => getQualifiedCompletionContext(code.slice(0, position) + "$", [
+    ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
+    { type: TokenType.Operator, value: "$", position },
+  ]);
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
     if (frame.pipe !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
-      // Distinguish a pipe with no inspectable input from a standalone
-      // binding named "." or "_".
-      return objectBefore(frame.pipe) ?? null;
+      // A filter can preserve names while changing every row. Keep the
+      // original receiver for a placeholder that extracts a value.
+      if (frame.lastPipe !== frame.pipe) return null;
+      const input = objectBefore(frame.pipe);
+      const scope = dataReceiver(input);
+      return input && scope ? { ...scope, pipeReceiver: input.objectName } : null;
     }
     // A direct pipe target receives its data before explicitly written
     // arguments. A nested data-mask call can establish its own object instead.
     if (frame.pipeInput !== undefined) {
-      if (frame.dataArgument) return objectBefore(frame.pipeInput);
+      if (frame.dataArgument) return dataReceiver(objectBefore(frame.pipeInput));
       // Passing an object as the first argument does not expose its columns.
       ordinaryCallPipes.add(frame.pipeInput);
     }
     if (frame.opening === "[") {
-      const previous = tokens[frame.index - 1];
-      const placeholder = previous?.type === TokenType.Identifier &&
-        (previous.value === "_" || previous.value === ".") && !isNameAccessor(tokens[frame.index - 2]);
-      if (placeholder) continue;
-      const scope = objectBefore(tokens[frame.index].position, true);
+      const input = objectBefore(tokens[frame.index].position);
+      if (input?.baseObject === "_" || input?.baseObject === ".") continue;
+      const scope = dataReceiver(input, true);
       return scope && { ...scope, subscriptScope: true };
     }
     if (frame.dataArgument) {

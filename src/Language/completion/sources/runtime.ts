@@ -74,16 +74,14 @@ async function selectedData(
 }
 
 // Resolve the pipe input once before bracket prefetch or member routing.
-// Keep any element or field extraction written after the placeholder.
 export async function resolvePipeReceiver(
   context: CompletionContext,
   data: RuntimeWorkspace | undefined,
   inspect: RuntimeMemberCompletionRequester | undefined
 ): Promise<CompletionContext> {
   const selected = await selectedData(context, data, inspect);
-  if (!selected || !context.objectName || !context.dataObjectName) return { ...context, suppressAutomatic: true };
-  const suffix = context.objectName.slice(context.dataObjectName.length);
-  return { ...context, dataObjectName: selected.object, objectName: selected.object + suffix, columnSlice: undefined };
+  if (!selected) return { ...context, suppressAutomatic: true };
+  return { ...context, dataObjectName: selected.object, objectName: selected.object, columnSlice: undefined };
 }
 
 export async function getDataColumnCompletions(
