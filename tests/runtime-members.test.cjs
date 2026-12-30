@@ -1479,6 +1479,11 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual(globalDot.map(x => x.insert), ['apply_box'], input);
     }
     assert.deepEqual((await complete('df %>% .[.$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
+    for (const input of ['df %>% { .[, sum(Sepal.Wi', 'df %>% { with(., Sepal.Wi',
+      'df %>% { . |> with(Sepal.Wi', 'df %>% { . |> _$Sepal.Wi']) {
+      const entries = await complete(input, picker, { expectedInsert: 'Sepal.Width' });
+      assert.ok(entries.some(x => x.insert === 'Sepal.Width'), input);
+    }
     for (const input of ['df %>% .$Sepal.Length + .$', 'df |> _$Sepal.Length + .$']) {
       assert.deepEqual((await complete(input, picker)).map(x => x.insert), ['apply_box()'], input);
     }

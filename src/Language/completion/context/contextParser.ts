@@ -84,8 +84,7 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
   const call = lazy(() => before.includes("(") ? getEnclosingCall(code, cursor, all()) : undefined);
   const dataScope = lazy(() => {
     if (!/[([|%]/.test(before)) return;
-    const hasPipe = before.includes("%>%") || before.includes("|>");
-    return getDataCompletionScope(before, prefix(), getQualifiedCompletionContext, hasPipe ? member() ?? bracket() : undefined);
+    return getDataCompletionScope(before, prefix(), getQualifiedCompletionContext, member() ?? bracket());
   });
   return {
     get tokens() { return all(); },

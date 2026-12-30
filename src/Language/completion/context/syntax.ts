@@ -3,18 +3,6 @@ import { TokenType, isAccessorNamePrefix } from "../../syntax/lexer";
 import { decodeQuotedCompletionPrefix, getCompletionSyntax, getQualifiedCompletionContext, type CompletionSyntax } from "./contextParser";
 import { parseRuntimeMemberQuery } from "./runtimeMembers";
 
-function pipeReceiver({ objectName, baseObject }: { objectName: string; baseObject: string },
-  scope: CompletionSyntax["dataScope"]): CompletionSyntax["dataScope"] {
-  if (baseObject !== "_" && baseObject !== ".") return;
-  if (scope === null) return null;
-  if (!scope?.pipeReceiver) return;
-  if (objectName === baseObject) return scope;
-  // Nested extraction requires the actual selected values. Never append
-  // the suffix to a parent used only for its column names.
-  const path = scope.pipeReceiver + objectName.slice(baseObject.length);
-  return parseRuntimeMemberQuery(path) ? { dataObjectName: path } : null;
-}
-
 /** An unfinished subscript on an unsupported receiver must not fall back
  * to unrelated global symbols. Valid bracket contexts return earlier.
  */
@@ -85,8 +73,7 @@ export function getCompletionContext(
         snapshotCursor,
       };
     }
-    const selected = pipeReceiver(member, dataScope);
-    if (selected === null) return outsideLine();
+    if (dataScope === null) return outsideLine();
     return {
       kind: "member",
       ...(member.hasSubscript && !parseRuntimeMemberQuery(member.objectName) ?
@@ -96,10 +83,10 @@ export function getCompletionContext(
       replaceStart,
       ...replacement,
       triggerCharacter: prefix.length === 0 ? operator : undefined,
-      objectName: selected?.dataObjectName ?? member.objectName,
+      objectName: dataScope?.dataObjectName ?? member.objectName,
       operator,
-      ...(selected && member.baseObject === "_" ? { nativePipeExtraction: true } : {}),
-      ...selected,
+      ...(dataScope && member.baseObject === "_" ? { nativePipeExtraction: true } : {}),
+      ...dataScope,
       snapshotInput,
       snapshotCursor,
     };
@@ -126,9 +113,8 @@ export function getCompletionContext(
 
   const bracket = syntax.bracket;
   if (bracket && bracket.replaceStart >= relativeOffset) {
-    const selected = pipeReceiver(bracket, dataScope);
-    if (selected === null) return outsideLine();
-    const effectiveDataObject = selected?.dataObjectName ?? bracket.objectName;
+    if (dataScope === null) return outsideLine();
+    const effectiveDataObject = dataScope?.dataObjectName ?? bracket.objectName;
     return {
       kind: "bracket",
       ...(bracket.objectName.includes("[") && !parseRuntimeMemberQuery(bracket.objectName) ?
@@ -144,7 +130,7 @@ export function getCompletionContext(
       bracketDimension: bracket.dimension,
       bracketDimensions: bracket.dimensions,
       bracketArgumentName: bracket.argumentName,
-      ...(selected ?? { dataObjectName: effectiveDataObject }),
+      ...(dataScope ?? { dataObjectName: effectiveDataObject }),
       operator: undefined,
       snapshotInput,
       snapshotCursor,

@@ -15,7 +15,8 @@ const DATA_MASK_ARGUMENTS: Record<string, string> = {
   with: "data", within: "data", subset: "x", transform: "_data",
 };
 
-type DataScope = { dataObjectName: string; pipeReceiver?: string } & Pick<CompletionContext, "columnSlice" | "subscriptScope">;
+type DataScope = { dataObjectName: string } & Pick<CompletionContext, "columnSlice" | "subscriptScope">;
+type Receiver = Pick<QualifiedCompletionContext, "objectName" | "baseObject" | "basePosition">;
 
 // Subscript arguments arrive right to left. Only commas at the outer
 // bracket depth separate dimensions, and drop is an option in either slot.
@@ -96,7 +97,7 @@ function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptS
  * cannot contribute columns; delimiters in literals and comments are inert. */
 export function getDataCompletionScope(code: string, sourceTokens: Token[],
   getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined,
-  receiver?: Pick<QualifiedCompletionContext, "baseObject" | "basePosition">): DataScope | null | undefined {
+  receiver?: Receiver): DataScope | null | undefined {
   type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; lastPipeIndex?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
@@ -148,46 +149,59 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
     ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
     { type: TokenType.Operator, value: "$", position },
   ]);
-  const pipeScope = (first: number, last: Token) => {
-    // A filter can preserve names while changing every row. Keep the
-    // original receiver for a placeholder that extracts a value.
-    if (last.position !== first) return null;
-    const input = objectBefore(first);
-    const scope = dataReceiver(input);
-    return input && scope ? { ...scope, pipeReceiver: input.objectName } : null;
-  };
-  // A direct extraction binds only the token immediately after the pipe.
-  // Magrittr also binds dot in every nested call, index and block in its RHS.
-  if (receiver?.baseObject === "." || receiver?.baseObject === "_") {
-    const dot = receiver.baseObject === ".";
+  // Resolve placeholders from the inside out, including an outer dot used
+  // as the input of a nested native pipe. Undefined means an ordinary name,
+  // null means a bound placeholder whose input cannot be inspected.
+  const resolvePlaceholder = (object: Receiver): QualifiedCompletionContext | null | undefined => {
+    let resolved: QualifiedCompletionContext | undefined;
     for (let i = frames.length - 1; i >= 0; i--) {
+      const current: Receiver = resolved ?? object;
+      const dot = current.baseObject === ".";
+      if (!dot && current.baseObject !== "_") break;
       const { pipe, lastPipeIndex } = frames[i];
       if (pipe === undefined || lastPipeIndex === undefined || tokens[lastPipeIndex].value !== (dot ? "%>%" : "|>")) continue;
-      if (tokens[lastPipeIndex + 1]?.position === receiver.basePosition || (dot && i + 1 < frames.length)) {
-        return pipeScope(pipe, tokens[lastPipeIndex]);
-      }
+      const direct = tokens[lastPipeIndex + 1]?.position === current.basePosition;
+      const child = frames[i + 1];
+      if (!direct && !(dot && child && tokens[child.index].position < current.basePosition)) continue;
+      if (tokens[lastPipeIndex].position !== pipe) return null;
+      const input = objectBefore(pipe);
+      // A bare dot on the left of %>% creates a functional sequence.
+      if (!input || (dot && input.objectName === ".")) return null;
+      const suffix = current.objectName.slice(current.baseObject.length);
+      resolved = { ...input, objectName: input.objectName + suffix,
+        hasSubscript: input.hasSubscript || suffix.includes("[") };
     }
-    return;
+    return resolved;
+  };
+  if (receiver) {
+    const input = resolvePlaceholder(receiver);
+    if (!input) return input;
+    // A filter can preserve names while changing every row. Nested
+    // extraction needs the full path to the selected values.
+    if (receiver.objectName !== receiver.baseObject) {
+      return parseRuntimeMemberQuery(input.objectName) ? { dataObjectName: input.objectName } : null;
+    }
+    return dataReceiver(input) ?? null;
   }
+  const scopeFor = (object: QualifiedCompletionContext | undefined, subscript = false) => {
+    if (!object) return;
+    const input = resolvePlaceholder(object);
+    if (input === null) return;
+    return dataReceiver(input ?? object, subscript);
+  };
   const ordinaryCallPipes = new Set<number>();
-  for (const frame of frames.reverse()) {
-    if (frame.pipe !== undefined && frame.lastPipeIndex !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
-      const operator = tokens[frame.lastPipeIndex];
-      const placeholder = operator.value === "|>" ? "_" : ".";
-      if (tokens[frame.lastPipeIndex + 1]?.value !== placeholder) return;
-      return pipeScope(frame.pipe, operator);
-    }
+  for (let i = frames.length - 1; i >= 0; i--) {
+    const frame = frames[i];
+    if (frame.pipe !== undefined && !ordinaryCallPipes.has(frame.pipe)) return;
     // A direct pipe target receives its data before explicitly written
     // arguments. A nested data-mask call can establish its own object instead.
     if (frame.pipeInput !== undefined) {
-      if (frame.dataArgument) return dataReceiver(objectBefore(frame.pipeInput));
+      if (frame.dataArgument) return scopeFor(objectBefore(frame.pipeInput));
       // Passing an object as the first argument does not expose its columns.
       ordinaryCallPipes.add(frame.pipeInput);
     }
     if (frame.opening === "[") {
-      const input = objectBefore(tokens[frame.index].position);
-      if (input?.baseObject === "_" || input?.baseObject === ".") continue;
-      const scope = dataReceiver(input, true);
+      const scope = scopeFor(objectBefore(tokens[frame.index].position), true);
       return scope && { ...scope, subscriptScope: true };
     }
     if (frame.dataArgument) {
@@ -216,7 +230,7 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
           .filter(token => token.type !== TokenType.Newline && token.type !== TokenType.Comment && token.type !== TokenType.EOF);
         if (object && receiverTokens?.length === argument.length &&
             receiverTokens.every((token, index) => token.value === argument[index].value)) {
-          return dataReceiver(object);
+          return scopeFor({ ...object, basePosition: first + object.basePosition });
         }
         return undefined;
       }
