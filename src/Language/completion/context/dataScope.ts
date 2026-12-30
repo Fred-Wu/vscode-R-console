@@ -3,7 +3,7 @@
 // Native scope fields, when available, suppress this fallback's runtime probes.
 import { TokenType, tokenize, continuesExpressionLine, isNameAccessor, isCompleteIdentifier, type Token } from "../../syntax/lexer";
 import type { QualifiedCompletionContext } from "./contextParser";
-import { parseRuntimeMemberQuery } from "./runtimeMembers";
+import { decodeRArgumentName, parseRuntimeMemberQuery } from "./runtimeMembers";
 
 const DATA_MASK_PACKAGES: Record<string, string> = {
   with: "base", subset: "base", transform: "base", within: "base",
@@ -14,34 +14,70 @@ const DATA_MASK_ARGUMENTS: Record<string, string> = {
   with: "data", within: "data", subset: "x", transform: "_data",
 };
 
-// A trailing row selection keeps the input's column scope. Preserve the
-// receiver through member and element extraction, including nested [[...]].
-// Computed element selectors have no safe parent scope to fall back to.
-function dataReceiver(object: QualifiedCompletionContext | undefined): string | undefined {
-  if (!object?.hasSubscript) return object?.objectName;
+type DataScope = { dataObjectName: string; columnSlice?: string | null; subscriptScope?: boolean };
+
+// Subscript arguments arrive right to left. Only commas at the outer
+// bracket depth separate dimensions, and drop is an option in either slot.
+function columnSelection(parts: Token[][]): { slice?: string | null; explicit?: boolean } | undefined {
+  const option = parts.find(part => part[1]?.value === "=" && decodeRArgumentName(part[0].value) === "drop");
+  const dimensions = parts.filter(part => part !== option);
+  if (dimensions.length > 2) return;
+  const column = dimensions[0];
+  if (!column?.length) return {};
+  const explicit = dimensions.length === 2;
+  // A scalar j normally drops the data-frame dimension.
+  if (explicit && !(option?.length === 3 && option[2].value === "FALSE")) return;
+  return { explicit, slice: column.length === 1 ? `[${column[0].value}]` : null };
+}
+
+// A single index selects columns on a data frame and rows on a data.table.
+// Keep the stored receiver and its possible column path until we know which.
+function dataReceiver(object: QualifiedCompletionContext | undefined): DataScope | undefined {
+  if (!object) return;
+  if (!object.hasSubscript) return { dataObjectName: object.objectName };
+  const tokens = tokenize(object.objectName).filter(token =>
+    token.type !== TokenType.EOF && token.type !== TokenType.Newline && token.type !== TokenType.Comment);
   let end = object.objectName.length;
   let depth = 0;
-  for (const token of tokenize(object.objectName).reverse()) {
-    if (token.type === TokenType.EOF) continue;
-    if (token.type === TokenType.RightBracket) depth += token.value.length;
-    else if (depth === 0) break;
-    else if (token.type === TokenType.LeftBracket) {
+  let stop = tokens.length;
+  const indices: Token[][] = [];
+  const slices: (string | null)[] = [];
+  let explicitColumn = false;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const token = tokens[i];
+    if (depth === 0 && token.type !== TokenType.RightBracket) break;
+    if (token.type === TokenType.RightBracket || token.type === TokenType.RightParen || token.type === TokenType.RightBrace) {
+      if (depth === 0) stop = i;
+      depth += token.value.length;
+    } else if (depth === 1 && token.type === TokenType.Comma) {
+      if (indices.length === 2) return;
+      indices.push(tokens.slice(i + 1, stop));
+      stop = i;
+    } else if (token.type === TokenType.LeftBracket || token.type === TokenType.LeftParen || token.type === TokenType.LeftBrace) {
       depth -= token.value.length;
-      if (depth === 0) {
-        if (token.value !== "[") break;
-        end = token.position;
-      }
+      if (depth !== 0) continue;
+      if (token.value !== "[") break;
+      end = token.position;
+      indices.push(tokens.slice(i + 1, stop));
+      const selection = columnSelection(indices);
+      indices.length = 0;
+      if (!selection) return;
+      if (selection.explicit) explicitColumn = true;
+      if (selection.slice !== undefined) slices.push(selection.slice);
     }
   }
   const receiver = object.objectName.slice(0, end);
-  return parseRuntimeMemberQuery(receiver) ? receiver : undefined;
+  if (!parseRuntimeMemberQuery(receiver)) return;
+  if (!slices.length) return { dataObjectName: receiver };
+  const path = receiver + slices.reverse().join("");
+  const columnSlice = !slices.includes(null) && parseRuntimeMemberQuery(path) ? path : null;
+  if (explicitColumn) return columnSlice ? { dataObjectName: columnSlice } : undefined;
+  return { dataObjectName: receiver, columnSlice };
 }
 
 /** Resolve only active data scopes. Completed calls and earlier statements
  * cannot contribute columns; delimiters in literals and comments are inert. */
 export function getDataCompletionScope(code: string, sourceTokens: Token[], getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined) {
-  const scope = (dataObjectName: string | undefined, subscript = false) =>
-    dataObjectName ? { dataObjectName, ...(subscript ? { subscriptScope: true } : {}) } : undefined;
   type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
@@ -85,7 +121,7 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
   if (lineBreak && !continuesExpressionLine(true, frames.at(-1)?.opening, tokens.at(-1))) {
     frames.at(-1)!.pipe = undefined;
   }
-  const objectBefore = (position: number): string | undefined => {
+  const objectBefore = (position: number) => {
     const object = getQualifiedCompletionContext(code.slice(0, position) + "$", [
       ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
       { type: TokenType.Operator, value: "$", position },
@@ -95,12 +131,12 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
     if (frame.pipe !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
-      return scope(objectBefore(frame.pipe));
+      return objectBefore(frame.pipe);
     }
     // A direct pipe target receives its data before explicitly written
     // arguments. A nested data-mask call can establish its own object instead.
     if (frame.pipeInput !== undefined) {
-      if (frame.dataArgument) return scope(objectBefore(frame.pipeInput));
+      if (frame.dataArgument) return objectBefore(frame.pipeInput);
       // Passing an object as the first argument does not expose its columns.
       ordinaryCallPipes.add(frame.pipeInput);
     }
@@ -109,7 +145,8 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
       const placeholder = previous?.type === TokenType.Identifier &&
         (previous.value === "_" || previous.value === ".") && !isNameAccessor(tokens[frame.index - 2]);
       if (placeholder) continue;
-      return scope(objectBefore(tokens[frame.index].position), true);
+      const scope = objectBefore(tokens[frame.index].position);
+      return scope && { ...scope, subscriptScope: true };
     }
     if (frame.dataArgument) {
       let start = frame.index + 1, depth = 0;
@@ -137,7 +174,7 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
           .filter(token => token.type !== TokenType.Newline && token.type !== TokenType.Comment && token.type !== TokenType.EOF);
         if (object && receiverTokens?.length === argument.length &&
             receiverTokens.every((token, index) => token.value === argument[index].value)) {
-          return scope(dataReceiver(object));
+          return dataReceiver(object);
         }
         return undefined;
       }

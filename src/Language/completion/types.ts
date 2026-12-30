@@ -28,6 +28,9 @@ export type CompletionContext = {
   // Source tags from the lexer, available only at an argument-name position.
   argumentTags?: CallCompletionContext["argumentTags"];
   dataObjectName?: string;
+  // For a single index, data.table keeps the parent columns. Other receivers
+  // require this guarded path, or no column probe if the selector is computed.
+  columnSlice?: string | null;
   subscriptScope?: boolean;
   snapshotInput: string;
   snapshotCursor: number;

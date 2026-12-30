@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import type { CompletionContext, CompletionEntry, RuntimeMemberCompletionRequester } from "../types";
-import type { RuntimeWorkspace, RuntimeBinding } from "../../../Runtime/backend/backendProtocol";
+import type { MemberInspectionResult, RuntimeWorkspace, RuntimeBinding } from "../../../Runtime/backend/backendProtocol";
 import { quoteRNameIfNeeded } from "../context/rText";
 import { getFieldInsertText } from "../presentation/candidates";
 import { parseRuntimeMemberQuery, snapshotBinding } from "../context/runtimeMembers";
@@ -50,14 +50,32 @@ export async function getDataColumnCompletions(
   data: RuntimeWorkspace | undefined,
   inspect: RuntimeMemberCompletionRequester | undefined
 ): Promise<CompletionEntry[]> {
-  const object = context.dataObjectName;
+  let object = context.dataObjectName;
   if (!object || !inspect) return [];
   const receiver = parseRuntimeMemberQuery(object);
   if (!receiver) return [];
   // Keep ordinary index-variable probes local to known globals. Grouping
   // within a data-mask call preserves that call's search-path scope.
   if (context.subscriptScope && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return [];
-  const result = await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
+  let result: MemberInspectionResult | undefined;
+  if (context.columnSlice !== undefined) {
+    const binding = snapshotBinding(data?.globalenv, receiver);
+    if (!binding) {
+      // Nested objects and missing snapshots need live bracket semantics.
+      // The same response already contains the names for a data.table row filter.
+      const bracket = await Promise.resolve(inspect(object, "[")).catch(() => undefined);
+      if (bracket?.status !== "available") return [];
+      if (bracket.bracketKind === "data.table") result = bracket;
+    }
+    const classes = binding?.class;
+    const table = binding?.type === "list" && classes?.length === 2 &&
+      classes[0] === "data.table" && classes[1] === "data.frame";
+    if (!table && !result) {
+      if (!context.columnSlice) return [];
+      object = context.columnSlice;
+    }
+  }
+  result ??= await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
   if (result?.status !== "available") return [];
 
   return result.names.map((name) => ({

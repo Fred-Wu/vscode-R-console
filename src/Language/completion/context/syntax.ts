@@ -51,7 +51,7 @@ export function getCompletionContext(
   const identifierEnd = syntax.identifierEnd;
   const replacement = identifierEnd === undefined ? {} : { replaceEnd: identifierEnd - relativeOffset };
   const dataScope = syntax.dataScope;
-  const dataObjectName = dataScope?.dataObjectName;
+  const dataObjectName = dataScope?.columnSlice === undefined ? dataScope?.dataObjectName : dataScope.columnSlice ?? undefined;
   // Completion starts are columns in the current line. A literal name begun
   // on an earlier line cannot be represented by that edit contract; suppress
   // it rather than letting the terminal clamp a negative column and corrupt
@@ -188,7 +188,7 @@ export function getCompletionContext(
   const wordMatch = /([\p{L}\p{Nl}._][\p{L}\p{Nl}\p{Nd}._]*)$/u.exec(beforeCursor);
 
   if (!wordMatch) {
-    if (dataObjectName || inLiteral) {
+    if (dataScope || inLiteral) {
       return {
         kind: "default",
         suppressAutomatic: inLiteral,

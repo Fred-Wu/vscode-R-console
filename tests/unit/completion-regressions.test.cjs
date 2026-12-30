@@ -51,6 +51,8 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     ['fun(old_df |> identity(), new_fun(│))', undefined],
     ['old_df |> identity(); new_df |> _[│]', 'new_df'],
     ['old_df %>% identity(); new_df %>% .[│]', 'new_df'],
+    ['df[1] |> _[[│]]', 'df[1]'],
+    ['box[["df"]][rows, ][1] %>% .[[1]]$│', 'box[["df"]][1]'],
     ['with(df, { first <- 1; nested(│) })', 'df'],
     ['with(df, { "not ) a delimiter"; nested(│) })', 'df'],
     ['with(df, x)\n(│)', undefined],

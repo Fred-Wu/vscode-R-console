@@ -1414,6 +1414,7 @@ bind_receiver <- function(fn, self) {
   assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
   assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
   await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
+  await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');
   lang.refreshWorkspace();
   await lang.workspaceRequest;
   assert.deepEqual(lang.runtimeWorkspace.globalenv.DT, { type: "list", class: ["data.table", "data.frame"] });
@@ -1422,6 +1423,17 @@ bind_receiver <- function(fn, self) {
   assert.equal(wideNames.names.at(-1), 'widecol1000');
   assert.deepEqual((await complete('with(wide, widecol1000')).map(x => x.insert), ['widecol1000']);
   for (staticMode of [false, true]) for (const picker of [false, true]) {
+    for (const [input, expected] of [
+      ['with(mask_box[["df"]][1], Sepal.', ['Sepal.Length']],
+      ['with(mask_box[["df"]][1, ], Sepal.', ['Sepal.Length', 'Sepal.Width']],
+      ['mask_box$df[mask_column] |> subset(Sepal.', ['Sepal.Width']],
+      ['with(mask_box$df[, 2, drop = FALSE], Sepal.', ['Sepal.Width']],
+      ['with(mask_box$tbl[1], unique_co', ['unique_column']],
+    ]) {
+      const entries = await complete(input, picker, { expectedInsert: expected[0] });
+      assert.deepEqual(entries.map(x => x.insert).sort(), expected, input);
+    }
+    if (!picker) assert.deepEqual(await complete('with(mask_box[["df"]][1], Sepal.Wi'), []);
     for (const input of ['wide$widecol99', 'wide[["widecol99']) {
       const entries = await complete(input, picker, { expectedInsert: 'widecol999' });
       assert.equal(entries.length, 11, input);
@@ -1433,7 +1445,7 @@ bind_receiver <- function(fn, self) {
     'DT[1:2] |> subset(unique_co', 'DT[1][, sum(unique_co']) {
     assert.deepEqual((await complete(input)).map(x => x.insert), ['unique_column'], input);
   }
-  await submit('rm(`[`, `[[`, wide, DT, df); stopifnot(review_hits == 0L)');
+  await submit('rm(`[`, `[[`, wide, DT, df, mask_box, mask_column); stopifnot(review_hits == 0L)');
   await submit('big_frame <- data.table::data.table(unique_big = 1); list2env(setNames(as.list(1:1001), paste0("review_var_", 1:1001)), .GlobalEnv)');
   const limited = await inspect('.GlobalEnv', 'workspace');
   assert.equal(limited.workspace.globalenv, undefined);

@@ -825,8 +825,12 @@ It supports safe member and literal-index chains. Data-mask calls such as
 `with(df, …)` and `subset(df, …)` read stored names on demand for the object
 selected by the console's data scope. Element selectors preserve the path to
 the data. For example, `with(box[["data"]][rows, ], …)` requests the names of
-`box[["data"]]` without running the row selection. Wide named vectors and
-lists provide suggestions from the first 1,000 entries. The inspector
+`box[["data"]]` without running the row selection. For a data frame, `df[1]`
+and `df[, 1, drop = FALSE]` restrict the scope to the first column. The
+inspector resolves scalar positions, names and stored scalar selectors.
+For a data.table, `DT[1]` selects a row and preserves the column scope.
+Wide named vectors and lists provide suggestions from the first 1,000
+entries. The inspector
 requires complete storage evidence before adding virtual methods.
 For S4 extensions of basic types, the inspector reads declared slots from
 the stored class definition. User-defined `.DollarNames()` methods stay
