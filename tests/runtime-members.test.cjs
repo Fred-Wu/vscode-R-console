@@ -1486,8 +1486,9 @@ bind_receiver <- function(fn, self) {
       assert.ok((await complete(path + '$limit(2)$search(pat', picker)).some(x => x.insert === 'pattern = '), path);
     }
   }
-  for (const path of ['(live)', '(box$item)']) {
+  for (const path of ['(live)', '(box$item)', '(box)$item', '(box)[[key]]', '((holder)$box)[[1]]']) {
     assert.deepEqual((await complete(path + '$sea')).map(x => x.insert), ['search()'], path);
+    assert.ok((await complete(path + '$search(ign')).some(x => x.insert === 'ignore_case = '), path);
     assert.ok((await complete(path + '$limit(2)$search(pat')).some(x => x.insert === 'pattern = '), path);
   }
   // The native selector reads global key. A draft binding changes the
@@ -1506,7 +1507,8 @@ bind_receiver <- function(fn, self) {
   await submit('assign("(", function(x) {review_hits <<- review_hits + 1L; list()}, .GlobalEnv)');
   lang.refreshWorkspace();
   await lang.workspaceRequest;
-  for (const input of ['(live)$sea', '(live)$search(', '(live$limit(1))$sea', '(box$item)$limit(1)$sea']) {
+  for (const input of ['(live)$sea', '(live)$search(', '(live$limit(1))$sea', '(box$item)$limit(1)$sea',
+    '(box)$item$sea', '(box)[[key]]$search(']) {
     assert.deepEqual(await complete(input), [], input);
   }
   assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search()']);

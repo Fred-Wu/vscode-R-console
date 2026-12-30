@@ -411,8 +411,15 @@ export class RTermLang {
         isCurrent,
       }) };
     const requester = this.options.requestRuntimeMemberCompletions;
-    const receiver = staticEnabled && requester
+    let receiver = staticEnabled && requester
       ? workspaceReceiver(context, inputText, cursor, sessionData) : undefined;
+    // Grouping removed from the stored path is outside both native selector
+    // validation and the inferred suffix. Verify it before using that path.
+    if (receiver?.groupedPath) {
+      const operator = await access.bindings.resolve({ name: "(", lookup: "function-identity" });
+      if (!isCurrent()) return undefined;
+      if (operator.status !== "package" || operator.packageName !== "base") receiver = undefined;
+    }
     const inspected = receiver && requester
       ? await Promise.resolve(requester(receiver.expression, "dollar-class")).catch(() => undefined)
       : undefined;

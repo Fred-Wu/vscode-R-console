@@ -9,7 +9,7 @@ import type { CompletionContext, RuntimeFunctionSourceTarget } from "../types";
 export function storedCompletionReceiver(
   context: CompletionContext, input: string, cursor: number,
   syntax: CompletionSyntax = getCompletionSyntax(input, cursor)
-): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string } | undefined {
+): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string; groupedPath?: string } | undefined {
   const methodArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
   if (!methodArguments && context.kind !== "member" && context.kind !== "bracket") {
@@ -89,12 +89,20 @@ export function storedCompletionReceiver(
     if (decoded === undefined) return undefined;
     const receiver = { name: decoded, start: tokens[index].position, target };
     if (target !== "binding" || (methodAccessor !== undefined && tokens[methodAccessor]?.value !== "$")) return receiver;
-    // Exclude only parentheses known to enclose this entire path. Keep
-    // computed selectors intact so the guarded grammar can decline them.
-    let end = methodAccessor ?? receiverEnd + 1;
-    while (end > index && tokens[end - 1].type === TokenType.RightParen &&
-        (openings.get(end - 1) ?? index) < index) end--;
-    return { ...receiver, storedPath: tokens.slice(index, end).map(t => t.value).join("") };
+    // Parentheses enclosing the root can close after any selector. Retain
+    // their exact source for matching and strip only these pairs for native
+    // inspection. Calls and computed indices must still fail the stored grammar.
+    const end = methodAccessor ?? receiverEnd + 1;
+    let first = index;
+    const path: string[] = [];
+    for (let i = index; i < end; i++) {
+      const opening = openings.get(i);
+      if (tokens[i].type === TokenType.RightParen && opening !== undefined && opening < index) {
+        first = opening;
+      } else path.push(tokens[i].value);
+    }
+    return { ...receiver, storedPath: path.join(""),
+      ...(first < index ? { groupedPath: tokens.slice(first, end).map(t => t.value).join("") } : {}) };
   };
   for (let index = receiverEnd; index >= 0;) {
     const token = tokens[index];
