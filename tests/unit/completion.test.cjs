@@ -888,7 +888,7 @@ test("data-mask completion inspects only the current stored receiver without a s
     ['old_df |> subset(new_df, │)', 'old_df'], ['old_df %>% subset(., │)', 'old_df'],
     ['with(old_df, subset(new_df, │))', 'new_df'], ['with(new_df, text = ")", │)', 'new_df'],
     ['obj$data |> subset(│)', 'obj$data'], ['with(old_df, stop("must not execute") |> subset(│))'],
-    ['with(box[[i + 1]], │)'], ['with(box$data[rows, ], │)', 'box$data'],
+    ['with(box[[i + 1]], │)'], ['with(box$data[rows, ], │)', 'box$data', '['],
     ['with(box[[key]], │)', 'box[[key]]'], ['box[[1]] |> subset(│)', 'box[[1]]'],
     ['with(DT[amount > 1], │)', 'DT', '['], ['DT[rows] |> subset(│)', 'DT', '['],
   ]) {
@@ -1617,25 +1617,31 @@ test("data masks preserve column selections and distinguish data.table row filte
     df: { type: "list", class: ["data.frame"] },
     DT: { type: "list", class: ["data.table", "data.frame"] },
   } };
-  for (const [input, receiver, expected = []] of [
+  for (const [input, receiver, expected = [], checkWidth = false] of [
     ['with(df[1], ', 'df[1]', ['alpha']], ['with(df["beta"], ', 'df["beta"]', ['beta']],
-    ['with(df[which(ok, arr.ind = TRUE), ], ', 'df', ['alpha', 'beta']],
-    ['df[rows, ][1] |> subset(', 'df[1]', ['alpha']],
-    ['with(df[1][rows[i], ], ', 'df[1]', ['alpha']],
+    ['with(df[which(ok, arr.ind = TRUE), ], ', undefined, ['alpha', 'beta'], true],
+    ['df[rows, ][1] |> subset(', 'df[1]', ['alpha'], true],
+    ['with(df[1][rows[i], ], ', undefined, [], true],
+    ['with(df[1][rows[i], , drop = FALSE], ', 'df[1]', ['alpha']],
     ['with(df[, "beta", drop = FALSE], ', 'df["beta"]', ['beta']],
     ['with(df[, 1], '], ['with(df[choose()], '], ['with(df[1:2], '],
     ['with(DT[1], ', 'DT[1]', ['alpha', 'beta']], ['DT[amount > 1] |> subset(', 'DT', ['alpha', 'beta']],
     ['with(DT[, 1, drop = FALSE], '],
     ['with(DT[, .(alpha)], '],
+    ['with(DT[j = .(alpha)], '], ['DT[j = .(alpha), ] |> subset('],
+    ['with(DT[i = amount > 1], ', 'DT', ['alpha', 'beta']],
   ]) {
     const context = completion.getCompletionContext(input, input.length);
     const probes = [];
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
       frames, [], [], undefined, async (name, target) => {
         probes.push([name, target]);
+        if (target === "[") return { status: "available", names: ["alpha", "beta"], bracketKind: "data.frame" };
         return { status: "available", names: expected };
       });
-    assert.deepEqual(probes, receiver ? [[receiver, "columns"]] : [], input);
+    const expectedProbes = checkWidth ? [["df", "["]] : [];
+    if (receiver) expectedProbes.push([receiver, "columns"]);
+    assert.deepEqual(probes, expectedProbes, input);
     assert.deepEqual(entries.filter(item => item.kind === 4).map(item => item.label), expected, input);
   }
 });
@@ -1652,7 +1658,7 @@ test("data-mask calls read stored columns through the console in both modes", as
           queries.push([receiver, target]);
           return { status: "available", names: ["alpha", "beta"] };
         }, input, undefined, mode);
-      assert.deepEqual(queries, [["df", "columns"]], input);
+      assert.deepEqual(queries, [["df", input.includes("[") ? "[" : "columns"]], input);
       assert.deepEqual(entries.map(item => item.insertText), ["alpha"], input);
     }
   }

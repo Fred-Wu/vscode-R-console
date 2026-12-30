@@ -110,7 +110,11 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     ['box$tbl[1] |> _[[│]]', [['box$tbl[1]', '[[']]],
     ['DT[2] |> _$al│', [['DT[2]', '$']]],
     ['DT[2] %>% .$al│', [['DT[2]', '$']]],
-    ['df[rows, ] |> _$al│', [['df', '$']]],
+    ['DT[i = amount > 1] |> _$al│', [['DT', '$']]],
+    ['DT[j = .(beta)] |> _$al│', []],
+    ['DT[`j` = .(beta), ] |> _[["al│"]]', []],
+    ['DT["j" = .(beta)] %>% .$al│', []],
+    ['df[rows, ] |> _$al│', [['df', '['], ['df', '$']]],
     ['box[["df"]][1] %>% .[[1]]$│', [['box[["df"]][1][[1]]', '$']]],
     ['DT[i] |> _[[2]][[1]]$│', [['DT[i][[2]][[1]]', '$']]],
     ['DT["b"] |> _[[2]][[1]]$│', [['DT["b"][[2]][[1]]', '$']]],
@@ -125,7 +129,7 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
       { globalenv }, [], [], undefined, async (object, target) => {
         requests.push([object, target]);
-        return { status: 'available', names: ['alpha'],
+        return { status: 'available', names: object === 'df' && target === '[' ? ['alpha', 'beta'] : ['alpha'],
           bracketKind: object === 'DT' || object === 'box$tbl' ? 'data.table' : 'data.frame' };
       });
     assert.deepEqual(requests, expected, marked);
@@ -301,7 +305,7 @@ test("completion lexical snapshots remain correct after arbitrary edits and curs
 });
 
 test("syntax snapshots retain lazy contexts across interleaved documents and cursor moves", () => {
-  const properties = ['identifierEnd', 'inLiteral', 'member', 'memberSuffix', 'bracket', 'pipe', 'call', 'dataObject'];
+  const properties = ['identifierEnd', 'inLiteral', 'member', 'memberSuffix', 'bracket', 'pipe', 'call', 'dataScope'];
   const read = syntax => Object.fromEntries(properties.map(key => [key, syntax[key]]));
   const markedInputs = ['df$al│pha', 'f(value = "al│pha")', 'df[, al│pha]',
     'df |> sub│set()', 'factory()$al│pha', 'first <- 1\nf(al│pha)', '# comment│'];

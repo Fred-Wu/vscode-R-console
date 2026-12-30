@@ -19,15 +19,19 @@ type DataScope = { dataObjectName: string; pipeReceiver?: string } & Pick<Comple
 
 // Subscript arguments arrive right to left. Only commas at the outer
 // bracket depth separate dimensions, and drop is an option in either slot.
-function columnSelection(parts: Token[][]): { slice?: string | null; explicit?: boolean } | undefined {
+function columnSelection(parts: Token[][]): { slice?: string | null; explicit?: boolean; mayDrop?: boolean } | undefined {
   const option = parts.find(part => part[1]?.value === "=" && decodeRArgumentName(part[0].value) === "drop");
   const dimensions = parts.filter(part => part !== option);
   if (dimensions.length > 2) return;
+  // Only i can name a row filter. In particular, j can replace the
+  // entire schema even when it is the only argument inside the brackets.
+  if (dimensions.some(part => part[1]?.value === "=" && decodeRArgumentName(part[0].value) !== "i")) return;
   const column = dimensions[0];
-  if (!column?.length) return {};
   const explicit = dimensions.length === 2;
+  const mayDrop = explicit && !(option?.length === 3 && option[2].value === "FALSE");
+  if (!column?.length) return { mayDrop };
   // A scalar j normally drops the data-frame dimension.
-  if (explicit && !(option?.length === 3 && option[2].value === "FALSE")) return;
+  if (mayDrop) return;
   return { explicit, slice: column.length === 1 ? `[${column[0].value}]` : null };
 }
 
@@ -42,6 +46,7 @@ function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptS
   const indices: Token[][] = [];
   const slices: (string | null)[] = [];
   let explicitColumn = false;
+  let drop: "input" | "projected" | undefined;
   for (let i = tokens.length - 1; i >= 0; i--) {
     const token = tokens[i];
     if (depth === 0 && token.type !== TokenType.RightBracket) break;
@@ -62,22 +67,29 @@ function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptS
       indices.length = 0;
       if (!selection) return;
       if (selection.explicit) explicitColumn = true;
-      if (selection.slice !== undefined) slices.push(selection.slice);
+      // Scanning backwards, a column selection to the left of [i, ]
+      // determines the width at the point where R may drop a dimension.
+      if (selection.mayDrop) drop ??= "input";
+      if (selection.slice !== undefined) {
+        if (drop) drop = "projected";
+        slices.push(selection.slice);
+      }
     }
   }
   const receiver = object.objectName.slice(0, end);
   const base = parseRuntimeMemberQuery(receiver);
   if (!base) return;
-  if (!slices.length) return { dataObjectName: receiver };
+  if (!slices.length && !drop) return { dataObjectName: receiver };
   const path = receiver + slices.reverse().join("");
   const query = slices.includes(null) ? undefined : parseRuntimeMemberQuery(path);
   if (explicitColumn && !query) return;
   // Use the same guarded positional traversal as direct $ and bracket
   // completion. Inside an index expression the input supplies the scope.
-  if (!subscriptScope && !explicitColumn && query?.steps.slice(base.steps.length).every(step => step.kind === "slice-index")) {
+  if (!drop && !subscriptScope && !explicitColumn &&
+      query?.steps.slice(base.steps.length).every(step => step.kind === "slice-index")) {
     return { dataObjectName: path };
   }
-  return { dataObjectName: receiver, columnSlice: { path: query ? path : undefined, explicit: explicitColumn } };
+  return { dataObjectName: receiver, columnSlice: { path: query ? path : undefined, explicit: explicitColumn, drop } };
 }
 
 /** Resolve only active data scopes. Completed calls and earlier statements

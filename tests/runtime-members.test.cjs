@@ -1416,7 +1416,7 @@ bind_receiver <- function(fn, self) {
     assert.deepEqual((await complete('with(mask_env, uniqueEnvF', picker)).map(x => x.insert), ['uniqueEnvField']);
     for (const input of ['with(mask_list$data, unique_', 'with(mask_list[["data"]], unique_',
       'with(mask_list[[mask_key]], unique_', 'mask_list[[1]] |> subset(unique_',
-      'with(mask_list$data[rows, ], unique_', 'with(mask_list[[1]][1:2, ], unique_']) {
+      'with(mask_list$data[rows, , drop = FALSE], unique_', 'with(mask_list[[1]][1:2, , drop = FALSE], unique_']) {
       const matches = (await complete(input, picker)).map(x => x.insert);
       assert.ok(matches.includes('unique_nested') && !matches.includes('unique_parent'), input);
     }
@@ -1446,7 +1446,7 @@ bind_receiver <- function(fn, self) {
   assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
   await submit('df <- data.table::as.data.table(iris)');
   await submit('row_table <- data.table::data.table(code = c("a", "b"), nested = list(list(first=1), list(second=2)), key = "code"); ' +
-    'row_frame <- as.data.frame(row_table); row_number <- 2L');
+    'row_frame <- as.data.frame(row_table); row_number <- 2L; one <- data.frame(alpha = 1:3)');
   await submit('guarded_table <- structure(df, class = c("review_table", class(df))); ' +
     '`[.review_table` <- function(x, ...) { review_hits <<- review_hits + 1L; stop("indexing ran") }');
   lang.refreshWorkspace();
@@ -1459,7 +1459,14 @@ bind_receiver <- function(fn, self) {
     }
     assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     assert.deepEqual((await complete('row_table[2] |> _$co', picker)).map(x => x.insert), ['code']);
+    assert.deepEqual((await complete('row_table[i = 2] |> _$co', picker)).map(x => x.insert), ['code']);
+    assert.deepEqual((await complete('one[1, , drop = FALSE] |> _$al', picker)).map(x => x.insert), ['alpha']);
+    assert.deepEqual((await complete('row_frame[1, ][1] |> _$co', picker)).map(x => x.insert), ['code']);
     if (!picker) {
+      assert.deepEqual(await complete('row_table[j = .(nested)] |> _$co'), []);
+      assert.ok(!(await complete('with(row_table[j = .(nested)], cod')).some(x => x.insert === 'code'));
+      assert.deepEqual(await complete('one[1, ] |> _$al'), []);
+      assert.deepEqual(await complete('row_frame[1][1, ] |> _$co'), []);
       assert.deepEqual(await complete('guarded_table[1]$'), []);
       for (const receiver of ['row_table[row_number]', 'row_table[code == "b"]', 'row_table["b"]',
         'row_frame[2, ]', 'row_table |> tail(1)']) {
@@ -1470,7 +1477,7 @@ bind_receiver <- function(fn, self) {
     }
   }
   await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); ' +
-    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number); cat("ROW_INSPECTION_VERIFIED\\n")');
+    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number, one); cat("ROW_INSPECTION_VERIFIED\\n")');
   assert.match(output, /ROW_INSPECTION_VERIFIED/);
   await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
   await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');

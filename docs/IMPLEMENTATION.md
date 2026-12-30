@@ -826,8 +826,10 @@ It supports safe member and literal-index chains. Data-mask calls such as
 selected by the console's data scope. Element selectors preserve the path to
 the data. For example, `with(box[["data"]][rows, ], …)` requests the names of
 `box[["data"]]` without running the row selection. For a data frame, `df[1]`
-and `df[, 1, drop = FALSE]` restrict the scope to the first column. The
-inspector resolves scalar positions, names and stored scalar selectors.
+and `df[, 1, drop = FALSE]` restrict the scope to the first column.
+For `df[rows, ]`, the console checks whether R would drop a single
+column to a vector. An explicit `drop = FALSE` preserves the frame.
+The inspector resolves scalar positions, names and stored scalar selectors.
 For a data.table, a positive scalar row index preserves the column names
 for member, bracket, pipe and data-mask completion. For example, `DT[1]$`
 and `DT[2][1]$` offer the same columns as `DT$`. The inspector verifies

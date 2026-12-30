@@ -57,18 +57,21 @@ async function selectedData(
   // within a data-mask call preserves that call's search-path scope.
   if (context.subscriptScope && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return;
   if (context.columnSlice === undefined) return { object };
-  const { path, explicit } = context.columnSlice;
+  const { path, explicit, drop } = context.columnSlice;
   const binding = snapshotBinding(data?.globalenv, receiver);
-  if (binding) {
+  if (binding && !drop) {
     const classes = binding.class;
     if (binding.type === "list" && classes?.length === 2 &&
         classes[0] === "data.table" && classes[1] === "data.frame") return explicit ? undefined : { object };
   } else {
-    // Nested objects and missing snapshots need live bracket semantics.
-    // A data.table row filter also keeps the names from this response.
+    // The snapshot has no width. A one-column data frame drops to its
+    // column on [i, ], while a data.table keeps its column scope.
     const bracket = await Promise.resolve(inspect?.(object, "[")).catch(() => undefined);
     if (bracket?.status !== "available") return;
     if (bracket.bracketKind === "data.table") return explicit ? undefined : { object, names: bracket.names };
+    if (drop && bracket.bracketKind === "data.frame" &&
+        (drop === "projected" || bracket.names.length <= 1)) return;
+    if (path === object) return { object, names: bracket.names };
   }
   if (path) return { object: path };
 }

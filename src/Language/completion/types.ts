@@ -30,7 +30,7 @@ export type CompletionContext = {
   dataObjectName?: string;
   // A column path can be synthesized from an explicit j only on a data
   // frame. A single data.table index can instead be a row filter.
-  columnSlice?: { path?: string; explicit: boolean };
+  columnSlice?: { path?: string; explicit: boolean; drop?: "input" | "projected" };
   subscriptScope?: boolean;
   snapshotInput: string;
   snapshotCursor: number;
