@@ -1507,6 +1507,7 @@ bind_receiver <- function(fn, self) {
     assert.deepEqual((await complete('pipe_box %>% .$ru', picker)).map(x => x.insert), ['run()']);
     for (const [input, expected] of [
       ['pipe_box %>% { .$run(', ['actual_arg = ', 'option = ']],
+      ['pipe_box %>% { `.`$run(', ['actual_arg = ', 'option = ']],
       ['pipe_box %>% .$run(', ['option = ']],
       ['pipe_box %>% { .$nested$run(', ['inner = ']],
       ['pipe_box$nested %>% { .$run(', ['inner = ']],
@@ -1550,7 +1551,15 @@ bind_receiver <- function(fn, self) {
     }
     assert.deepEqual((await complete('one[1, , drop = FALSE] |> _$al', picker)).map(x => x.insert), ['alpha']);
     assert.deepEqual((await complete('row_frame[1, ][1] |> _$co', picker)).map(x => x.insert), ['code']);
+    for (const input of ['guarded_table[1, ] |> _$Sepal.Wi', 'guarded_table[1, , drop = FALSE] %>% .$Sepal.Wi',
+      'guarded_table[1, ] |> _[["Sepal.Wi', 'guarded_table[1, ] %>% { .[["Sepal.Wi']) {
+      assert.deepEqual(await complete(input, picker, { suppressed: true }), [], input);
+    }
     if (!picker) {
+      for (const input of ['row_frame %||% df |> _$Sepal.Wi', 'row_frame %||% df %>% .$Sepal.Wi',
+        'row_frame %||% pipe_box %>% { .$run(']) {
+        assert.deepEqual(await complete(input), [], input);
+      }
       assert.deepEqual(await complete('pipe_box %>% tail(1) %>% { .$run('), []);
       assert.deepEqual(await complete('row_table[j = .(nested)] |> _$co'), []);
       assert.ok(!(await complete('with(row_table[j = .(nested)], cod')).some(x => x.insert === 'code'));

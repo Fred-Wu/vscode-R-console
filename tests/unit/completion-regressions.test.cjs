@@ -59,6 +59,10 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     ['base::with(df, │)', 'df'],
     ['with(`a b`, │)', '`a b`'],
     ['obj$data |> subset(│)', 'obj$data'],
+    ['left %||% obj$data |> subset(│)', undefined],
+    ['left %custom% obj$data %>% { with(., │) }', undefined],
+    ['x <- obj$data |> subset(│)', 'obj$data'],
+    ['left + obj$data %>% subset(│)', 'obj$data'],
     ['obj$data[x + │]', 'obj$data'],
     ['df[rows, ] |> subset(│)', 'df'],
     ['with(outer_df, factory() |> subset(│))', undefined],
@@ -122,6 +126,10 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     ['DT[2] %>% .$al│', [['DT[2]', '$']]],
     ['DT[2] %>% { .$al│ }', [['DT[2]', '$']]],
     ['df %>% { .[["al│"]] }', [['df', '[[']]],
+    ['df %>% { `.`[["al│"]] }', [['df', '[[']]],
+    ['df %>% { `\\x2e`$al│ }', [['df', '$']]],
+    ['df |> `_`$al│', [['`_`', '$']]],
+    ['`.` %>% .$al│', []],
     ['df %>% { sum(.[["al│"]]) }', [['df', '[[']]],
     ['df %>% { .[[1]]$al│ }', [['df[[1]]', '$']]],
     ['df %>% print(.$al│)', [['df', '$']]],
@@ -184,6 +192,21 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
       });
     assert.deepEqual(requests, expected, marked);
     assert.deepEqual(entries.map(item => item.label), labels, marked);
+  }
+});
+
+test("both pipes require a complete stored input before borrowing a receiver", () => {
+  for (const suffix of [' |> _$al│', ' %>% .$al│', ' %>% { `.`[["al│"]] }']) {
+    for (const expression of ['a %||% df', 'a %custom% # next\n df', 'a %% df', 'a:df', 'a^df',
+      'a**df', '-df', '+df', 'a + -df', 'a\n-df', 'f(a, a %in% df', 'a %*% box$df[1:2]']) {
+      const marked = expression + suffix;
+      assert.equal(contextAt(marked)?.suppressAutomatic, true, marked);
+    }
+    for (const expression of ['result <- df', 'a + df', 'a - df', 'x %||% y * df', 'a %in% b\ndf',
+      'a %in% b; df', 'f(a %in% b, df', 'if (a %in% b) df', 'f(a\n - df', 'a %in% f(df']) {
+      const marked = expression + suffix;
+      assert.equal(contextAt(marked)?.objectName, 'df', marked);
+    }
   }
 });
 

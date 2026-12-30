@@ -59,7 +59,7 @@ export class VirtualRDocument {
     const edits = selections.filter(selection => openings?.has(selection.start + selection.name.length))
       .map(selection => ({ start: selection.start, text: `${selection.packageName}::`, replaced: 0 }));
     if (dot) {
-      edits.push({ ...dot, replaced: 1 });
+      edits.push(dot);
       edits.sort((a, b) => a.start - b.start);
     }
     const parts: string[] = [];
@@ -97,7 +97,8 @@ export class VirtualRDocument {
         let offset = Math.max(0, document.offsetAt(position) - prelude.length);
         for (const edit of edits) {
           if (offset < edit.start) break;
-          offset = Math.max(edit.start, offset - (edit.text.length - edit.replaced));
+          if (offset < edit.start + edit.text.length) return visible.positionAt(edit.start);
+          offset -= edit.text.length - edit.replaced;
         }
         return visible.positionAt(offset);
       },

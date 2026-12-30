@@ -649,6 +649,16 @@ test("pipe receiver projections preserve cursor and edit positions alongside pac
     assert.equal(document.project(text).document.getText(), text);
   }
   assert.equal(document.project('factory() %>% { .$run(').unresolvedPlaceholder, true);
+  for (const name of ['`.`', '`\\x2e`']) {
+    const input = 'x %>% { ' + name + '$run(ar';
+    const short = new VirtualRDocument("short", input);
+    const projection = short.project(input);
+    assert.equal(projection.document.getText(), 'x %>% { x$run(ar');
+    for (const offset of [input.indexOf(name), input.indexOf('$'), input.indexOf('ar'), input.length]) {
+      const position = short.positionAt(offset);
+      assert.deepEqual(projection.toConsolePosition(projection.toServerPosition(position)), position);
+    }
+  }
 });
 
 test("selected packages qualify only virtual calls and map multiline UTF-16 positions", () => {

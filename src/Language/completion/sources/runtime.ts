@@ -77,6 +77,9 @@ async function selectedData(
     if (bracket?.status !== "available") return;
     if (bracket.bracketKind === "data.table") return explicit ? undefined : { object, names: bracket.names };
     if (rowSelection) return;
+    // Erasing a row dimension for extraction requires verified frame
+    // indexing. A custom [ method can change every column name.
+    if (context.objectName && bracket.bracketKind !== "data.frame") return null;
     if (drop && bracket.bracketKind === "data.frame" &&
         (drop === "projected" || bracket.names.length <= 1)) return;
     if (path === object) return { object, names: bracket.names };

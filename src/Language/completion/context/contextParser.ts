@@ -1,5 +1,5 @@
 import { TokenType, tokenize, continuesExpressionLine, isMemberAccessor, isNameAccessor, isAccessorNamePrefix, isCompleteIdentifier, type Token } from "../../syntax/lexer";
-import { getDataCompletionScope, getDataScopes } from "./dataScope";
+import { getDataCompletionScope, getDataScopes, isMagrittrDot } from "./dataScope";
 import { decodeRArgumentName } from "./runtimeMembers";
 
 // Retain only the latest completion input. Adjacent tokens can merge after an
@@ -567,7 +567,7 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
       // In magrittr, nested uses such as f(g(.)) still insert a first argument.
       const value = tokens[valueStart];
       hasPipePlaceholder ||= piped && valueStart + 1 === end && value?.type === TokenType.Identifier &&
-        (pipe === "|>" ? value.value === "_" : value.value === "." || value.value === "`.`");
+        (pipe === "|>" ? value.value === "_" : isMagrittrDot(value.value));
       const forwardedDots = argumentStart + 1 === end && first.value === "...";
       argumentTags.push(named ? first.value : forwardedDots ? "..." : "");
       // Keep argument-name completion available, but mark unknown forwarding

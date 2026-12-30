@@ -10,7 +10,7 @@ export function storedCompletionReceiver(
   context: Pick<CompletionContext, "kind" | "functionOperator" | "bracketOperator">, input: string, cursor: number,
   syntax: CompletionSyntax = getCompletionSyntax(input, cursor)
 ): { name: string; start: number; target: RuntimeFunctionSourceTarget; storedPath?: string; groupedPath?: string;
-  projection?: { start: number; text: string } } | null | undefined {
+  projection?: { start: number; text: string; replaced: number } } | null | undefined {
   const methodArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
   if (!methodArguments && context.kind !== "member" && context.kind !== "bracket") {
@@ -89,7 +89,7 @@ export function storedCompletionReceiver(
         (decoded === "..." || /^\.\.[0-9]+$/.test(decoded))) return undefined;
     if (decoded === undefined) return undefined;
     const base = tokens[index];
-    const pipe = target === "binding" && (base.value === "." || base.value === "_")
+    const pipe = target === "binding" && (decoded === "." || base.value === "_")
       ? syntax.pipeReceiver(base.value, base.position) : undefined;
     // A bound placeholder never denotes a same-named global. Keep computed
     // inputs out of the stored callable and class lookups.
