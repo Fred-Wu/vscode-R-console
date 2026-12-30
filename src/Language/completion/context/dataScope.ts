@@ -3,6 +3,7 @@
 // Native scope fields, when available, suppress this fallback's runtime probes.
 import { TokenType, tokenize, continuesExpressionLine, isNameAccessor, isCompleteIdentifier, type Token } from "../../syntax/lexer";
 import type { QualifiedCompletionContext } from "./contextParser";
+import type { CompletionContext } from "../types";
 import { decodeRArgumentName, parseRuntimeMemberQuery } from "./runtimeMembers";
 
 const DATA_MASK_PACKAGES: Record<string, string> = {
@@ -14,7 +15,7 @@ const DATA_MASK_ARGUMENTS: Record<string, string> = {
   with: "data", within: "data", subset: "x", transform: "_data",
 };
 
-type DataScope = { dataObjectName: string; columnSlice?: string | null; subscriptScope?: boolean };
+type DataScope = { dataObjectName: string } & Pick<CompletionContext, "columnSlice" | "subscriptScope">;
 
 // Subscript arguments arrive right to left. Only commas at the outer
 // bracket depth separate dimensions, and drop is an option in either slot.
@@ -30,9 +31,7 @@ function columnSelection(parts: Token[][]): { slice?: string | null; explicit?: 
   return { explicit, slice: column.length === 1 ? `[${column[0].value}]` : null };
 }
 
-// A single index selects columns on a data frame and rows on a data.table.
-// Keep the stored receiver and its possible column path until we know which.
-function dataReceiver(object: QualifiedCompletionContext | undefined): DataScope | undefined {
+function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptScope = false): DataScope | undefined {
   if (!object) return;
   if (!object.hasSubscript) return { dataObjectName: object.objectName };
   const tokens = tokenize(object.objectName).filter(token =>
@@ -67,12 +66,18 @@ function dataReceiver(object: QualifiedCompletionContext | undefined): DataScope
     }
   }
   const receiver = object.objectName.slice(0, end);
-  if (!parseRuntimeMemberQuery(receiver)) return;
+  const base = parseRuntimeMemberQuery(receiver);
+  if (!base) return;
   if (!slices.length) return { dataObjectName: receiver };
   const path = receiver + slices.reverse().join("");
-  const columnSlice = !slices.includes(null) && parseRuntimeMemberQuery(path) ? path : null;
-  if (explicitColumn) return columnSlice ? { dataObjectName: columnSlice } : undefined;
-  return { dataObjectName: receiver, columnSlice };
+  const query = slices.includes(null) ? undefined : parseRuntimeMemberQuery(path);
+  if (explicitColumn && !query) return;
+  // Use the same guarded positional traversal as direct $ and bracket
+  // completion. Inside an index expression the input supplies the scope.
+  if (!subscriptScope && !explicitColumn && query?.steps.slice(base.steps.length).every(step => step.kind === "slice-index")) {
+    return { dataObjectName: path };
+  }
+  return { dataObjectName: receiver, columnSlice: { path: query ? path : undefined, explicit: explicitColumn } };
 }
 
 /** Resolve only active data scopes. Completed calls and earlier statements
@@ -121,12 +126,12 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
   if (lineBreak && !continuesExpressionLine(true, frames.at(-1)?.opening, tokens.at(-1))) {
     frames.at(-1)!.pipe = undefined;
   }
-  const objectBefore = (position: number) => {
+  const objectBefore = (position: number, subscriptScope = false) => {
     const object = getQualifiedCompletionContext(code.slice(0, position) + "$", [
       ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
       { type: TokenType.Operator, value: "$", position },
     ]);
-    return dataReceiver(object);
+    return dataReceiver(object, subscriptScope);
   };
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
@@ -147,7 +152,7 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
       const placeholder = previous?.type === TokenType.Identifier &&
         (previous.value === "_" || previous.value === ".") && !isNameAccessor(tokens[frame.index - 2]);
       if (placeholder) continue;
-      const scope = objectBefore(tokens[frame.index].position);
+      const scope = objectBefore(tokens[frame.index].position, true);
       return scope && { ...scope, subscriptScope: true };
     }
     if (frame.dataArgument) {

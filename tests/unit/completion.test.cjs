@@ -1624,7 +1624,8 @@ test("data masks preserve column selections and distinguish data.table row filte
     ['with(df[1][rows[i], ], ', 'df[1]', ['alpha']],
     ['with(df[, "beta", drop = FALSE], ', 'df["beta"]', ['beta']],
     ['with(df[, 1], '], ['with(df[choose()], '], ['with(df[1:2], '],
-    ['with(DT[1], ', 'DT', ['alpha', 'beta']], ['DT[amount > 1] |> subset(', 'DT', ['alpha', 'beta']],
+    ['with(DT[1], ', 'DT[1]', ['alpha', 'beta']], ['DT[amount > 1] |> subset(', 'DT', ['alpha', 'beta']],
+    ['with(DT[, 1, drop = FALSE], '],
     ['with(DT[, .(alpha)], '],
   ]) {
     const context = completion.getCompletionContext(input, input.length);

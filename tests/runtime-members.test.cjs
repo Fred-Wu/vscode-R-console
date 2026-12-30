@@ -875,11 +875,29 @@ test("real embedded R completion inspects nested storage without running user co
   assert.match(output, /COLUMN_ARGUMENTS_VERIFIED/);
   await submit('stopifnot(identical(test2[i = "xtest"], test2["xtest"]), identical(test2[, j = "xtest"], test2[["xtest"]])); cat("FRAME_ARGUMENTS_VERIFIED\\n")');
   assert.match(output, /FRAME_ARGUMENTS_VERIFIED/);
-  // [ on data.table selects rows (or joins); it cannot use a list-column view.
+  // Numeric data.table subscripts preserve column names, including on nested
+  // receivers. Compare with the names R returns for the same row selection.
   await submit('slice_dt <- data.table::data.table(alpha = 1:3, beta = 4:6); slice_df <- as.data.frame(slice_dt); slice_list <- list(alpha = list(child = 1), beta = 2); slice_nested <- list(tbl = slice_dt); slice_index <- 2L; slice_name <- "alpha"; stopifnot(identical(names(slice_dt[1]), c("alpha", "beta")), identical(names(slice_dt[2]), c("alpha", "beta")))');
-  for (const expression of ["slice_dt[1]", "slice_dt[2]", "slice_dt[3]",
-    'slice_dt["alpha"]', "slice_dt[slice_index]", "slice_dt[slice_name]",
-    "slice_nested$tbl[1]", "slice_dt[1][[1]]"]) {
+  for (const expression of ["slice_dt[1]", "slice_dt[2L]", "slice_dt[3]",
+    "slice_dt[slice_index]", "slice_nested$tbl[1]", "slice_dt[2][1]"]) {
+    for (const target of ["$", "dollar-class", "[", "[[", "columns"]) {
+      const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
+      assert.equal(result.status, "available", expression + target);
+      assert.deepEqual(result.names, ["alpha", "beta"], expression + target);
+      assert.equal(result.bracketKind, target === "[" ? "data.table" : undefined);
+      assert.equal(result.dollarClass, undefined);
+    }
+    for (const [suffix, expected] of [['$be', 'beta'], ['[, be', 'beta'], ['[["be', 'beta']]) {
+      const input = expression + suffix;
+      const entries = await completion.collectCompletionEntries(
+        completion.getCompletionContext(input, input.length), undefined, undefined, undefined, [], [], undefined,
+        (receiver, operator) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(receiver, operator)));
+      assert.deepEqual(entries.map(item => item.insertText), [expected], input);
+    }
+  }
+  // Joins and further extraction need more than the row selection's schema.
+  for (const expression of ['slice_dt["alpha"]', "slice_dt[slice_name]", "slice_dt[1][[1]]",
+    "slice_dt[1]$alpha", 'slice_dt[1]["alpha"]']) {
     for (const target of ["$", "[", "[["]) {
       const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
       assert.deepEqual(result, { status: "suppressed", reason: "unsafe-dispatch" }, expression + target);
@@ -888,7 +906,7 @@ test("real embedded R completion inspects nested storage without running user co
       const items = await completion.collectCompletionEntries(context, undefined, undefined,
         undefined, [], [], undefined, (receiver, operator) =>
           backend.inspectMemberNames(session, parseRuntimeMemberQuery(receiver, operator)));
-      assert.deepEqual(items, [], "suppressed rows must not become cached columns: " + input);
+      assert.deepEqual(items, [], "unresolved results must not borrow parent columns: " + input);
     }
   }
   for (const expression of ["slice_df[1]", "slice_list[1]"]) {
@@ -1426,6 +1444,23 @@ bind_receiver <- function(fn, self) {
   assert.equal(Object.hasOwn(lang.runtimeWorkspace.globalenv, 'local_fn'), false);
   assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
   assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
+  await submit('df <- data.table::as.data.table(iris)');
+  await submit('guarded_table <- structure(df, class = c("review_table", class(df))); ' +
+    '`[.review_table` <- function(x, ...) { review_hits <<- review_hits + 1L; stop("indexing ran") }');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  for (staticMode of [false, true]) for (const picker of [false, true]) {
+    const columns = ['Petal.Length', 'Petal.Width', 'Sepal.Length', 'Sepal.Width', 'Species'];
+    for (const input of ['df$', 'df[1]$']) {
+      const entries = await complete(input, picker, { expectedInsert: 'Species' });
+      assert.deepEqual(entries.map(x => x.insert).sort(), columns, input);
+    }
+    assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
+    if (!picker) assert.deepEqual(await complete('guarded_table[1]$'), []);
+  }
+  await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); ' +
+    'rm(guarded_table, `[.review_table`); cat("ROW_INSPECTION_VERIFIED\\n")');
+  assert.match(output, /ROW_INSPECTION_VERIFIED/);
   await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
   await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');
   lang.refreshWorkspace();
@@ -1442,6 +1477,8 @@ bind_receiver <- function(fn, self) {
       ['mask_box$df[mask_column] |> subset(Sepal.', ['Sepal.Width']],
       ['with(mask_box$df[, 2, drop = FALSE], Sepal.', ['Sepal.Width']],
       ['with(mask_box$tbl[1], unique_co', ['unique_column']],
+      ['mask_box$tbl[2][1]$unique_co', ['unique_column']],
+      ['mask_box$df[1]$Sepal.', ['Sepal.Length']],
       ['DT[1] |> _[["unique_co', ['unique_column']],
       ['mask_box$tbl[amount > 1] |> _[["unique_co', ['unique_column']],
       ['mask_box$df[1] |> _[["Sepal.', ['Sepal.Length']],
@@ -1449,7 +1486,10 @@ bind_receiver <- function(fn, self) {
       const entries = await complete(input, picker, { expectedInsert: expected[0] });
       assert.deepEqual(entries.map(x => x.insert).sort(), expected, input);
     }
-    if (!picker) assert.deepEqual(await complete('with(mask_box[["df"]][1], Sepal.Wi'), []);
+    if (!picker) {
+      assert.deepEqual(await complete('with(mask_box[["df"]][1], Sepal.Wi'), []);
+      assert.deepEqual(await complete('with(mask_box$tbl[, 1, drop = FALSE], unique_co'), []);
+    }
     for (const input of ['wide$widecol99', 'wide[["widecol99']) {
       const entries = await complete(input, picker, { expectedInsert: 'widecol999' });
       assert.equal(entries.length, 11, input);

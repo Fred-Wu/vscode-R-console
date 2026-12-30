@@ -359,6 +359,8 @@ pub(crate) enum Suppression {
 enum View {
     Object(Sexp),
     Slice { source: Sexp, index: usize },
+    // A row selection retains the column schema, but has no stored values.
+    Rows(Sexp),
 }
 
 // R API calls are guarded by a C-only callback. R errors/interrupts use
@@ -1482,6 +1484,10 @@ impl Native {
         };
         let Some(step) = checked else { return Ok(None); };
         match view {
+            View::Rows(source) => match step {
+                Step::SliceIndex(_) => Ok(Some(View::Rows(source))),
+                _ => Err(Suppression::UnsafeDispatch),
+            },
             View::Slice { source, index } => {
                 if !self.ordinary_dispatch(source, step.accessor())? {
                     return Err(Suppression::UnsafeDispatch);
@@ -1546,11 +1552,14 @@ impl Native {
                 if !self.ordinary_dispatch(value, step.accessor())? {
                     return Err(Suppression::UnsafeDispatch);
                 }
-                // data.table's [ selects rows or performs joins, unlike list
-                // and data.frame column slices. Do not invent a storage view
-                // of that result or execute its indexing method to obtain one.
+                // Dispatch above has verified the exact class and indexing
+                // method. Numeric positions preserve columns. Character keys
+                // can perform joins, whose result schema is unknown here.
                 if matches!(step, Step::SliceIndex(_) | Step::SliceName(_)) &&
                     self.classes(value)?.iter().any(|class| class == "data.table") {
+                    if kind == VECTOR && matches!(step, Step::SliceIndex(_)) {
+                        return Ok(Some(View::Rows(value)));
+                    }
                     return Err(Suppression::UnsafeDispatch);
                 }
                 match step {
@@ -1725,6 +1734,19 @@ impl Native {
                             self.names_for(value, query.target)
                         }
                     }
+                    View::Rows(source) => {
+                        if !matches!(query.target, Target::Dollar | Target::DollarClass | Target::Bracket |
+                            Target::DoubleBracket | Target::Columns) {
+                            return Err(Suppression::UnsafeDispatch);
+                        }
+                        // Read only the stored column names. The selected rows
+                        // cannot supply element values or callable metadata.
+                        let mut members = self.vector_members(source, Target::Columns)?;
+                        if query.target == Target::Bracket {
+                            members.bracket_kind = self.bracket_kind(source)?;
+                        }
+                        Ok(members)
+                    }
                     View::Slice { source, index } => {
                         if query.target == Target::FunctionArguments { return Err(Suppression::InspectionLimit); }
                         if query.target == Target::Slot { return Ok(Members::empty()); }
@@ -1739,8 +1761,6 @@ impl Native {
                         let kinds = names.iter().map(|_| kind).collect();
                         // Supported one-column data.frame slices retain their
                         // class, including repeated slices of the same view.
-                        // step() rejects custom dispatch and data.table slices
-                        // before creating a view; no extraction method runs here.
                         let bracket_kind = if query.target == Target::Bracket {
                             self.bracket_kind(source)?
                         } else { 0 };

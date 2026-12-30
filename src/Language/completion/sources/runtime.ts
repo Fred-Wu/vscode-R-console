@@ -57,19 +57,20 @@ async function selectedData(
   // within a data-mask call preserves that call's search-path scope.
   if (context.subscriptScope && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return;
   if (context.columnSlice === undefined) return { object };
+  const { path, explicit } = context.columnSlice;
   const binding = snapshotBinding(data?.globalenv, receiver);
   if (binding) {
     const classes = binding.class;
     if (binding.type === "list" && classes?.length === 2 &&
-        classes[0] === "data.table" && classes[1] === "data.frame") return { object };
+        classes[0] === "data.table" && classes[1] === "data.frame") return explicit ? undefined : { object };
   } else {
     // Nested objects and missing snapshots need live bracket semantics.
     // A data.table row filter also keeps the names from this response.
     const bracket = await Promise.resolve(inspect?.(object, "[")).catch(() => undefined);
     if (bracket?.status !== "available") return;
-    if (bracket.bracketKind === "data.table") return { object, names: bracket.names };
+    if (bracket.bracketKind === "data.table") return explicit ? undefined : { object, names: bracket.names };
   }
-  if (context.columnSlice) return { object: context.columnSlice };
+  if (path) return { object: path };
 }
 
 // Resolve the pipe input once before bracket prefetch or member routing.

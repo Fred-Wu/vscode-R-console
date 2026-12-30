@@ -105,10 +105,10 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
   };
   for (const [marked, expected] of [
     ['df[1] |> _[[│]]', [['df[1]', '[[']]],
-    ['DT[1] |> _[[│]]', [['DT', '[[']]],
+    ['DT[1] |> _[[│]]', [['DT[1]', '[[']]],
     ['DT[amount > 1] %>% .[, │]', [['DT', '[']]],
-    ['box$tbl[1] |> _[[│]]', [['box$tbl', '['], ['box$tbl', '[[']]],
-    ['box[["df"]][rows, ][1] %>% .[[1]]$│', [['box[["df"]]', '['], ['box[["df"]][1][[1]]', '$']]],
+    ['box$tbl[1] |> _[[│]]', [['box$tbl[1]', '[[']]],
+    ['box[["df"]][rows, ][1] %>% .[[1]]$│', [['box[["df"]][1][[1]]', '$']]],
     ['df[choose()] |> _[[│]]', []], ['df[, 1] %>% .[[│]]', []],
   ]) {
     const requests = [];
