@@ -301,6 +301,7 @@ impl OutputSink {
                         payload.push(match members.bracket_kind {
                             1 => 7,
                             2 => 8,
+                            3 => 19,
                             _ => 1,
                         });
                     }

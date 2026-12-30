@@ -73,6 +73,23 @@ test("real embedded R completion inspects nested storage without running user co
   };
   const available = (names) => ({ status: "available", names });
 
+  // A persisted class tag survives even when the new session has no
+  // data.table method. Compare the same binding before and after registration.
+  execFileSync(rPath, ["--vanilla", "--slave", "-e",
+    'saveRDS(data.table::data.table(first = 1:3, only_table = 4:6), "saved-table.rds")'], { cwd, env });
+  await submit('restored <- readRDS("saved-table.rds"); restored_rows <- 1:2; ' +
+    'stopifnot(is.null(getS3method("[", "data.table", optional = TRUE)), identical(names(restored[1]), "first")); ' +
+    'cat("FRAME_FALLBACK_VERIFIED\\n")');
+  assert.match(output, /FRAME_FALLBACK_VERIFIED/);
+  const restoredEntries = async (input) => completion.collectCompletionEntries(
+    completion.getCompletionContext(input, input.length), undefined, undefined,
+    { globalenv: { restored: { type: "list", class: ["data.table", "data.frame"] } } }, [], [], undefined,
+    (expression, target) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
+  const restoredInputs = ["restored[1]$only_tab", "restored[1:1]$only_tab", "restored[restored_rows]$only_tab",
+    "restored[1] |> _$only_tab", "restored[1:1] %>% .$only_tab", "with(restored[1:1], only_tab"];
+  assert.equal((await inspectTyped("restored", [], "[")).bracketKind, undefined);
+  for (const input of restoredInputs) assert.deepEqual(await restoredEntries(input), [], input);
+
   // Real idle R source inspection feeds the real, separate language server.
   // The frontend document deliberately contains only the later completion input.
   const { client: sourceClient } = require("./helpers/console-lsp.cjs").createConsoleLsp(t);
@@ -805,6 +822,10 @@ test("real embedded R completion inspects nested storage without running user co
   // Ordinary safe environments still complete within the preflight budget.
   assert.ok((await inspect("env")).names.includes("inner"));
   await submit('test <- data.table::data.table(xtest = 1:100); test2 <- as.data.frame(test)');
+  assert.equal((await inspectTyped("restored", [], "[")).bracketKind, "data.table");
+  for (const input of restoredInputs) {
+    assert.deepEqual((await restoredEntries(input)).map(item => item.insertText), ["only_table"], input);
+  }
   assert.deepEqual(await inspect("test", [{ kind: "field", name: "xtest" }], "$"), available([]),
     "data.table stored scalar fields exhaust completion without suppression");
   assert.deepEqual(await inspect("test2", [{ kind: "field", name: "xtest" }], "$"), available([]),
@@ -1474,7 +1495,8 @@ bind_receiver <- function(fn, self) {
     '. <- list(apply_box = function(x) names(x), run = function(unrelated_arg) NULL); ' +
     'indices <- c(1L, 2L); selected <- df$Sepal.Width > 3; tables <- list(data = df)');
   await submit('row_table <- data.table::data.table(code = c("a", "b"), nested = list(list(first=1), list(second=2)), key = "code"); ' +
-    'row_frame <- as.data.frame(row_table); row_number <- 2L; one <- data.frame(alpha = 1:3)');
+    'row_frame <- as.data.frame(row_table); row_number <- 2L; one <- data.frame(alpha = 1:3); ' +
+    'duplicates <- data.frame(onlythis = 1:2, onlythis = 3:4, check.names = FALSE)');
   await submit('guarded_table <- structure(df, class = c("review_table", class(df))); ' +
     '`[.review_table` <- function(x, ...) { review_hits <<- review_hits + 1L; stop("indexing ran") }');
   lang.refreshWorkspace();
@@ -1505,9 +1527,11 @@ bind_receiver <- function(fn, self) {
     assert.deepEqual((await complete('pipe_box$ru', picker)).map(x => x.insert), ['run()']);
     assert.deepEqual((await complete('pipe_box |> .$', picker)).map(x => x.insert).sort(), ['apply_box()', 'run()']);
     assert.deepEqual((await complete('pipe_box %>% .$ru', picker)).map(x => x.insert), ['run()']);
+    assert.deepEqual((await complete('pipe_box %>% (.$app', picker)).map(x => x.insert), ['apply_box()']);
     for (const [input, expected] of [
       ['pipe_box %>% { .$run(', ['actual_arg = ', 'option = ']],
       ['pipe_box %>% { `.`$run(', ['actual_arg = ', 'option = ']],
+      ['pipe_box %>% (.$run(', ['unrelated_arg = ']],
       ['pipe_box %>% .$run(', ['option = ']],
       ['pipe_box %>% { .$nested$run(', ['inner = ']],
       ['pipe_box$nested %>% { .$run(', ['inner = ']],
@@ -1550,6 +1574,9 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual((await complete('live %>% { .$search("x")$', picker)).map(x => x.insert), ['result']);
     }
     assert.deepEqual((await complete('one[1, , drop = FALSE] |> _$al', picker)).map(x => x.insert), ['alpha']);
+    for (const input of ['duplicates[1, ] |> _$onlyth', 'duplicates[1, ] %>% .$onlyth', 'with(duplicates[1, ], onlyth']) {
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert), ['onlythis'], input);
+    }
     assert.deepEqual((await complete('row_frame[1, ][1] |> _$co', picker)).map(x => x.insert), ['code']);
     for (const input of ['guarded_table[1, ] |> _$Sepal.Wi', 'guarded_table[1, , drop = FALSE] %>% .$Sepal.Wi',
       'guarded_table[1, ] |> _[["Sepal.Wi', 'guarded_table[1, ] %>% { .[["Sepal.Wi']) {
@@ -1557,6 +1584,7 @@ bind_receiver <- function(fn, self) {
     }
     if (!picker) {
       for (const input of ['row_frame %||% df |> _$Sepal.Wi', 'row_frame %||% df %>% .$Sepal.Wi',
+        'pipe_box %>% lapply(function(.) .$ru', 'pipe_box %>% lapply(function(.) .$run(',
         'row_frame %||% pipe_box %>% { .$run(']) {
         assert.deepEqual(await complete(input), [], input);
       }
@@ -1592,7 +1620,7 @@ bind_receiver <- function(fn, self) {
     }
   }
   await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); detach("package:magrittr"); ' +
-    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number, one, pipe_box, computed_index, indices, selected, tables, .); cat("ROW_INSPECTION_VERIFIED\\n")');
+    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number, one, duplicates, pipe_box, computed_index, indices, selected, tables, .); cat("ROW_INSPECTION_VERIFIED\\n")');
   assert.match(output, /ROW_INSPECTION_VERIFIED/);
   await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
   await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');

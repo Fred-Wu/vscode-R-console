@@ -118,7 +118,7 @@ function dataReceiver(object: Pick<QualifiedCompletionContext, "objectName" | "h
 export function getDataScopes(code: string, sourceTokens: Token[],
   getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined) {
   type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: Pipe; lastPipeIndex?: number;
-    pipeInput?: Pipe; computed?: boolean };
+    pipeInput?: Pipe; computed?: boolean; dotFormal?: boolean; dotBody?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
   let lineBreak = false;
@@ -129,6 +129,8 @@ export function getDataScopes(code: string, sourceTokens: Token[],
     const frame = frames.at(-1)!;
     const previous = tokens.at(-1);
     const continues = continuesExpressionLine(lineBreak, frame.opening, previous);
+    if (frame.dotBody !== undefined && (token.type === TokenType.Comma || token.type === TokenType.Semicolon ||
+        (!continues && frame.dotBody !== tokens.length))) frame.dotBody = undefined;
     if (!continues) {
       frame.pipe = undefined;
       frame.computed = false;
@@ -162,11 +164,17 @@ export function getDataScopes(code: string, sourceTokens: Token[],
       const pipeInput = call && operator?.type === TokenType.Operator && (operator.value === "|>" || operator.value === "%>%")
         ? frame.pipe : undefined;
       for (const opening of token.value) frames.push({ opening, index,
+        dotFormal: opening === "(" && (previous?.type === TokenType.Function || previous?.value === "\\") ? false : undefined,
         dataArgument: masksData ? DATA_MASK_ARGUMENTS[call!] ?? ".data" : undefined, pipeInput });
     } else if ([TokenType.RightParen, TokenType.RightBracket, TokenType.RightBrace].includes(token.type)) {
       for (const closing of token.value) {
-        if (frames.length === 1 || frames.pop()?.opening !== ({ ")": "(", "]": "[", "}": "{" }[closing])) return undefined;
+        const closed = frames.pop();
+        if (!closed || !frames.length || closed.opening !== ({ ")": "(", "]": "[", "}": "{" }[closing])) return undefined;
+        if (closed.dotFormal) frames.at(-1)!.dotBody = index + 1;
       }
+    } else if (frame.dotFormal !== undefined && (index === frame.index + 1 || previous?.type === TokenType.Comma) &&
+        token.type === TokenType.Identifier && isMagrittrDot(token.value)) {
+      frame.dotFormal = true;
     }
   }
   if (lineBreak && !continuesExpressionLine(true, frames.at(-1)?.opening, tokens.at(-1))) {
@@ -186,13 +194,24 @@ export function getDataScopes(code: string, sourceTokens: Token[],
       const current = resolved ?? object;
       const dot = isMagrittrDot(current.baseObject);
       if (!dot && current.baseObject !== "_") break;
-      const { pipe, lastPipeIndex } = frames[i];
+      const { pipe, lastPipeIndex, dotBody, dotFormal } = frames[i];
+      // A callback formal shadows the outer pipe. A new pipe inside
+      // that callback can still introduce its own placeholder.
+      const localDot = dotFormal || dotBody !== undefined;
+      if (dot && localDot && (!pipe || dotBody === undefined || lastPipeIndex === undefined ||
+          lastPipeIndex < dotBody || current.basePosition < pipe.position || tokens[lastPipeIndex].value !== "%>%")) return null;
       if (pipe === undefined || lastPipeIndex === undefined || tokens[lastPipeIndex].value !== (dot ? "%>%" : "|>")) continue;
       const direct = tokens[lastPipeIndex + 1]?.position === current.basePosition;
       const child = frames[i + 1];
+      // Magrittr evaluates a parenthesized RHS in the caller first.
+      if (dot && child?.opening === "(" && child.index === lastPipeIndex + 1) {
+        if (localDot) return null;
+        continue;
+      }
       if (!direct && !(dot && child && tokens[child.index].position < current.basePosition)) continue;
       if (pipe.computed || tokens[lastPipeIndex].position !== pipe.position) return null;
       const input = objectBefore(pipe.position);
+      if (input && localDot && isMagrittrDot(input.baseObject)) return null;
       // A bare dot on the left of %>% creates a functional sequence.
       if (!input || (dot && isMagrittrDot(input.objectName))) return null;
       const suffix = current.objectName.slice(current.baseObject.length);

@@ -827,11 +827,13 @@ selected by the console's data scope. Element selectors preserve the path to
 the data. For example, `with(box[["data"]][rows, ], …)` requests the names of
 `box[["data"]]` without running the row selection. For a data frame, `df[1]`
 and `df[, 1, drop = FALSE]` restrict the scope to the first column.
-For `df[rows, ]`, the console checks whether R would drop a single
-column to a vector. An explicit `drop = FALSE` preserves the frame.
+For `df[rows, ]`, the inspector reports whether the frame has multiple
+columns, even when names repeat. A single column can drop to a vector.
+An explicit `drop = FALSE` preserves the frame.
 The inspector resolves scalar positions, names and stored scalar selectors.
-For a data.table, row filters preserve the column names for member,
-bracket, pipe and data-mask completion. For example, `DT[1]$`,
+When the installed `[.data.table` method is available for dispatch,
+row filters preserve the column names for member, bracket, pipe and
+data-mask completion. For example, `DT[1]$`,
 `DT[1:100]$` and `DT[amount > 0]$` offer the same columns as `DT$`.
 For `DT[idx]`, the inspector recognizes stored, unclassed integer, double
 and logical row selectors by type alone, including compact sequences.
@@ -845,8 +847,9 @@ reuse column names directly, as in `DT[2] |> _$code`. Nested extraction
 through a placeholder requires the full input path, including row filters.
 The native pipe uses `_` for extraction. Completing a callable there
 inserts its name and preserves its function or method icon. The magrittr
-pipe binds `.` throughout its right-hand expression, including nested
-arguments, subscripts and braced blocks. Both placeholders resolve to
+pipe binds `.` inside calls, subscripts and braced blocks. A parenthesized
+right-hand side uses the caller's scope, and a callback parameter named
+`.` shadows the outer placeholder. Both placeholders resolve to
 the same stored input path for live inspection and method lookup.
 The language server sees that path in place of the bound dot, with edits
 mapped back to the original console input. A direct magrittr call supplies

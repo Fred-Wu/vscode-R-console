@@ -336,7 +336,7 @@ pub(crate) struct Members {
     pub(crate) kinds: Vec<u8>,
     // A bounded suggestion list cannot prove that a virtual method is unshadowed.
     truncated: bool,
-    // 0 = ordinary, 1 = data.frame, 2 = data.table; only used for [ insertion.
+    // 0 = ordinary, 1 = data.frame, 2 = data.table, 3 = multi-column data.frame.
     pub(crate) bracket_kind: u8,
     // The root is absent, rather than a stored object with zero members.
     pub(crate) root_missing: bool,
@@ -1078,6 +1078,12 @@ impl Native {
         if (self.is_s4)(value) != 0 { return Ok(false); }
         if (self.is_object)(value) == 0 { return Ok(true); }
         let mut classes = self.classes(value)?;
+        // An object restored from disk may retain its data.table class
+        // without a registered [ method. In that case [ falls through
+        // to data.frame and a single subscript selects columns.
+        let needs_table_method = storage && accessor == "[" &&
+            classes.first().is_some_and(|class| class == "data.table");
+        let mut verified = !needs_table_method;
         classes.push("default".into());
         let mut methods = Vec::with_capacity(classes.len());
         for class in classes {
@@ -1088,13 +1094,13 @@ impl Native {
             let installed = if storage { self.installed_accessor(&class, accessor)? } else { None };
             methods.push((symbol, installed));
         }
-        let safe_methods = |env: Sexp| -> Result<bool, Suppression> {
+        let mut safe_methods = |env: Sexp| -> Result<bool, Suppression> {
             self.check_deadline()?;
             if env.is_null() || (self.type_of)(env) != ENV {
                 return Err(Suppression::UnsafeEnvironment);
             }
             if self.custom_database(env)? { return Err(Suppression::UnsafeEnvironment); }
-            for (symbol, installed) in &methods {
+            for (index, (symbol, installed)) in methods.iter().enumerate() {
                 self.check_deadline()?;
                 if (self.exists)(env, *symbol) == 0 { continue; }
                 // Check active bindings before fetching, and promises before
@@ -1105,6 +1111,7 @@ impl Native {
                 if Some(candidate) != *installed && self.registered_forwarder(raw)?.map(|(_, target)| target) != *installed {
                     return Ok(false);
                 }
+                if index == 0 { verified = true; }
             }
             Ok(true)
         };
@@ -1120,7 +1127,7 @@ impl Native {
             let table = self.cached_value(table).ok_or(Suppression::DeferredBinding)?;
             if !safe_methods(table)? { return Ok(false); }
         }
-        Ok(true)
+        Ok(verified)
     }
 
     // Collect names and stored-member kinds in the same linear pass. Looking
@@ -1375,6 +1382,16 @@ impl Native {
         };
         if target == Target::Bracket {
             members.bracket_kind = self.bracket_kind(value)?;
+            // Column count determines dimension dropping. The suggestion
+            // list can omit duplicate, empty or unrepresentable names.
+            if members.bracket_kind == 1 && kind == VECTOR && (self.altrep)(value) == 0 &&
+                (self.xlength)(value) > 1 {
+                members.bracket_kind = 3;
+            }
+        } else if target == Target::Columns && kind == VECTOR && (self.is_object)(value) != 0 {
+            // A data mask may need evidence of row semantics. Its plain
+            // stored names remain available independently of dispatch.
+            if self.bracket_kind(value) == Ok(2) { members.bracket_kind = 2; }
         }
         Ok(members)
     }

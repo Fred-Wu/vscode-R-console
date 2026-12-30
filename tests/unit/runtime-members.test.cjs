@@ -275,7 +275,7 @@ test("native results distinguish silent empty from unavailable and unsafe access
   for (const name of ['', 'a::b', 'x\0', [0xff], 'a'.repeat(4097)]) {
     assert.match(owner(name).error, /invalid member inspection result/);
   }
-  assert.match(parseBackendFrames(frame(Buffer.from([19]))).error, /invalid member inspection result/);
+  assert.match(parseBackendFrames(frame(Buffer.from([20]))).error, /invalid member inspection result/);
   assert.throws(() => encodeMemberNamesRequestFrame(43, {
     root: 'api', steps: [], target: 'binding', packageOwner: true,
   }), /requires negotiated search-path lookup/);
@@ -309,12 +309,13 @@ test("native results distinguish silent empty from unavailable and unsafe access
   oversized[0] = 1;
   oversized.writeUInt32LE(1001, 1);
   assert.match(parseBackendFrames(frame(oversized)).error, /too many inspected members/);
-  for (const [kind, bracketKind] of [[7, "data.frame"], [8, "data.table"]]) {
+  for (const [kind, bracketKind] of [[7, "data.frame"], [8, "data.table"], [19, "data.frame"]]) {
     const decorated = Buffer.from(typed);
     decorated[0] = kind;
     assert.deepEqual(parseBackendFrames(frame(decorated)).events, [{
       type: "member-names-result", requestId: 42,
-      result: { status: "available", names: ["method", "value"], kinds: [1, 0], bracketKind },
+      result: { status: "available", names: ["method", "value"], kinds: [1, 0], bracketKind,
+        ...(kind === 19 ? { multipleColumns: true } : {}) },
     }]);
   }
   const labels = ["active-binding", "deferred-binding", "unsafe-dispatch",

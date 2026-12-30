@@ -59,12 +59,17 @@ async function selectedData(
   if (context.columnSlice === undefined) return { object };
   const { path, explicit, drop, rowSelection } = context.columnSlice;
   const binding = snapshotBinding(data?.globalenv, receiver);
-  // A lexical data mask can use the cached class. Extracting a member
-  // from a pipe input also requires a live check of the subscript.
+  // A lexical mask can read storage independently of a masked [ binding.
+  // A class tag alone cannot establish row semantics after deserialization.
   if (binding && !drop && !context.objectName) {
     const classes = binding.class;
     if (binding.type === "list" && classes?.length === 2 &&
-        classes[0] === "data.table" && classes[1] === "data.frame") return explicit ? undefined : { object };
+        classes[0] === "data.table" && classes[1] === "data.frame") {
+      if (explicit) return;
+      const columns = await Promise.resolve(inspect?.(object, "columns")).catch(() => undefined);
+      if (columns?.status === "available" && columns.bracketKind === "data.table") return { object, names: columns.names };
+      return;
+    }
   } else {
     // The snapshot has no width. A one-column data frame drops to its
     // column on [i, ], while a data.table keeps its column scope.
@@ -81,7 +86,7 @@ async function selectedData(
     // indexing. A custom [ method can change every column name.
     if (context.objectName && bracket.bracketKind !== "data.frame") return null;
     if (drop && bracket.bracketKind === "data.frame" &&
-        (drop === "projected" || bracket.names.length <= 1)) return;
+        (drop === "projected" || !bracket.multipleColumns)) return;
     if (path === object) return { object, names: bracket.names };
   }
   if (path) return { object: path };

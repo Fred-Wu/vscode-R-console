@@ -127,7 +127,8 @@ export type DollarClass = {
 
 export type MemberInspectionResult =
   | { status: "workspace"; workspace: RuntimeWorkspace }
-  | { status: "available"; names: string[]; dollarClass?: DollarClass; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
+  | { status: "available"; names: string[]; dollarClass?: DollarClass; kinds?: number[];
+      bracketKind?: "data.frame" | "data.table"; multipleColumns?: boolean }
   | { status: "missing" }
   | { status: "not-callable" }
   | { status: "package"; packageName?: string }
@@ -406,7 +407,7 @@ function parseControlFrame(
     case FrameKind.OutputFlush:
       return { type: "output-flush" };
     case FrameKind.MemberNamesResult: {
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 18) {
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 19) {
         throw new Error("invalid member inspection result");
       }
       if (payload[0] === 18) {
@@ -458,7 +459,7 @@ function parseControlFrame(
         }
         return { type: "member-names-result", requestId, result: { status: "source", text } };
       }
-      if (payload[0] !== 1 && payload[0] !== 7 && payload[0] !== 8 && payload[0] !== 16 && payload[0] !== 17) {
+      if (![1, 7, 8, 16, 17, 19].includes(payload[0])) {
         if (payload.length !== 1) throw new Error("invalid member inspection status");
         if (payload[0] === 9) {
           return { type: "member-names-result", requestId, result: { status: "missing" } };
@@ -536,6 +537,7 @@ function parseControlFrame(
         ...(dollarClass ? { dollarClass } : {}),
         ...(trailing.length ? { kinds: [...trailing] } : {}),
         ...(payload[0] === 7 ? { bracketKind: "data.frame" as const } :
+          payload[0] === 19 ? { bracketKind: "data.frame" as const, multipleColumns: true } :
           payload[0] === 8 ? { bracketKind: "data.table" as const } : {}),
       } };
     }

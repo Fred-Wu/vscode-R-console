@@ -1669,8 +1669,8 @@ test("data masks preserve column selections and distinguish data.table row filte
     const entries = await completion.collectCompletionEntries(context, undefined, undefined,
       frames, [], [], undefined, async (name, target) => {
         probes.push([name, target]);
-        if (target === "[") return { status: "available", names: ["alpha", "beta"], bracketKind: "data.frame" };
-        return { status: "available", names: expected };
+        if (target === "[") return { status: "available", names: ["alpha", "beta"], bracketKind: "data.frame", multipleColumns: true };
+        return { status: "available", names: expected, bracketKind: name === "DT" ? "data.table" : undefined };
       });
     const expectedProbes = checkWidth ? [["df", "["]] : [];
     if (receiver) expectedProbes.push([receiver, "columns"]);

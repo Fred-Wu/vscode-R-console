@@ -128,6 +128,17 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     ['df %>% { .[["al│"]] }', [['df', '[[']]],
     ['df %>% { `.`[["al│"]] }', [['df', '[[']]],
     ['df %>% { `\\x2e`$al│ }', [['df', '$']]],
+    ['df %>% (.$al│)', [['.', '$']]],
+    ['df %>% { (.$al│) }', [['df', '$']]],
+    ['df %>% { DT %>% (.$al│) }', [['df', '$']]],
+    ['df %>% lapply(function(.) .$al│)', []],
+    ['df %>% lapply(\\(`.`) { .[["al│"]] })', []],
+    ['df %>% lapply(function(.) . |> _$al│)', []],
+    ['df %>% lapply(function(x, . = NULL) .$al│)', []],
+    ['df %>% lapply(function(x) .$al│)', [['df', '$']]],
+    ['df %>% lapply(function(.) DT %>% .$al│)', [['DT', '$']]],
+    ['df %>% f(function(.) ., .$al│)', [['df', '$']]],
+    ['df %>% { f <- function(.) .; .$al│ }', [['df', '$']]],
     ['df |> `_`$al│', [['`_`', '$']]],
     ['`.` %>% .$al│', []],
     ['df %>% { sum(.[["al│"]]) }', [['df', '[[']]],
@@ -188,7 +199,7 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
       { globalenv }, [], [], undefined, async (object, target) => {
         requests.push([object, target]);
         return { status: 'available', names: object === 'df' && target === '[' ? ['alpha', 'beta'] : ['alpha'],
-          bracketKind: object === 'DT' || object === 'box$tbl' ? 'data.table' : 'data.frame' };
+          bracketKind: object === 'DT' || object === 'box$tbl' ? 'data.table' : 'data.frame', multipleColumns: object === 'df' };
       });
     assert.deepEqual(requests, expected, marked);
     assert.deepEqual(entries.map(item => item.label), labels, marked);
