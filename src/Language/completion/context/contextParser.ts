@@ -82,7 +82,8 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
   const bracket = lazy(() => code.includes("[") ? getBracketCompletionContext(code, cursor, all()) : undefined);
   const pipe = lazy(() => before.includes("|>") || before.includes("%>%") ? getPipeCompletionContext(before, prefix()) : undefined);
   const call = lazy(() => before.includes("(") ? getEnclosingCall(code, cursor, all()) : undefined);
-  const dataScope = lazy(() => /[([|%]/.test(before) ? getDataCompletionScope(before, prefix(), getQualifiedCompletionContext) : undefined);
+  const dataScope = lazy(() => /[([|%]/.test(before) ? getDataCompletionScope(before, prefix(),
+    getQualifiedCompletionContext, before.includes("%>%") && (member() ?? bracket())?.baseObject === ".") : undefined);
   return {
     get tokens() { return all(); },
     get prefixTokens() { return prefix(); },

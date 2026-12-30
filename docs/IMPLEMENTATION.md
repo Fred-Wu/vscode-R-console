@@ -840,7 +840,8 @@ reuse column names directly, as in `DT[2] |> _$code`. Nested extraction
 through a placeholder requires the full input path, including row filters.
 The native pipe uses `_` for extraction. Completing a callable there
 inserts its name and preserves its function or method icon. The magrittr
-pipe uses `.` as its placeholder.
+pipe binds `.` throughout its right-hand call or braced block, including
+nested arguments.
 Wide named vectors and lists provide suggestions from the first 1,000
 entries. The inspector
 requires complete storage evidence before adding virtual methods.

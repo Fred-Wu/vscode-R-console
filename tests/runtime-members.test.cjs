@@ -1469,6 +1469,13 @@ bind_receiver <- function(fn, self) {
     assert.deepEqual((await complete('pipe_box$ru', picker)).map(x => x.insert), ['run()']);
     assert.deepEqual((await complete('pipe_box |> .$', picker)).map(x => x.insert), ['apply_box()']);
     assert.deepEqual((await complete('pipe_box %>% .$ru', picker)).map(x => x.insert), ['run()']);
+    for (const input of ['df %>% { .[["', 'df %>% { sum(.[["', 'df %>% with(.[["', 'df %>% transform(x = .[["']) {
+      const entries = await complete(input, picker, { expectedInsert: 'Species' });
+      assert.deepEqual(entries.map(x => x.insert).sort(), columns, input);
+    }
+    const globalDot = await complete('df |> transform(x = .[["', picker, { expectedInsert: 'apply_box' });
+    assert.deepEqual(globalDot.map(x => x.insert), ['apply_box']);
+    assert.deepEqual((await complete('df[2] %>% { .$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
     if (staticMode) {
       const entries = await complete('live |> _$sea', picker, { expectedInsert: 'search' });
       assert.match(entries.find(x => x.insert === 'search').label, /symbol-method/);

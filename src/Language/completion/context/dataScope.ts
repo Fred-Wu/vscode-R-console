@@ -94,7 +94,9 @@ function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptS
 
 /** Resolve only active data scopes. Completed calls and earlier statements
  * cannot contribute columns; delimiters in literals and comments are inert. */
-export function getDataCompletionScope(code: string, sourceTokens: Token[], getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined): DataScope | null | undefined {
+export function getDataCompletionScope(code: string, sourceTokens: Token[],
+  getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined,
+  dotReceiver: boolean): DataScope | null | undefined {
   type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; lastPipeIndex?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
@@ -143,19 +145,35 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
     ...sourceTokens.filter(token => token.position < position && token.type !== TokenType.EOF),
     { type: TokenType.Operator, value: "$", position },
   ]);
+  const pipeScope = (first: number, last: Token) => {
+    // A filter can preserve names while changing every row. Keep the
+    // original receiver for a placeholder that extracts a value.
+    if (last.position !== first) return null;
+    const input = objectBefore(first);
+    const scope = dataReceiver(input);
+    return input && scope ? { ...scope, pipeReceiver: input.objectName } : null;
+  };
+  // Magrittr binds dot throughout its active right-hand call or block,
+  // including inside nested arguments that have their own data masks.
+  if (dotReceiver) {
+    for (let i = frames.length - 1; i >= 0; i--) {
+      const { pipe, lastPipeIndex } = frames[i];
+      if (pipe === undefined || lastPipeIndex === undefined || tokens[lastPipeIndex].value !== "%>%") continue;
+      const child = frames[i + 1];
+      if (tokens[lastPipeIndex + 1]?.value === "." || child?.pipeInput === pipe ||
+          (child?.opening === "{" && child.index === lastPipeIndex + 1)) {
+        return pipeScope(pipe, tokens[lastPipeIndex]);
+      }
+    }
+    return;
+  }
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
     if (frame.pipe !== undefined && frame.lastPipeIndex !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
       const operator = tokens[frame.lastPipeIndex];
-      // A dot is an ordinary binding on the right of the native pipe.
       const placeholder = operator.value === "|>" ? "_" : ".";
       if (tokens[frame.lastPipeIndex + 1]?.value !== placeholder) return;
-      // A filter can preserve names while changing every row. Keep the
-      // original receiver for a placeholder that extracts a value.
-      if (operator.position !== frame.pipe) return null;
-      const input = objectBefore(frame.pipe);
-      const scope = dataReceiver(input);
-      return input && scope ? { ...scope, pipeReceiver: input.objectName } : null;
+      return pipeScope(frame.pipe, operator);
     }
     // A direct pipe target receives its data before explicitly written
     // arguments. A nested data-mask call can establish its own object instead.
