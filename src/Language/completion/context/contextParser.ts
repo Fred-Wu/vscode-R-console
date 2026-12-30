@@ -82,8 +82,11 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
   const bracket = lazy(() => code.includes("[") ? getBracketCompletionContext(code, cursor, all()) : undefined);
   const pipe = lazy(() => before.includes("|>") || before.includes("%>%") ? getPipeCompletionContext(before, prefix()) : undefined);
   const call = lazy(() => before.includes("(") ? getEnclosingCall(code, cursor, all()) : undefined);
-  const dataScope = lazy(() => /[([|%]/.test(before) ? getDataCompletionScope(before, prefix(),
-    getQualifiedCompletionContext, before.includes("%>%") && (member() ?? bracket())?.baseObject === ".") : undefined);
+  const dataScope = lazy(() => {
+    if (!/[([|%]/.test(before)) return;
+    const hasPipe = before.includes("%>%") || before.includes("|>");
+    return getDataCompletionScope(before, prefix(), getQualifiedCompletionContext, hasPipe ? member() ?? bracket() : undefined);
+  });
   return {
     get tokens() { return all(); },
     get prefixTokens() { return prefix(); },
@@ -117,6 +120,7 @@ export type CallCompletionContext = {
 type BracketCompletionContext = {
   objectName: string;
   baseObject: string;
+  basePosition: number;
   operator: "[" | "[[";
   prefix: string;
   replaceStart: number;
@@ -250,7 +254,8 @@ export function getBracketCompletionContext(code: string, cursor = code.length, 
     }
   }
   if (!selected || (isCompletionInLiteral(code, cursor, sourceTokens) && !selected.quote)) return undefined;
-  return { objectName: object.objectName, baseObject: object.baseObject, operator: opening.value as "[" | "[[", ...selected,
+  return { objectName: object.objectName, baseObject: object.baseObject, basePosition: object.basePosition,
+    operator: opening.value as "[" | "[[", ...selected,
     dimension, dimensions, argumentName, argumentTags };
 }
 
@@ -276,6 +281,7 @@ export function isCallableName(code: string): boolean {
 export type QualifiedCompletionContext = {
   objectName: string;
   baseObject: string;
+  basePosition: number;
   operator: "$" | "@" | "::" | ":::";
   prefix: string;
   replaceStart: number;
@@ -392,6 +398,7 @@ export function getQualifiedCompletionContext(code: string, sourceTokens?: Token
     // continuation. Normalize them so the runtime can parse the object alone.
     objectName: objectParts.reverse().join(""),
     baseObject: first.value,
+    basePosition: first.position,
     operator: accessor.value as QualifiedCompletionContext["operator"],
     prefix,
     replaceStart,

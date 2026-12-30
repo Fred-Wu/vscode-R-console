@@ -96,7 +96,7 @@ function dataReceiver(object: QualifiedCompletionContext | undefined, subscriptS
  * cannot contribute columns; delimiters in literals and comments are inert. */
 export function getDataCompletionScope(code: string, sourceTokens: Token[],
   getQualifiedCompletionContext: (code: string, tokens: Token[]) => QualifiedCompletionContext | undefined,
-  dotReceiver: boolean): DataScope | null | undefined {
+  receiver?: Pick<QualifiedCompletionContext, "baseObject" | "basePosition">): DataScope | null | undefined {
   type Frame = { opening?: string; index: number; dataArgument?: string; pipe?: number; lastPipeIndex?: number; pipeInput?: number };
   const frames: Frame[] = [{ index: -1 }];
   const tokens: Token[] = [];
@@ -153,15 +153,16 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[],
     const scope = dataReceiver(input);
     return input && scope ? { ...scope, pipeReceiver: input.objectName } : null;
   };
-  // Magrittr binds dot throughout its active right-hand call or block,
-  // including inside nested arguments that have their own data masks.
-  if (dotReceiver) {
+  // A direct extraction binds only the token immediately after the pipe.
+  // Magrittr also binds dot throughout its active right-hand call or block.
+  if (receiver?.baseObject === "." || receiver?.baseObject === "_") {
+    const dot = receiver.baseObject === ".";
     for (let i = frames.length - 1; i >= 0; i--) {
       const { pipe, lastPipeIndex } = frames[i];
-      if (pipe === undefined || lastPipeIndex === undefined || tokens[lastPipeIndex].value !== "%>%") continue;
+      if (pipe === undefined || lastPipeIndex === undefined || tokens[lastPipeIndex].value !== (dot ? "%>%" : "|>")) continue;
       const child = frames[i + 1];
-      if (tokens[lastPipeIndex + 1]?.value === "." || child?.pipeInput === pipe ||
-          (child?.opening === "{" && child.index === lastPipeIndex + 1)) {
+      const nested = child?.pipeInput === pipe || (child?.opening === "{" && child.index === lastPipeIndex + 1);
+      if (tokens[lastPipeIndex + 1]?.position === receiver.basePosition || (dot && nested)) {
         return pipeScope(pipe, tokens[lastPipeIndex]);
       }
     }
