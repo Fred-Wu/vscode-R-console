@@ -1523,6 +1523,18 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual(entries.map(x => x.insert).sort(), columns, input);
     }
     assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
+    for (const [input, expectedInsert] of [
+      ['df[1:100][, key', 'keyby = '],
+      ['tables$data[Sepal.Width > 3][, .S', '.SD'],
+      ['df[computed_index()][, .SD, .SDc', '.SDcols = '],
+      ['df[1:100] |> _[, key', 'keyby = '],
+      ['df[Sepal.Width > 3] %>% .[, key', 'keyby = '],
+      ['tables$data %>% .[indices] %>% .[, .S', '.SD'],
+      ['df[1:100, ] %>% .[, key', 'keyby = '],
+      ['df[indices][, .SD, .SDcols = Sepal.Wi', '"Sepal.Width"'],
+    ]) {
+      await complete(input, picker, { expectedInsert });
+    }
     for (const input of ['df[1:100]$Sepal.Wi', 'df[1:100][["Sepal.Wi', 'df[1:100][, Sepal.Wi',
       'df[.N]$Sepal.Wi', 'df[.N][["Sepal.Wi', 'df[.N][, Sepal.Wi', 'df[.N] |> _$Sepal.Wi',
       'tables |> _$data |> with(Sepal.Wi', 'tables %>% .$data %>% with(Sepal.Wi',
@@ -1626,7 +1638,8 @@ bind_receiver <- function(fn, self) {
   const filteredMembers = ['df[1:2]$Sepal.Wi', 'df[1:2] |> _$Sepal.Wi', 'df[1:2] %>% .$Sepal.Wi'];
   const filteredKeys = ['df[1:2][["Sepal.Wi', 'df[1:2] |> _[["Sepal.Wi', 'df[1:2] %>% { .[["Sepal.Wi'];
   for (const [operator, inputs] of [['$', filteredMembers], ['[[', filteredKeys],
-    ['[', [...filteredMembers, ...filteredKeys, 'df[1:2, , drop = FALSE] |> _$Sepal.Wi']]]) {
+    ['[', [...filteredMembers, ...filteredKeys, 'df[1:2, , drop = FALSE] |> _$Sepal.Wi',
+      'df[1:2][, Sepal.Wi', 'df[1:2] %>% .[, Sepal.Wi']]]) {
     await submit(`assign("${operator}", function(...) { review_hits <<- review_hits + 1L; 100 }, .GlobalEnv)`);
     for (const input of inputs) for (staticMode of [false, true]) for (const picker of [false, true]) {
       assert.deepEqual(await complete(input, picker, { suppressed: true }), [], input);

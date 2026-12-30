@@ -463,10 +463,13 @@ suite("Subscript completion in the VS Code extension host", () => {
         for (const [marked, expected] of [
           ['DT[, key│', 'keyby = '], ['DT[, on│]', 'on = '], ['df[, dr│]', 'drop = '],
           ['DT[, │]', 'keyby = '], ['df[, │', 'drop = '], ['DT[, .S│]', '.SD'],
+          ['DT[1:2][, key│]', 'keyby = '], ['DT[alpha > 1][, .S│]', '.SD'],
+          ['DT[alpha > 1] %>% .[, key│]', 'keyby = '],
         ]) {
           await complete(mode, marked, expected);
         }
       }
+      await complete('F7', 'DT[1:2] %>% .[, │]', 'keyby = ', 'key');
     } finally {
       await lang.dispose();
     }

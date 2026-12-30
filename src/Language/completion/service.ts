@@ -31,15 +31,15 @@ export async function collectCompletionEntries(
     !(doc && position && completionProvider?.getCallContext?.(doc, position)?.operator);
   const memberArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
-  // The bracket inspector starts independently of LSP startup. Its confirmed
-  // receiver class is authoritative when the workspace snapshot is missing.
-  // Only await the bounded prefetched result on the final LSP-enriched pass.
-  const prefetchedResult = context.kind === "bracket" && prefetchedBracketMembers
-    ? await Promise.resolve(prefetchedBracketMembers).catch(() => undefined)
+  // Row selection may have already inspected the receiver. Use the same
+  // inspection for installed method arguments and live column names.
+  const inspectedMembers = context.selectedColumns ?? prefetchedBracketMembers;
+  const bracketResult = context.kind === "bracket" && inspectedMembers
+    ? await Promise.resolve(inspectedMembers).catch(() => undefined)
     : undefined;
   const runtimeBracketKind = context.kind === "bracket" && context.bracketOperator === "[" &&
-    prefetchedResult?.status === "available" ? prefetchedResult.bracketKind ?? null :
-    prefetchedResult?.status === "suppressed" ? null : undefined;
+    bracketResult?.status === "available" ? bracketResult.bracketKind ?? null :
+    bracketResult?.status === "suppressed" ? null : undefined;
   const rawLspItemsRequest: ReturnType<typeof getLanguageServerCompletions> =
     !doc || !position
       ? Promise.resolve({ entries: [], isIncomplete: false })
@@ -71,9 +71,9 @@ export async function collectCompletionEntries(
   const shouldInspectRuntime = runtimeReceiver &&
     (context.kind === "member" || context.kind === "bracket") &&
     !nativeMembers;
-  const runtimeRequested = prefetchedBracketMembers !== undefined ||
+  const runtimeRequested = inspectedMembers !== undefined ||
     (shouldInspectRuntime && requestRuntimeMemberCompletions !== undefined);
-  const runtimeRequest = context.selectedColumns ?? prefetchedBracketMembers ?? (shouldInspectRuntime
+  const runtimeRequest = inspectedMembers ?? (shouldInspectRuntime
     ? requestRuntimeMemberCompletions?.(context.objectName!,
         context.kind === "bracket" ? context.bracketOperator ?? "[" : context.operator ?? "$")
     : undefined);

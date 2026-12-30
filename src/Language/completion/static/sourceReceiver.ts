@@ -173,9 +173,15 @@ export function storedCompletionReceiver(
 // R's parser resolves native extraction itself. For magrittr the language
 // server needs the same receiver that the console inspected, even inside
 // braces where runtime-only projection hides the left-hand expression.
-export function magrittrReceiver(input: string, cursor: number) {
+export function magrittrReceiver(input: string, cursor: number, staticAnalysis: boolean) {
   if (!input.includes("%>%")) return;
   const syntax = getCompletionSyntax(input, cursor);
+  // A live subscript can use the data scope's pipe input even when its
+  // row filter cannot be traversed as a stored member path.
+  if (!staticAnalysis && syntax.bracket && syntax.dataScope?.columnSlice) {
+    const { baseObject, basePosition } = syntax.bracket;
+    return syntax.pipeReceiver(baseObject, basePosition)?.projection;
+  }
   const context = syntax.memberSuffix ? { kind: "member" as const } :
     syntax.bracket ? { kind: "bracket" as const, bracketOperator: syntax.bracket.operator } :
       { kind: "argument" as const, functionOperator: syntax.call?.operator };

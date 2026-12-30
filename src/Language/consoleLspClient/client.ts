@@ -409,18 +409,13 @@ export class ConsoleLspClient implements CompletionProvider {
           params = { ...params, ...parameters(binding) };
         };
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
-        // A verified native result supplies the current stored receiver class,
-        // including nested receivers.
-        // Without it, only an existing cached top-level binding may contribute.
-        // The receiver grammar never evaluates calls, indices or assignments.
-        const bracketReceiver = !staticAnalysis && params.rConsoleSubscriptOperator === "[" &&
-          params.rConsoleDataObject ? parseRuntimeMemberQuery(params.rConsoleDataObject) : undefined;
-        if (bracketReceiver) {
+        // Live inspection covers the resolved receiver, including row filters.
+        // Only the snapshot fallback needs a plain binding. A null result vetoes it.
+        if (!staticAnalysis && params.rConsoleSubscriptOperator === "[" && params.rConsoleDataObject) {
           const primaryClass = runtimeBracketKind !== undefined ? runtimeBracketKind :
-            snapshotBinding(globals, bracketReceiver)?.class?.[0];
+            snapshotBinding(globals, parseRuntimeMemberQuery(params.rConsoleDataObject))?.class?.[0];
           if (primaryClass === "data.table" || primaryClass === "data.frame") {
-            (params as typeof params & { rConsoleSubscriptClass?: "data.table" | "data.frame" })
-              .rConsoleSubscriptClass = primaryClass;
+            Object.assign(params, { rConsoleSubscriptClass: primaryClass });
           }
         }
         let cachedSignature: string | undefined;

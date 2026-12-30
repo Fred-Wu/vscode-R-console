@@ -55,7 +55,7 @@ export class VirtualRDocument {
     const selections = this.getSelections(content);
     const openings = selections.length ? getCallOpenings(content) : undefined;
     const position = visible.offsetAt(cursor ?? visible.positionAt(content.length));
-    const dot = magrittrReceiver(content, position);
+    const dot = magrittrReceiver(content, position, staticAnalysis);
     const edits = selections.filter(selection => openings?.has(selection.start + selection.name.length))
       .map(selection => ({ start: selection.start, text: `${selection.packageName}::`, replaced: 0 }));
     if (dot) {

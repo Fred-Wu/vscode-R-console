@@ -2168,6 +2168,15 @@ test("safe runtime bracket completion retains installed method arguments and spe
     ["test", "["], ["test", "["], ["test", "["], ["test", "["],
     ["df", "["], ["df", "["], ["custom", "["],
   ]);
+  for (const [marked, insertText] of [
+    ["test[1:2][, xtest, key│]", "keyby = "],
+    ["test[xtest > 1][, .S│]", ".SD"],
+    ["test[1:2][, .SD, .SDc│]", ".SDcols = "],
+  ]) {
+    const start = inspected.length;
+    assert.ok((await collect(marked)).some(item => item.insertText === insertText), marked);
+    assert.deepEqual(inspected.slice(start), [["test", "["]], marked);
+  }
   const requests = instances.flatMap(instance => instance.requests)
     .filter(entry => entry.method?.method === "textDocument/completion" ||
       entry.method === "textDocument/completion");

@@ -289,6 +289,23 @@ test("explicit completion mode uses the existing virtual document and controls s
     "fallback reuses the existing document instead of creating another");
 });
 
+test("filtered bracket requests use only a verified live class", async t => {
+  const { client, instances } = createClient(t, {
+    getCachedWorkspaceData: () => ({ globalenv: { DT: { type: "list", class: ["data.table", "data.frame"] } } }),
+  });
+  const subscriptClass = async (text, kind, mode = "runtime") => {
+    assert.ok(await client.provideCompletionItems({ getText: () => text }, new Position(0, text.length), undefined, kind, mode));
+    const request = instances[0].requests.at(-1);
+    assert.equal(request.method, "completion");
+    return request.params.rConsoleSubscriptClass;
+  };
+  assert.equal(await subscriptClass("DT[, key"), "data.table");
+  assert.equal(await subscriptClass("DT[, key", null), undefined);
+  assert.equal(await subscriptClass("DT[1:2][, key"), undefined);
+  assert.equal(await subscriptClass("DT[1:2][, key", "data.table"), "data.table");
+  assert.equal(await subscriptClass("DT[1:2][[", "data.table"), undefined);
+  assert.equal(await subscriptClass("DT[1:2][, key", "data.table", "static"), undefined);
+});
 
 test("guarded source overlay preserves console replacement offsets and uses one virtual document", async t => {
   const { client, instances } = createClient(t, { staticAnalysis: true,

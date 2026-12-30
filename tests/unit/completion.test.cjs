@@ -649,6 +649,12 @@ test("pipe receiver projections preserve cursor and edit positions alongside pac
     assert.equal(document.project(text).document.getText(), text);
   }
   assert.equal(document.project('factory() %>% { .$run(').unresolvedPlaceholder, true);
+  const filtered = 'DT[alpha > 1] %>% .[, key';
+  const runtime = document.project(filtered, false);
+  assert.equal(runtime.unresolvedPlaceholder, false);
+  assert.equal(runtime.document.getText(), 'DT[alpha > 1] %>% DT[alpha > 1][, key');
+  assert.equal(document.project('factory() %>% .[, key', false).unresolvedPlaceholder, true);
+  assert.equal(document.project('DT[, .(alpha)] %>% .[, key', false).unresolvedPlaceholder, true);
   for (const name of ['`.`', '`\\x2e`']) {
     const input = 'x %>% { ' + name + '$run(ar';
     const short = new VirtualRDocument("short", input);
