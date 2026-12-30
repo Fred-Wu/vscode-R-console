@@ -273,6 +273,10 @@ test("real embedded R completion inspects nested storage without running user co
     { cwd, env, encoding: "utf8", timeout: 60000 });
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);
   await submit('alt_body <- function() NULL; body(alt_body) <- substitute(list(alpha = VALUE), list(VALUE = alt_index)); alt_default <- function(x) list(alpha = 1); formals(alt_default) <- list(x = alt_index); alt_string <- function() NULL; body(alt_string) <- substitute(list(alpha = VALUE), list(VALUE = attr(native_safety$names, "names"))); .Call("member_safety_reset")');
+  await submit('mixed_defaults <- function(x, choice = c("yes", "no")) NULL; formals(mixed_defaults)$x <- alt_index');
+  const signatures = (await inspectTyped(".GlobalEnv", [], "workspace")).workspace.globalenv;
+  assert.equal(signatures.mixed_defaults.str, 'function(`x`, `choice` = `c`("yes", "no"))');
+  assert.deepEqual(await inspect("mixed_defaults", [], "source"), { status: "suppressed", reason: "unsafe-altrep" });
   for (const name of ["alt_body", "alt_default", "alt_string"]) {
     assert.deepEqual(await inspect(name, [], "source"), { status: "suppressed", reason: "unsafe-altrep" },
       "source inspection rejects embedded ALTREP before length/element callbacks");
@@ -1207,11 +1211,14 @@ bind_receiver <- function(fn, self) {
   let staticMode = true;
   const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => staticMode, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
   client.options.getCachedWorkspaceData = () => lang.runtimeWorkspace;
-  lang.getCompletionProvider = async () => ({ provideStaticCompletion: async request => {
-    const outcome = await client.provideStaticCompletion(request);
-    const r = outcome.completion;
-    return { ...outcome, completion: r && { ...r, items: r.items.map(x => ({ ...x, kind: x.kind - 1 })) } };
-  } });
+  const editorKinds = r => r && { ...r, items: r.items.map(x => ({ ...x, kind: x.kind - 1 })) };
+  lang.getCompletionProvider = async () => ({
+    provideCompletionItems: async (...args) => editorKinds(await client.provideCompletionItems(...args)),
+    provideStaticCompletion: async request => {
+      const outcome = await client.provideStaticCompletion(request);
+      return { ...outcome, completion: editorKinds(outcome.completion) };
+    },
+  });
   lang.getOrOpenCompletionDocument = async (text) => ({ getText: () => text, uri: client.inputDocument.uri });
   const complete = async (text, quickPick = false, { cursor = text.length, expectedInsert } = {}) => {
     const lines = text.split("\n"), textBeforeCursor = text.slice(0, cursor);
@@ -1360,6 +1367,7 @@ bind_receiver <- function(fn, self) {
     'assign("test$special", function(choice = c("alpha", "beta")) NULL); ' +
     'attach(list(remote_frame = data.frame(unique_remote = 1)), name = "review_data")');
   await submit('live <- make_catalog(); aliasSum <- sum; local_fn <- function(x = c("auto", "manual"), y = {review_hits <<- review_hits + 1L}, mode = base::c("fast", "slow")) x; ' +
+    'choice_fn <- function(choice = c("yes", "no"), z = 1i, nested = list(1, 2i), mode = c("fast", "slow")) TRUE; ' +
     'guarded_frame <- setNames(data.frame(x=1), paste0("unique_", "column")); ' +
     'mask_env <- list2env(list(uniqueEnvField = 1)); ' +
     'mask_list <- list(data = data.frame(unique_nested = 1), unique_parent = 2); mask_key <- "data"; mask_pair <- pairlist(unique_pair = 1); ' +
@@ -1376,6 +1384,9 @@ bind_receiver <- function(fn, self) {
   assert.equal(globalenv.local_fn.type, 'closure');
   assert.match(globalenv.aliasSum.str, /na\.rm/);
   assert.match(globalenv.local_fn.str, /"auto", "manual"/);
+  assert.equal(globalenv.choice_fn.str,
+    'function(`choice` = `c`("yes", "no"), `z`, `nested`, `mode` = `c`("fast", "slow"))');
+  assert.ok((await complete('choice_fn(z')).some(entry => entry.insert === 'z = '));
   for (const name of ['active_obj', 'lazy_obj']) {
     assert.deepEqual(globalenv[name], { type: 'unknown', class: [] });
   }
@@ -1392,6 +1403,8 @@ bind_receiver <- function(fn, self) {
       assert.ok(matches.includes('unique_nested') && !matches.includes('unique_parent'), input);
     }
     for (staticMode of [false, true]) {
+      assert.deepEqual((await complete('choice_fn(choice = "', picker)).map(x => x.insert).sort(), ['no', 'yes']);
+      assert.deepEqual((await complete('choice_fn(mode = "', picker)).map(x => x.insert), ['fast', 'slow']);
       for (const input of ['with(remote_frame, unique_rem', 'with(remote_frame, (unique_rem',
         'with(remote_frame, { unique_rem', 'remote_frame |> subset((unique_rem']) {
         const entries = await complete(input, picker, { expectedInsert: 'unique_remote' });
@@ -1407,7 +1420,7 @@ bind_receiver <- function(fn, self) {
   }
   assert.deepEqual((await complete('`test f` <- function(draft) NULL\n`test f`(')).map(x => x.insert), ['draft = ']);
   await submit('detach("review_data"); rm(list=c("test f", "`test f`", "test$special"))');
-  await submit('stopifnot(review_hits == 0L); rm(active_obj, lazy_obj, local_fn, aliasSum, guarded_frame, mask_env, mask_list, mask_pair, `[.review_frame`)');
+  await submit('stopifnot(review_hits == 0L); rm(active_obj, lazy_obj, local_fn, choice_fn, aliasSum, guarded_frame, mask_env, mask_list, mask_pair, `[.review_frame`)');
   lang.refreshWorkspace();
   await lang.workspaceRequest;
   assert.equal(Object.hasOwn(lang.runtimeWorkspace.globalenv, 'local_fn'), false);
@@ -1429,6 +1442,9 @@ bind_receiver <- function(fn, self) {
       ['mask_box$df[mask_column] |> subset(Sepal.', ['Sepal.Width']],
       ['with(mask_box$df[, 2, drop = FALSE], Sepal.', ['Sepal.Width']],
       ['with(mask_box$tbl[1], unique_co', ['unique_column']],
+      ['DT[1] |> _[["unique_co', ['unique_column']],
+      ['mask_box$tbl[amount > 1] |> _[["unique_co', ['unique_column']],
+      ['mask_box$df[1] |> _[["Sepal.', ['Sepal.Length']],
     ]) {
       const entries = await complete(input, picker, { expectedInsert: expected[0] });
       assert.deepEqual(entries.map(x => x.insert).sort(), expected, input);

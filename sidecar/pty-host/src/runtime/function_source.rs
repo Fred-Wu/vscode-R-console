@@ -6,6 +6,12 @@ use super::*;
 const SYMBOL: c_int = 1;
 const SOURCE_BYTES: usize = 64 * 1024;
 
+enum ArgumentList {
+    Signature,
+    Formals,
+    Call,
+}
+
 struct Source {
     text: String,
     remaining: usize,
@@ -46,7 +52,7 @@ impl Native {
     pub(super) unsafe fn stored_signature(&self, value: Sexp) -> Result<String, Suppression> {
         let formals = self.formals.ok_or(Suppression::InspectionLimit)?;
         let mut source = Source { text: "function(".to_owned(), remaining: MAX_SCANNED_ENTRIES };
-        self.source_arguments(formals(value), true, 1, &mut source)?;
+        self.source_arguments(formals(value), ArgumentList::Signature, 1, &mut source)?;
         source.push(")")?;
         Ok(source.text)
     }
@@ -107,14 +113,15 @@ impl Native {
     unsafe fn source_function(&self, formals: Sexp, body: Sexp, depth: usize, source: &mut Source)
         -> Result<(), Suppression> {
         source.push("function(")?;
-        self.source_arguments(formals, true, depth + 1, source)?;
+        self.source_arguments(formals, ArgumentList::Formals, depth + 1, source)?;
         source.push(") ")?;
         self.source_node(body, depth + 1, source)
     }
 
-    unsafe fn source_arguments(&self, mut args: Sexp, formals: bool, depth: usize, source: &mut Source)
+    unsafe fn source_arguments(&self, mut args: Sexp, list: ArgumentList, depth: usize, source: &mut Source)
         -> Result<(), Suppression> {
         let car = self.car.ok_or(Suppression::InspectionLimit)?;
+        let formals = !matches!(list, ArgumentList::Call);
         let mut first = true;
         while args != self.nil {
             self.source_step(depth, source)?;
@@ -131,9 +138,22 @@ impl Native {
             let missing = (self.type_of)(value) == SYMBOL && self.source_symbol(value)?.is_empty();
             if tag != self.nil {
                 source.quote(&self.source_symbol(tag)?, '`')?;
-                if !formals || !missing { source.push(" = ")?; }
             } else if formals { return Err(Suppression::InspectionLimit); }
-            if !missing { self.source_node(value, depth + 1, source)?; }
+            let after_name = source.text.len();
+            if tag != self.nil && (!formals || !missing) { source.push(" = ")?; }
+            if !missing {
+                if let Err(reason) = self.source_node(value, depth + 1, source) {
+                    // A signature can keep the formal name and other defaults.
+                    // Full source and nested calls require every node. Roll back
+                    // only text, retaining the shared traversal budget.
+                    if !matches!(list, ArgumentList::Signature) || source.remaining == 0 ||
+                        source.text.len() > MAX_NAME_BYTES {
+                        return Err(reason);
+                    }
+                    self.check_deadline()?;
+                    source.text.truncate(after_name);
+                }
+            }
             args = (self.cdr)(args);
         }
         Ok(())
@@ -175,7 +195,7 @@ impl Native {
                 self.source_node(head, depth + 1, source)?;
                 source.push(")(")?;
             }
-            self.source_arguments(args, false, depth + 1, source)?;
+            self.source_arguments(args, ArgumentList::Call, depth + 1, source)?;
             return source.push(")");
         }
         // Embedded constants can be constructed by body<-/substitute/C code.

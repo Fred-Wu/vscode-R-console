@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import type { CompletionContext, CompletionEntry, RuntimeMemberCompletionRequester } from "../types";
-import type { MemberInspectionResult, RuntimeWorkspace, RuntimeBinding } from "../../../Runtime/backend/backendProtocol";
+import type { RuntimeWorkspace, RuntimeBinding } from "../../../Runtime/backend/backendProtocol";
 import { quoteRNameIfNeeded } from "../context/rText";
 import { getFieldInsertText } from "../presentation/candidates";
 import { parseRuntimeMemberQuery, snapshotBinding } from "../context/runtimeMembers";
@@ -44,41 +44,64 @@ export function getSessionCompletions(
   });
 }
 
-// Request only the object already selected by the console's data-scope parser.
+async function selectedData(
+  context: CompletionContext,
+  data: RuntimeWorkspace | undefined,
+  inspect: RuntimeMemberCompletionRequester | undefined
+): Promise<{ object: string; names?: string[] } | undefined> {
+  const object = context.dataObjectName;
+  if (!object) return;
+  const receiver = parseRuntimeMemberQuery(object);
+  if (!receiver) return;
+  // Keep ordinary index-variable probes local to known globals. Grouping
+  // within a data-mask call preserves that call's search-path scope.
+  if (context.subscriptScope && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return;
+  if (context.columnSlice === undefined) return { object };
+  const binding = snapshotBinding(data?.globalenv, receiver);
+  if (binding) {
+    const classes = binding.class;
+    if (binding.type === "list" && classes?.length === 2 &&
+        classes[0] === "data.table" && classes[1] === "data.frame") return { object };
+  } else {
+    // Nested objects and missing snapshots need live bracket semantics.
+    // A data.table row filter also keeps the names from this response.
+    const bracket = await Promise.resolve(inspect?.(object, "[")).catch(() => undefined);
+    if (bracket?.status !== "available") return;
+    if (bracket.bracketKind === "data.table") return { object, names: bracket.names };
+  }
+  if (context.columnSlice) return { object: context.columnSlice };
+}
+
+// Resolve the pipe input once before bracket prefetch or member routing.
+// Keep any element or field extraction written after the placeholder.
+export async function resolvePipeReceiver(
+  context: CompletionContext,
+  data: RuntimeWorkspace | undefined,
+  inspect: RuntimeMemberCompletionRequester | undefined
+): Promise<CompletionContext> {
+  const selected = await selectedData(context, data, inspect);
+  if (!selected || !context.objectName || !context.dataObjectName) return { ...context, suppressAutomatic: true };
+  const suffix = context.objectName.slice(context.dataObjectName.length);
+  return { ...context, dataObjectName: selected.object, objectName: selected.object + suffix, columnSlice: undefined };
+}
+
 export async function getDataColumnCompletions(
   context: CompletionContext,
   data: RuntimeWorkspace | undefined,
   inspect: RuntimeMemberCompletionRequester | undefined
 ): Promise<CompletionEntry[]> {
-  let object = context.dataObjectName;
-  if (!object || !inspect) return [];
-  const receiver = parseRuntimeMemberQuery(object);
-  if (!receiver) return [];
-  // Keep ordinary index-variable probes local to known globals. Grouping
-  // within a data-mask call preserves that call's search-path scope.
-  if (context.subscriptScope && data?.globalenv && !Object.hasOwn(data.globalenv, receiver.root)) return [];
-  let result: MemberInspectionResult | undefined;
-  if (context.columnSlice !== undefined) {
-    const binding = snapshotBinding(data?.globalenv, receiver);
-    if (!binding) {
-      // Nested objects and missing snapshots need live bracket semantics.
-      // The same response already contains the names for a data.table row filter.
-      const bracket = await Promise.resolve(inspect(object, "[")).catch(() => undefined);
-      if (bracket?.status !== "available") return [];
-      if (bracket.bracketKind === "data.table") result = bracket;
-    }
-    const classes = binding?.class;
-    const table = binding?.type === "list" && classes?.length === 2 &&
-      classes[0] === "data.table" && classes[1] === "data.frame";
-    if (!table && !result) {
-      if (!context.columnSlice) return [];
-      object = context.columnSlice;
-    }
+  if (!inspect || !context.dataObjectName) return [];
+  const selected = await selectedData(context, data, inspect);
+  if (!selected) return [];
+  const { object } = selected;
+  let names = selected.names;
+  if (!names) {
+    const result = await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
+    if (result?.status !== "available") return [];
+    names = result.names;
   }
-  result ??= await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
-  if (result?.status !== "available") return [];
 
-  return result.names.map((name) => ({
+  return names.map((name) => ({
     label: name,
     insertText: getFieldInsertText(name, context),
     kind: vscode.CompletionItemKind.Field,

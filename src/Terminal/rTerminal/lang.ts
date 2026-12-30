@@ -1,5 +1,6 @@
 import { pickCompletion } from "../completion/completionPicker";
 import { refineCompletionEntries } from "../../Language/completion/presentation/refinement";
+import { resolvePipeReceiver } from "../../Language/completion/sources/runtime";
 import * as vscode from "vscode";
 import {
   type CompletionEntries,
@@ -167,6 +168,14 @@ export class RTermLang {
         await this.workspaceRequest;
         if (!this.isCurrentCompletionRequest(requestId)) return;
       }
+      if (context.objectName && context.columnSlice !== undefined) {
+        context = await resolvePipeReceiver(context, this.runtimeWorkspace, this.options.requestRuntimeMemberCompletions);
+        if (!this.isCurrentCompletionRequest(requestId)) return;
+        if (context.suppressAutomatic) {
+          onInlineEntries?.([]);
+          return;
+        }
+      }
       const latestInput = getCurrentInput();
       if (
         latestInput.text !== input.text || latestInput.cursorRow !== input.cursorRow ||
@@ -320,6 +329,11 @@ export class RTermLang {
                 lines[latestInput.cursorRow].slice(0, cursorCol)].join("\n").length));
           }
           if (nextContext.rejectionReason) return [];
+          if (nextContext.objectName && nextContext.columnSlice !== undefined) {
+            nextContext = await resolvePipeReceiver(nextContext, this.runtimeWorkspace, this.options.requestRuntimeMemberCompletions);
+            if (refinementSignal.aborted || !this.isCurrentCompletionRequest(requestId)) return;
+            if (nextContext.suppressAutomatic) return [];
+          }
           const nextRuntimeMember = nextContext.kind === "member" && !nextContext.staticFallback &&
             this.options.requestRuntimeMemberCompletions !== undefined &&
             (!staticEnabled || !!(nextContext.objectName && parseRuntimeMemberQuery(nextContext.objectName)));

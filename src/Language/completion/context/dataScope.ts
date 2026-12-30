@@ -131,7 +131,9 @@ export function getDataCompletionScope(code: string, sourceTokens: Token[], getQ
   const ordinaryCallPipes = new Set<number>();
   for (const frame of frames.reverse()) {
     if (frame.pipe !== undefined && !ordinaryCallPipes.has(frame.pipe)) {
-      return objectBefore(frame.pipe);
+      // Distinguish a pipe with no inspectable input from a standalone
+      // binding named "." or "_".
+      return objectBefore(frame.pipe) ?? null;
     }
     // A direct pipe target receives its data before explicitly written
     // arguments. A nested data-mask call can establish its own object instead.

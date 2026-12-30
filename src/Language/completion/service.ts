@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import type { CompletionAnalysisMode, CompletionContext, CompletionEntry, CompletionEntries, CompletionProvider, StaticCompletionAccess, RuntimeMemberCompletionRequester } from "./types";
-import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions } from "./sources/runtime";
+import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions, resolvePipeReceiver } from "./sources/runtime";
 import { getConsoleBufferCompletions } from "./sources/buffer";
 import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
@@ -22,6 +22,10 @@ export async function collectCompletionEntries(
   staticAccess?: StaticCompletionAccess
 ): Promise<CompletionEntries> {
   if (context.rejectionReason || context.suppressAutomatic) return [];
+  if (context.objectName && context.columnSlice !== undefined) {
+    context = await resolvePipeReceiver(context, sessionData, requestRuntimeMemberCompletions);
+    if (context.suppressAutomatic) return [];
+  }
   const sessionItems = getSessionCompletions(context, sessionData);
   const sessionArguments = context.kind === "argument" && isSessionFunctionCall(context, sessionData) &&
     !(doc && position && completionProvider?.getCallContext?.(doc, position)?.operator);

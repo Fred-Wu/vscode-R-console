@@ -51,8 +51,6 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     ['fun(old_df |> identity(), new_fun(│))', undefined],
     ['old_df |> identity(); new_df |> _[│]', 'new_df'],
     ['old_df %>% identity(); new_df %>% .[│]', 'new_df'],
-    ['df[1] |> _[[│]]', 'df[1]'],
-    ['box[["df"]][rows, ][1] %>% .[[1]]$│', 'box[["df"]][1]'],
     ['with(df, { first <- 1; nested(│) })', 'df'],
     ['with(df, { "not ) a delimiter"; nested(│) })', 'df'],
     ['with(df, x)\n(│)', undefined],
@@ -97,6 +95,31 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     const context = completion.getCompletionContext(lines[row], before.split('\n').at(-1).length,
       before, text.slice(before.length));
     assert.equal(context?.dataObjectName, expected, marked);
+  }
+});
+
+test("pipe placeholders use the stored receiver's indexing semantics before inspecting the suffix", async () => {
+  const globalenv = {
+    df: { type: 'list', class: ['data.frame'] },
+    DT: { type: 'list', class: ['data.table', 'data.frame'] },
+  };
+  for (const [marked, expected] of [
+    ['df[1] |> _[[│]]', [['df[1]', '[[']]],
+    ['DT[1] |> _[[│]]', [['DT', '[[']]],
+    ['DT[amount > 1] %>% .[, │]', [['DT', '[']]],
+    ['box$tbl[1] |> _[[│]]', [['box$tbl', '['], ['box$tbl', '[[']]],
+    ['box[["df"]][rows, ][1] %>% .[[1]]$│', [['box[["df"]]', '['], ['box[["df"]][1][[1]]', '$']]],
+    ['df[choose()] |> _[[│]]', []], ['df[, 1] %>% .[[│]]', []],
+  ]) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      { globalenv }, [], [], undefined, async (object, target) => {
+        requests.push([object, target]);
+        return { status: 'available', names: ['alpha'],
+          bracketKind: object === 'DT' || object === 'box$tbl' ? 'data.table' : 'data.frame' };
+      });
+    assert.deepEqual(requests, expected, marked);
+    assert.deepEqual(entries.map(item => item.label), expected.length ? ['alpha'] : [], marked);
   }
 });
 

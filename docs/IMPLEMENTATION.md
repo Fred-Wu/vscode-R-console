@@ -845,6 +845,8 @@ The console requests a workspace snapshot through
 The host reads attached packages in search order and the names, storage types
 and explicit classes of top-level global bindings. For closures it also reads
 bounded formal syntax to preserve literal choices without evaluating defaults.
+When a default contains unsupported syntax, the signature retains that
+parameter's name and the other parameters' supported defaults.
 Aliases of primitive functions use matching stored prototypes from base R.
 Active bindings and unforced promises contribute only their names.
 The console synchronizes the attached
