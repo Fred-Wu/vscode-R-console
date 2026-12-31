@@ -1164,7 +1164,11 @@ test("real embedded R completion inspects nested storage without running user co
 });
 
 
-test("static routing preserves search-path identity, opaque callables and stored factory signatures", { timeout: 120000 }, async (t) => {
+// Windows can take two minutes to reach the package identity checks alone.
+// Each completion and prompt still has its own deadline.
+test("static routing preserves search-path identity, opaque callables and stored factory signatures", {
+  timeout: process.platform === "win32" ? 300000 : 120000,
+}, async (t) => {
   const root = path.resolve(__dirname, "..");
   const logs = [];
   let currentPick;
@@ -1724,7 +1728,8 @@ bind_receiver <- function(fn, self) {
   const evidence = await inspect('live', 'dollar-class');
   const { packagePath, ...identityFields } = evidence.dollarClass;
   assert.deepEqual(identityFields, { packageName: 'rconsolebindingtest', version: '1.0', classes });
-  assert.equal(fs.realpathSync(packagePath), fs.realpathSync(path.join(library, 'rconsolebindingtest')));
+  // Windows may give Node an 8.3 temp path while R reports the long path.
+  assert.equal(fs.realpathSync.native(packagePath), fs.realpathSync.native(path.join(library, 'rconsolebindingtest')));
   assert.deepEqual(evidence.names.sort(), ['internal', 'size']);
   await expectPackageMember('live$', 'search()');
   for (const picker of [false, true]) {
