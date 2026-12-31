@@ -376,6 +376,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     if (!session) return undefined;
     const state = this.sessionStates.get(session);
     if (!state?.hostConnected || !state.capabilities.has("member-inspection") ||
+        ((query.target === "workspace" || query.target === "columns" ||
+          query.target === "row-dollar" || query.target === "row-double-bracket") &&
+          !state.capabilities.has("member-inspection-workspace")) ||
         (query.target === "source" && !state.capabilities.has("function-source")) ||
         (query.target === "source-value" && (!state.capabilities.has("function-source-value") ||
           !state.capabilities.has("member-inspection-search-path"))) ||
@@ -386,6 +389,9 @@ export class RustSidecarRuntimeBackend implements RuntimeBackend {
     const searchPath = state.capabilities.has("member-inspection-search-path");
     const packageOwner = searchPath && state.capabilities.has("member-inspection-package-owner");
     if (query.target === "function-binding" && !packageOwner) return undefined;
+    if (query.target === "dollar-class" && (!packageOwner || !state.capabilities.has("member-inspection-dollar-class"))) {
+      query = { ...query, target: "$" };
+    }
     return new Promise<MemberInspectionResult>(resolve => {
       const requestId = ++state.nextRequestId;
       const timeout = setTimeout(() => {

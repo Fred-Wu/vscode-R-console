@@ -145,7 +145,7 @@ export async function pickCompletion({
         const wasRefined = refinedPrefix !== undefined;
         if (wasRefined) cancelPending?.();
         refinedPrefix = undefined;
-        const currentRequest = ++request;
+        const currentRequest = wasRefined ? ++request : request;
         sourceEntries = baselineEntries;
         sourceIncomplete = baselineIncomplete || !baselineReady;
         showItems();
@@ -237,7 +237,7 @@ export async function pickCompletion({
     };
     pick.onDidAccept(() => {
       const item = pick.selectedItems[0];
-      if (!isCompletionPickItem(item)) {
+      if (!isCompletionPickItem(item) || !pick.items.includes(item)) {
         return;
       }
       active = false;

@@ -1,6 +1,13 @@
 import { isUtf8 } from "node:buffer";
 import { TokenType, tokenize, type Token } from "../../syntax/lexer";
-import type { MemberInspectionQuery, MemberInspectionStep, MemberInspectionTarget } from "../../../Runtime/backend/backendProtocol";
+import type { MemberInspectionQuery, MemberInspectionStep, MemberInspectionTarget, RuntimeWorkspace } from "../../../Runtime/backend/backendProtocol";
+
+// Snapshot keys are binding names. Only the host can validate byte escapes
+// against R's locale or resolve a selector beyond the root.
+export function snapshotBinding(globals: RuntimeWorkspace["globalenv"], query: MemberInspectionQuery | undefined) {
+  if (!globals || !query || query.steps.length || query.utf8ByteEscapes || !Object.hasOwn(globals, query.root)) return;
+  return globals[query.root];
+}
 
 /** Decode a single argument tag without parsing or evaluating R source. */
 export function decodeRArgumentName(spelling: string): string | undefined {

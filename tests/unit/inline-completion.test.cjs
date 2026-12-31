@@ -592,7 +592,9 @@ test("typing publishes an empty list when matches or the completion context disa
     "../../Language/consoleLspClient": { ConsoleLspClient: class {} },
     "../../Language/consoleLspClient/virtualRDocument": { VirtualRDocument: class {} },
   });
-  const lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
+  const lang = new RTermLang({ extensionPath: "", rPath: "", env: {},
+    requestRuntimeMemberCompletions: async () => ({ status: "available", names: ["alpha"] }),
+  });
   lang.getCompletionProvider = async () => undefined;
   lang.getOrOpenCompletionDocument = async () => undefined;
   const panel = new InlineCompletion(unicode);
@@ -601,7 +603,6 @@ test("typing publishes an empty list when matches or the completion context disa
     const token = panel.invalidate();
     await lang.handleAutocomplete({
       input, getCurrentInput: () => input,
-      getWorkspaceData: () => ({ globalenv: { df: { names: ["alpha"] } } }),
       applyCompletion() {},
       onInlineEntries(items) { panel.set(items, token); },
     });

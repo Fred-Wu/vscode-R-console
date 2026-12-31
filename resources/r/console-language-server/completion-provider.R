@@ -83,6 +83,17 @@ console_supplement_completion <- function(reply, self, params) {
 
     point <- document$from_lsp_position(params$position)
     static_analysis <- isTRUE(params$rConsoleStaticAnalysis)
+    schema <- if (static_analysis && !is.null(params$rConsoleRuntimeSchema))
+        tryCatch(console_workspace_member(params$rConsoleRuntimeSchema, uri, workspace, document, point),
+            error = function(e) NULL)
+    if (isTRUE(schema$pending)) return(console_unverified_completion(reply, "analysis-pending"))
+    if (!is.null(schema$items)) {
+        reply$result <- list(items = schema$items, isIncomplete = schema$incomplete, rConsoleMemberResolved = TRUE)
+        reply$result$rConsoleDependencies <- schema$dependencies
+        return(reply)
+    }
+    if (identical(params$rConsoleRuntimeSchema$kind, "member"))
+        return(console_unverified_completion(reply, "receiver-unresolved"))
     has_members <- any(vapply(reply$result$items, function(item)
         identical(item$data$type, "member") && is.null(item$data$parameter), logical(1)))
     member_arguments <- any(vapply(reply$result$items, console_is_member_argument, logical(1)))
@@ -90,7 +101,7 @@ console_supplement_completion <- function(reply, self, params) {
         isTRUE(item$data$type %in% c("s3_parameter", "s3_argument_value")), logical(1)))
     native_signature <- if (native_arguments) console_native_signature(reply$result$items, uri) else NULL
     has_member_signature <- member_arguments && !is.null(native_signature)
-    opaque <- !is.null(params$rConsoleOpaqueFunction)
+    opaque <- !is.null(params$rConsoleOpaqueFunction) && is.null(schema)
     binding <- if (static_analysis && opaque && is.list(params$rConsoleOpaqueFunctionPosition))
         console_source_binding(params$rConsoleOpaqueFunction, uri, workspace, document,
             document$from_lsp_position(params$rConsoleOpaqueFunctionPosition),
@@ -138,7 +149,9 @@ console_supplement_completion <- function(reply, self, params) {
     call <- console_call_identity(params$rConsoleCall)
     member_call <- !is.null(call) && call$accessor %in% c("$", "@")
     method_root <- if (member_call) console_call_root(params$rConsoleCall, include_calls = TRUE) else NULL
-    source_root <- if (static_analysis && member_call && !is.null(method_root))
+    workspace_method <- member_call && !is.null(schema$signature) &&
+        identical(call$token, schema$token) && identical(method_root, params$rConsoleRuntimeSchema$root)
+    source_root <- if (static_analysis && member_call && !workspace_method && !is.null(method_root))
         console_call_binding(document, point, method_root, uri, workspace,
             inferred_member = has_member_signature) else NULL
     runtime_method <- if (member_call) console_runtime_arguments(params) else NULL
@@ -147,8 +160,15 @@ console_supplement_completion <- function(reply, self, params) {
     native_member <- static_analysis && member_call && has_member_signature &&
         !isTRUE(source_root$unknown) && (!runtime_method_evidence || isTRUE(source_root$source_binding)) &&
         !identical(method_root, "")
-    member_source <- if (static_analysis && member_call && !native_member)
+    member_source <- if (static_analysis && member_call && !workspace_method && !native_member)
         console_member_function(uri, workspace, document, point, method_root, source_root) else NULL
+    # An indexed virtual method has a signature even when runtime traversal
+    # would require running the package's accessor. Match the exact call head.
+    if (workspace_method) {
+        member_source <- schema$signature
+        native_arguments <- FALSE
+        runtime_method_evidence <- FALSE
+    }
     # Only an editable source binding can supersede a verified live signature
     # or refusal. A package catalog may describe a shadowed namesake.
     if (runtime_method_evidence && is.null(source_root) &&
@@ -160,11 +180,11 @@ console_supplement_completion <- function(reply, self, params) {
     # must not borrow arguments from an older, same-named live object.
     source_method_root <- static_analysis && (native_member || !is.null(member_source) || !is.null(source_root))
     if (source_method_root) reply$result$rConsoleRuntimeArgumentsIgnored <- TRUE
-    # Static source inference is explicitly opt-in. Live sess signatures take
+    # Static source inference is explicitly opt-in. Live console signatures take
     # precedence in normal console mode regardless of native package inference.
     source <- if (is.null(call) || !is.null(call$package) || !static_analysis) NULL else if (member_call) {
         if (native_arguments && !isTRUE(member_source$unknown)) NULL else member_source
-    } else console_source_function(document, point, call$token, uri, workspace)
+    } else console_source_function(document, point, call$token, uri, workspace, params)
     source_is_static <- !is.null(source)
     if (source_is_static) reply$result$rConsoleRuntimeArgumentsIgnored <- TRUE
     runtime <- if (is.null(source) && !is.null(call) && is.null(call$package)) {
@@ -207,7 +227,8 @@ console_supplement_completion <- function(reply, self, params) {
         signature <- console_package_signature(reply$result, call, document, point, uri, workspace)
     }
     if (source_method_root && !is.null(signature))
-        reply$result$rConsoleDependencies <- console_draft_dependencies(uri, workspace, document, point, method = TRUE)
+        reply$result$rConsoleDependencies <- if (workspace_method) schema$dependencies else
+            console_draft_dependencies(uri, workspace, document, point, method = TRUE)
     if (member_call || source_is_static) {
         reply$result$rConsoleArgumentsResolved <- !is.null(signature)
         reply$result$rConsoleStaticUnavailableReason <- if (is.null(signature))

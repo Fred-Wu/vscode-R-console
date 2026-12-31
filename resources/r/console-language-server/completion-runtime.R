@@ -34,13 +34,16 @@ console_call_root <- function(source, include_calls = FALSE) {
 }
 
 console_runtime_arguments <- function(params) {
-    argument_names <- params$rConsoleRuntimeArgumentNames
+    root <- console_call_root(params$rConsoleCall)
+    if (is.null(root) || !identical(root, params$rConsoleRuntimeArgumentRoot)) return(NULL)
+    console_stored_formals(params$rConsoleRuntimeArgumentNames)
+}
+
+console_stored_formals <- function(argument_names) {
     if (!is.list(argument_names) || length(argument_names) > 128L ||
         !all(vapply(argument_names, function(name) is.character(name) &&
             length(name) == 1L && !is.na(name) && nzchar(name) &&
             nchar(name, type = "bytes") <= 4096L, logical(1)))) return(NULL)
-    root <- console_call_root(params$rConsoleCall)
-    if (is.null(root) || !identical(root, params$rConsoleRuntimeArgumentRoot)) return(NULL)
     argument_names <- vapply(argument_names, identity, character(1))
     if (anyDuplicated(argument_names)) return(NULL)
     list(formals = as.pairlist(setNames(rep(list(NULL), length(argument_names)), argument_names)))

@@ -43,6 +43,7 @@ async function openStaticPicker(t, marked, provide, options = {}) {
   });
   const lang = new RTermLang({ extensionPath: '', rPath: 'R', env: {},
     getStaticAnalysisEnabled: () => true, requestRuntimeFunctionSource: options.requestSource });
+  lang.runtimeWorkspace = options.workspace;
   lang.getOrOpenCompletionDocument = async value => ({ version: 1, getText: () => value,
     uri: { toString: () => 'r-console://provider-edits/console.R' } });
   let acquisitions = 0;
@@ -57,7 +58,7 @@ async function openStaticPicker(t, marked, provide, options = {}) {
   terminal.inputState.cursorPosition = cursor;
   const start = () => {
     const result = lang.handleAutocomplete({ input, force: true, getCurrentInput: () => input,
-      getWorkspaceData: () => options.workspace, applyCompletion: selection => terminal.applyCompletion(selection) });
+      getWorkspaceData: () => undefined, applyCompletion: selection => terminal.applyCompletion(selection) });
     showing.push(result);
     return result;
   };

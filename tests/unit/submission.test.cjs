@@ -875,6 +875,37 @@ test("failed delivery retains an empty Enter queued inside a literal", async () 
   assert.equal(terminal.inputState.text, '1\nx <- "hello\n\nworld"');
 });
 
+test("workspace inspection runs on a ready main prompt and idle reattachment", () => {
+  const { terminal } = createTerminal();
+  const prompts = [];
+  terminal.lang.refreshWorkspace = () => prompts.push([terminal.mode, terminal.promptKind, terminal.promptReady]);
+  const control = event => runtime.handleRuntimeControl(terminal.runtimeHostAdapter, event);
+  control({ type: "prompt", kind: "cont" });
+  control({ type: "session-state", busy: true, wait: { kind: "none" } });
+  assert.deepEqual(prompts, []);
+  control({ type: "session-state", busy: false, wait: { kind: "top-level", prompt: "main" } });
+  control({ type: "prompt", kind: "main" });
+  assert.deepEqual(prompts, [["ready", "main", true], ["ready", "main", true]]);
+});
+
+test("the main prompt refreshes the workspace once an incomplete tail is editable", async () => {
+  const { terminal, commands } = createTerminal();
+  const tail = deferred();
+  const snapshots = [];
+  terminal.lang.refreshWorkspace = () => snapshots.push([terminal.mode, terminal.submissionQueue.length]);
+  terminal.inputState.isExpressionCompleteAsync = async code => code.startsWith("assign") || tail.promise;
+  const batch = terminal.handleProgrammaticSubmission('assign(paste0("new", "Global"), 1)\nif');
+  await settle();
+  assert.equal(commands.length, 1);
+  runtime.handleRuntimeControl(terminal.runtimeHostAdapter, { type: "busy", value: true });
+  runtime.handleRuntimeControl(terminal.runtimeHostAdapter, { type: "prompt", kind: "main" });
+  assert.deepEqual(snapshots, []);
+  tail.resolve(false);
+  await batch;
+  assert.equal(terminal.inputState.text, "if");
+  assert.deepEqual(snapshots, [["ready", 0]]);
+});
+
 test("a top-level session snapshot releases a native check without a separate prompt event", async () => {
   const { terminal, commands } = createTerminal();
   const checked = nativeChecks(terminal);

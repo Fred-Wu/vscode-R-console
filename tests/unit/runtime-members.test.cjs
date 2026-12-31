@@ -72,6 +72,47 @@ test("native request includes only parsed selectors and target operator", () => 
   assert.ok(!frame.toString("utf8").includes("eval("));
 });
 
+test("class-aware member frames require a bounded package, version and ordered class vector", () => {
+  const query = { root: "obj", steps: [], target: "dollar-class", searchPath: true, packageOwner: true };
+  assert.equal(encodeMemberNamesRequestFrame(1, query)[12], 0x69);
+  const nested = encodeMemberNamesRequestFrame(1, { ...query, steps: [{ kind: "field", name: "child" }] });
+  assert.deepEqual([...nested.subarray(12, 14)], [0x69, 1]);
+  for (const extra of [{ utf8ByteEscapes: true }, { packageOwner: false }]) {
+    assert.throws(() => encodeMemberNamesRequestFrame(1, { ...query, ...extra }));
+  }
+  const u32 = value => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
+  const strings = values => Buffer.concat([u32(values.length), ...values.flatMap(value => {
+    const bytes = Buffer.from(value); return [u32(bytes.length), bytes];
+  })]);
+  const parse = (descriptor, fields, kind = 0, dispatch = 0) => {
+    const metadata = fields ? [Buffer.from([dispatch]), u32(fields.length), ...fields.flatMap(([index, classes]) => [u32(index), strings(classes)])] : [];
+    const payload = Buffer.concat([Buffer.from([fields ? 17 : 16]), strings(descriptor), ...metadata, strings(["size"]), Buffer.from([kind])]);
+    const header = Buffer.alloc(12);
+    header.writeUInt32LE(payload.length); header.writeUInt16LE(26, 4);
+    return parseBackendFrames(Buffer.concat([header, payload]));
+  };
+  assert.deepEqual(parse(["catalog", "1.0", "/lib/catalog", "table", "collection"]).events[0].result,
+    { status: "available", names: ["size"], kinds: [0],
+      dollarClass: { packageName: "catalog", version: "1.0", packagePath: "/lib/catalog", classes: ["table", "collection"] } });
+  const descriptor = ["catalog", "1.0", "/lib/catalog", "table"];
+  assert.deepEqual(parse(descriptor, [[0, ["measure", "quantity"]]]).events[0].result.dollarClass.fieldClasses,
+    [{ name: "size", classes: ["measure", "quantity"] }]);
+  assert.ok(parse(descriptor, [[0, ["measure"]]], 0, 1).error);
+  for (const parameters of [[], ["units", "..."]]) {
+    assert.deepEqual(parse(descriptor, [[0, parameters]], 1).events[0].result.dollarClass.boundMethods,
+      [{ name: "size", parameters }]);
+  }
+  assert.ok(parse(descriptor, [[0, ["units", "units"]]], 1).error);
+  for (const invalid of [[], [[1, ["measure"]]], [[0, []]], [[0, [""]]], [[0, ["a"]], [0, ["b"]]],
+    [[0, [Buffer.from([255])]]], [[0, Array(129).fill("a")]], [[0, Array(16).fill("a".repeat(4096))]]]) {
+    assert.ok(parse(descriptor, invalid).error);
+  }
+  for (const invalid of [[], ["p", "1"], ["p", "", "/lib/p", "table"], ["p", "1", "", "table"], ["p", "1", "/lib/p", "x\0y"],
+    ["p", "1", "/lib/p", "x".repeat(4097)], ["p", "1", "/lib/p", Buffer.from([255])], Array(132).fill("a")]) {
+    assert.ok(parse(invalid).error);
+  }
+});
+
 test("stored argument snapshots validate bounded names and preserve zero-argument functions", () => {
   const u32 = value => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
   const encode = names => Buffer.concat([Buffer.from([11]), u32(names.length), ...names.flatMap(name => {
@@ -148,6 +189,26 @@ test("search-path outcomes are negotiated and older absence results remain unkno
   const callable = { ...binding, target: 'function-binding' };
   assert.equal(backend.inspectMemberNames(session, callable), undefined);
   state.capabilities.add('member-inspection-package-owner');
+  const members = { ...binding, target: 'dollar-class' };
+  const workspace = { root: '.GlobalEnv', steps: [], target: 'workspace' };
+  assert.equal(backend.inspectMemberNames(session, workspace), undefined);
+  assert.equal(backend.inspectMemberNames(session, { ...binding, target: 'columns' }), undefined);
+  state.capabilities.add('member-inspection-workspace');
+  const pending = backend.inspectMemberNames(session, workspace);
+  assert.equal(frames.at(-1)[12], 0x6a);
+  const result = { status: 'workspace', workspace: { search: ['package:base'], globalenv: {} } };
+  backend.handleSessionControlEvent(state, { type: 'member-names-result', requestId: state.nextRequestId, result });
+  assert.deepEqual(await pending, result);
+  assert.throws(() => encodeMemberNamesRequestFrame(1, { ...workspace, root: 'obj' }));
+  assert.throws(() => encodeMemberNamesRequestFrame(1, { ...workspace, steps: [{ kind: 'field', name: 'x' }] }));
+  for (const code of [0x60, 0x69]) {
+    if (code === 0x69) state.capabilities.add('member-inspection-dollar-class');
+    const request = backend.inspectMemberNames(session, members);
+    assert.equal(frames.at(-1)[12], code, 'older runtimes retain ordinary member inspection');
+    const result = { status: 'available', names: ['size'] };
+    backend.handleSessionControlEvent(state, { type: 'member-names-result', requestId: state.nextRequestId, result });
+    assert.deepEqual(await request, result);
+  }
   for (const [query, target] of [[binding, 0x66], [callable, 0x68]]) {
     const request = backend.inspectMemberNames(session, query);
     assert.equal(frames.at(-1)[12], target);
@@ -214,7 +275,7 @@ test("native results distinguish silent empty from unavailable and unsafe access
   for (const name of ['', 'a::b', 'x\0', [0xff], 'a'.repeat(4097)]) {
     assert.match(owner(name).error, /invalid member inspection result/);
   }
-  assert.match(parseBackendFrames(frame(Buffer.from([16]))).error, /invalid member inspection result/);
+  assert.match(parseBackendFrames(frame(Buffer.from([20]))).error, /invalid member inspection result/);
   assert.throws(() => encodeMemberNamesRequestFrame(43, {
     root: 'api', steps: [], target: 'binding', packageOwner: true,
   }), /requires negotiated search-path lookup/);
@@ -248,12 +309,13 @@ test("native results distinguish silent empty from unavailable and unsafe access
   oversized[0] = 1;
   oversized.writeUInt32LE(1001, 1);
   assert.match(parseBackendFrames(frame(oversized)).error, /too many inspected members/);
-  for (const [kind, bracketKind] of [[7, "data.frame"], [8, "data.table"]]) {
+  for (const [kind, bracketKind] of [[7, "data.frame"], [8, "data.table"], [19, "data.frame"]]) {
     const decorated = Buffer.from(typed);
     decorated[0] = kind;
     assert.deepEqual(parseBackendFrames(frame(decorated)).events, [{
       type: "member-names-result", requestId: 42,
-      result: { status: "available", names: ["method", "value"], kinds: [1, 0], bracketKind },
+      result: { status: "available", names: ["method", "value"], kinds: [1, 0], bracketKind,
+        ...(kind === 19 ? { multipleColumns: true } : {}) },
     }]);
   }
   const labels = ["active-binding", "deferred-binding", "unsafe-dispatch",

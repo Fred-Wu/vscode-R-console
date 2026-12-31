@@ -29,17 +29,14 @@ import {
 } from "vscode-languageclient/node";
 import type {
   CompletionAnalysisMode, CompletionPickItem, CompletionProvider, CompletionResult,
-  GuardedBindingResolver, RuntimeFunctionArgumentsRequester,
+  GuardedBindingResolver, RuntimeFunctionArgumentsRequester, StaticCompletionAccess,
 } from "../completion";
-import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
+import type { MemberInspectionResult, RuntimeWorkspace } from "../../Runtime/backend/backendProtocol";
 import { VirtualRDocument } from "./virtualRDocument";
 import { getEnclosingCall } from "../completion/context/contextParser";
 import { createCompletionParams } from "../completion/sources/protocol";
-import { backtickRName } from "../completion/context/rText";
-import { parseRuntimeMemberQuery } from "../completion/context/runtimeMembers";
+import { parseRuntimeMemberQuery, snapshotBinding } from "../completion/context/runtimeMembers";
 import { PackageInventoryCoordinator, LibraryMonitoringNotices, type PackageInventoryChange } from "../packageInventory";
-import type { WorkspaceData } from "../../Runtime/VSCR/types";
-import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
 import { lifecycleOutputChannel } from "../completion/diagnostics/outputChannel";
 import { staticCompletionUnavailableReason } from "../completion/diagnostics/diagnostics";
 import { packageSourceBinding, provideNativeStaticCompletion, type NativeSourceBinding } from "../completion/static/nativeStaticProvider";
@@ -65,7 +62,7 @@ type ConsoleLspClientOptions = {
   env: NodeJS.ProcessEnv;
   cwd?: string;
   onPackagesChanged?: () => void;
-  getCachedWorkspaceData?: () => WorkspaceData | undefined;
+  getCachedWorkspaceData?: () => RuntimeWorkspace | undefined;
   getStaticAnalysisEnabled?: () => boolean;
   requestRuntimeFunctionArguments?: RuntimeFunctionArgumentsRequester;
 };
@@ -107,7 +104,6 @@ export class ConsoleLspClient implements CompletionProvider {
   private readonly outputChannel: vscode.OutputChannel;
   private readonly workingDirectory: string;
   private readonly inputDocument: VirtualRDocument;
-  private readonly packageDocument: VirtualRDocument;
 
   private client: ConsoleLanguageClient | undefined;
   private startPromise: Promise<void> | undefined;
@@ -128,6 +124,7 @@ export class ConsoleLspClient implements CompletionProvider {
     stateKey: string;
     staticAnalysis: boolean;
     startupPackages: string[];
+    documents: Map<string, vscode.TextDocument>;
     pending: Promise<void>;
   } | undefined;
   private readonly packageInventory: PackageInventoryCoordinator;
@@ -155,7 +152,6 @@ export class ConsoleLspClient implements CompletionProvider {
 
   constructor(private readonly options: ConsoleLspClientOptions) {
     this.inputDocument = new VirtualRDocument(options.consoleId);
-    this.packageDocument = new VirtualRDocument(`${options.consoleId}-packages`);
     this.outputChannel = new SilentOutputChannel("R Console");
     // Keep the LSP workspace isolated from project indexing.
     this.workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "r-console-lsp-"));
@@ -329,6 +325,7 @@ export class ConsoleLspClient implements CompletionProvider {
   getCallContext(doc: vscode.TextDocument, position: vscode.Position) {
     const projection = this.inputDocument.project(doc.getText(),
       this.options.getStaticAnalysisEnabled?.() === true, position);
+    if (projection.unresolvedPlaceholder) return;
     return getEnclosingCall(projection.document.getText(),
       projection.document.offsetAt(projection.toServerPosition(position)));
   }
@@ -341,7 +338,7 @@ export class ConsoleLspClient implements CompletionProvider {
     return provideNativeStaticCompletion(async binding => {
       if (!await ready || !request.bindings.isCurrent()) return undefined;
       return this.provideCompletionItems(request.document, request.position, request.triggerCharacter,
-        undefined, "static", binding, request.bindings);
+        undefined, "static", binding, request.bindings, request.runtimeSchema);
     }, request);
   }
 
@@ -352,7 +349,8 @@ export class ConsoleLspClient implements CompletionProvider {
     runtimeBracketKind?: "data.frame" | "data.table" | null,
     analysisMode?: CompletionAnalysisMode,
     sourceBinding?: NativeSourceBinding,
-    bindings?: GuardedBindingResolver
+    bindings?: GuardedBindingResolver,
+    runtimeSchema?: StaticCompletionAccess["runtimeSchema"]
   ): Promise<CompletionResult | undefined> {
     const signal = bindings?.signal;
     // A transport restart can retry this request only before live arguments
@@ -378,6 +376,7 @@ export class ConsoleLspClient implements CompletionProvider {
         const input = doc.getText();
         let projection = this.inputDocument.project(input, staticAnalysis, position,
           staticAnalysis ? sourceBinding : undefined);
+        if (projection.unresolvedPlaceholder) return { items: [] };
         await this.syncDocument(client, projection.document, signal);
         if (signal?.aborted) return undefined;
         const context: vscode.CompletionContext = triggerCharacter
@@ -392,6 +391,7 @@ export class ConsoleLspClient implements CompletionProvider {
         const parameters = (binding?: NativeSourceBinding) => createCompletionParams(client, projection.document,
           projection.toServerPosition(position), context, staticAnalysis, binding);
         let params = parameters(sourceBinding);
+        if (staticAnalysis && runtimeSchema) Object.assign(params, { rConsoleRuntimeSchema: runtimeSchema });
         const uri = projection.document.uri.toString();
         let documentVersion = projection.document.version;
         const sessionState = this.sessionState;
@@ -408,43 +408,28 @@ export class ConsoleLspClient implements CompletionProvider {
           // argument snapshot and any refusal for this request.
           params = { ...params, ...parameters(binding) };
         };
-        // Use the already-published workspace snapshot; completion must not
-        // query sess to resolve or inspect runtime objects.
         const globals = this.options.getCachedWorkspaceData?.()?.globalenv;
-        // A verified native result supplies the actual stored receiver class,
-        // even without a sess workspace snapshot (including nested receivers).
-        // Without it, only an existing cached top-level binding may contribute.
-        // The receiver grammar never evaluates calls, indices or assignments.
-        const bracketReceiver = !staticAnalysis && params.rConsoleSubscriptOperator === "[" &&
-          params.rConsoleDataObject ? parseRuntimeMemberQuery(params.rConsoleDataObject) : undefined;
-        if (bracketReceiver) {
+        // Live inspection covers the resolved receiver, including row filters.
+        // Only the snapshot fallback needs a plain binding. A null result vetoes it.
+        if (!staticAnalysis && params.rConsoleSubscriptOperator === "[" && params.rConsoleDataObject) {
           const primaryClass = runtimeBracketKind !== undefined ? runtimeBracketKind :
-            bracketReceiver.steps.length === 0 && globals &&
-              Object.hasOwn(globals, bracketReceiver.root)
-              ? workspaceStrings(globals[bracketReceiver.root].class)[0] : undefined;
+            snapshotBinding(globals, parseRuntimeMemberQuery(params.rConsoleDataObject))?.class?.[0];
           if (primaryClass === "data.table" || primaryClass === "data.frame") {
-            (params as typeof params & { rConsoleSubscriptClass?: "data.table" | "data.frame" })
-              .rConsoleSubscriptClass = primaryClass;
+            Object.assign(params, { rConsoleSubscriptClass: primaryClass });
           }
         }
         let cachedSignature: string | undefined;
-        if (params.rConsoleCall && globals && !params.rConsoleCall.includes("$") &&
-            !params.rConsoleCall.includes("@") && !params.rConsoleCall.includes("::")) {
-          const name = Object.hasOwn(globals, params.rConsoleCall)
-            ? params.rConsoleCall
-            : Object.keys(globals).find(key => backtickRName(key) === params.rConsoleCall);
-          const item = name === undefined ? undefined : globals[name];
-          if (item && ["closure", "builtin", "special"].includes(item.type) &&
-              typeof item.str === "string" && /^\s*function\s*\(/.test(item.str)) {
-            cachedSignature = item.str;
-            (params as typeof params & { rConsoleRuntimeSignature?: string }).rConsoleRuntimeSignature = cachedSignature;
-          }
+        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, "arguments") : undefined;
+        const item = snapshotBinding(globals, functionQuery);
+        if (item?.type && ["closure", "builtin", "special"].includes(item.type) &&
+            typeof item.str === "string" && /^\s*function\s*\(/.test(item.str)) {
+          cachedSignature = item.str;
+          Object.assign(params, { rConsoleRuntimeSignature: cachedSignature });
         }
         // Stored functions share one argument-name reader regardless of class.
         // Retain ordinary cached signatures (including literal default choices),
         // but never parse class-specific display text to recover a signature.
         // Source bindings take precedence and native snapshots stay request-local.
-        const functionQuery = params.rConsoleCall ? parseRuntimeMemberQuery(params.rConsoleCall, "arguments") : undefined;
         let functionInspection: MemberInspectionResult | undefined;
         let methodExport: NativeSourceBinding | undefined;
         if (functionQuery && (functionQuery.steps.length || !cachedSignature) &&
@@ -481,18 +466,33 @@ export class ConsoleLspClient implements CompletionProvider {
           }
         }
         if (!isCurrent()) return undefined;
-        const request = async () => {
+        const request = async (target = params) => {
           const cancellation = signal ? new CancellationTokenSource() : undefined;
           const cancel = () => cancellation?.cancel();
           signal?.addEventListener("abort", cancel, { once: true });
           try {
-            return await client.sendRequest(CompletionRequest.type, params, cancellation?.token);
+            return await client.sendRequest(CompletionRequest.type, target, cancellation?.token);
           } finally {
             signal?.removeEventListener("abort", cancel);
             cancellation?.dispose();
           }
         };
         let result = await request();
+        const prepared = this.preparedPackages;
+        if (runtimeSchema && prepared?.client === client && prepared.staticAnalysis && isCurrent() &&
+            (result as CompletionResult | null)?.rConsoleStaticUnavailableReason === "analysis-pending") {
+          // A verified accessor may belong to a loaded, unattached namespace.
+          // Index it by qualified name without changing the session search path.
+          const owner = this.packageDocument(prepared.documents, runtimeSchema.packageName);
+          await this.syncDocument(client, owner, signal);
+          if (!isCurrent() || this.preparedPackages !== prepared) return undefined;
+          // The native queue promotes a member request on this package's document
+          // and releases it when its metadata is ready. Only show the real input's reply.
+          await request(createCompletionParams(client, owner, owner.positionAt(owner.getText().length),
+            { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined }, true));
+          if (!isCurrent()) return undefined;
+          result = await request();
+        }
         if (signal?.aborted) return undefined;
         if (this.client !== client || revision !== this.packageRevision) continue;
         if (!isCurrent()) return undefined;
@@ -831,6 +831,15 @@ export class ConsoleLspClient implements CompletionProvider {
     }
   }
 
+  private packageDocument(documents: Map<string, vscode.TextDocument>, name: string): vscode.TextDocument {
+    const existing = documents.get(name);
+    if (existing) return existing;
+    const document = new VirtualRDocument(`${this.options.consoleId}-packages-${documents.size}`,
+      `${name}::\`.__r_console_metadata__\`$ready`) as unknown as vscode.TextDocument;
+    documents.set(name, document);
+    return document;
+  }
+
   private async prepareAttachedPackages(client: ConsoleLanguageClient, state: ConsoleLspSessionState): Promise<void> {
     if (this.disposed || this.client !== client || this.sessionState !== state) return;
     const stateKey = this.getSessionStateKey(state);
@@ -841,21 +850,21 @@ export class ConsoleLspClient implements CompletionProvider {
       await previous.pending;
       return;
     }
-    // Namespace references start languageserver's own asynchronous metadata
-    // tasks without attaching packages in its workers. The sentinel needs no
-    // matching export: this document requests metadata, never completions or
-    // evaluation. Keep it stable to reuse native tasks and disk caches.
+    // The server publishes one metadata result per document. Separate namespace
+    // references let each package finish independently. The member expression
+    // gives the native completion queue a position to wait on without evaluation.
     const packages = staticAnalysis
       ? [...new Set(state.attachedPackages)].filter(name =>
         !this.startupPackages.includes(name) && /^[A-Za-z][A-Za-z0-9.]*$/.test(name)).reverse()
       : [];
-    this.packageDocument.update(packages.map(name => `${name}::\`.__r_console_metadata__\``).join("\n"));
-    const prepared = { client, stateKey, staticAnalysis, startupPackages: this.startupPackages,
+    const documents = new Map<string, vscode.TextDocument>();
+    for (const name of packages) this.packageDocument(documents, name);
+    const prepared = { client, stateKey, staticAnalysis, startupPackages: this.startupPackages, documents,
       pending: Promise.resolve() };
     this.preparedPackages = prepared;
-    prepared.pending = (packages.length
-      ? this.syncDocument(client, this.packageDocument as unknown as vscode.TextDocument)
-      : this.closeCompletionDocuments(client, this.packageDocument.uri.toString()))
+    prepared.pending = (documents.size
+      ? Promise.all([...documents.values()].map(doc => this.syncDocument(client, doc))).then(() => {})
+      : this.closeCompletionDocuments(client, true))
       .catch(error => {
         if (this.preparedPackages === prepared) this.preparedPackages = undefined;
         throw error;
@@ -863,10 +872,10 @@ export class ConsoleLspClient implements CompletionProvider {
     await prepared.pending;
   }
 
-  private closeCompletionDocuments(client: ConsoleLanguageClient, uri?: string): Promise<void> {
+  private closeCompletionDocuments(client: ConsoleLanguageClient, packagesOnly = false): Promise<void> {
     const close = this.documentSyncPromise.then(async () => {
       for (const [key, { document }] of this.syncedDocuments) {
-        if (uri !== undefined && key !== uri) continue;
+        if (packagesOnly && key === this.inputDocument.uri.toString()) continue;
         if (this.client !== client) return;
         await client.sendNotification(DidCloseTextDocumentNotification.type,
           client.code2ProtocolConverter.asCloseTextDocumentParams(document));

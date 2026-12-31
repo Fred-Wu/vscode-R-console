@@ -3,14 +3,11 @@ import { TokenType, isAccessorNamePrefix } from "../../syntax/lexer";
 import { decodeQuotedCompletionPrefix, getCompletionSyntax, getQualifiedCompletionContext, type CompletionSyntax } from "./contextParser";
 import { parseRuntimeMemberQuery } from "./runtimeMembers";
 
-function isPipePlaceholder(name: string): boolean {
-  return name === "_" || name === ".";
-}
-
 /** An unfinished subscript on an unsupported receiver must not fall back
  * to unrelated global symbols. Valid bracket contexts return earlier.
  */
-function hasUnsupportedBracketReceiver(before: string, tokens: ReturnType<typeof getCompletionSyntax>["prefixTokens"]): boolean {
+function hasUnsupportedBracketReceiver(before: string, tokens: CompletionSyntax["prefixTokens"],
+  scope: CompletionSyntax["dataScope"]): boolean {
   if (!before.includes("[")) return false;
   const openings: { delimiter: string; position: number }[] = [];
   const matching: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
@@ -27,6 +24,9 @@ function hasUnsupportedBracketReceiver(before: string, tokens: ReturnType<typeof
   }
   const active = openings.at(-1);
   if (active?.delimiter !== "[") return false;
+  // Inside a compound [ expression the column scope owns the lookup.
+  // An element index in [[ still needs a stored receiver.
+  if (scope?.subscriptScope && !before.startsWith("[[", active.position)) return false;
   // Resolve only the receiver, excluding enclosing calls, assignments and
   // earlier statements. The synthetic accessor is parsed, never evaluated.
   const receiver = getQualifiedCompletionContext(before.slice(0, active.position) + "$");
@@ -50,7 +50,7 @@ export function getCompletionContext(
   const inLiteral = syntax.inLiteral;
   const identifierEnd = syntax.identifierEnd;
   const replacement = identifierEnd === undefined ? {} : { replaceEnd: identifierEnd - relativeOffset };
-  const dataObjectName = syntax.dataObject;
+  const dataScope = syntax.dataScope;
   // Completion starts are columns in the current line. A literal name begun
   // on an earlier line cannot be represented by that edit contract; suppress
   // it rather than letting the terminal clamp a negative column and corrupt
@@ -77,21 +77,23 @@ export function getCompletionContext(
         snapshotCursor,
       };
     }
-    const isPlaceholderMember = member.hasSubscript && operator === "$" &&
-      isPipePlaceholder(member.baseObject) && !!dataObjectName;
+    // R can parse a native pipe extraction even when its input is a call.
+    // Keep the member edit without treating the placeholder as a live name.
+    if (dataScope === null && member.baseObject !== "_") return outsideLine();
     return {
       kind: "member",
-      ...(member.hasSubscript && !parseRuntimeMemberQuery(member.objectName) ?
+      ...(member.hasSubscript && dataScope === undefined && !parseRuntimeMemberQuery(member.objectName) ?
         { rejectionReason: "executable-receiver" as const } : {}),
       autoTrigger: true,
       prefix,
       replaceStart,
       ...replacement,
       triggerCharacter: prefix.length === 0 ? operator : undefined,
-      objectName: isPlaceholderMember
-        ? dataObjectName + member.objectName.slice(member.baseObject.length) : member.objectName,
+      ...(dataScope === null ? { suppressAutomatic: true } :
+        { objectName: dataScope?.dataObjectName ?? member.objectName }),
       operator,
-      dataObjectName: isPlaceholderMember ? dataObjectName : undefined,
+      ...(dataScope !== undefined && member.baseObject === "_" ? { nativePipeExtraction: true } : {}),
+      ...dataScope,
       snapshotInput,
       snapshotCursor,
     };
@@ -117,13 +119,12 @@ export function getCompletionContext(
   }
 
   const bracket = syntax.bracket;
-  if (bracket && bracket.replaceStart >= relativeOffset) {
-    const isPlaceholderBracket = isPipePlaceholder(bracket.objectName) && !!dataObjectName;
-    const effectiveDataObject = isPlaceholderBracket ? dataObjectName : bracket.objectName;
+  if (bracket && bracket.replaceStart >= relativeOffset &&
+      (dataScope !== undefined || parseRuntimeMemberQuery(bracket.objectName))) {
+    if (dataScope === null) return outsideLine();
+    const effectiveDataObject = dataScope?.dataObjectName ?? bracket.objectName;
     return {
       kind: "bracket",
-      ...(bracket.objectName.includes("[") && !parseRuntimeMemberQuery(bracket.objectName) ?
-        { rejectionReason: "executable-receiver" as const } : {}),
       autoTrigger: true,
       prefix: bracket.prefix,
       replaceStart: bracket.replaceStart - relativeOffset,
@@ -135,7 +136,7 @@ export function getCompletionContext(
       bracketDimension: bracket.dimension,
       bracketDimensions: bracket.dimensions,
       bracketArgumentName: bracket.argumentName,
-      dataObjectName: effectiveDataObject,
+      ...(dataScope ?? { dataObjectName: effectiveDataObject }),
       operator: undefined,
       snapshotInput,
       snapshotCursor,
@@ -144,7 +145,7 @@ export function getCompletionContext(
 
   // If the bracket parser refused an executable receiver, do not reinterpret
   // its unfinished index as an unrelated global-symbol completion.
-  if (!inLiteral && hasUnsupportedBracketReceiver(textForDataContext, syntax.prefixTokens)) {
+  if (!inLiteral && hasUnsupportedBracketReceiver(textForDataContext, syntax.prefixTokens, dataScope)) {
     return {
       kind: "member",
       prefix: "",
@@ -178,7 +179,7 @@ export function getCompletionContext(
       functionOperator: call.operator,
       argumentTags: call.argumentTags,
       argumentValue: value,
-      dataObjectName,
+      ...dataScope,
       snapshotInput,
       snapshotCursor,
     };
@@ -187,13 +188,13 @@ export function getCompletionContext(
   const wordMatch = /([\p{L}\p{Nl}._][\p{L}\p{Nl}\p{Nd}._]*)$/u.exec(beforeCursor);
 
   if (!wordMatch) {
-    if (dataObjectName || inLiteral) {
+    if (dataScope || inLiteral) {
       return {
         kind: "default",
         suppressAutomatic: inLiteral,
         prefix: "",
         replaceStart: beforeCursor.length,
-        dataObjectName,
+        ...dataScope,
         snapshotInput,
         snapshotCursor,
       };
@@ -208,7 +209,7 @@ export function getCompletionContext(
     prefix,
     replaceStart: beforeCursor.length - prefix.length,
     ...replacement,
-    dataObjectName,
+    ...dataScope,
     snapshotInput,
     snapshotCursor,
   };
@@ -231,6 +232,13 @@ export function getStaticFallbackContext(
   const before = fullTextBeforeCursor ?? inputBuffer.slice(0, cursorPosition);
   syntax ??= getCompletionSyntax(before + textAfterCursor, before.length);
   runtime ??= getCompletionContext(inputBuffer, cursorPosition, fullTextBeforeCursor, textAfterCursor, syntax);
+  if (runtime?.nativePipeExtraction && runtime.suppressAutomatic) {
+    return { ...runtime, suppressAutomatic: false, staticFallback: true };
+  }
+  if (runtime?.columnSlice?.rowSelection) {
+    return { ...runtime, objectName: runtime.columnSlice.rowSelection,
+      dataObjectName: undefined, columnSlice: undefined, staticFallback: true };
+  }
   // Quoted indices on executable receivers may look like ordinary string
   // literals to the strict runtime parser, which must still reject inspection.
   const quotedIndex = runtime?.suppressAutomatic && before.includes("[");

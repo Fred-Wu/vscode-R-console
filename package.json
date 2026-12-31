@@ -169,7 +169,7 @@
         "r.console.completion.staticAnalysis": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Enable editor-style static completion from unsubmitted console input, including source-defined functions and members. Disabled by default: completions use the live R session and installed package metadata. Recent Input text suggestions remain available in both modes."
+          "markdownDescription": "Suggest functions and object members based on code you're typing in the console. For object members, use the current R object when R can inspect it safely; use the console code when that object does not exist yet or cannot be inspected safely. Disabled by default. Recent Input text suggestions remain available in both modes."
         },
         "r.console.completionUI": {
           "type": "string",
@@ -249,8 +249,8 @@
     "package": "npm run vscode:prepublish && npm run package:vsix"
   },
   "overrides": {
-    "glob": "^14.0.7",
-    "minimatch@>=7": "^11.0.10",
+    "glob": "^15.0.20",
+    "minimatch@>=7": "^11.0.31",
     "serialize-javascript": "^7.1.3",
     "diff": "^8.0.3",
     "uuid": "^11.1.1"

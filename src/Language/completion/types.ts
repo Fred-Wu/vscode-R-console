@@ -1,7 +1,6 @@
 import type * as vscode from "vscode";
 import type { CallCompletionContext } from "./context/contextParser";
-import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
-import type { WorkspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
+import type { DollarClass, MemberInspectionResult, MemberInspectionTarget } from "../../Runtime/backend/backendProtocol";
 import type { CompletionSuppressionReason, StaticCompletionUnavailableReason } from "./diagnostics/diagnostics";
 export type CompletionContext = {
   kind: "member" | "package" | "bracket" | "argument" | "default" | "static";
@@ -19,6 +18,7 @@ export type CompletionContext = {
   bracketArgumentName?: string;
   argumentValue?: CallCompletionContext["argumentValue"];
   pipe?: boolean;
+  nativePipeExtraction?: boolean;
   autoTrigger?: boolean;
   suppressAutomatic?: boolean;
   rejectionReason?: "executable-receiver";
@@ -29,6 +29,13 @@ export type CompletionContext = {
   // Source tags from the lexer, available only at an argument-name position.
   argumentTags?: CallCompletionContext["argumentTags"];
   dataObjectName?: string;
+  // A column path can be synthesized from an explicit j only on a data
+  // frame. A single data.table index can instead be a row filter.
+  columnSlice?: { path?: string; explicit: boolean; drop?: "input" | "projected"; rowSelection?: string };
+  // Names verified while resolving a row selection. No selected values
+  // or callable metadata are available without executing the filter.
+  selectedColumns?: Extract<MemberInspectionResult, { status: "available" }>;
+  subscriptScope?: boolean;
   snapshotInput: string;
   snapshotCursor: number;
 };
@@ -129,6 +136,7 @@ export interface GuardedBindingResolver {
 
 export type StaticCompletionAccess = {
   bindings: GuardedBindingResolver;
+  runtimeSchema?: DollarClass & { root: string; expression: string; kind: "member" | "chain" | "argument"; storedNames: string[] };
   runtimePackage?: { expression: string; packageName: string };
   runtimeRefusal?: { expression: string; reason: CompletionSuppressionReason };
 };
@@ -170,22 +178,7 @@ export type RuntimeFunctionArgumentsRequester = (expression: string) =>
 
 export type RuntimeMemberCompletionRequester = (
   expression: string,
-  operator: "$" | "@" | "[" | "[["
+  operator: Exclude<MemberInspectionTarget, RuntimeFunctionSourceTarget | "arguments">
 ) => Promise<
   MemberInspectionResult | undefined
 > | undefined;
-
-export type GlobalEnvItem = {
-  class?: WorkspaceStrings;
-  type?: string;
-  length?: number;
-  str?: string;
-  size?: number;
-  dim?: number[];
-  names?: WorkspaceStrings;
-  slots?: WorkspaceStrings;
-};
-
-export type WorkspaceData = {
-  globalenv?: Record<string, GlobalEnvItem>;
-};

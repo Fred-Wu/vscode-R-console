@@ -177,7 +177,8 @@ test("member context reads complete chains and balanced subscripts from tokens",
     ["obj$ # comment\n", "obj", "obj", "$", "", false],
   ]) {
     assert.deepEqual(parser.getQualifiedCompletionContext(input), {
-      objectName, baseObject, operator, prefix, hasSubscript, replaceStart: input.length - prefix.length,
+      objectName, baseObject, basePosition: input.indexOf(baseObject), operator, prefix, hasSubscript,
+      replaceStart: input.length - prefix.length,
     }, input);
   }
 });

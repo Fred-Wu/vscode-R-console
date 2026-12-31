@@ -289,6 +289,23 @@ test("explicit completion mode uses the existing virtual document and controls s
     "fallback reuses the existing document instead of creating another");
 });
 
+test("filtered bracket requests use only a verified live class", async t => {
+  const { client, instances } = createClient(t, {
+    getCachedWorkspaceData: () => ({ globalenv: { DT: { type: "list", class: ["data.table", "data.frame"] } } }),
+  });
+  const subscriptClass = async (text, kind, mode = "runtime") => {
+    assert.ok(await client.provideCompletionItems({ getText: () => text }, new Position(0, text.length), undefined, kind, mode));
+    const request = instances[0].requests.at(-1);
+    assert.equal(request.method, "completion");
+    return request.params.rConsoleSubscriptClass;
+  };
+  assert.equal(await subscriptClass("DT[, key"), "data.table");
+  assert.equal(await subscriptClass("DT[, key", null), undefined);
+  assert.equal(await subscriptClass("DT[1:2][, key"), undefined);
+  assert.equal(await subscriptClass("DT[1:2][, key", "data.table"), "data.table");
+  assert.equal(await subscriptClass("DT[1:2][[", "data.table"), undefined);
+  assert.equal(await subscriptClass("DT[1:2][, key", "data.table", "static"), undefined);
+});
 
 test("guarded source overlay preserves console replacement offsets and uses one virtual document", async t => {
   const { client, instances } = createClient(t, { staticAnalysis: true,
@@ -335,19 +352,41 @@ test("attached packages prepare native metadata once, track detach and survive s
   const { client, instances } = createClient(t, { staticAnalysis: true,
     packageChanges: server => server === instances[0] ? ['stats'] : [] });
   await client.syncSessionState({ attachedPackages: ['polars', 'stats', 'polars', 'bad\";stop(1)'] });
-  assert.deepEqual(instances[0].documents, ['stats::`.__r_console_metadata__`\npolars::`.__r_console_metadata__`']);
+  assert.deepEqual(instances[0].documents, ['stats::`.__r_console_metadata__`$ready', 'polars::`.__r_console_metadata__`$ready']);
   assert.equal(instances[0].requests.some(item => item.method === 'completion'), false,
     'preparation only opens source for native background analysis');
   await client.syncSessionState({ attachedPackages: ['polars', 'stats', 'polars', 'bad\";stop(1)'] });
-  assert.equal(instances[0].documents.length, 1, 'unchanged snapshots do not repeat preparation');
+  assert.equal(instances[0].documents.length, 2, 'unchanged snapshots do not repeat preparation');
   await client.syncSessionState({ attachedPackages: ['stats'] });
-  assert.equal(instances[0].closed, 1, 'remove old declarations before changing the search path');
-  assert.equal(instances[0].documents.at(-1), 'stats::`.__r_console_metadata__`');
+  assert.equal(instances[0].closed, 2, 'remove old declarations before changing the search path');
+  assert.equal(instances[0].documents.at(-1), 'stats::`.__r_console_metadata__`$ready');
   await client.refreshPackages(change());
-  assert.ok(instances[1].documents.includes('stats::`.__r_console_metadata__`'), 'replacement restores the current packages');
+  assert.ok(instances[1].documents.includes('stats::`.__r_console_metadata__`$ready'), 'replacement restores the current packages');
   assert.ok(!instances[1].documents.some(text => text.includes('polars')), 'detached packages stay detached');
   await client.syncSessionState({ attachedPackages: [] });
-  assert.equal(client.packageDocument.getText(), '', 'detach clears package source');
+  assert.equal(client.syncedDocuments.size, 0, 'detach clears package source');
+});
+
+test("pending live methods resume on their own package index and discard stale requests", async t => {
+  for (const invalidated of [false, true]) {
+    const calls = [];
+    const { client } = createClient(t, { staticAnalysis: true, completion: async (_server, params) => {
+      calls.push(params.text);
+      if (calls.length === 1) return { items: [], rConsoleStaticUnavailableReason: 'analysis-pending' };
+      if (params.text.startsWith('owner::')) {
+        if (invalidated) client.invalidateRuntimeCompletion();
+        return { items: [{ label: 'ignored' }] };
+      }
+      return { items: [{ label: 'search' }], rConsoleMemberResolved: true };
+    } });
+    await client.syncSessionState({ attachedPackages: ['owner', 'other'] });
+    const result = await client.provideCompletionItems({ getText: () => 'obj$' }, new Position(0, 4),
+      '$', undefined, 'static', undefined, undefined, { packageName: 'owner', kind: 'member' });
+    const expected = ['obj$', 'owner::`.__r_console_metadata__`$ready'];
+    if (!invalidated) expected.push('obj$');
+    assert.deepEqual(calls, expected);
+    assert.deepEqual(result?.items.map(item => item.label), invalidated ? undefined : ['search']);
+  }
 });
 
 test("package preparation is opt-in and can start after static analysis is enabled", async t => {
@@ -357,7 +396,7 @@ test("package preparation is opt-in and can start after static analysis is enabl
   assert.deepEqual(instances[0].documents, []);
   client.options.getStaticAnalysisEnabled = () => true;
   await client.syncSessionState(state);
-  assert.deepEqual(instances[0].documents, ['polars::`.__r_console_metadata__`']);
+  assert.deepEqual(instances[0].documents, ['polars::`.__r_console_metadata__`$ready']);
   client.options.getStaticAnalysisEnabled = () => false;
   await client.syncSessionState(state);
   assert.equal(instances[0].closed, 1);
@@ -369,7 +408,7 @@ test("background preparation reuses the native startup package metadata", async 
     reply: () => ({ libraryPaths: [], startupPackages: ['base', 'stats'] }),
   });
   await client.syncSessionState({ attachedPackages: ['polars', 'stats', 'base'] });
-  assert.deepEqual(instances[0].documents, ['polars::`.__r_console_metadata__`'],
+  assert.deepEqual(instances[0].documents, ['polars::`.__r_console_metadata__`$ready'],
     'do not build full namespace indexes for packages already covered by native startup');
 });
 
@@ -642,7 +681,7 @@ test("failed package-document preparation is retryable on the same client and st
   const state = { attachedPackages: ['polars'] };
   await assert.rejects(client.syncSessionState(state), /temporary document failure/);
   await client.syncSessionState(state);
-  assert.deepEqual(instance.documents, ['polars::`.__r_console_metadata__`']);
+  assert.deepEqual(instance.documents, ['polars::`.__r_console_metadata__`$ready']);
   await Promise.all([client.syncSessionState(state), client.syncSessionState({ ...state })]);
   assert.equal(instance.documents.length, 1);
 });
@@ -669,15 +708,16 @@ test("cached workspace functions use one LSP request without sess inspection", a
   const { client, instances } = createClient(t, {
     getCachedWorkspaceData: () => ({ globalenv: {
       f: { type: "closure", str: "function(first, second = 2)" },
+      "`f`": { type: "closure", str: "function(wrong)" },
     } }),
     completion: (_client, params) => ({ items: [], seenSignature: params.rConsoleRuntimeSignature }),
   });
-  for (const text of ["f(", "`f`("]) {
+  for (const text of ["f(", "`f`(", "`\\x66`("]) {
     const result = await client.provideCompletionItems({ getText: () => text },
       new Position(0, text.length));
     assert.equal(result.seenSignature, "function(first, second = 2)", text);
   }
-  assert.equal(instances[0].requests.filter(request => request.method === "completion").length, 2);
+  assert.equal(instances[0].requests.filter(request => request.method === "completion").length, 3);
 });
 
 test("first session snapshot keeps the running server", async (t) => {
@@ -842,7 +882,7 @@ test("a superseded session update applies the latest attached packages", async (
   await Promise.all([first, latest]);
   assert.equal(instances.length, 1);
   assert.equal(requests, 2, "check the latest state before deciding to restart");
-  assert.deepEqual(instances[0].documents, ['utils::`.__r_console_metadata__`'],
+  assert.deepEqual(instances[0].documents, ['utils::`.__r_console_metadata__`$ready'],
     'an obsolete session reply must not start metadata preparation for detached packages');
 });
 

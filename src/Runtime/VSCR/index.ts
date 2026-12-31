@@ -40,5 +40,4 @@ export function disposeVscodeRIntegrationForRuntimeSession(sessionId: string): v
 export type { VscodeRSessionIntegration } from "./integration";
 export type {
   VscodeRIntegrationOptions,
-  WorkspaceData,
 } from "./types";

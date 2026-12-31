@@ -135,7 +135,6 @@ function integrationFixture(t, info, overrides = {}, mocks = {}) {
   }, {}, ['proxiesByRuntimeSession', 'preparationsByRuntimeSession']);
   const host = {
     extensionPath: path.resolve(__dirname, "../.."),
-    onSessionDataChanged: () => {},
     mode: "ready", promptReady: true, promptKind: "main", activeSubmission: null,
     submissionPending: false, inputState: { text: "" },
     clearPromptRenderTimer: () => {}, clearInputRender: () => {},
@@ -273,7 +272,7 @@ test("sess proxy publishes its endpoint only after permissions succeed", { skip:
   await waitFor(() => premature.socket.destroyed);
   const r = await connectR(t, endpoint);
   send(r.socket, attach);
-  await waitFor(() => proxy.getWorkspaceData());
+  await waitFor(() => proxy.getSessionId());
   assert.equal(proxy.getSessionId(), attach.params.session_id);
 });
 
@@ -579,8 +578,6 @@ test("focus before attach activates the stable identity and a detached UI reuses
     terminal: activeTerminal, connectionId: "conn-stable-r-session", select: true,
   }]);
   assert.deepEqual(server.messages[0], attach);
-  await waitFor(() => integration.getCachedWorkspaceData() !== undefined);
-  assert.deepEqual(integration.getCachedWorkspaceData(), workspace);
   integration.disposeUi();
   const restored = fixture.create();
   restored.attachRuntime();
@@ -667,7 +664,7 @@ test("restored runtime rebinds its terminal after sess reconnect", { timeout: 10
   }]);
 });
 
-test("activation rejected before upstream attach completes retries on workspace data", { timeout: 10000 }, async (t) => {
+test("activation rejected before upstream attach completes retries on the connection event", { timeout: 10000 }, async (t) => {
   const server = await upstream(t);
   const activations = [];
   const fixture = integrationFixture(t, { protocolVersion: 1, endpoint: server.endpoint, plotBackend: "standard" }, {
@@ -679,9 +676,11 @@ test("activation rejected before upstream attach completes retries on workspace 
   integration.setActive(true, { name: "R Console focused" });
   const r = await connectR(t, integration.connection.pipePath, false);
   send(r.socket, attach);
-  await waitFor(() => activations.length === 1 && r.messages.some((message) => message.method === "workspace"));
-  const workspaceRequest = r.messages.find((message) => message.method === "workspace");
-  send(r.socket, { jsonrpc: "2.0", id: workspaceRequest.id, result: workspace });
+  await waitFor(() => activations.length === 1);
+  fixture.emitConnection({ kind: "connected", session: {
+    sessionId: attach.params.session_id, attachmentId: fixture.preparations.at(-1).attachmentId,
+    connectionId: "conn-" + attach.params.session_id,
+  } });
   await waitFor(() => activations.length === 2);
   assert.deepEqual(activations, [attach.params.session_id, attach.params.session_id]);
   assert.deepEqual(fixture.commands, []);
@@ -1015,7 +1014,7 @@ for (const timing of ['return while R runs', 'prompt before return', 'waiting fo
   });
 }
 
-test("proxy forwards protocol 2 attach metadata and caches workspace without inspecting members", { timeout: 10000 }, async (t) => {
+test("proxy forwards protocol 2 attach and vscode-R workspace traffic without initiating requests", { timeout: 10000 }, async (t) => {
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
   const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: server.endpoint });
@@ -1026,20 +1025,22 @@ test("proxy forwards protocol 2 attach metadata and caches workspace without ins
   send(r.socket, attachV2);
   await waitFor(() =>
     proxy.getSessionId() === attachV2.params.session_id &&
-    server.messages.some((message) => message.method === "attach") &&
-    proxy.getWorkspaceData()
+    server.messages.some((message) => message.method === "attach")
   );
 
   assert.deepEqual(
     server.messages.find((message) => message.method === "attach"),
     attachV2
   );
-  assert.deepEqual(proxy.getWorkspaceData(), workspace);
-
-  assert.ok(!r.messages.some(message =>
-    message.method === "hover" || message.method === "workspace_children"),
-    "completion must not initiate live sess inspection");
-
+  const notification = { jsonrpc: "2.0", method: "workspace_updated", params: {} };
+  send(r.socket, notification);
+  await waitFor(() => server.messages.length === 2);
+  assert.deepEqual(server.messages[1], notification);
+  const upstreamRequest = { jsonrpc: "2.0", id: 7, method: "workspace", params: {} };
+  send(server.sockets[0], upstreamRequest);
+  await waitFor(() => server.messages.some(message => message.id === 7));
+  assert.deepEqual(r.messages, [upstreamRequest]);
+  assert.deepEqual(server.messages[2], { jsonrpc: "2.0", id: 7, result: workspace });
 });
 
 test("proxy replacement survives old socket close, forwards Unicode, and propagates upstream disconnect", { timeout: 10000 }, async (t) => {
@@ -1053,19 +1054,16 @@ test("proxy replacement survives old socket close, forwards Unicode, and propaga
   await waitFor(() => proxy.getSessionId() && server.sockets.length === 1);
   const oldSocket = proxy.rSocket;
   const oldUpstream = proxy.upstreamSocket;
-  const pending = proxy.requestWorkspace();
-  await waitFor(() => first.messages.some((message) => message.method === "workspace"));
   const second = await connectR(t, endpoint);
   const replacement = { ...attach, params: { ...attach.params, session_id: "replacement" } };
   send(second.socket, replacement);
   await waitFor(() => server.sockets.length === 2);
-  await pending;
   assert.equal(proxy.getSessionId(), "replacement");
   oldSocket.emit("close");
   oldSocket.emit("drain");
   oldUpstream.emit("drain");
   assert.equal(proxy.isConnected(), true);
-  await waitFor(() => proxy.getSessionId() === "replacement" && proxy.getWorkspaceData());
+  await waitFor(() => proxy.getSessionId() === "replacement");
   const unicode = { jsonrpc: "2.0", method: "help", params: { text: "café 😀" } };
   const bytes = Buffer.from(`${JSON.stringify(unicode)}\n`);
   const split = bytes.indexOf(Buffer.from("😀")) + 1;
@@ -1083,35 +1081,7 @@ test("proxy replacement survives old socket close, forwards Unicode, and propaga
   await waitFor(() => second.socket.destroyed);
   assert.equal(proxy.isConnected(), false);
   assert.equal(proxy.getSessionId(), undefined);
-  assert.equal(proxy.getWorkspaceData(), undefined);
 });
-
-test("sess workspace refresh does not issue library-path completion requests", async () => {
-  const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
-  const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: "/not-connected" });
-  const methods = [];
-  const workspace = { search: [], loaded_namespaces: [], globalenv: {} };
-  proxy.request = async (method) => { methods.push(method); return workspace; };
-  assert.deepEqual(await proxy.requestWorkspace(), workspace);
-  assert.deepEqual(proxy.getWorkspaceData(), workspace);
-  assert.deepEqual(methods, ["workspace"]);
-  proxy.dispose();
-});
-
-test("late workspace responses cannot restore a disconnected session", async () => {
-  const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
-  const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: "/not-connected" });
-  const socket = { destroyed: false, destroy() { this.destroyed = true; } };
-  proxy.rSocket = socket;
-  let completeWorkspace;
-  proxy.request = async () => new Promise((resolve) => { completeWorkspace = resolve; });
-  const pending = proxy.requestWorkspace();
-  proxy.dispose();
-  completeWorkspace({ search: [".GlobalEnv"], loaded_namespaces: [], globalenv: {} });
-  await pending;
-  assert.equal(proxy.getWorkspaceData(), undefined);
-});
-
 
 test("sess proxy accepts multiple bounded JSON-RPC messages in one chunk", () => {
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
@@ -1145,7 +1115,7 @@ for (const direction of ["R to vscode-R", "vscode-R to R"]) {
     t.after(() => proxy.dispose());
     const r = await connectR(t, await proxy.start());
     send(r.socket, attach);
-    await waitFor(() => proxy.getWorkspaceData() && server.messages.length);
+    await waitFor(() => proxy.getSessionId() && server.messages.length);
     const fromR = direction === "R to vscode-R";
     const sender = fromR ? r.socket : server.sockets[0];
     const receiver = fromR ? server.sockets[0] : r.socket;
@@ -1216,32 +1186,6 @@ test("sess proxy retains the rest of a batch when a write applies backpressure",
   assert.equal(target.destroyed, false);
 });
 
-test("local sess requests respect backpressure without disconnecting R", async () => {
-  const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
-  const proxy = new SessProxy({ runtimeHostPath, upstreamPipePath: "unused" });
-  let writes = 0;
-  const socket = {
-    destroyed: false, writableNeedDrain: true,
-    write(data) {
-      writes++;
-      const { id } = JSON.parse(data);
-      setImmediate(() => proxy.handleRLine(JSON.stringify({ id, result: { search: [], loaded_namespaces: [], globalenv: {} } })));
-      return true;
-    },
-    destroy() { this.destroyed = true; },
-  };
-  proxy.rSocket = socket;
-  assert.equal(await proxy.requestWorkspace(), undefined);
-  assert.equal(writes, 0);
-  assert.equal(proxy.pendingRequests.size, 0);
-  assert.equal(socket.destroyed, false);
-  socket.writableNeedDrain = false;
-  const result = await proxy.requestWorkspace();
-  assert.deepEqual(result, { search: [], loaded_namespaces: [], globalenv: {} });
-  assert.equal(writes, 1);
-  proxy.dispose();
-});
-
 test("a silent sess connection cannot evict the active R session or receive its requests", async (t) => {
   const server = await upstream(t);
   const { SessProxy } = loadSource("src/Runtime/VSCR/sess/sessProxy.ts");
@@ -1250,13 +1194,16 @@ test("a silent sess connection cannot evict the active R session or receive its 
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
   send(r.socket, attach);
-  await waitFor(() => proxy.getWorkspaceData());
+  await waitFor(() => proxy.getSessionId());
   const original = proxy.rSocket;
   const silent = await connectR(t, endpoint);
   await delay(100);
   assert.equal(proxy.rSocket, original);
   assert.equal(server.sockets.length, 1);
-  assert.deepEqual(await proxy.requestWorkspace(), workspace);
+  const probe = { jsonrpc: "2.0", id: 34, method: "workspace", params: {} };
+  send(server.sockets[0], probe);
+  await waitFor(() => server.messages.some(message => message.id === 34));
+  assert.deepEqual(r.messages.at(-1), probe);
   assert.deepEqual(silent.messages, []);
 });
 
@@ -1268,7 +1215,7 @@ test("sess admission bounds pending clients and expires trickled attachment atte
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
   send(r.socket, attach);
-  await waitFor(() => proxy.getWorkspaceData());
+  await waitFor(() => proxy.getSessionId());
   const candidates = [];
   for (let index = 0; index < 8; index++) candidates.push(await connectR(t, endpoint));
   const socketErrors = [];
@@ -1300,7 +1247,10 @@ test("sess admission bounds pending clients and expires trickled attachment atte
   assert.equal(proxy.pendingRSockets.size, 0);
   assert.equal(server.sockets.length, 1);
   assert.equal(proxy.getSessionId(), attach.params.session_id);
-  assert.deepEqual(await proxy.requestWorkspace(), workspace);
+  const probe = { jsonrpc: "2.0", id: 34, method: "workspace", params: {} };
+  send(server.sockets[0], probe);
+  await waitFor(() => server.messages.some(message => message.id === 34));
+  assert.deepEqual(r.messages.at(-1), probe);
 });
 
 test("sess admission rejects malformed and oversized first messages without replacing R", async (t) => {
@@ -1311,7 +1261,7 @@ test("sess admission rejects malformed and oversized first messages without repl
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
   send(r.socket, attach);
-  await waitFor(() => proxy.getWorkspaceData());
+  await waitFor(() => proxy.getSessionId());
   for (const input of ["not JSON\n", '{"method":"workspace_updated"}\n',
     '{"method":"attach","params":null}\n', "x".repeat(16 * 1024 * 1024 + 1)]) {
     const candidate = await connectR(t, endpoint);
@@ -1375,7 +1325,7 @@ test("Windows read-only named-pipe client cannot evict R or read session request
   const endpoint = await proxy.start();
   const r = await connectR(t, endpoint);
   send(r.socket, attach);
-  await waitFor(() => proxy.getWorkspaceData());
+  await waitFor(() => proxy.getSessionId());
   const original = proxy.rSocket;
   // Use a real read-only Windows handle; Node's net clients request duplex access.
   // The helper bounds PowerShell startup separately; the admission deadline
@@ -1395,7 +1345,10 @@ test("Windows read-only named-pipe client cannot evict R or read session request
   assert.equal(result.stdout.trim(), "-1", "the read-only client must receive EOF without session bytes");
   assert.equal(proxy.rSocket, original);
   assert.equal(proxy.getSessionId(), attach.params.session_id);
-  assert.deepEqual(await proxy.requestWorkspace(), workspace);
+  const probe = { jsonrpc: "2.0", id: 34, method: "workspace", params: {} };
+  send(server.sockets[0], probe);
+  await waitFor(() => server.messages.some(message => message.id === 34));
+  assert.deepEqual(r.messages.at(-1), probe);
 });
 
 test("Windows sess pipe grants access only to its local owner across instances", {
@@ -1428,7 +1381,7 @@ test("Windows sess pipe grants access only to its local owner across instances",
   assert.equal(server.sockets.length, 0, "permission inspection must not attach a session");
   const r = await connectR(t, endpoint);
   send(r.socket, attach);
-  await waitFor(() => proxy.getWorkspaceData());
+  await waitFor(() => proxy.getSessionId());
   assert.equal(proxy.getSessionId(), attach.params.session_id);
 });
 
@@ -1756,7 +1709,7 @@ for (const deferred of ['busy', 'typed input', 'typed input with refocus', 'busy
     '../../sessions/sessionFailure': native,
     './sessProxy': { SessProxy: class {
       async start() { await secure(); return 'private-pipe'; }
-      dispose() {} setWorkspaceDataListener() {} setConnectionListener() {} getSessionId() {} isConnected() { return false; }
+      dispose() {} setConnectionListener() {} getSessionId() {} isConnected() { return false; }
     } },
   });
   fixture.host.rProcess = { sessionId: randomUUID() };

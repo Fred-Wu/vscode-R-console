@@ -59,6 +59,20 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     ['base::with(df, │)', 'df'],
     ['with(`a b`, │)', '`a b`'],
     ['obj$data |> subset(│)', 'obj$data'],
+    ['box |> _$inner |> with(│)', 'box$inner'],
+    ['box %>% .$inner %>% subset(│)', 'box$inner'],
+    ['box |> _[["inner"]] |> _$tbl |> dplyr::filter(│)', 'box[["inner"]]$tbl'],
+    ['box %>% .[["inner"]] %>% .$tbl %>% with(│)', 'box[["inner"]]$tbl'],
+    ['box |> _$inner |> subset(ok) |> transform(│)', 'box$inner'],
+    ['box %>% { .$inner |> _$tbl |> with(│) }', 'box$inner$tbl'],
+    ['box |> # select the frame\n  _$inner |>\n  with(│)', 'box$inner'],
+    ['box %>% .$make() %>% with(│)', undefined],
+    ['box |> make() |> _$inner |> with(│)', undefined],
+    ['box |> _[[choose()]] |> with(│)', undefined],
+    ['left %||% obj$data |> subset(│)', undefined],
+    ['left %custom% obj$data %>% { with(., │) }', undefined],
+    ['x <- obj$data |> subset(│)', 'obj$data'],
+    ['left + obj$data %>% subset(│)', 'obj$data'],
     ['obj$data[x + │]', 'obj$data'],
     ['df[rows, ] |> subset(│)', 'df'],
     ['with(outer_df, factory() |> subset(│))', undefined],
@@ -70,6 +84,16 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     ['old_df |> fun(subset(new_df, │))', 'new_df'],
     ['old_df |> subset(new_df |> subset(│))', 'new_df'],
     ['df |> print(│)', undefined], ['df %>% mean(│)', undefined],
+    ['df %>% { print(│) }', undefined], ['df %>% { │ }', undefined],
+    ['DT %>% .[, sum(amou│)]', 'DT'],
+    ['DT %>% { .[, sum(amou│)] }', 'DT'],
+    ['DT %>% { with(., sum(amou│)) }', 'DT'],
+    ['DT %>% { . |> with(sum(amou│)) }', 'DT'],
+    ['box %>% { .$tbl[, sum(amou│)] }', 'box$tbl'],
+    ['box %>% { with(.[["tbl"]], amou│) }', 'box[["tbl"]]'],
+    ['DT %>% { with(other, amou│) }', 'other'],
+    ['DT %>% tail(1) %>% { .[, sum(amou│)] }', undefined],
+    ['DT %>% { .[, sum(amou)] } + .[, sum(amou│)]', '.'],
     ['df |> stats::filter(│)', undefined], ['df |> obj$filter(│)', undefined],
     ['stats::filter(df, │)', undefined], ['obj$filter(df, │)', undefined],
     ['dplyr::filter(df, │)', 'df'], ['df |> dplyr::filter(│)', 'df'],
@@ -78,6 +102,11 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     ['with(data = df, │)', 'df'], ['subset(x = df, │)', 'df'],
     ['transform(`_data` = df, │)', 'df'], ['dplyr::filter(.data = df, │)', 'df'],
     ['with(obj$data, │)', 'obj$data'], ['with(data = obj$data, │)', 'obj$data'],
+    ['with(obj[["data"]], │)', 'obj[["data"]]'], ['obj[[1]] |> subset(│)', 'obj[[1]]'],
+    ['with(obj$data[rows, ], │)', 'obj$data'], ['obj[[key]][rows, ][1:2] |> subset(│)', 'obj[[key]]'],
+    ['with(obj[[i + 1]], │)', undefined], ['obj[[factory()]] |> subset(│)', undefined],
+    ['with(obj[[1]]$data[rows[i], ], │)', 'obj[[1]]$data'],
+    ['with(DT[amount > 1], │)', 'DT'], ['DT[1:2] |> subset(│)', 'DT'],
     ['with(expr = df, │)', undefined],
     ['with(factory(), │)', undefined],
     ['with(a + a, │)', undefined], ['with(data = factory(), df, │)', undefined],
@@ -90,6 +119,214 @@ test("data completion follows active lexical scopes and the current pipe", () =>
     const context = completion.getCompletionContext(lines[row], before.split('\n').at(-1).length,
       before, text.slice(before.length));
     assert.equal(context?.dataObjectName, expected, marked);
+  }
+});
+
+test("pipe placeholders use the stored receiver's indexing semantics before inspecting the suffix", async () => {
+  const globalenv = {
+    df: { type: 'list', class: ['data.frame'] },
+    DT: { type: 'list', class: ['data.table', 'data.frame'] },
+  };
+  for (const [marked, expected, labels = expected.length ? ['alpha'] : []] of [
+    ['df[1] |> _[[│]]', [['df[1]', '[[']]],
+    ['DT[1] |> _[[│]]', [['DT[1]', '[[']]],
+    ['DT[amount > 1] %>% .[, │]', [['DT', '[']]],
+    ['box$tbl[1] |> _[[│]]', [['box$tbl[1]', '[[']]],
+    ['DT[2] |> _$al│', [['DT[2]', '$']]],
+    ['DT[2] %>% .$al│', [['DT[2]', '$']]],
+    ['DT[2] %>% { .$al│ }', [['DT[2]', '$']]],
+    ['df %>% { .[["al│"]] }', [['df', '[[']]],
+    ['df %>% { `.`[["al│"]] }', [['df', '[[']]],
+    ['df %>% { `\\x2e`$al│ }', [['df', '$']]],
+    ['df %>% (.$al│)', [['.', '$']]],
+    ['df %>% { (.$al│) }', [['df', '$']]],
+    ['df %>% { DT %>% (.$al│) }', [['df', '$']]],
+    ['df %>% lapply(function(.) .$al│)', []],
+    ['df %>% purrr::map(~ .$al│)', []],
+    ['df %>% f(.f = ~ .[["al│"]])', []],
+    ['df %>% f(~ DT %>% .$al│)', [['DT', '$']]],
+    ['df %>% f(~ .$x, .$al│)', [['df', '$']]],
+    ['df %>% lapply(\\(`.`) { .[["al│"]] })', []],
+    ['df %>% lapply(function(.) . |> _$al│)', []],
+    ['df %>% lapply(function(x, . = NULL) .$al│)', []],
+    ['df %>% lapply(function(x) .$al│)', [['df', '$']]],
+    ['df %>% lapply(function(.) DT %>% .$al│)', [['DT', '$']]],
+    ['df %>% f(function(.) ., .$al│)', [['df', '$']]],
+    ['df %>% { f <- function(.) .; .$al│ }', [['df', '$']]],
+    ['df |> `_`$al│', [['`_`', '$']]],
+    ['`.` %>% .$al│', []],
+    ['df %>% { sum(.[["al│"]]) }', [['df', '[[']]],
+    ['df %>% { .[[1]]$al│ }', [['df[[1]]', '$']]],
+    ['df %>% print(.$al│)', [['df', '$']]],
+    ['df %>% with(.[["al│"]])', [['df', '[[']]],
+    ['df %>% transform(x = .[["al│"]])', [['df', '[[']]],
+    ['df %>% .[.[["al│"]] > 1, ]', [['df', '[[']]],
+    ['df %>% .[!is.na(.[["al│"]]), ]', [['df', '[[']]],
+    ['df %>% .[.$al│ > 1, ]', [['df', '$']]],
+    ['df %>% .[[1]][.$al│]', [['df', '$']]],
+    ['df %>% .[1, ] + .[["al│"]]', [['.', '[[']]],
+    ['df %>% .[1, ] + sum(.$al│)', [['.', '$']]],
+    ['df %>% .[1, ] + DT %>% .[.$al│]', [['DT', '$']]],
+    ['df %>% { DT %>% .[1, ] + .[["al│"]] }', [['df', '[[']]],
+    ['df %>% tail(1) %>% .[.$al│]', []],
+    ['df |> transform(x = .[["al│"]])', [['.', '[[']]],
+    ['df %>% { DT %>% { .$al│ } }', [['DT', '$']]],
+    ['df %>% { .$x }; .$al│', [['.', '$']]],
+    ['df %>% { .$x } + .$al│', [['.', '$']]],
+    ['df %>% .$x + .$al│', [['.', '$']]],
+    ['df |> _$x + .$al│', [['.', '$']]],
+    ['df %>% .[[1]] + .[["al│"]]', [['.', '[[']]],
+    ['df %>% { DT %>% .$x + .$al│ }', [['df', '$']]],
+    ['df %>% { DT |> _$x + .[["al│"]] }', [['df', '[[']]],
+    ['df %>% { . |> _$al│ }', [['df', '$']]],
+    ['box %>% { .$tbl |> _[["al│"]] }', [['box$tbl', '[[']]],
+    ['box |> _$tbl |> _$al│', [['box$tbl', '$']]],
+    ['box %>% .$tbl %>% { .[["al│"]] }', [['box$tbl', '[[']]],
+    ['box |> _$tbl |> _[1:2] |> _$al│', [['box$tbl', 'row-dollar']]],
+    ['box %>% .$make() %>% .$al│', []],
+    ['DT[2] %>% { . |> _$al│ }', [['DT[2]', '$']]],
+    ['DT %>% tail(1) %>% { . |> _$al│ }', []],
+    ['. %>% .$al│', []],
+    ['. %>% .$tbl %>% .$al│', []],
+    ['df %>% tail(1) %>% { .$al│ }', []],
+    ['DT[code == "b"] %>% { .[[2]][[1]]$al│ }', []],
+    ['DT[2] |> .$al│', [['.', '$']]],
+    ['DT[2] |> .[[│]]', [['.', '[[']]],
+    ['DT[2] |> .input$al│', [['.input', '$']]],
+    ['DT[i = amount > 1] |> _$al│', [['DT', 'row-dollar']]],
+    ['DT[1:2] |> _$al│', [['DT', 'row-dollar']]],
+    ['DT[1:2] %>% { .$al│ }', [['DT', 'row-dollar']]],
+    ['DT[1:2] %>% .[["al│"]]', [['DT', 'row-double-bracket']]],
+    ['DT[rows] %>% .$al│', [['DT[rows]', '$']]],
+    ['DT[1:2, , drop = FALSE] |> _$al│', [['DT', '['], ['DT', '$']]],
+    ['DT[j = .(beta)] |> _$al│', []],
+    ['DT[`j` = .(beta), ] |> _[["al│"]]', []],
+    ['DT["j" = .(beta)] %>% .$al│', []],
+    ['df[rows, ] |> _$al│', [['df', '['], ['df', '$']]],
+    ['box[["df"]][1] %>% .[[1]]$│', [['box[["df"]][1][[1]]', '$']]],
+    ['DT[i] |> _[[2]][[1]]$│', [['DT[i][[2]][[1]]', '$']]],
+    ['DT["b"] |> _[[2]][[1]]$│', [['DT["b"][[2]][[1]]', '$']]],
+    ['DT[2] |> _[[2]][[│]]', [['DT[2][[2]]', '[[']]],
+    ['DT[amount > 1] |> _[[2]][[1]]$│', []],
+    ['df[2, ] |> _[[2]][[1]]$│', []],
+    ['DT |> tail(1) |> _[[2]][[1]]$│', []],
+    ['box[["df"]][rows, ][1] %>% .[[1]]$│', []],
+    ['df[choose()] |> _[[│]]', [['df', 'row-double-bracket']], []], ['df[, 1] %>% .[[│]]', []],
+  ]) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      { globalenv }, [], [], undefined, async (object, target) => {
+        requests.push([object, target]);
+        return { status: 'available', names: object === 'df' && target === '[' ? ['alpha', 'beta'] : ['alpha'],
+          bracketKind: object === 'DT' || object === 'box$tbl' ? 'data.table' : 'data.frame', multipleColumns: object === 'df' };
+      });
+    assert.deepEqual(requests, expected, marked);
+    assert.deepEqual(entries.map(item => item.label), labels, marked);
+  }
+});
+
+test("both pipes require a complete stored input before borrowing a receiver", () => {
+  for (const suffix of [' |> _$al│', ' %>% .$al│', ' %>% { `.`[["al│"]] }']) {
+    for (const expression of ['a %||% df', 'a %custom% # next\n df', 'a %% df', 'a:df', 'a^df',
+      'a**df', '-df', '+df', 'a + -df', 'a\n-df', 'f(a, a %in% df', 'a %*% box$df[1:2]']) {
+      const marked = expression + suffix;
+      assert.equal(contextAt(marked)?.suppressAutomatic, true, marked);
+    }
+    for (const expression of ['result <- df', 'a + df', 'a - df', 'x %||% y * df', 'a %in% b\ndf',
+      'a %in% b; df', 'f(a %in% b, df', 'if (a %in% b) df', 'f(a\n - df', 'a %in% f(df']) {
+      const marked = expression + suffix;
+      assert.equal(contextAt(marked)?.objectName, 'df', marked);
+    }
+  }
+});
+
+test("data frame row selections retain verified columns without evaluating the index", async () => {
+  for (const [marked, target, expected, multipleColumns = true] of [
+    ['sales[ix, ]$sa│', 'row-dollar', ['sale_price']],
+    ['sales[1:2, ]$sa│', 'row-dollar', ['sale_price']],
+    ['sales |> _[ix, ]$sa│', 'row-dollar', ['sale_price']],
+    ['sales[keep(), ][["sa│"]]', 'row-double-bracket', ['sale_price']],
+    ['sales[ix, ][, sa│]', '[', ['"sale_price"']],
+    ['sales[ix, ][sa│, ]', '[', []],
+    ['sales[ix, ]$sa│', 'row-dollar', [], false],
+    ['sales[ix, , drop = FALSE]$sa│', 'row-dollar', ['sale_price'], false],
+    ['sales[2:3]$sa│', 'row-dollar', []],
+    ['sales[2][ix, ]$sa│', 'row-dollar', []],
+    ['sales[ix, ][2]$sa│', 'row-dollar', []],
+  ]) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      undefined, [], [], undefined, async (object, operator) => {
+        requests.push([object, operator]);
+        return { status: 'available', bracketKind: 'data.frame', multipleColumns,
+          names: multipleColumns ? ['sale_price', 'region', 'units'] : ['sale_price'] };
+      });
+    assert.deepEqual(requests, [['sales', target]], marked);
+    assert.deepEqual(entries.map(item => item.insertText), expected, marked);
+  }
+});
+
+test("row filters expose only names verified on the stored table", async () => {
+  const columns = ['alpha', 'beta'];
+  for (const [marked, base, expected = columns] of [
+    ['DT[1:100]$│', 'DT'],
+    ['DT[101:200]$be│', 'DT', ['beta']],
+    ['DT[alpha > 1 & !is.na(beta)]$│', 'DT'],
+    ['DT[i = alpha > 1]$│', 'DT'],
+    ['DT[which(alpha > 0), ]$│', 'DT'],
+    ['DT[1:100][alpha > 0]$│', 'DT'],
+    ['DT |> _[1:100]$│', 'DT'],
+    ['DT %>% .[1:100]$│', 'DT'],
+    ['box[["tbl"]][1:100]$│', 'box[["tbl"]]'],
+    ['DT[1:100][["be│"]]', 'DT', ['beta']],
+    ['DT[1:100][, be│]', 'DT', ['beta']],
+  ]) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      undefined, [], [], undefined, async (object, target) => {
+        requests.push([object, target]);
+        return { status: 'available', bracketKind: 'data.table', names: columns };
+      });
+    const target = marked.includes('$│') || marked.includes('$be') ? 'row-dollar' :
+      marked.includes('[["be') ? 'row-double-bracket' : '[';
+    assert.deepEqual(requests, [[base, target]], marked);
+    assert.deepEqual(entries.map(item => item.insertText), expected, marked);
+  }
+  for (const result of [{ status: 'available', bracketKind: 'data.frame', names: columns },
+    { status: 'available', names: columns }, { status: 'suppressed', reason: 'unsafe-dispatch' }]) {
+    const stale = { globalenv: { DT: { type: 'list', class: ['data.table', 'data.frame'] } } };
+    const entries = await completion.collectCompletionEntries(contextAt('DT[1:100]$│'),
+      undefined, undefined, stale, [], [], undefined, async () => result);
+    assert.deepEqual(entries, []);
+  }
+});
+
+test("bare columns in compound indices require live data.table indexing", async () => {
+  for (const marked of ['box$data[which(alp│ > 1), ]', 'box$data[1:2, ][, sum(alp│)]']) {
+    for (const bracketKind of [undefined, 'data.frame', 'data.table']) {
+      const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+        { globalenv: { box: { type: 'list' }, alpha_global: { type: 'double' } } }, [], [], undefined,
+        async () => ({ status: 'available', bracketKind, multipleColumns: true, names: ['alpha_item', 'beta_item'] }));
+      assert.equal(entries.some(item => item.insertText === 'alpha_item'), bracketKind === 'data.table', marked);
+      assert.ok(entries.some(item => item.insertText === 'alpha_global'), marked);
+    }
+  }
+});
+
+test("compound index expressions keep the row filter's column scope", async () => {
+  for (const marked of ['DT[1:2][, a + vei│]', 'DT[1:2][a > 1 & vei│]',
+    'DT[a > 1][, sum(vei│)]', 'box$tbl[1:2][, a + vei│]']) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      undefined, [], [], undefined, async (object, target) => {
+        requests.push([object, target]);
+        return { status: 'available', bracketKind: 'data.table', names: ['a', 'vein'] };
+      });
+    assert.deepEqual(requests, [[marked.startsWith('box') ? 'box$tbl' : 'DT', '[']], marked);
+    assert.deepEqual(entries.map(item => item.insertText), ['vein'], marked);
+  }
+  for (const marked of ['DT[1:2][[a + vei│]]', 'DT[1:2, .(a)][, a + vei│]', 'obj[[f()]][, a + vei│]']) {
+    assert.equal(contextAt(marked)?.rejectionReason, 'executable-receiver', marked);
   }
 });
 
@@ -111,6 +348,9 @@ test("accepting inside an identifier replaces its suffix and preserves existing 
     ["lib│rary(123)", "library()", 2, "library(123)", 8],
     ["stats::l│m(123)", "lm()", 2, "stats::lm(123)", 10],
     ["obj$l│m(123)", "lm()", 2, "obj$lm(123)", 7],
+    ["box |> _$ru│n", "run()", 2, "box |> _$run", "box |> _$run".length],
+    ["box |> _[[2]]$ru│n", "run()", 2, "box |> _[[2]]$run", "box |> _[[2]]$run".length],
+    ["box %>% .$ru│n", "run()", 2, "box %>% .$run()", "box %>% .$run(".length],
     ["x |> lib│rary(123)", "library()", 2, "x |> library(123)", 13],
     ["df[[al│pha]]", '"alpha"', 4, 'df[["alpha"]]', 11],
     ["f(method = al│pha)", '"alpha"', 11, 'f(method = "alpha")', 18],
@@ -151,7 +391,7 @@ test("R completion identities preserve case and session variables use valid R na
   assert.deepEqual(entries.map(entry => entry.insertText), ["alpha", "Alpha", "`a b`", "`a$1`"]);
   const member = completion.getCompletionContext("obj$", 4);
   const fields = await completion.collectCompletionEntries(member, undefined, undefined,
-    { globalenv: { obj: { names: ["alpha", "Alpha"] } } }, []);
+    undefined, [], [], undefined, async () => ({ status: "available", names: ["alpha", "Alpha"] }));
   assert.deepEqual(fields.map(entry => entry.insertText), ["alpha", "Alpha"]);
   assert.equal(completion.rankCompletionEntries(entries, "alpha")[0].label, "alpha");
   assert.equal(completion.rankCompletionEntries(entries, "Alpha")[0].label, "Alpha");
@@ -161,7 +401,7 @@ test("trusted symbols suppress duplicate recent-input suggestions without foldin
   const input = "df[[alpha]]", cursor = input.indexOf("alpha") + 2;
   const context = completion.getCompletionContext(input, cursor);
   const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-    { globalenv: { df: { names: ["alpha"] } } }, [], ["Alpha <- 1"], undefined, undefined, input);
+    undefined, [], ["Alpha <- 1"], undefined, async () => ({ status: "available", names: ["alpha"] }), input);
   assert.deepEqual(entries.map(entry => entry.insertText), ['"alpha"', 'Alpha']);
 });
 
@@ -204,9 +444,9 @@ test("quoted values ending in parentheses keep the caret after the entire value"
   for (const marked of ['df[["lit│old"]]', 'f(method = "lit│old")']) {
     const context = contextAt(marked), text = marked.replace("│", "");
     const entries = await completion.collectCompletionEntries(context, { getText: () => text },
-      { line: 0, character: context.snapshotCursor }, { globalenv: { df: { names: ["literal()"] } } }, [], [], {
+      { line: 0, character: context.snapshotCursor }, undefined, [], [], {
         provideCompletionItems: async () => [{ label: "literal()", kind: 11, detail: "value for method" }],
-      });
+      }, async () => ({ status: "available", names: ["literal()"] }));
     const choice = completion.toCompletionPick(entries.find(item => item.label === "literal()"), context);
     assert.equal(choice.isCallable, false);
     const { terminal } = createTerminal(t, 80, 24, "typing");
@@ -261,7 +501,7 @@ test("completion lexical snapshots remain correct after arbitrary edits and curs
 });
 
 test("syntax snapshots retain lazy contexts across interleaved documents and cursor moves", () => {
-  const properties = ['identifierEnd', 'inLiteral', 'member', 'memberSuffix', 'bracket', 'pipe', 'call', 'dataObject'];
+  const properties = ['identifierEnd', 'inLiteral', 'member', 'memberSuffix', 'bracket', 'pipe', 'call', 'dataScope'];
   const read = syntax => Object.fromEntries(properties.map(key => [key, syntax[key]]));
   const markedInputs = ['df$al│pha', 'f(value = "al│pha")', 'df[, al│pha]',
     'df |> sub│set()', 'factory()$al│pha', 'first <- 1\nf(al│pha)', '# comment│'];
@@ -534,27 +774,7 @@ test("named subscript values do not invent cached columns when inspection is una
   assert.deepEqual(requested, [['DT', '['], ['DT', '[']]);
 });
 
-test("cached top-level member names remain available when native inspection is unavailable", async () => {
-  const session = { globalenv: { obj: { names: ['alpha'], slots: ['alpha'] } } };
-  const requested = [];
-  for (const text of ['obj$', 'obj$al', 'obj@al']) {
-    const entries = await completion.collectCompletionEntries(
-      completion.getCompletionContext(text, text.length),
-      undefined, undefined, session, [], [], undefined,
-      async (expression, target) => {
-        requested.push([expression, target]);
-        return { status: 'unavailable' };
-      });
-    assert.deepEqual(entries.map(entry => entry.label), ['alpha'], text);
-  }
-  assert.deepEqual(requested, [['obj', '$'], ['obj', '$'], ['obj', '@']]);
-});
-
-test("fresh and cached bracket fields follow argument semantics and quote column selectors", async () => {
-  const workspace = { globalenv: {
-    DT: { class: ['data.table', 'data.frame'], names: ['alpha'] },
-    df: { class: ['data.frame'], names: ['alpha'] },
-  } };
+test("live bracket fields follow argument semantics and quote column selectors", async () => {
   const cases = [
     ['DT[1, mult = "│"]', undefined], ['DT[1, roll = │]', undefined],
     ['DT[1, nomatch = │]', undefined], ['DT[1, unknown_option = │]', undefined],
@@ -572,16 +792,13 @@ test("fresh and cached bracket fields follow argument semantics and quote column
   ];
   for (const [marked, expected] of cases) {
     const context = contextAt(marked);
-    for (const native of [true, false]) {
-      const entries = await completion.collectCompletionEntries(context, undefined, undefined,
-        workspace, [], [], undefined, async () => native ? {
-          status: 'available', names: ['alpha'],
-          bracketKind: context.objectName === 'DT' ? 'data.table' : 'data.frame',
-        } : { status: 'unavailable' });
-      const fields = entries.filter(entry => entry.detail === context.objectName);
-      assert.deepEqual(fields.map(entry => entry.insertText), expected === undefined ? [] : [expected],
-        `${marked} (${native ? 'native' : 'cached'})`);
-    }
+    const entries = await completion.collectCompletionEntries(context, undefined, undefined,
+      undefined, [], [], undefined, async () => ({
+        status: 'available', names: ['alpha'],
+        bracketKind: context.objectName === 'DT' ? 'data.table' : 'data.frame',
+      }));
+    const fields = entries.filter(entry => entry.detail === context.objectName);
+    assert.deepEqual(fields.map(entry => entry.insertText), expected === undefined ? [] : [expected], marked);
   }
 });
 

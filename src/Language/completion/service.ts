@@ -1,18 +1,17 @@
 import * as vscode from "vscode";
-import type { CompletionAnalysisMode, CompletionContext, CompletionEntry, CompletionEntries, CompletionProvider, StaticCompletionAccess, RuntimeMemberCompletionRequester, WorkspaceData } from "./types";
-import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions } from "./sources/runtime";
+import type { CompletionAnalysisMode, CompletionContext, CompletionEntry, CompletionEntries, CompletionProvider, StaticCompletionAccess, RuntimeMemberCompletionRequester } from "./types";
+import { isSessionFunctionCall, getSessionCompletions, getDataColumnCompletions, resolveColumnReceiver } from "./sources/runtime";
 import { getConsoleBufferCompletions } from "./sources/buffer";
 import { getLanguageServerCompletions } from "./sources/languageServer";
 import { parseRuntimeMemberQuery } from "./context/runtimeMembers";
-import type { MemberInspectionResult } from "../../Runtime/backend/backendProtocol";
-import { workspaceStrings } from "../../Runtime/VSCR/workspaceMetadata";
+import type { MemberInspectionResult, RuntimeWorkspace } from "../../Runtime/backend/backendProtocol";
 import { bracketFieldMode, getFieldInsertText, filterCompletionEntries, filterShadowedBufferEntries, filterShadowedWorkspaceEntries, dedupeCompletionEntries, isGlobalSymbolContext, isArgumentCompletionEntry } from "./presentation/candidates";
 
 export async function collectCompletionEntries(
   context: CompletionContext,
   doc: vscode.TextDocument | undefined,
   position: vscode.Position | undefined,
-  sessionData: WorkspaceData | undefined,
+  sessionData: RuntimeWorkspace | undefined,
   multilineBuffer: string[],
   recentConsoleEntries: string[] = [],
   completionProvider?: CompletionProvider,
@@ -23,20 +22,24 @@ export async function collectCompletionEntries(
   staticAccess?: StaticCompletionAccess
 ): Promise<CompletionEntries> {
   if (context.rejectionReason || context.suppressAutomatic) return [];
+  if (context.objectName && context.columnSlice !== undefined) {
+    context = await resolveColumnReceiver(context, sessionData, requestRuntimeMemberCompletions);
+    if (context.suppressAutomatic) return [];
+  }
   const sessionItems = getSessionCompletions(context, sessionData);
   const sessionArguments = context.kind === "argument" && isSessionFunctionCall(context, sessionData) &&
     !(doc && position && completionProvider?.getCallContext?.(doc, position)?.operator);
   const memberArguments = context.kind === "argument" &&
     (context.functionOperator === "$" || context.functionOperator === "@");
-  // The bracket inspector starts independently of LSP startup. Its confirmed
-  // receiver class is authoritative when sess workspace metadata is missing;
-  // only await the bounded prefetched result on the final LSP-enriched pass.
-  const prefetchedResult = context.kind === "bracket" && prefetchedBracketMembers
-    ? await Promise.resolve(prefetchedBracketMembers).catch(() => undefined)
+  // Row selection may have already inspected the receiver. Use the same
+  // inspection for installed method arguments and live column names.
+  const inspectedMembers = context.selectedColumns ?? prefetchedBracketMembers;
+  const bracketResult = context.kind === "bracket" && inspectedMembers
+    ? await Promise.resolve(inspectedMembers).catch(() => undefined)
     : undefined;
   const runtimeBracketKind = context.kind === "bracket" && context.bracketOperator === "[" &&
-    prefetchedResult?.status === "available" ? prefetchedResult.bracketKind ?? null :
-    prefetchedResult?.status === "suppressed" ? null : undefined;
+    bracketResult?.status === "available" ? bracketResult.bracketKind ?? null :
+    bracketResult?.status === "suppressed" ? null : undefined;
   const rawLspItemsRequest: ReturnType<typeof getLanguageServerCompletions> =
     !doc || !position
       ? Promise.resolve({ entries: [], isIncomplete: false })
@@ -56,8 +59,7 @@ export async function collectCompletionEntries(
   );
   // Quoted argument values accept only declared values. A live column probe
   // cannot contribute here and may wait on an unrelated busy R session.
-  const includeColumns = context.kind !== "member" && !context.argumentValue?.quote;
-  const cachedColumnItems = includeColumns ? getDataColumnCompletions(context, sessionData) : [];
+  const includeColumns = (context.kind === "argument" || context.kind === "default") && !context.argumentValue?.quote;
   const runtimeQuery = context.objectName ? parseRuntimeMemberQuery(context.objectName) : undefined;
   const runtimeReceiver = runtimeQuery !== undefined;
   const rawLspResult = await rawLspItemsRequest;
@@ -69,16 +71,15 @@ export async function collectCompletionEntries(
   const shouldInspectRuntime = runtimeReceiver &&
     (context.kind === "member" || context.kind === "bracket") &&
     !nativeMembers;
-  const runtimeRequested = prefetchedBracketMembers !== undefined ||
+  const runtimeRequested = inspectedMembers !== undefined ||
     (shouldInspectRuntime && requestRuntimeMemberCompletions !== undefined);
-  const runtimeRequest = prefetchedBracketMembers ?? (shouldInspectRuntime
+  const runtimeRequest = inspectedMembers ?? (shouldInspectRuntime
     ? requestRuntimeMemberCompletions?.(context.objectName!,
         context.kind === "bracket" ? context.bracketOperator ?? "[" : context.operator ?? "$")
     : undefined);
   const runtimeResult = await Promise.resolve(runtimeRequest).catch(() => undefined);
-  // A definitive safety refusal must not be undone by cached receiver names
-  // or package method suggestions. In particular, a masked accessor need not
-  // accept the stored object's members or the installed method's arguments.
+  // A masked accessor need not accept the stored object's members or
+  // the installed method's arguments.
   // A confirmed absent root is authoritative for runtime candidates too.
   // Cached workspace names must not revive a binding missing from live R.
   if (runtimeResult?.status === "missing") return asCompletionEntries([], false);
@@ -106,8 +107,7 @@ export async function collectCompletionEntries(
       source: "session" as const,
     };
   });
-  // Package-specific symbols are not stored receiver columns, so their
-  // presence must not suppress cached names when inspection is unavailable.
+  // Package-specific symbols are independent of stored receiver columns.
   const nativeFields = rawLspResult.entries.some(entry =>
     entry.role === "scope" && entry.kind === vscode.CompletionItemKind.Field && !entry.bracketSpecial);
   // A package-inferred exhaustion must not override an unresolved live member.
@@ -117,24 +117,11 @@ export async function collectCompletionEntries(
     if (memberArguments) empty.argumentsResolved = true;
     return empty;
   }
-  const dataItems = runtimeMembers !== undefined && context.kind === "bracket" ? runtimeMembers :
-    !includeColumns || nativeFields ||
-    (context.kind === "bracket" && rawLspResult.memberResolved) ? [] : cachedColumnItems;
+  const dataItems = context.kind === "bracket" ? runtimeMembers ?? [] :
+    !includeColumns || nativeFields ? [] :
+      await getDataColumnCompletions(context, sessionData, requestRuntimeMemberCompletions);
   if (context.kind === "member") {
-    // S4 slots and custom .DollarNames metadata can expose members absent
-    // from storage. Retain the published schema without calling its methods.
-    // Ordinary storage still uses fresh native names, including empty lists.
-    const metadata = runtimeQuery?.steps.length === 0
-      ? sessionData?.globalenv?.[runtimeQuery.root] : undefined;
-    const classes = workspaceStrings(metadata?.class);
-    const ordinaryClass = !classes?.length ||
-      (classes.length === 1 && (classes[0] === metadata?.type || classes[0] === "data.frame")) ||
-      (classes.length === 2 && classes[0] === "data.table" && classes[1] === "data.frame");
-    const cachedSchema = runtimeRequested && sessionItems.length > 0 &&
-      (context.operator === "@" || (context.operator === "$" && !ordinaryClass))
-      ? sessionItems.map(item => runtimeMembers?.find(member => member.label === item.label) ?? item)
-      : undefined;
-    const entries = cachedSchema ?? runtimeMembers ?? (nativeMembers ? rawLspResult.entries : sessionItems);
+    const entries = runtimeMembers ?? (nativeMembers ? rawLspResult.entries : []);
     return asCompletionEntries(dedupeCompletionEntries(filterCompletionEntries(entries, context.prefix)),
       rawLspResult.isIncomplete || retryableRuntime, rawLspResult.staticUnavailableReason);
   }

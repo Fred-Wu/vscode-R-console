@@ -64,6 +64,8 @@ export type BackendCapability =
   | "member-inspection-utf8-escapes"
   | "member-inspection-search-path"
   | "member-inspection-package-owner"
+  | "member-inspection-dollar-class"
+  | "member-inspection-workspace"
   | "function-source"
   | "function-source-value"
   | "function-arguments";
@@ -100,10 +102,33 @@ export type MemberInspectionStep =
   | { kind: "field" | "slot" | "named-index" | "slice-name" | "variable-index" | "variable-slice"; name: string }
   | { kind: "index" | "slice-index"; index: number };
 
-export type MemberInspectionTarget = "$" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value" | "function-binding";
+export type MemberInspectionTarget =
+  | "$" | "dollar-class" | "@" | "[" | "[[" | "source" | "arguments" | "binding" | "source-value"
+  | "function-binding" | "workspace" | "columns" | "row-dollar" | "row-double-bracket";
+
+export type RuntimeBinding = { type: string; class: string[]; str?: string };
+
+export type RuntimeWorkspace = {
+  search: string[];
+  // Absent when enumeration exceeded the inspector's budget. An empty map
+  // is a successful inspection of an empty global environment.
+  globalenv?: Record<string, RuntimeBinding>;
+};
+
+export type DollarClass = {
+  packageName: string;
+  version: string;
+  packagePath: string;
+  classes: string[];
+  dispatchIndex?: number;
+  fieldClasses?: { name: string; classes: string[] }[];
+  boundMethods?: { name: string; parameters: string[] }[];
+};
 
 export type MemberInspectionResult =
-  | { status: "available"; names: string[]; kinds?: number[]; bracketKind?: "data.frame" | "data.table" }
+  | { status: "workspace"; workspace: RuntimeWorkspace }
+  | { status: "available"; names: string[]; dollarClass?: DollarClass; kinds?: number[];
+      bracketKind?: "data.frame" | "data.table"; multipleColumns?: boolean }
   | { status: "missing" }
   | { status: "not-callable" }
   | { status: "package"; packageName?: string }
@@ -225,6 +250,8 @@ function isBackendCapability(value: string): value is BackendCapability {
     value === "member-inspection-utf8-escapes" ||
     value === "member-inspection-search-path" ||
     value === "member-inspection-package-owner" ||
+    value === "member-inspection-dollar-class" ||
+    value === "member-inspection-workspace" ||
     value === "function-source" ||
     value === "function-source-value" ||
     value === "function-arguments"
@@ -380,8 +407,32 @@ function parseControlFrame(
     case FrameKind.OutputFlush:
       return { type: "output-flush" };
     case FrameKind.MemberNamesResult: {
-      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 15) {
+      if (payload.length > 1024 * 1024 || payload.length === 0 || payload[0] > 19) {
         throw new Error("invalid member inspection result");
+      }
+      if (payload[0] === 18) {
+        const { values: search, offset } = parseStringArray(payload, 2, true);
+        if (payload[1] > 1 || (!payload[1] && offset !== payload.length) ||
+            search.length > 128 || search.some(name => !/^package:[A-Za-z][A-Za-z0-9.]*$/.test(name))) {
+          throw new Error("invalid workspace search path");
+        }
+        const globalenv: NonNullable<RuntimeWorkspace["globalenv"]> = Object.create(null);
+        let pos = offset;
+        for (let count = 0; pos < payload.length; count++) {
+          const row = parseStringArray(payload, pos, true);
+          const [name, type, ...classes] = row.values;
+          const callable = type === "closure" || type === "builtin" || type === "special";
+          const signature = callable ? classes.shift() : undefined;
+          if (count >= 1000 || !name || !type || classes.length > 128 || Object.hasOwn(globalenv, name) ||
+              (callable && (signature === undefined || (signature && !signature.startsWith("function(")))) ||
+              row.values.some(value => value.includes("\0") || Buffer.byteLength(value) > 4096)) {
+            throw new Error("invalid workspace binding");
+          }
+          globalenv[name] = { type, class: classes, ...(signature ? { str: signature } : {}) };
+          pos = row.offset;
+        }
+        const workspace = payload[1] ? { search, globalenv } : { search };
+        return { type: "member-names-result", requestId, result: { status: "workspace", workspace } };
       }
       if (payload[0] === 15) {
         const packageName = payload.subarray(1).toString("utf8");
@@ -408,7 +459,7 @@ function parseControlFrame(
         }
         return { type: "member-names-result", requestId, result: { status: "source", text } };
       }
-      if (payload[0] !== 1 && payload[0] !== 7 && payload[0] !== 8) {
+      if (![1, 7, 8, 16, 17, 19].includes(payload[0])) {
         if (payload.length !== 1) throw new Error("invalid member inspection status");
         if (payload[0] === 9) {
           return { type: "member-names-result", requestId, result: { status: "missing" } };
@@ -428,19 +479,65 @@ function parseControlFrame(
           result: payload[0] === 0 ? { status: "unavailable" } :
             { status: "suppressed", reason: reasons[payload[0] as keyof typeof reasons] } };
       }
-      const count = parseU32(payload, 1);
+      let offset = 1;
+      let dollarClass: DollarClass | undefined;
+      const fields = new Map<number, string[]>();
+      if (payload[0] === 16 || payload[0] === 17) {
+        const readMetadata = (prefix = 0) => {
+          const size = parseU32(payload, offset) - prefix;
+          if (size < (prefix ? 1 : 0) || size > 128) throw new Error("invalid member metadata size");
+          const descriptor = parseStringArray(payload, offset, true);
+          if (descriptor.values.some(s => !s || s.includes("\0") || Buffer.byteLength(s) > 4096)) {
+            throw new Error("invalid dollar class descriptor");
+          }
+          offset = descriptor.offset;
+          return descriptor.values;
+        };
+        const [packageName, version, packagePath, ...classes] = readMetadata(3);
+        dollarClass = { packageName, version, packagePath, classes };
+        if (payload[0] === 17) {
+          const dispatchIndex = payload[offset++];
+          if (dispatchIndex >= classes.length) throw new Error("invalid dollar dispatch index");
+          if (dispatchIndex) dollarClass.dispatchIndex = dispatchIndex;
+          const count = parseU32(payload, offset);
+          if (!count || count > 1000) throw new Error("invalid field metadata count");
+          offset += 4;
+          const start = offset;
+          for (let i = 0; i < count; i++) {
+            const index = parseU32(payload, offset);
+            if (fields.has(index)) throw new Error("duplicate field metadata");
+            offset += 4;
+            fields.set(index, readMetadata());
+            if (offset - start > 65536) throw new Error("field metadata exceeds inspection limit");
+          }
+        }
+      }
+      const count = parseU32(payload, offset);
       if (count > 1000) throw new Error("too many inspected members");
-      const parsed = parseStringArray(payload, 1);
+      const parsed = parseStringArray(payload, offset, fields.size > 0);
       const trailing = payload.subarray(parsed.offset);
       if ((trailing.length !== 0 && trailing.length !== parsed.values.length) ||
           trailing.some(kind => kind > 3) ||
           parsed.values.some(name => Buffer.byteLength(name, "utf8") > 4096)) {
         throw new Error("invalid inspected member names");
       }
+      if (dollarClass) {
+        for (const [index, values] of fields) {
+          const name = parsed.values[index];
+          if (!name || name.includes("\0")) throw new Error("invalid inspected field");
+          if (trailing[index] === 1 && new Set(values).size === values.length) {
+            (dollarClass.boundMethods ??= []).push({ name, parameters: values });
+          } else if (trailing[index] === 0 && values.length) {
+            (dollarClass.fieldClasses ??= []).push({ name, classes: values });
+          } else throw new Error("invalid field metadata");
+        }
+      }
       return { type: "member-names-result", requestId, result: {
         status: "available", names: parsed.values,
+        ...(dollarClass ? { dollarClass } : {}),
         ...(trailing.length ? { kinds: [...trailing] } : {}),
         ...(payload[0] === 7 ? { bracketKind: "data.frame" as const } :
+          payload[0] === 19 ? { bracketKind: "data.frame" as const, multipleColumns: true } :
           payload[0] === 8 ? { bracketKind: "data.table" as const } : {}),
       } };
     }
@@ -674,11 +771,16 @@ export function encodeShutdownFrame(): Buffer {
 }
 
 export function encodeMemberNamesRequestFrame(requestId: number, query: MemberInspectionQuery): Buffer {
-  if (query.steps.length > 12 || (["source", "source-value", "binding", "function-binding"].includes(query.target) && (query.steps.length !== 0 || query.utf8ByteEscapes)) || query.root.length === 0 ||
+  if (query.target === "workspace" && (query.root !== ".GlobalEnv" || query.steps.length || query.utf8ByteEscapes)) {
+    throw new Error("invalid workspace inspection request");
+  }
+  const rootOnly = ["source", "source-value", "binding", "function-binding"].includes(query.target);
+  if (query.steps.length > 12 || (rootOnly && query.steps.length !== 0) ||
+      ((rootOnly || query.target === "dollar-class") && query.utf8ByteEscapes) || query.root.length === 0 ||
       Buffer.byteLength(query.root, "utf8") > 4096) {
     throw new Error("invalid member inspection request");
   }
-  if ((query.packageOwner && !query.searchPath) || (query.target === "function-binding" && !query.packageOwner)) {
+  if ((query.packageOwner && !query.searchPath) || ((query.target === "function-binding" || query.target === "dollar-class") && !query.packageOwner)) {
     throw new Error("package owner inspection requires negotiated search-path lookup");
   }
   if (query.target === "source-value" && !query.searchPath) {
@@ -692,7 +794,10 @@ export function encodeMemberNamesRequestFrame(requestId: number, query: MemberIn
     bytes.copy(result, 4);
     return result;
   };
-  const targetCodes: Record<MemberInspectionTarget, number> = { "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7, "function-binding": 8 };
+  const targetCodes: Record<MemberInspectionTarget, number> = {
+    "$": 0, "@": 1, "[": 2, "[[": 3, source: 4, arguments: 5, binding: 6, "source-value": 7,
+    "function-binding": 8, "dollar-class": 9, workspace: 10, columns: 11, "row-dollar": 12, "row-double-bracket": 13,
+  };
   const stepCodes = {
     field: 0, slot: 1, index: 2, "named-index": 3,
     "slice-index": 4, "slice-name": 5, "variable-index": 6, "variable-slice": 7,

@@ -36,7 +36,7 @@ function createTerminal() {
     inputState: new InputState(() => terminal.onInputChanged()), keyProcessor: new KeyProcessor(),
     dimensions: { columns: 80, rows: 24 }, lastWriteEndedWithNewline: true,
     lang: { refreshCompletionContextDocument: async () => {}, updateInput() {}, clearSessionState() {},
-      updateRuntimeBusy(busy) { this.runtimeBusy = busy; },
+      updateRuntimeBusy(busy) { this.runtimeBusy = busy; }, refreshWorkspace() {},
       updateLibraryPaths(paths) { this.libraryPaths = [...paths]; } },
     rHistory: { resetIndex() {}, push(code) { history.push(code); } },
     renderer: new Renderer(() => {}),

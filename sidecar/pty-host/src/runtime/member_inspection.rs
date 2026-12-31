@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::Instant;
 
@@ -36,6 +36,8 @@ const MAX_ENV_BINDINGS: c_int = MAX_NAMES as c_int;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Dollar,
+    // Top-level $ request from a peer that can consume verified dispatch metadata.
+    DollarClass,
     Slot,
     Bracket,
     DoubleBracket,
@@ -48,6 +50,12 @@ pub(crate) enum Target {
     // Check a computed receiver's root identity without traversing its value.
     Binding,
     FunctionBinding,
+    Workspace,
+    // Stored names for a data mask. Only the path to the object has accessors.
+    Columns,
+    // A computed row selection needs both [ and the final accessor.
+    RowDollar,
+    RowDoubleBracket,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +72,15 @@ pub(crate) enum Step {
 
 impl Target {
     fn accessor(self) -> &'static str {
-        match self { Self::Dollar => "$", Self::Slot => "@", Self::Bracket => "[", Self::DoubleBracket => "[[", Self::FunctionSourceValue => "(", Self::FunctionSource | Self::FunctionArguments | Self::Binding | Self::FunctionBinding => "" }
+        match self {
+            Self::Dollar | Self::DollarClass | Self::RowDollar => "$",
+            Self::Slot => "@",
+            Self::Bracket => "[",
+            Self::DoubleBracket | Self::RowDoubleBracket => "[[",
+            Self::FunctionSourceValue => "(",
+            Self::FunctionSource | Self::FunctionArguments | Self::Binding |
+            Self::FunctionBinding | Self::Workspace | Self::Columns => "",
+        }
     }
 }
 
@@ -107,11 +123,17 @@ impl MemberQuery {
             6 if depth == 0 && search_path => Target::Binding,
             7 if depth == 0 && bytes[0] & 0xc0 == 0x40 => Target::FunctionSourceValue,
             8 if depth == 0 && bytes[0] == 0x68 => Target::FunctionBinding,
+            9 if bytes[0] == 0x69 => Target::DollarClass,
+            10 if depth == 0 && bytes[0] & 0x80 == 0 => Target::Workspace,
+            11 => Target::Columns,
+            12 => Target::RowDollar,
+            13 => Target::RowDoubleBracket,
             _ => return None,
         };
         if depth > MAX_DEPTH { return None; }
         let mut at = 2;
         let root = read_name(bytes, &mut at)?;
+        if target == Target::Workspace && root != ".GlobalEnv" { return None; }
         let mut steps = Vec::with_capacity(depth);
         for _ in 0..depth {
             let kind = *bytes.get(at)?;
@@ -290,6 +312,8 @@ impl InspectorApi {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Inspection {
     Available(Members),
+    // Rows hold name, storage type, a signature for functions, then the class vector.
+    Workspace { search: Vec<String>, globals: Option<Vec<Vec<String>>> },
     NotCallable,
     PackageBinding(Option<String>),
     Opaque,
@@ -310,15 +334,23 @@ enum RootBinding {
 pub(crate) struct Members {
     pub(crate) names: Vec<String>,
     pub(crate) kinds: Vec<u8>,
-    // 0 = ordinary, 1 = data.frame, 2 = data.table; only used for [ insertion.
+    // A bounded suggestion list cannot prove that a virtual method is unshadowed.
+    truncated: bool,
+    // 0 = ordinary, 1 = data.frame, 2 = data.table, 3 = multi-column data.frame.
     pub(crate) bracket_kind: u8,
     // The root is absent, rather than a stored object with zero members.
     pub(crate) root_missing: bool,
+    // Namespace, version, installation path and ordered class vector for a registered $ accessor.
+    pub(crate) dollar_class: Vec<String>,
+    pub(crate) dispatch_index: u8,
+    // Indices into names. Kind 1 carries bound formals, kind 0 an ordered class vector.
+    pub(crate) field_metadata: Vec<(u32, Vec<String>)>,
 }
 
 impl Members {
     fn empty() -> Self {
-        Self { names: Vec::new(), kinds: Vec::new(), bracket_kind: 0, root_missing: false }
+        Self { names: Vec::new(), kinds: Vec::new(), truncated: false, bracket_kind: 0, root_missing: false,
+            dollar_class: Vec::new(), dispatch_index: 0, field_metadata: Vec::new() }
     }
 
     fn missing() -> Self {
@@ -340,6 +372,8 @@ pub(crate) enum Suppression {
 enum View {
     Object(Sexp),
     Slice { source: Sexp, index: usize },
+    // A row selection retains the column schema, but has no stored values.
+    Rows(Sexp),
 }
 
 // R API calls are guarded by a C-only callback. R errors/interrupts use
@@ -701,7 +735,7 @@ impl Native {
     }
 
     unsafe fn ordinary_dispatch(&self, value: Sexp, accessor: &str) -> Result<bool, Suppression> {
-        if (self.is_s4)(value) != 0 { return Ok(false); }
+        if accessor.is_empty() || (self.is_s4)(value) != 0 { return Ok(false); }
         if (self.is_object)(value) == 0 { return Ok(true); }
         let classes = self.classes(value)?;
         // Only the exact built-in storage layouts are eligible for direct
@@ -736,11 +770,8 @@ impl Native {
         if value.is_null() || value == self.unbound { None } else { Some(value) }
     }
 
-    // An attached package and its namespace share stored export bindings,
-    // including unforced lazy-load promises. Verify that identity before using
-    // installed metadata. An environment's display name alone proves nothing.
-    unsafe fn package_binding(&self, env: Sexp, name: &str, raw: Sexp) -> Result<Option<String>, Suppression> {
-        let (namespace, owner) = if env == self.base_env {
+    unsafe fn attached_namespace(&self, env: Sexp) -> Result<Option<(Sexp, String)>, Suppression> {
+        Ok(Some(if env == self.base_env {
             (self.base_namespace, "base".to_owned())
         } else {
             let label = (self.get_attrib)(env, self.symbol("name").ok_or(Suppression::InspectionLimit)?);
@@ -752,7 +783,14 @@ impl Native {
             let Some(namespace) = self.stored_binding(self.namespace_registry, package)? else { return Ok(None); };
             if (self.type_of)(namespace) != ENV { return Ok(None); }
             (namespace, package.to_owned())
-        };
+        }))
+    }
+
+    // An attached package and its namespace share stored export bindings,
+    // including unforced lazy-load promises. Verify that identity before using
+    // installed metadata. An environment's display name alone proves nothing.
+    unsafe fn package_binding(&self, env: Sexp, name: &str, raw: Sexp) -> Result<Option<String>, Suppression> {
+        let Some((namespace, owner)) = self.attached_namespace(env)? else { return Ok(None); };
         let same = |candidate: Sexp| candidate == raw ||
             self.cached_value(raw).is_some_and(|value| self.cached_value(candidate) == Some(value));
         // Re-exported bindings may live in the namespace's imports chain.
@@ -840,7 +878,9 @@ impl Native {
     // cannot accidentally bypass it. S3/storage checks still run afterward.
     unsafe fn validate_accessors(&self, query: &MemberQuery) -> Result<(), Suppression> {
         let mut checked = HashSet::new();
+        let rows = matches!(query.target, Target::RowDollar | Target::RowDoubleBracket);
         for accessor in query.steps.iter().map(Step::accessor)
+            .chain(rows.then_some("["))
             .chain(std::iter::once(query.target.accessor())) {
             if accessor.is_empty() { continue; }
             if !checked.insert(accessor) { continue; }
@@ -879,42 +919,153 @@ impl Native {
     // by string: get(method, envir = home). Recognize only that exact AST and
     // already-forced method/home bindings, and verify get itself resolves to
     // base::get. No promise expression or arbitrary call is evaluated here.
-    unsafe fn registered_forwarder(&self, value: Sexp, installed: Sexp) -> Result<bool, Suppression> {
-        if (self.type_of)(value) != PROMISE { return Ok(false); }
-        let Some(car) = self.car else { return Ok(false); };
+    unsafe fn registered_forwarder(&self, value: Sexp) -> Result<Option<(Sexp, Sexp)>, Suppression> {
+        if (self.type_of)(value) != PROMISE { return Ok(None); }
+        let Some(car) = self.car else { return Ok(None); };
         let expr = (self.promise_expression)(value);
-        if (self.type_of)(expr) != LANGUAGE || Some(car(expr)) != self.symbol("get") { return Ok(false); }
+        if (self.type_of)(expr) != LANGUAGE || Some(car(expr)) != self.symbol("get") { return Ok(None); }
         let first = (self.cdr)(expr);
         if (self.type_of)(first) != LIST || (self.tag)(first) != self.nil ||
-            Some(car(first)) != self.symbol("method") { return Ok(false); }
+            Some(car(first)) != self.symbol("method") { return Ok(None); }
         let second = (self.cdr)(first);
         if (self.type_of)(second) != LIST || Some((self.tag)(second)) != self.symbol("envir") ||
-            Some(car(second)) != self.symbol("home") || (self.cdr)(second) != self.nil { return Ok(false); }
+            Some(car(second)) != self.symbol("home") || (self.cdr)(second) != self.nil { return Ok(None); }
         let env = (self.promise_environment)(value);
-        if (self.type_of)(env) != ENV { return Ok(false); }
+        if (self.type_of)(env) != ENV { return Ok(None); }
         let cached_binding = |name| -> Result<Option<Sexp>, Suppression> {
             Ok(self.stored_binding(env, name)?.and_then(|value| self.cached_value(value)))
         };
-        let (Some(method), Some(home)) = (cached_binding("method")?, cached_binding("home")?) else { return Ok(false); };
+        let (Some(method), Some(home)) = (cached_binding("method")?, cached_binding("home")?) else { return Ok(None); };
         if (self.type_of)(method) != STRING || (self.altrep)(method) != 0 ||
-            (self.xlength)(method) != 1 || (self.type_of)(home) != ENV { return Ok(false); }
-        let Some(name) = self.text((self.string_elt)(method, 0)) else { return Ok(false); };
+            (self.xlength)(method) != 1 || (self.type_of)(home) != ENV { return Ok(None); }
+        let Some(name) = self.text((self.string_elt)(method, 0)) else { return Ok(None); };
         let target = self.stored_binding(home, &name)?
             .map(|value| self.cached_value(value).unwrap_or(value));
-        if target != Some(installed) { return Ok(false); }
+        let Some(target) = target else { return Ok(None); };
         let canonical_get = self.stored_binding(self.base_namespace, "get")?
             .and_then(|value| self.cached_value(value));
         let mut cursor = env;
         for _ in 0..128 {
             self.check_deadline()?;
             if cursor == self.empty_env { break; }
-            if (self.type_of)(cursor) != ENV { return Ok(false); }
+            if (self.type_of)(cursor) != ENV { return Ok(None); }
             if let Some(get) = self.stored_binding(cursor, "get")? {
-                return Ok(canonical_get.is_some() && self.cached_value(get) == canonical_get);
+                return Ok((canonical_get.is_some() && self.cached_value(get) == canonical_get)
+                    .then_some((home, target)));
             }
             cursor = (self.enclosing_env)(cursor);
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    // Installed virtual methods require an exact first-class match. Public R6
+    // closures carry their own receiver even when the accessor is inherited.
+    unsafe fn dollar_class(&self, query: &MemberQuery, root: Sexp, value: Sexp, members: &mut Members)
+        -> Result<(), Suppression> {
+        let unknown = Suppression::UnsafeDispatch;
+        if members.truncated || !matches!((self.type_of)(value), ENV | VECTOR) || (self.is_s4)(value) != 0 ||
+            self.stored_binding(self.global, &query.root)? != Some(root) {
+            return Err(unknown);
+        }
+        let classes = self.classes(value)?;
+        if classes.is_empty() || classes.iter().any(String::is_empty) { return Err(unknown); }
+        let r6 = (self.type_of)(value) == ENV && classes.iter().any(|c| c == "R6");
+        for (index, class) in classes.iter().enumerate() {
+            if index > 0 && !r6 { break; }
+            let Some((owner, version, path)) = self.dollar_owner(class)? else { continue; };
+            members.dollar_class = vec![owner, version, path];
+            members.dollar_class.extend(classes);
+            members.dispatch_index = index as u8;
+            self.field_metadata(value, members, r6);
+            break;
+        }
+        Ok(())
+    }
+
+    // Capture immediate field classes and bound method formals. No accessor,
+    // method body, argument default or nested field is evaluated.
+    unsafe fn field_metadata(&self, value: Sexp, members: &mut Members, r6: bool) {
+        let mut remaining = 64 * 1024;
+        let env = (self.type_of)(value) == ENV;
+        let mut pos = 0;
+        for (i, name) in members.names.iter().enumerate() {
+            if self.check_deadline().is_err() { break; }
+            let field = if env {
+                self.binding(value, name)
+            } else {
+                // The names list omits duplicate and invalid entries.
+                while pos < MAX_NAMES && self.name_at(value, pos).ok().flatten().as_ref() != Some(name) {
+                    if self.check_deadline().is_err() { return; }
+                    pos += 1;
+                }
+                if pos >= MAX_NAMES { break; }
+                pos += 1;
+                self.item(value, pos - 1)
+            };
+            let Ok(Some(field)) = field else { continue; };
+            if field.is_null() { continue; }
+            let metadata = match (self.type_of)(field) {
+                CLOSURE if r6 && !name.starts_with('.') => {
+                    let Some(enclosing) = self.closure_env else { continue; };
+                    let scope = enclosing(field);
+                    if scope.is_null() || (self.type_of)(scope) != ENV ||
+                        self.binding(scope, "self") != Ok(Some(value)) { continue; }
+                    let Ok(formals) = self.function_arguments(field) else { continue; };
+                    formals.names
+                }
+                ENV | VECTOR if (self.is_s4)(field) == 0 && (self.altrep)(field) == 0 => {
+                    let Ok(classes) = self.classes(field) else { continue; };
+                    if classes.is_empty() || classes.iter().any(String::is_empty) { continue; }
+                    classes
+                }
+                _ => continue,
+            };
+            let bytes = 8 + metadata.iter().map(|s| s.len() + 4).sum::<usize>();
+            if bytes > remaining { continue; }
+            remaining -= bytes;
+            if (self.type_of)(field) == CLOSURE { members.kinds[i] = 1; }
+            members.field_metadata.push((i as u32, metadata));
+        }
+    }
+
+    // None proves absence on both the search path and the method table.
+    // An unknown or masked implementation always returns a suppression.
+    unsafe fn dollar_owner(&self, class: &str) -> Result<Option<(String, String, String)>, Suppression> {
+        let unknown = Suppression::UnsafeDispatch;
+        let method = format!("$.{class}");
+        if method.len() > MAX_NAME_BYTES || self.stored_function(self.global, &method)?.is_some() {
+            return Err(unknown);
+        }
+        let registry = self.stored_binding(self.base_namespace, ".__S3MethodsTable__.")?
+            .and_then(|obj| self.cached_value(obj)).ok_or(unknown)?;
+        if (self.type_of)(registry) != ENV { return Err(unknown); }
+        let Some(raw) = self.stored_binding(registry, &method)? else { return Ok(None); };
+        let (namespace, target) = if let Some(target) = self.cached_value(raw) {
+            if (self.type_of)(target) != CLOSURE { return Err(unknown); }
+            ((self.closure_env.ok_or(unknown)?)(target), target)
+        } else {
+            self.registered_forwarder(raw)?.ok_or(unknown)?
+        };
+        if namespace.is_null() || (self.type_of)(namespace) != ENV { return Err(unknown); }
+        let installed = self.stored_binding(namespace, &method)?.ok_or(unknown)?;
+        if self.cached_value(installed).unwrap_or(installed) != target { return Err(unknown); }
+        let info = self.binding(namespace, ".__NAMESPACE__.")?.ok_or(unknown)?;
+        if (self.type_of)(info) != ENV { return Err(unknown); }
+        let spec = self.binding(info, "spec")?.ok_or(unknown)?;
+        if (self.type_of)(spec) != STRING || (self.altrep)(spec) != 0 || (self.xlength)(spec) != 2 {
+            return Err(unknown);
+        }
+        let owner = self.text((self.string_elt)(spec, 0)).ok_or(unknown)?;
+        let version = self.text((self.string_elt)(spec, 1)).ok_or(unknown)?;
+        if owner.is_empty() || version.is_empty() ||
+            self.binding(self.namespace_registry, &owner)? != Some(namespace) { return Err(unknown); }
+        let path = self.binding(info, "path")?.ok_or(unknown)?;
+        if (self.type_of)(path) != STRING || (self.altrep)(path) != 0 || (self.xlength)(path) != 1 {
+            return Err(unknown);
+        }
+        let path = self.text((self.string_elt)(path, 0)).ok_or(unknown)?;
+        if path.is_empty() { return Err(unknown); }
+        Ok(Some((owner, version, path)))
     }
 
     unsafe fn ordinary_environment_dispatch(&self, value: Sexp, accessor: &str)
@@ -927,6 +1078,12 @@ impl Native {
         if (self.is_s4)(value) != 0 { return Ok(false); }
         if (self.is_object)(value) == 0 { return Ok(true); }
         let mut classes = self.classes(value)?;
+        // An object restored from disk may retain its data.table class
+        // without a registered [ method. In that case [ falls through
+        // to data.frame and a single subscript selects columns.
+        let needs_table_method = storage && accessor == "[" &&
+            classes.first().is_some_and(|class| class == "data.table");
+        let mut verified = !needs_table_method;
         classes.push("default".into());
         let mut methods = Vec::with_capacity(classes.len());
         for class in classes {
@@ -937,13 +1094,13 @@ impl Native {
             let installed = if storage { self.installed_accessor(&class, accessor)? } else { None };
             methods.push((symbol, installed));
         }
-        let safe_methods = |env: Sexp| -> Result<bool, Suppression> {
+        let mut safe_methods = |env: Sexp| -> Result<bool, Suppression> {
             self.check_deadline()?;
             if env.is_null() || (self.type_of)(env) != ENV {
                 return Err(Suppression::UnsafeEnvironment);
             }
             if self.custom_database(env)? { return Err(Suppression::UnsafeEnvironment); }
-            for (symbol, installed) in &methods {
+            for (index, (symbol, installed)) in methods.iter().enumerate() {
                 self.check_deadline()?;
                 if (self.exists)(env, *symbol) == 0 { continue; }
                 // Check active bindings before fetching, and promises before
@@ -951,9 +1108,10 @@ impl Native {
                 if installed.is_none() || (self.active)(*symbol, env) != 0 { return Ok(false); }
                 let raw = (self.find)(env, *symbol);
                 let candidate = self.cached_value(raw).unwrap_or(raw);
-                if Some(candidate) != *installed && !self.registered_forwarder(raw, installed.unwrap())? {
+                if Some(candidate) != *installed && self.registered_forwarder(raw)?.map(|(_, target)| target) != *installed {
                     return Ok(false);
                 }
+                if index == 0 { verified = true; }
             }
             Ok(true)
         };
@@ -969,7 +1127,7 @@ impl Native {
             let table = self.cached_value(table).ok_or(Suppression::DeferredBinding)?;
             if !safe_methods(table)? { return Ok(false); }
         }
-        Ok(true)
+        Ok(verified)
     }
 
     // Collect names and stored-member kinds in the same linear pass. Looking
@@ -991,10 +1149,11 @@ impl Native {
         if (self.altrep)(names) != 0 { return Err(Suppression::UnsafeAltRep); }
         let length = (self.xlength)(names);
         if length < 0 { return Ok(Members::empty()); }
-        if length as usize > MAX_NAMES { return Err(Suppression::InspectionLimit); }
+        let truncated = length as usize > MAX_NAMES;
+        if truncated && target == Target::Slot { return Err(Suppression::InspectionLimit); }
         let type_ = (self.type_of)(value);
         let direct = matches!(type_, VECTOR | EXPRESSION) && self.ordinary_dispatch(value, target.accessor())?;
-        let mut members = Members::empty();
+        let mut members = Members { truncated, ..Members::empty() };
         let mut seen = HashSet::new();
         for index in 0..length.min(MAX_NAMES as isize) {
             if index % 32 == 0 { self.check_deadline()?; }
@@ -1070,6 +1229,30 @@ impl Native {
         Ok(names)
     }
 
+    // Basic S4 extensions keep .Data in the underlying storage. Only the
+    // stored class definition distinguishes declared slots from attributes.
+    unsafe fn declared_slots(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
+        let unavailable = Suppression::InspectionLimit;
+        let classes = self.classes(value)?;
+        let [name] = classes.as_slice() else { return Err(unavailable); };
+        let class = (self.get_attrib)(value, self.class);
+        let package = (self.get_attrib)(class, self.symbol("package").ok_or(unavailable)?);
+        if (self.type_of)(package) != STRING || (self.altrep)(package) != 0 || (self.xlength)(package) != 1 {
+            return Err(unavailable);
+        }
+        let owner = self.text((self.string_elt)(package, 0)).ok_or(unavailable)?;
+        let env = if owner == ".GlobalEnv" { self.global } else {
+            self.binding(self.namespace_registry, &owner)?.ok_or(unavailable)?
+        };
+        if (self.type_of)(env) != ENV { return Err(unavailable); }
+        let definition = self.stored_binding(env, &format!(".__C__{name}"))?
+            .and_then(|raw| self.cached_value(raw)).ok_or(unavailable)?;
+        if (self.is_s4)(definition) == 0 { return Err(unavailable); }
+        let slots = (self.get_attrib)(definition, self.symbol("slots").ok_or(unavailable)?);
+        if (self.type_of)(slots) != VECTOR || (self.altrep)(slots) != 0 { return Err(unavailable); }
+        Ok(self.vector_members(slots, Target::Slot)?.names)
+    }
+
     unsafe fn environment_names(&self, value: Sexp) -> Result<Vec<String>, Suppression> {
         self.check_deadline()?;
         if self.custom_database(value)? { return Err(Suppression::UnsafeEnvironment); }
@@ -1116,7 +1299,7 @@ impl Native {
             if index % 32 == 0 { self.check_deadline()?; }
             kinds.push(self.member_kind(value, target, name)?);
         }
-        Ok(Members { names, kinds, bracket_kind: 0, root_missing: false })
+        Ok(Members { names, kinds, ..Members::empty() })
     }
 
     unsafe fn bracket_kind(&self, value: Sexp) -> Result<u8, Suppression> {
@@ -1162,18 +1345,18 @@ impl Native {
         if value == self.nil { return Ok(Members::empty()); }
         let kind = (self.type_of)(value);
         if target == Target::Slot {
-            // S4 extensions of basic storage have an implicit .Data slot,
-            // and attributes such as dim are not necessarily declared slots.
-            // Without evaluating class definitions this is not a full schema;
-            // let the frontend retain its already-published slot metadata.
             if (self.is_s4)(value) != 0 && kind != S4 {
-                return Err(Suppression::InspectionLimit);
+                return self.classify_unindexed(value, target, self.declared_slots(value)?);
             }
             return if (self.is_s4)(value) != 0 || self.is_s7(value)? {
                 self.classify_unindexed(value, target, self.slot_names(value)?)
             } else { Ok(Members::empty()) };
         }
         if kind == ENV {
+            if target == Target::Columns {
+                let names = self.environment_names(value)?;
+                return Ok(Members { kinds: vec![0; names.len()], names, ..Members::empty() });
+            }
             return if matches!(target, Target::Dollar | Target::DoubleBracket) {
                 let names = self.environment_names(value)?;
                 let accessor = if target == Target::Dollar { "$" } else { "[[" };
@@ -1181,7 +1364,7 @@ impl Native {
                     // Names remain safe storage metadata, like a custom list.
                     // A stored function need not be callable through its method.
                     let kinds = vec![0; names.len()];
-                    Ok(Members { names, kinds, bracket_kind: 0, root_missing: false })
+                    Ok(Members { names, kinds, ..Members::empty() })
                 } else {
                     self.classify_unindexed(value, target, names)
                 }
@@ -1199,6 +1382,16 @@ impl Native {
         };
         if target == Target::Bracket {
             members.bracket_kind = self.bracket_kind(value)?;
+            // Column count determines dimension dropping. The suggestion
+            // list can omit duplicate, empty or unrepresentable names.
+            if members.bracket_kind == 1 && kind == VECTOR && (self.altrep)(value) == 0 &&
+                (self.xlength)(value) > 1 {
+                members.bracket_kind = 3;
+            }
+        } else if target == Target::Columns && kind == VECTOR && (self.is_object)(value) != 0 {
+            // A data mask may need evidence of row semantics. Its plain
+            // stored names remain available independently of dispatch.
+            if self.bracket_kind(value) == Ok(2) { members.bracket_kind = 2; }
         }
         Ok(members)
     }
@@ -1312,6 +1505,26 @@ impl Native {
 
     unsafe fn step(&self, view: View, step: &Step) -> Result<Option<View>, Suppression> {
         self.check_deadline()?;
+        if let Step::VariableSlice(name) = step {
+            let table = match view {
+                View::Rows(source) => Some(source),
+                View::Object(value) if (self.type_of)(value) == VECTOR &&
+                    self.bracket_kind(value)? == 2 => Some(value),
+                _ => None,
+            };
+            if let Some(source) = table {
+                // [.data.table binds .N to the row count in i. This binding
+                // takes precedence over a same-named variable in the caller.
+                if name == ".N" { return Ok(Some(View::Rows(source))); }
+                let Some(index) = self.binding(self.global, name)? else { return Ok(None); };
+                // The column schema is independent of which rows survive.
+                // Reading only the type also leaves ALTREP indices untouched.
+                if (self.is_object)(index) == 0 && matches!((self.type_of)(index), LOGICAL | INTEGER | REAL) {
+                    return Ok(Some(View::Rows(source)));
+                }
+                return Err(Suppression::UnsafeDispatch);
+            }
+        }
         let checked = match step {
             Step::VariableIndex(name) => self.scalar_index(name)?,
             Step::VariableSlice(name) => self.scalar_index(name)?.map(|index| match index {
@@ -1323,6 +1536,10 @@ impl Native {
         };
         let Some(step) = checked else { return Ok(None); };
         match view {
+            View::Rows(source) => match step {
+                Step::SliceIndex(_) => Ok(Some(View::Rows(source))),
+                _ => Err(Suppression::UnsafeDispatch),
+            },
             View::Slice { source, index } => {
                 if !self.ordinary_dispatch(source, step.accessor())? {
                     return Err(Suppression::UnsafeDispatch);
@@ -1387,11 +1604,14 @@ impl Native {
                 if !self.ordinary_dispatch(value, step.accessor())? {
                     return Err(Suppression::UnsafeDispatch);
                 }
-                // data.table's [ selects rows or performs joins, unlike list
-                // and data.frame column slices. Do not invent a storage view
-                // of that result or execute its indexing method to obtain one.
+                // Dispatch above has verified the exact class and indexing
+                // method. Numeric positions preserve columns. Character keys
+                // can perform joins, whose result schema is unknown here.
                 if matches!(step, Step::SliceIndex(_) | Step::SliceName(_)) &&
                     self.classes(value)?.iter().any(|class| class == "data.table") {
+                    if kind == VECTOR && matches!(step, Step::SliceIndex(_)) {
+                        return Ok(Some(View::Rows(value)));
+                    }
                     return Err(Suppression::UnsafeDispatch);
                 }
                 match step {
@@ -1438,8 +1658,87 @@ impl Native {
         Ok(self.stored_kind(stored))
     }
 
+    // R stores formal lists for primitives in base. Match aliases by the
+    // primitive's identity, using only materialized bindings in those tables.
+    unsafe fn primitive_formals(&self) -> Result<HashMap<Sexp, Sexp>, Suppression> {
+        let mut prototypes = HashMap::new();
+        for table in [".ArgsEnv", ".GenericArgsEnv"] {
+            let Some(env) = self.stored_binding(self.base_namespace, table)?
+                .and_then(|v| self.cached_value(v)) else { continue; };
+            if (self.type_of)(env) != ENV { continue; }
+            for name in self.environment_names(env)? {
+                let Some(primitive) = self.stored_binding(self.base_namespace, &name)?
+                    .and_then(|v| self.cached_value(v)) else { continue; };
+                let Some(prototype) = self.stored_binding(env, &name)?
+                    .and_then(|v| self.cached_value(v)) else { continue; };
+                if (self.type_of)(prototype) == CLOSURE { prototypes.insert(primitive, prototype); }
+            }
+        }
+        Ok(prototypes)
+    }
+
+    unsafe fn workspace(&self) -> Result<Inspection, Suppression> {
+        let mut search = Vec::new();
+        let mut env = (self.enclosing_env)(self.global);
+        for _ in 0..128 {
+            self.check_deadline()?;
+            if env == self.empty_env { break; }
+            if env.is_null() || (self.type_of)(env) != ENV { return Err(Suppression::UnsafeEnvironment); }
+            if let Ok(Some((_, package))) = self.attached_namespace(env) {
+                search.push(format!("package:{package}"));
+            }
+            if env == self.base_env { break; }
+            env = (self.enclosing_env)(env);
+        }
+
+        if env != self.base_env { return Err(Suppression::InspectionLimit); }
+
+        // Keep package order even when the global frame exceeds the inspection limit.
+        // Only read stored metadata. Active bindings and unforced promises contribute
+        // a name without a value, and fields are inspected on demand as usual.
+        let Ok(names) = self.environment_names(self.global) else {
+            return Ok(Inspection::Workspace { search, globals: None });
+        };
+        let mut globals = Vec::with_capacity(names.len());
+        let mut primitives = None;
+        let mut size = 6 + search.iter().map(|s| 4 + s.len()).sum::<usize>();
+        for name in names {
+            if self.check_deadline().is_err() {
+                return Ok(Inspection::Workspace { search, globals: None });
+            }
+            let value = self.stored_binding(self.global, &name).ok().flatten()
+                .and_then(|raw| self.cached_value(raw));
+            let kind = match value.map(|v| (self.type_of)(v)) {
+                Some(0) => "NULL", Some(1) => "symbol", Some(LIST) => "pairlist",
+                Some(CLOSURE) => "closure", Some(ENV) => "environment", Some(LANGUAGE) => "language",
+                Some(SPECIAL) => "special", Some(BUILTIN) => "builtin", Some(LOGICAL) => "logical",
+                Some(INTEGER) => "integer", Some(REAL) => "double", Some(COMPLEX) => "complex",
+                Some(STRING) => "character", Some(VECTOR) => "list", Some(EXPRESSION) => "expression",
+                Some(22) => "externalptr", Some(RAW) => "raw", Some(S4) => "S4", _ => "unknown",
+            };
+            let mut row = vec![name, kind.to_owned()];
+            if let Some(value) = value {
+                if matches!(kind, "closure" | "builtin" | "special") {
+                    let prototype = if kind == "closure" { Some(value) } else {
+                        primitives.get_or_insert_with(|| self.primitive_formals().unwrap_or_default()).get(&value).copied()
+                    };
+                    row.push(prototype.and_then(|function| self.stored_signature(function).ok())
+                        .filter(|text| text.len() <= MAX_NAME_BYTES).unwrap_or_default());
+                }
+                if (self.is_object)(value) != 0 {
+                    row.extend(self.classes(value).unwrap_or_default());
+                }
+            }
+            size += 4 + row.iter().map(|s| 4 + s.len()).sum::<usize>();
+            if size > 1024 * 1024 { return Ok(Inspection::Workspace { search, globals: None }); }
+            globals.push(row);
+        }
+        Ok(Inspection::Workspace { search, globals: Some(globals) })
+    }
+
     unsafe fn inspect(&self, query: &MemberQuery) -> Result<Inspection, Suppression> {
         self.check_deadline()?;
+        if query.target == Target::Workspace { return self.workspace(); }
         self.validate_accessors(query)?;
         let root = match self.root_binding(query)? {
             RootBinding::Missing => return Ok(Inspection::Available(Members::missing())),
@@ -1478,13 +1777,35 @@ impl Native {
                 match current {
                     View::Object(value) => {
                         if (self.type_of)(value) == PROMISE { return Err(Suppression::DeferredBinding); }
-                        self.names_for(value, query.target)
+                        if query.target == Target::DollarClass {
+                            let mut members = self.names_for(value, Target::Dollar)?;
+                            // A failed optional check must leave ordinary storage available.
+                            let _ = self.dollar_class(query, root, value, &mut members);
+                            Ok(members)
+                        } else if matches!(query.target, Target::RowDollar | Target::RowDoubleBracket) {
+                            self.names_for(value, Target::Bracket)
+                        } else {
+                            self.names_for(value, query.target)
+                        }
+                    }
+                    View::Rows(source) => {
+                        if !matches!(query.target, Target::Dollar | Target::DollarClass | Target::Bracket |
+                            Target::DoubleBracket | Target::Columns) {
+                            return Err(Suppression::UnsafeDispatch);
+                        }
+                        // Read only the stored column names. The selected rows
+                        // cannot supply element values or callable metadata.
+                        let mut members = self.vector_members(source, Target::Columns)?;
+                        if query.target == Target::Bracket {
+                            members.bracket_kind = self.bracket_kind(source)?;
+                        }
+                        Ok(members)
                     }
                     View::Slice { source, index } => {
                         if query.target == Target::FunctionArguments { return Err(Suppression::InspectionLimit); }
                         if query.target == Target::Slot { return Ok(Members::empty()); }
                         let type_ = (self.type_of)(source);
-                        if query.target == Target::Dollar && !matches!(type_, VECTOR | EXPRESSION) {
+                        if matches!(query.target, Target::Dollar | Target::DollarClass) && !matches!(type_, VECTOR | EXPRESSION) {
                             return Ok(Members::empty());
                         }
                         let names: Vec<String> = self.name_at(source, index)?.into_iter().collect();
@@ -1494,12 +1815,10 @@ impl Native {
                         let kinds = names.iter().map(|_| kind).collect();
                         // Supported one-column data.frame slices retain their
                         // class, including repeated slices of the same view.
-                        // step() rejects custom dispatch and data.table slices
-                        // before creating a view; no extraction method runs here.
                         let bracket_kind = if query.target == Target::Bracket {
                             self.bracket_kind(source)?
                         } else { 0 };
-                        Ok(Members { names, kinds, bracket_kind, root_missing: false })
+                        Ok(Members { names, kinds, bracket_kind, ..Members::empty() })
                     }
                 }
             }
@@ -1602,6 +1921,8 @@ mod tests {
         assert!(MemberQuery::decode(&bytes).unwrap().utf8_byte_escapes);
         bytes[0] = 4;
         assert_eq!(MemberQuery::decode(&bytes), None, "function source cannot traverse selectors");
+        bytes[0] = 0x69;
+        assert_eq!(MemberQuery::decode(&bytes).unwrap().target, Target::DollarClass);
         bytes[0] = 0xc3;
         assert!(MemberQuery::decode(&bytes).unwrap().search_path);
         bytes[0] = 0x20;
@@ -1629,6 +1950,31 @@ mod tests {
         assert_eq!(MemberQuery::decode(&root), None);
         root[0] = 0x68;
         assert_eq!(MemberQuery::decode(&root).unwrap().target, Target::FunctionBinding);
+        for flags in [9, 0x49, 0xe9] {
+            root[0] = flags;
+            assert_eq!(MemberQuery::decode(&root), None);
+        }
+        root[0] = 0x69;
+        let query = MemberQuery::decode(&root).unwrap();
+        assert_eq!(query.target, Target::DollarClass);
+        assert_eq!(query.target.accessor(), "$");
+        root[0] = 0x6a;
+        assert_eq!(MemberQuery::decode(&root), None);
+        let mut workspace = vec![0x6a, 0];
+        name(".GlobalEnv", &mut workspace);
+        assert_eq!(MemberQuery::decode(&workspace).unwrap().target, Target::Workspace);
+        root[0] = 0x6b;
+        let columns = MemberQuery::decode(&root).unwrap();
+        assert_eq!(columns.target, Target::Columns);
+        assert_eq!(columns.target.accessor(), "");
+        for (code, accessor) in [(0x6c, "$"), (0x6d, "[[")] {
+            root[0] = code;
+            assert_eq!(MemberQuery::decode(&root).unwrap().target.accessor(), accessor);
+        }
+        workspace[1] = 1;
+        workspace.push(0);
+        name("obj", &mut workspace);
+        assert_eq!(MemberQuery::decode(&workspace), None);
         root[0] = 7;
         assert_eq!(MemberQuery::decode(&root), None, "value source requires search-path lookup");
         root[0] = 0xc7;

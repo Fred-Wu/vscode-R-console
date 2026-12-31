@@ -73,6 +73,23 @@ test("real embedded R completion inspects nested storage without running user co
   };
   const available = (names) => ({ status: "available", names });
 
+  // A persisted class tag survives even when the new session has no
+  // data.table method. Compare the same binding before and after registration.
+  execFileSync(rPath, ["--vanilla", "--slave", "-e",
+    'saveRDS(data.table::data.table(first = 1:3, only_table = 4:6), "saved-table.rds")'], { cwd, env });
+  await submit('restored <- readRDS("saved-table.rds"); restored_rows <- 1:2; ' +
+    'stopifnot(is.null(getS3method("[", "data.table", optional = TRUE)), identical(names(restored[1]), "first")); ' +
+    'cat("FRAME_FALLBACK_VERIFIED\\n")');
+  assert.match(output, /FRAME_FALLBACK_VERIFIED/);
+  const restoredEntries = async (input) => completion.collectCompletionEntries(
+    completion.getCompletionContext(input, input.length), undefined, undefined,
+    { globalenv: { restored: { type: "list", class: ["data.table", "data.frame"] } } }, [], [], undefined,
+    (expression, target) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
+  const restoredInputs = ["restored[1]$only_tab", "restored[1:1]$only_tab", "restored[restored_rows]$only_tab",
+    "restored[1] |> _$only_tab", "restored[1:1] %>% .$only_tab", "with(restored[1:1], only_tab"];
+  assert.equal((await inspectTyped("restored", [], "[")).bracketKind, undefined);
+  for (const input of restoredInputs) assert.deepEqual(await restoredEntries(input), [], input);
+
   // Real idle R source inspection feeds the real, separate language server.
   // The frontend document deliberately contains only the later completion input.
   const { client: sourceClient } = require("./helpers/console-lsp.cjs").createConsoleLsp(t);
@@ -273,6 +290,10 @@ test("real embedded R completion inspects nested storage without running user co
     { cwd, env, encoding: "utf8", timeout: 60000 });
   await submit(`dyn.load(${JSON.stringify(path.join(cwd, fixture).replaceAll("\\", "/"))}); native_safety <- .Call("member_safety_objects"); alt_index <- native_safety$index; native_database <- attach(native_safety$database, name = "member_safety_database", warn.conflicts = FALSE); detach("member_safety_database"); native_holder <- list(db = native_database); .Call("member_safety_reset")`);
   await submit('alt_body <- function() NULL; body(alt_body) <- substitute(list(alpha = VALUE), list(VALUE = alt_index)); alt_default <- function(x) list(alpha = 1); formals(alt_default) <- list(x = alt_index); alt_string <- function() NULL; body(alt_string) <- substitute(list(alpha = VALUE), list(VALUE = attr(native_safety$names, "names"))); .Call("member_safety_reset")');
+  await submit('mixed_defaults <- function(x, choice = c("yes", "no")) NULL; formals(mixed_defaults)$x <- alt_index');
+  const signatures = (await inspectTyped(".GlobalEnv", [], "workspace")).workspace.globalenv;
+  assert.equal(signatures.mixed_defaults.str, 'function(`x`, `choice` = `c`("yes", "no"))');
+  assert.deepEqual(await inspect("mixed_defaults", [], "source"), { status: "suppressed", reason: "unsafe-altrep" });
   for (const name of ["alt_body", "alt_default", "alt_string"]) {
     assert.deepEqual(await inspect(name, [], "source"), { status: "suppressed", reason: "unsafe-altrep" },
       "source inspection rejects embedded ALTREP before length/element callbacks");
@@ -362,14 +383,11 @@ test("real embedded R completion inspects nested storage without running user co
       (receiver, target) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(receiver, target)));
     assert.deepEqual(entries.map(entry => entry.insertText), ["right"], input);
   }
-  // Combine the real native response with an R-serialized workspace snapshot.
-  // A missing name is JSON null; it must not abort either UI before native
-  // results or independent global index variables can reach the user.
-  await submit('x <- setNames(list(list(wrong = 1), list(right = 2)), c(NA_character_, "NA")); idx <- NA_character_; x$stale <- 1; cat("MISSING_NAMES_SNAPSHOT:", jsonlite::toJSON(list(globalenv = list(x = list(type = typeof(x), class = class(x), names = names(x)), idx = list(type = typeof(idx)))), auto_unbox = TRUE, null = "null", force = TRUE, digits = NA), "\\n", sep = "")');
-  const missingSnapshot = JSON.parse(output.match(/MISSING_NAMES_SNAPSHOT:([^\r\n]+)/)[1]);
-  assert.deepEqual(missingSnapshot.globalenv.x.names, [null, "NA", "stale"]);
-  assert.equal(missingSnapshot.globalenv.x.class, "list");
-  // Fresh native results must also supersede stale names for unboxed classes.
+  // Read globals and fields independently from the running console. A
+  // missing field name must not conceal the literal NA name or the index.
+  await submit('x <- setNames(list(list(wrong = 1), list(right = 2)), c(NA_character_, "NA")); literal_idx <- NA_character_; x$stale <- 1');
+  const snapshot = await backend.inspectMemberNames(session, { root: '.GlobalEnv', steps: [], target: 'workspace' });
+  assert.equal(snapshot.workspace.globalenv.literal_idx.type, 'character');
   await submit("x$stale <- NULL");
   let currentPick;
   const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
@@ -384,8 +402,8 @@ test("real embedded R completion inspects nested storage without running user co
   });
   for (const inline of [true, false]) {
     for (const [text, expected] of [
-      ["x$", ["`NA`"]], ["x[[id", ["idx"]], ["x[[idx", ["idx"]],
-      ['x[["NA"]]$', ["right"]], ["x[[idx]]$", []],
+      ["x$", ["`NA`"]], ["x[[literal_id", ["literal_idx"]], ["x[[literal_idx", ["literal_idx"]],
+      ['x[["NA"]]$', ["right"]], ["x[[literal_idx]]$", []],
     ]) {
       let items = [], selected, hide, accept;
       currentPick = { items: [], value: "", activeItems: [], selectedItems: [],
@@ -403,8 +421,9 @@ test("real embedded R completion inspects nested storage without running user co
       lang.getOrOpenCompletionDocument = async () => undefined;
       const input = { text, currentLine: text, cursorCol: text.length,
         cursorRow: 0, lines: [text], textBeforeCursor: text };
+      lang.updateSessionData(snapshot.workspace);
       const showing = lang.handleAutocomplete({ input, force: true,
-        getCurrentInput: () => input, getWorkspaceData: () => missingSnapshot,
+        getCurrentInput: () => input,
         applyCompletion(item) { selected = item; },
         ...(inline ? { onInlineEntries(next) { items = next; } } : {}) });
       try {
@@ -526,12 +545,12 @@ test("real embedded R completion inspects nested storage without running user co
   assert.deepEqual(await inspect("s4", [{ kind: "slot", name: "inner" }]), available(["slot_value"]));
   await submit('methods::setClass("CompletionNumeric", contains = "numeric", slots = c(inner = "list")); s4data <- methods::new("CompletionNumeric", 1:3, inner = list(child = 1)); cat("DATA_SLOTS:", paste(methods::slotNames(s4data), collapse = ","), "\\n")');
   assert.match(output, /DATA_SLOTS:\s*\.Data,inner/);
-  assert.deepEqual(await inspect("s4data", [], "@"), { status: "unavailable" },
-    "raw attributes must not masquerade as the complete schema of a data-bearing S4 class");
+  await submit('attr(s4data, "extra") <- TRUE');
+  assert.deepEqual(await inspect("s4data", [], "@"), available([".Data", "inner"]));
   const s4input = "s4data@";
   const s4entries = await completion.collectCompletionEntries(
     completion.getCompletionContext(s4input, s4input.length), undefined, undefined,
-    { globalenv: { s4data: { slots: [".Data", "inner"] } } }, [], [], undefined,
+    (await inspectTyped(".GlobalEnv", [], "workspace")).workspace, [], [], undefined,
     (expression, target) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
   assert.deepEqual(s4entries.map(entry => entry.label), [".Data", "inner"]);
   await submit('methods::setClass("CompletionDotSlot", slots = c(.hidden = "list"), where = .GlobalEnv); s4dot <- methods::new("CompletionDotSlot", .hidden = list(child = TRUE))');
@@ -658,10 +677,10 @@ test("real embedded R completion inspects nested storage without running user co
   const virtualInput = "virtual_obj$";
   const virtualEntries = await completion.collectCompletionEntries(
     completion.getCompletionContext(virtualInput, virtualInput.length), undefined, undefined,
-    { globalenv: { virtual_obj: { type: "list", class: ["completion_virtual"], names: ["public"] } } },
+    (await inspectTyped(".GlobalEnv", [], "workspace")).workspace,
     [], [], undefined, (expression, target) =>
       backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target)));
-  assert.deepEqual(virtualEntries.map(entry => entry.label), ["public"]);
+  assert.deepEqual(virtualEntries.map(entry => entry.label), ["storage"]);
   await submit('cat("VIRTUAL_HITS:", virtual_hits, "\\n")');
   assert.match(output, /VIRTUAL_HITS:\s*0/);
   await submit('typed <- list(method = function() { hits <<- hits + 1L }, value = list(child = 1), constant = TRUE); env$method <- function() { hits <<- hits + 1L }; env$pending <- 1L; s4function <- "CompletionInspectFunction"; methods::setClass(s4function, slots = c(method = "function", value = "numeric")); sf <- methods::new(s4function, method = function() { hits <<- hits + 1L }, value = 1)');
@@ -754,7 +773,7 @@ test("real embedded R completion inspects nested storage without running user co
       "an exact match does not require checking later names");
   }
   await submit('wide_limit <- as.list(seq_len(1001L)); names(wide_limit) <- paste0("column", seq_len(1001L))');
-  assert.deepEqual(await inspect("wide_limit"), { status: "unavailable" });
+  assert.deepEqual(await inspect("wide_limit"), available(Array.from({ length: 1000 }, (_, i) => "column" + (i + 1))));
   // A single oversized label must be rejected before allocating a translated
   // UTF-8 string; completion may still report the other bounded labels.
   await submit('long_label <- setNames(list(1L, 2L), c(strrep("é", 6000L), "short"))');
@@ -803,6 +822,10 @@ test("real embedded R completion inspects nested storage without running user co
   // Ordinary safe environments still complete within the preflight budget.
   assert.ok((await inspect("env")).names.includes("inner"));
   await submit('test <- data.table::data.table(xtest = 1:100); test2 <- as.data.frame(test)');
+  assert.equal((await inspectTyped("restored", [], "[")).bracketKind, "data.table");
+  for (const input of restoredInputs) {
+    assert.deepEqual((await restoredEntries(input)).map(item => item.insertText), ["only_table"], input);
+  }
   assert.deepEqual(await inspect("test", [{ kind: "field", name: "xtest" }], "$"), available([]),
     "data.table stored scalar fields exhaust completion without suppression");
   assert.deepEqual(await inspect("test2", [{ kind: "field", name: "xtest" }], "$"), available([]),
@@ -873,11 +896,59 @@ test("real embedded R completion inspects nested storage without running user co
   assert.match(output, /COLUMN_ARGUMENTS_VERIFIED/);
   await submit('stopifnot(identical(test2[i = "xtest"], test2["xtest"]), identical(test2[, j = "xtest"], test2[["xtest"]])); cat("FRAME_ARGUMENTS_VERIFIED\\n")');
   assert.match(output, /FRAME_ARGUMENTS_VERIFIED/);
-  // [ on data.table selects rows (or joins); it cannot use a list-column view.
+  // Numeric data.table subscripts preserve column names, including on nested
+  // receivers. Compare with the names R returns for the same row selection.
   await submit('slice_dt <- data.table::data.table(alpha = 1:3, beta = 4:6); slice_df <- as.data.frame(slice_dt); slice_list <- list(alpha = list(child = 1), beta = 2); slice_nested <- list(tbl = slice_dt); slice_index <- 2L; slice_name <- "alpha"; stopifnot(identical(names(slice_dt[1]), c("alpha", "beta")), identical(names(slice_dt[2]), c("alpha", "beta")))');
-  for (const expression of ["slice_dt[1]", "slice_dt[2]", "slice_dt[3]",
-    'slice_dt["alpha"]', "slice_dt[slice_index]", "slice_dt[slice_name]",
-    "slice_nested$tbl[1]", "slice_dt[1][[1]]"]) {
+  await submit('slice_int <- c(1L, 3L); slice_real <- c(2, 3); slice_seq <- 1:2; slice_keep <- slice_dt$beta > 4; ' +
+    'slice_class <- structure(slice_int, class="custom"); slice_hits <- 0L; ' +
+    'makeActiveBinding("slice_active", function() { slice_hits <<- slice_hits + 1L; slice_int }, .GlobalEnv); ' +
+    'delayedAssign("slice_lazy", { slice_hits <<- slice_hits + 1L; slice_int }); ' +
+    'stopifnot(identical(names(slice_dt[slice_keep]), names(slice_dt[slice_int])))');
+  await submit('stopifnot(identical(slice_dt[.N], slice_dt[3L])); cat("LAST_ROW_VERIFIED\\n")');
+  assert.match(output, /LAST_ROW_VERIFIED/);
+  for (const expression of ["slice_dt[1]", "slice_dt[2L]", "slice_dt[3]",
+    "slice_dt[.N]", "slice_nested$tbl[.N]", "slice_dt[slice_keep][.N]",
+    "slice_dt[slice_int]", "slice_nested$tbl[slice_real]", "slice_dt[slice_seq]", "slice_dt[slice_keep]", "slice_dt[1][slice_int]",
+    "slice_dt[slice_index]", "slice_nested$tbl[1]", "slice_dt[2][1]"]) {
+    for (const target of ["$", "dollar-class", "[", "[[", "columns"]) {
+      const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
+      assert.equal(result.status, "available", expression + target);
+      assert.deepEqual(result.names, ["alpha", "beta"], expression + target);
+      assert.equal(result.bracketKind, target === "[" ? "data.table" : undefined);
+      assert.equal(result.dollarClass, undefined);
+    }
+    for (const [suffix, expected] of [['$be', 'beta'], ['[, be', 'beta'], ['[["be', 'beta']]) {
+      const input = expression + suffix;
+      const entries = await completion.collectCompletionEntries(
+        completion.getCompletionContext(input, input.length), undefined, undefined, undefined, [], [], undefined,
+        (receiver, operator) => backend.inspectMemberNames(session, parseRuntimeMemberQuery(receiver, operator)));
+      assert.deepEqual(entries.map(item => item.insertText), [expected], input);
+    }
+  }
+  // Only the verified table row method binds .N. Other receivers still
+  // use the ordinary selector, even in the same session.
+  await submit('.N <- "alpha"; stopifnot(identical(slice_dt[.N], slice_dt[3L]), identical(slice_df[.N], slice_df[1])); ' +
+    'cat("ROW_BINDING_VERIFIED\\n")');
+  assert.match(output, /ROW_BINDING_VERIFIED/);
+  for (const [expression, expected] of [["slice_dt[.N]", ["alpha", "beta"]], ["slice_df[.N]", ["alpha"]]]) {
+    const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression));
+    assert.deepEqual(result.names, expected, expression);
+  }
+  await submit('rm(.N)');
+  for (const [name, reason] of [["slice_active", "active-binding"], ["slice_lazy", "deferred-binding"],
+    ["slice_class", "unsafe-dispatch"]]) {
+    assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(`slice_dt[${name}]`)),
+      { status: "suppressed", reason });
+  }
+  await submit('stopifnot(slice_hits == 0L); cat("ROW_SELECTORS_VERIFIED\\n")');
+  assert.match(output, /ROW_SELECTORS_VERIFIED/);
+  for (const expression of ["slice_df[slice_int]", "slice_list[slice_real]", "slice_dt[[slice_int]]"]) {
+    assert.deepEqual(await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression)), available([]), expression);
+  }
+  // Joins and further extraction need more than the row selection's schema.
+  for (const expression of ['slice_dt["alpha"]', "slice_dt[slice_name]", "slice_dt[1][[1]]",
+    "slice_dt[1]$alpha", 'slice_dt[1]["alpha"]', "slice_dt[slice_keep]$alpha", "slice_dt[slice_seq][[1]]",
+    "slice_dt[.N]$alpha", 'slice_dt[".N"]']) {
     for (const target of ["$", "[", "[["]) {
       const result = await backend.inspectMemberNames(session, parseRuntimeMemberQuery(expression, target));
       assert.deepEqual(result, { status: "suppressed", reason: "unsafe-dispatch" }, expression + target);
@@ -886,7 +957,7 @@ test("real embedded R completion inspects nested storage without running user co
       const items = await completion.collectCompletionEntries(context, undefined, undefined,
         undefined, [], [], undefined, (receiver, operator) =>
           backend.inspectMemberNames(session, parseRuntimeMemberQuery(receiver, operator)));
-      assert.deepEqual(items, [], "suppressed rows must not become cached columns: " + input);
+      assert.deepEqual(items, [], "unresolved results must not borrow parent columns: " + input);
     }
   }
   for (const expression of ["slice_df[1]", "slice_list[1]"]) {
@@ -1001,6 +1072,9 @@ test("real embedded R completion inspects nested storage without running user co
     // override. This also tests both target metadata and intermediate steps.
     const queries = [
       ...receivers.map(receiver => parseRuntimeMemberQuery(receiver)),
+      ...["row-dollar", "row-double-bracket"].filter(target =>
+        operator === "[" || operator === (target === "row-dollar" ? "$" : "[["))
+        .map(target => parseRuntimeMemberQuery("slice_dt", target)),
       ...['mask_plain', 'mask_env', 'mask_frame', 's4'].map(root =>
         parseRuntimeMemberQuery(root, operator)),
     ];
@@ -1090,7 +1164,11 @@ test("real embedded R completion inspects nested storage without running user co
 });
 
 
-test("static routing preserves search-path identity, opaque callables and stored factory signatures", { timeout: 120000 }, async (t) => {
+// Windows can take two minutes to reach the package identity checks alone.
+// Each completion and prompt still has its own deadline.
+test("static routing preserves search-path identity, opaque callables and stored factory signatures", {
+  timeout: process.platform === "win32" ? 300000 : 120000,
+}, async (t) => {
   const root = path.resolve(__dirname, "..");
   const logs = [];
   let currentPick;
@@ -1152,53 +1230,103 @@ test("static routing preserves search-path identity, opaque callables and stored
   };
   const library = path.join(cwd, 'library');
   fs.mkdirSync(library);
-  const install = (name, exports, body) => {
+  const install = (name, exports, body, namespace = '') => {
     const pkg = path.join(cwd, name);
     fs.mkdirSync(path.join(pkg, 'R'), { recursive: true });
     fs.writeFileSync(path.join(pkg, 'DESCRIPTION'), [
       'Package: ' + name, 'Version: 1.0', 'Title: Binding Inspection Test',
       'Description: A test package.', 'Author: Test', 'Maintainer: Test <test@example.org>', 'License: MIT', '',
     ].join('\n'));
-    fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(' + exports + ')\n');
+    fs.writeFileSync(path.join(pkg, 'NAMESPACE'), 'export(' + exports + ')\n' + namespace);
     fs.writeFileSync(path.join(pkg, 'R', 'api.R'), body);
     execFileSync(rPath, ['CMD', 'INSTALL', '--no-byte-compile', '--no-test-load', '-l', library, pkg],
       { stdio: 'pipe', timeout: 30000 });
   };
-  install('rconsolebindingtest', 'api, catalog, build_item',
+  install('rconsolebindingtest', 'api, catalog, build_item, make_catalog',
     'build_item <- function() list(run = function(resource) NULL)\n' +
     'api <- list(scan = function(path) NULL, build = function() list(run = function(input) NULL, fields = list(id = 1)))\n' +
-    'catalog <- structure(list(scan = function(path) NULL, options = list(delimiter = ",")), class = "review_catalog")\n');
+    'catalog <- structure(list(scan = function(path) NULL, options = list(delimiter = ",")), class = "review_catalog")\n' +
+    `make_catalog <- function() {
+  obj <- new.env(parent = emptyenv())
+  class(obj) <- c("item_catalog", "collection")
+  obj[["internal"]] <- 1
+  makeActiveBinding("size", function() writeLines("read", "active-called"), obj)
+  obj
+}
+catalog_methods <- new.env(parent = emptyenv())
+catalog_methods$search <- function(pattern, ignore_case = TRUE) list(result = pattern)
+catalog_methods$limit <- function(rows) make_catalog()
+make_result <- function() {
+  obj <- new.env(parent = emptyenv())
+  class(obj) <- "result_table"
+  obj
+}
+result_methods <- new.env(parent = emptyenv())
+result_methods$show <- function(n) make_catalog()
+\`$.result_table\` <- function(x, name) {
+  if (name %in% names(result_methods)) return(result_methods[[name]])
+}
+catalog_methods$hidden <- function(secret) NULL
+catalog_methods$filter_rows <- function(predicate) self$internal$show(predicate)
+bind_receiver <- function(fn, self) {
+  environment(fn) <- list2env(list(self = self), parent = environment(fn))
+  fn
+}
+\`$.item_catalog\` <- function(x, name) {
+  writeLines("accessed", "accessor-called")
+  if (name %in% ls(x, all.names = TRUE)) return(get(name, envir = x))
+  if (name %in% names(catalog_methods)) return(bind_receiver(catalog_methods[[name]], x))
+  NextMethod()
+}
+`, 'S3method("$",item_catalog)\nS3method("$",result_table)\n');
   install('rconsolebindingother', 'catalog',
     'catalog <- structure(list(scan = function(otherarg) NULL, options = list(otherfield = 1)), class = "review_catalog")\n');
   const { client } = require("./helpers/console-lsp.cjs").createConsoleLsp(t, {
     libraries: [library], requestRuntimeFunctionArguments: (e) => inspect(e, "arguments"),
   });
-  const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => true, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
-  lang.getCompletionProvider = async () => ({ provideStaticCompletion: async request => {
-    const outcome = await client.provideStaticCompletion(request);
-    const r = outcome.completion;
-    return { ...outcome, completion: r && { ...r, items: r.items.map(x => ({ ...x, kind: x.kind - 1 })) } };
-  } });
+  let staticMode = true;
+  const lang = new RTermLang({ extensionPath: root, rPath: "R", env: {}, getStaticAnalysisEnabled: () => staticMode, requestRuntimeMemberCompletions: inspect, requestRuntimeFunctionSource: (name, target = "source") => backend.inspectMemberNames(session, { root: name, steps: [], target }) });
+  client.options.getCachedWorkspaceData = () => lang.runtimeWorkspace;
+  const editorKinds = r => r && { ...r, items: r.items.map(x => ({ ...x, kind: x.kind - 1 })) };
+  lang.getCompletionProvider = async () => ({
+    provideCompletionItems: async (...args) => editorKinds(await client.provideCompletionItems(...args)),
+    provideStaticCompletion: async request => {
+      const outcome = await client.provideStaticCompletion(request);
+      return { ...outcome, completion: editorKinds(outcome.completion) };
+    },
+  });
   lang.getOrOpenCompletionDocument = async (text) => ({ getText: () => text, uri: client.inputDocument.uri });
-  const complete = async (text, quickPick = false) => {
-    const lines = text.split("\n"), input = { text, lines, currentLine: lines.at(-1), cursorRow: lines.length - 1, cursorCol: lines.at(-1).length, textBeforeCursor: text };
-    const options = { input, getCurrentInput: () => input, getWorkspaceData: () => void 0, applyCompletion() {} };
+  const complete = async (text, quickPick = false, { cursor = text.length, expectedInsert, suppressed = false } = {}) => {
+    const lines = text.split("\n"), textBeforeCursor = text.slice(0, cursor);
+    const before = textBeforeCursor.split("\n"), cursorRow = before.length - 1;
+    const input = { text, lines, currentLine: lines[cursorRow], cursorRow,
+      cursorCol: before.at(-1).length, textBeforeCursor };
+    const options = { input, getCurrentInput: () => input, getWorkspaceData: () => undefined, applyCompletion() {} };
     let entries = [];
     if (quickPick) {
       let hide;
       currentPick = { items: [], value: "", activeItems: [], selectedItems: [],
         onDidChangeValue() {}, onDidAccept() {}, onDidHide(fn) { hide = fn; },
-        show() {}, hide() { hide?.(); }, dispose() {} };
+        show() { assert.ok(!suppressed, 'unexpected picker for ' + text); }, hide() { hide?.(); }, dispose() {} };
       const showing = lang.handleAutocomplete({ ...options, force: true });
+      if (suppressed) {
+        await showing;
+        return [];
+      }
       try {
-        await until(() => currentPick.items.some(item => "insertText" in item), "Quick Pick for " + text);
+        // A staged list can contain the same labels before the method edits arrive.
+        await until(() => currentPick.items.some(item => "insertText" in item &&
+          (!expectedInsert || item.insertText === expectedInsert)), "Quick Pick for " + text);
         entries = currentPick.items;
       } finally {
         currentPick.hide();
         await showing;
       }
     } else {
-      await lang.handleAutocomplete({ ...options, onInlineEntries: items => { entries = items; } });
+      let published = false;
+      await lang.handleAutocomplete({ ...options, onInlineEntries: items => { entries = items; published = true; } });
+      if (suppressed) assert.ok(published, 'missing suppression for ' + text);
+      if (expectedInsert) await until(() => entries.some(item => item.insertText === expectedInsert), "inline " + text);
     }
     return entries.filter((x) => "insertText" in x).map((x) => ({ label: x.label, insert: x.insertText }));
   };
@@ -1268,10 +1396,27 @@ test("static routing preserves search-path identity, opaque callables and stored
 
   await submit('iris <- data.frame(actual=1); computed_index <- function() { review_hits <<- review_hits+1L; 1L }');
   for (const text of ['iris[1,,drop=FALSE]$', 'iris[computed_index(),,drop=FALSE]$']) {
-    assert.deepEqual(await complete(text), [], text);
-    assert.deepEqual((await complete('iris <- data.frame(draft=1)\n' + text)).map(x => x.insert), ['draft']);
+    assert.deepEqual((await complete(text)).map(x => x.insert), ['actual'], text);
+    assert.deepEqual((await complete('iris <- data.frame(draft=1)\n' + text)).map(x => x.insert), ['actual'],
+      'the live frame wins when the selection preserves its columns');
   }
   await submit('stopifnot(review_hits == 0L); rm(iris, computed_index)');
+
+  // The first lookup starts with a cold package index and an unattached namespace.
+  await submit(`.libPaths(c(${JSON.stringify(library.replaceAll('\\', '/'))}, .libPaths())); live <- rconsolebindingtest::make_catalog()`);
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  assert.ok(!lang.sessionState.attachedPackages.includes('rconsolebindingtest'));
+  await client.syncSessionState(lang.sessionState);
+  await expectPackageMember('live$sea', 'search()');
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('live$sea', picker)).map(x => x.insert), ['search()']);
+    assert.ok((await complete('live$search(ign', picker)).some(x => x.insert === 'ignore_case = '));
+  }
+  assert.deepEqual(await inspect('make_catalog', 'binding'), { status: 'missing' });
+  assert.ok(!(await complete('make_catal')).some(x => x.insert === 'make_catalog()'));
+  assert.deepEqual(await complete('make_catalog()$sea'), []);
+  await submit('rm(live)');
 
   // The draft can introduce a package before it is attached in live R.
   // Load its catalog through explicit namespace completion first.
@@ -1286,14 +1431,471 @@ test("static routing preserves search-path identity, opaque callables and stored
   await submit('rm(api)');
 
   await submit(`library(rconsolebindingtest, lib.loc=${JSON.stringify(library.replaceAll('\\', '/'))})`);
-  const attachedPackages = ['rconsolebindingtest', 'stats', 'graphics', 'grDevices', 'utils', 'datasets', 'methods', 'base'];
-  await client.syncSessionState({ attachedPackages });
+  assert.equal(backend.hasCapability(session, 'member-inspection-workspace'), true);
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  const { attachedPackages } = lang.sessionState;
+  assert.equal(attachedPackages[0], 'rconsolebindingtest');
+  assert.equal(attachedPackages.at(-1), 'base');
+  await client.syncSessionState(lang.sessionState);
   assert.deepEqual(await inspect('api$scan', 'arguments'), { status: 'package', packageName: 'rconsolebindingtest' });
   await expectPackageMember('rconsolebindingtest::api$scan(', 'path = ');
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['path = ']);
   for (const picker of [false, true]) {
     assert.deepEqual((await complete('api$build()$run(', picker)).map(x => x.insert), ['input = ']);
   }
+  // At a fresh prompt, use only the console's snapshot and the real R host.
+  assert.equal(backend.hasCapability(session, 'member-inspection-dollar-class'), true);
+  await submit('assign("test f", function(correct) NULL); assign("`test f`", function(wrong) NULL); ' +
+    'assign("test$special", function(choice = c("alpha", "beta")) NULL); ' +
+    'attach(list(remote_frame = data.frame(unique_remote = 1)), name = "review_data")');
+  await submit('live <- make_catalog(); aliasSum <- sum; local_fn <- function(x = c("auto", "manual"), y = {review_hits <<- review_hits + 1L}, mode = base::c("fast", "slow")) x; ' +
+    'choice_fn <- function(choice = c("yes", "no"), z = 1i, nested = list(1, 2i), mode = c("fast", "slow")) TRUE; ' +
+    'guarded_frame <- setNames(data.frame(x=1), paste0("unique_", "column")); ' +
+    'mask_env <- list2env(list(uniqueEnvField = 1)); ' +
+    'mask_list <- list(data = data.frame(unique_nested = 1), unique_parent = 2); mask_key <- "data"; mask_pair <- pairlist(unique_pair = 1); ' +
+    'makeActiveBinding("active", function() {review_hits <<- review_hits + 1L}, mask_env); ' +
+    'class(guarded_frame) <- c("review_frame", "data.frame"); ' +
+    '`[.review_frame` <- function(...) {review_hits <<- review_hits + 1L; stop("unexpected indexing")}; ' +
+    'makeActiveBinding("active_obj", function() { review_hits <<- review_hits+1L; live }, .GlobalEnv); ' +
+    'delayedAssign("lazy_obj", { review_hits <<- review_hits+1L; live })');
+  const classes = ['item_catalog', 'collection'];
+  lang.refreshWorkspace();
+  await expectPackageMember('live$', 'search()');
+  const { globalenv } = lang.runtimeWorkspace;
+  assert.deepEqual(globalenv.live, { type: 'environment', class: classes });
+  assert.equal(globalenv.local_fn.type, 'closure');
+  assert.match(globalenv.aliasSum.str, /na\.rm/);
+  assert.match(globalenv.local_fn.str, /"auto", "manual"/);
+  assert.equal(globalenv.choice_fn.str,
+    'function(`choice` = `c`("yes", "no"), `z`, `nested`, `mode` = `c`("fast", "slow"))');
+  assert.ok((await complete('choice_fn(z')).some(entry => entry.insert === 'z = '));
+  for (const name of ['active_obj', 'lazy_obj']) {
+    assert.deepEqual(globalenv[name], { type: 'unknown', class: [] });
+  }
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('live$search("abc")$', picker)).map(x => x.insert), ['result']);
+    assert.ok((await complete('aliasSum(na.', picker)).some(x => x.insert === 'na.rm = '));
+    assert.ok((await complete('local_f', picker)).some(x => x.insert === 'local_fn()'));
+    assert.deepEqual((await complete('with(guarded_frame, unique_col', picker)).map(x => x.insert), ['unique_column']);
+    assert.deepEqual((await complete('with(mask_env, uniqueEnvF', picker)).map(x => x.insert), ['uniqueEnvField']);
+    for (const input of ['with(mask_list$data, unique_', 'with(mask_list[["data"]], unique_',
+      'with(mask_list[[mask_key]], unique_', 'mask_list[[1]] |> subset(unique_',
+      'with(mask_list$data[rows, , drop = FALSE], unique_', 'with(mask_list[[1]][1:2, , drop = FALSE], unique_']) {
+      const matches = (await complete(input, picker)).map(x => x.insert);
+      assert.ok(matches.includes('unique_nested') && !matches.includes('unique_parent'), input);
+    }
+    for (staticMode of [false, true]) {
+      assert.deepEqual((await complete('choice_fn(choice = "', picker)).map(x => x.insert).sort(), ['no', 'yes']);
+      assert.deepEqual((await complete('choice_fn(mode = "', picker)).map(x => x.insert), ['fast', 'slow']);
+      for (const input of ['with(remote_frame, unique_rem', 'with(remote_frame, (unique_rem',
+        'with(remote_frame, { unique_rem', 'remote_frame |> subset((unique_rem']) {
+        const entries = await complete(input, picker, { expectedInsert: 'unique_remote' });
+        assert.deepEqual(entries.map(x => x.insert), ['unique_remote'], input);
+      }
+    }
+    assert.deepEqual((await complete('`test f`(', picker)).map(x => x.insert), ['correct = ']);
+    assert.deepEqual((await complete('`test\\x20f`(', picker)).map(x => x.insert), ['correct = ']);
+    assert.deepEqual((await complete('`test$special`(choice = "', picker)).map(x => x.insert), ['alpha', 'beta']);
+    assert.deepEqual((await complete('with(mask_pair, unique_pa', picker)).map(x => x.insert), ['unique_pair']);
+    assert.deepEqual((await complete('local_fn(x = "', picker)).map(x => x.insert), ['auto', 'manual']);
+    assert.deepEqual((await complete('local_fn(mode = "', picker)).map(x => x.insert), ['fast', 'slow']);
+  }
+  assert.deepEqual((await complete('`test f` <- function(draft) NULL\n`test f`(')).map(x => x.insert), ['draft = ']);
+  await submit('detach("review_data"); rm(list=c("test f", "`test f`", "test$special"))');
+  await submit('stopifnot(review_hits == 0L); rm(active_obj, lazy_obj, local_fn, choice_fn, aliasSum, guarded_frame, mask_env, mask_list, mask_pair, `[.review_frame`)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  assert.equal(Object.hasOwn(lang.runtimeWorkspace.globalenv, 'local_fn'), false);
+  assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
+  assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
+  await submit('sales <- data.frame(sale_price = 1:3, region = letters[1:3]); ix <- 1:2');
+  await submit('df <- data.table::as.data.table(iris); computed_index <- function() { review_hits <<- review_hits + 1L; 1:100 }');
+  await submit('library(magrittr); pipe_box <- list(run = function(actual_arg, option) actual_arg, nested = list(run = function(inner) inner)); ' +
+    '. <- list(apply_box = function(x) names(x), run = function(unrelated_arg) NULL); ' +
+    'indices <- c(1L, 2L); selected <- df$Sepal.Width > 3; tables <- list(data = df, Sepal.Width.mean = mean(df$Sepal.Width))');
+  await submit('row_table <- data.table::data.table(code = c("a", "b"), nested = list(list(first=1), list(second=2)), key = "code"); ' +
+    'row_frame <- as.data.frame(row_table); row_number <- 2L; one <- data.frame(alpha = 1:3); ' +
+    'duplicates <- data.frame(onlythis = 1:2, onlythis = 3:4, check.names = FALSE)');
+  await submit('guarded_table <- structure(df, class = c("review_table", class(df))); ' +
+    '`[.review_table` <- function(x, ...) { review_hits <<- review_hits + 1L; stop("indexing ran") }');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  await client.syncSessionState(lang.sessionState);
+  for (staticMode of [false, true]) for (const picker of [false, true]) {
+    const columns = ['Petal.Length', 'Petal.Width', 'Sepal.Length', 'Sepal.Width', 'Species'];
+    for (const input of ['sales[ix, ]$sa', 'sales |> _[ix, ]$sa', 'sales[computed_index(), ]$sa']) {
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert), ['sale_price'], input);
+    }
+    if (staticMode) {
+      for (const input of ['data.frame(alpha_item = 1) |> _$alpha_i',
+        'draft_rows <- data.frame(alpha_item = 1, beta_item = 2); draft_rows[1, ] |> _$alpha_i']) {
+        const entries = await complete(input, picker, { expectedInsert: 'alpha_item' });
+        assert.deepEqual(entries.map(x => x.insert), ['alpha_item'], input);
+      }
+    }
+    for (const input of ['df$', 'df[1]$', 'df[1:100]$', 'df[Sepal.Width > 3]$', 'df[computed_index()]$']) {
+      const entries = await complete(input, picker, { expectedInsert: 'Species' });
+      assert.deepEqual(entries.map(x => x.insert).sort(), columns, input);
+    }
+    assert.deepEqual((await complete('df[2]$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
+    for (const [input, expectedInsert] of [
+      ['df[1:100][, key', 'keyby = '],
+      ['tables$data[Sepal.Width > 3][, .S', '.SD'],
+      ['df[computed_index()][, .SD, .SDc', '.SDcols = '],
+      ['df[1:100] |> _[, key', 'keyby = '],
+      ['df[Sepal.Width > 3] %>% .[, key', 'keyby = '],
+      ['tables$data %>% .[indices] %>% .[, .S', '.SD'],
+      ['df[1:100, ] %>% .[, key', 'keyby = '],
+      ['df[indices][, .SD, .SDcols = Sepal.Wi', '"Sepal.Width"'],
+    ]) {
+      await complete(input, picker, { expectedInsert });
+    }
+    for (const input of ['df[1:100]$Sepal.Wi', 'df[1:100][["Sepal.Wi', 'df[1:100][, Sepal.Wi',
+      'df[.N]$Sepal.Wi', 'df[.N][["Sepal.Wi', 'df[.N][, Sepal.Wi', 'df[.N] |> _$Sepal.Wi',
+      'tables |> _$data |> with(Sepal.Wi', 'tables %>% .$data %>% with(Sepal.Wi',
+      'tables |> _[["data"]] |> subset(Sepal.Wi', 'tables %>% .$data %>% .[.N] %>% .$Sepal.Wi',
+      'df[indices]$Sepal.Wi', 'df[selected][["Sepal.Wi', 'tables$data[indices][, Sepal.Wi',
+      'df[selected] |> _$Sepal.Wi', 'df[indices] %>% { .$Sepal.Wi',
+      'df[1:100][, Sepal.Length + Sepal.Wi', 'df[1:100][Sepal.Length > 5 & Sepal.Wi',
+      'with(df[1:100], Sepal.Wi']) {
+      const entries = await complete(input, picker, { expectedInsert: 'Sepal.Width' });
+      assert.deepEqual(entries.map(x => x.insert), ['Sepal.Width'], input);
+    }
+    assert.deepEqual((await complete('row_table[2] |> _$co', picker)).map(x => x.insert), ['code']);
+    assert.deepEqual((await complete('row_table[i = 2] |> _$co', picker)).map(x => x.insert), ['code']);
+    for (const input of ['pipe_box |> _$ru', 'pipe_box |> _$nested$ru', 'pipe_box |> _[[2]]$ru']) {
+      const entries = await complete(input, picker);
+      assert.deepEqual(entries.map(x => x.insert), ['run'], input);
+      assert.match(entries[0].label, /symbol-function/);
+    }
+    assert.deepEqual((await complete('pipe_box$ru', picker)).map(x => x.insert), ['run()']);
+    assert.deepEqual((await complete('pipe_box |> .$', picker)).map(x => x.insert).sort(), ['apply_box()', 'run()']);
+    assert.deepEqual((await complete('pipe_box %>% .$ru', picker)).map(x => x.insert), ['run()']);
+    assert.deepEqual((await complete('pipe_box %>% (.$app', picker)).map(x => x.insert), ['apply_box()']);
+    for (const [input, expected] of [
+      ['pipe_box %>% { .$run(', ['actual_arg = ', 'option = ']],
+      ['pipe_box %>% { `.`$run(', ['actual_arg = ', 'option = ']],
+      ['pipe_box %>% (.$run(', ['unrelated_arg = ']],
+      ['pipe_box %>% .$run(', ['option = ']],
+      ['pipe_box %>% { .$nested$run(', ['inner = ']],
+      ['pipe_box$nested %>% { .$run(', ['inner = ']],
+      ['pipe_box %>% { .[["nested"]]$run(', ['inner = ']],
+      ['pipe_box %>% { .$nested %>% { .$run(', ['inner = ']],
+      ['pipe_box %>% { .$run(1) }; .$run(', ['unrelated_arg = ']],
+    ]) {
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert), expected, input);
+    }
+    for (const input of ['df %>% { .[["', 'df %>% { sum(.[["', 'df %>% with(.[["', 'df %>% transform(x = .[["',
+      'df %>% .[.[["', 'df %>% .[!is.na(.[["']) {
+      const entries = await complete(input, picker, { expectedInsert: 'Species' });
+      assert.deepEqual(entries.map(x => x.insert).sort(), columns, input);
+    }
+    for (const input of ['df |> transform(x = .[["', 'df %>% .[1, ] + .[["']) {
+      const globalDot = await complete(input, picker, { expectedInsert: 'apply_box' });
+      assert.deepEqual(globalDot.map(x => x.insert).sort(), ['apply_box', 'run'], input);
+    }
+    assert.deepEqual((await complete('df %>% .[.$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
+    for (const input of ['df %>% { .[, sum(Sepal.Wi', 'df %>% { with(., Sepal.Wi',
+      'df %>% { . |> with(Sepal.Wi', 'df %>% { . |> _$Sepal.Wi']) {
+      const entries = await complete(input, picker, { expectedInsert: 'Sepal.Width' });
+      assert.ok(entries.some(x => x.insert === 'Sepal.Width'), input);
+    }
+    for (const input of ['df %>% .$Sepal.Length + .$', 'df |> _$Sepal.Length + .$']) {
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert).sort(), ['apply_box()', 'run()'], input);
+    }
+    assert.deepEqual((await complete('df %>% { row_frame %>% .$code + .$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
+    assert.deepEqual((await complete('df[2] %>% { .$Sepal.Wi', picker)).map(x => x.insert), ['Sepal.Width']);
+    if (staticMode) {
+      const entries = await complete('live |> _$sea', picker, { expectedInsert: 'search' });
+      assert.match(entries.find(x => x.insert === 'search').label, /symbol-method/);
+      const nested = await complete('live %>% { . |> _$sea', picker, { expectedInsert: 'search' });
+      assert.match(nested.find(x => x.insert === 'search').label, /symbol-method/);
+      for (const input of ['live %>% .$sea', 'live %>% { .$sea', 'live %>% { .$limit(2)$sea']) {
+        const methods = await complete(input, picker, { expectedInsert: 'search()' });
+        assert.match(methods.find(x => x.insert === 'search()').label, /symbol-method/, input);
+      }
+      assert.ok((await complete('live %>% { .$search(ign', picker)).some(x => x.insert === 'ignore_case = '));
+      assert.deepEqual((await complete('live %>% { .$search("x")$', picker)).map(x => x.insert), ['result']);
+    }
+    assert.deepEqual((await complete('one[1, , drop = FALSE]$al', picker)).map(x => x.insert), ['alpha']);
+    assert.deepEqual((await complete('one[1, , drop = FALSE] |> _$al', picker)).map(x => x.insert), ['alpha']);
+    for (const input of ['duplicates[1, ] |> _$onlyth', 'duplicates[1, ] %>% .$onlyth', 'with(duplicates[1, ], onlyth']) {
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert), ['onlythis'], input);
+    }
+    assert.deepEqual((await complete('row_frame[1, ][1] |> _$co', picker)).map(x => x.insert), ['code']);
+    for (const input of ['guarded_table[1, ] |> _$Sepal.Wi', 'guarded_table[1, , drop = FALSE] %>% .$Sepal.Wi',
+      'guarded_table[1, ] |> _[["Sepal.Wi', 'guarded_table[1, ] %>% { .[["Sepal.Wi']) {
+      assert.deepEqual(await complete(input, picker, { suppressed: true }), [], input);
+    }
+    if (!picker) {
+      for (const input of ['row_frame %||% df |> _$Sepal.Wi', 'row_frame %||% df %>% .$Sepal.Wi',
+        'pipe_box %>% lapply(function(.) .$ru', 'pipe_box %>% lapply(function(.) .$run(',
+        'row_frame %||% pipe_box %>% { .$run(']) {
+        assert.deepEqual(await complete(input), [], input);
+      }
+      assert.deepEqual(await complete('pipe_box %>% tail(1) %>% { .$run('), []);
+      assert.deepEqual(await complete('row_table[j = .(nested)] |> _$co'), []);
+      assert.ok(!(await complete('with(row_table[j = .(nested)], cod')).some(x => x.insert === 'code'));
+      assert.deepEqual(await complete('one[1, ]$al'), []);
+      assert.deepEqual(await complete('one[1, ] |> _$al'), []);
+      assert.deepEqual(await complete('row_frame[1][1, ] |> _$co'), []);
+      assert.deepEqual(await complete('guarded_table[1]$'), []);
+      for (const input of ['guarded_table[1:100]$', 'row_table[1:2, .(nested)]$co',
+        'row_table[1:2]$nested[[1]]$', 'row_frame[1:1]$nes']) {
+        assert.deepEqual(await complete(input), [], input);
+      }
+      for (const receiver of ['row_table[row_number]', 'row_table[code == "b"]', 'row_table["b"]',
+        'row_frame[2, ]', 'row_table |> tail(1)']) {
+        const input = receiver + ' |> _[[2]][[1]]$';
+        assert.deepEqual(await complete(input), [], input);
+      }
+      assert.deepEqual((await complete('row_table |> _[[2]][[1]]$')).map(x => x.insert), ['first']);
+    }
+  }
+  const filteredMembers = ['df[1:2]$Sepal.Wi', 'df[1:2] |> _$Sepal.Wi', 'df[1:2] %>% .$Sepal.Wi', 'sales[ix, ]$sa'];
+  const filteredKeys = ['df[1:2][["Sepal.Wi', 'df[1:2] |> _[["Sepal.Wi', 'df[1:2] %>% { .[["Sepal.Wi'];
+  for (const [operator, inputs] of [['$', filteredMembers], ['[[', filteredKeys],
+    ['[', [...filteredMembers, ...filteredKeys, 'df[1:2, , drop = FALSE] |> _$Sepal.Wi',
+      'df[1:2][, Sepal.Wi', 'df[1:2] %>% .[, Sepal.Wi']]]) {
+    await submit(`assign("${operator}", function(...) { review_hits <<- review_hits + 1L; 100 }, .GlobalEnv)`);
+    for (const input of inputs) for (staticMode of [false, true]) for (const picker of [false, true]) {
+      assert.deepEqual(await complete(input, picker, { suppressed: true }), [], input);
+    }
+    await submit(`rm(list="${operator}", envir=.GlobalEnv)`);
+    for (const input of inputs) {
+      const expectedInsert = input.startsWith('sales') ? 'sale_price' : 'Sepal.Width';
+      assert.deepEqual((await complete(input, false, { expectedInsert })).map(x => x.insert), [expectedInsert]);
+    }
+  }
+  await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); detach("package:magrittr"); ' +
+    'rm(sales, ix, guarded_table, `[.review_table`, row_table, row_frame, row_number, one, duplicates, pipe_box, computed_index, indices, selected, tables, .); cat("ROW_INSPECTION_VERIFIED\\n")');
+  assert.match(output, /ROW_INSPECTION_VERIFIED/);
+  await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
+  await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  assert.deepEqual(lang.runtimeWorkspace.globalenv.DT, { type: "list", class: ["data.table", "data.frame"] });
+  const wideNames = await inspect('wide', 'columns');
+  assert.equal(wideNames.names.length, 1000);
+  assert.equal(wideNames.names.at(-1), 'widecol1000');
+  assert.deepEqual((await complete('with(wide, widecol1000')).map(x => x.insert), ['widecol1000']);
+  for (staticMode of [false, true]) for (const picker of [false, true]) {
+    for (const [input, expected] of [
+      ['with(mask_box[["df"]][1], Sepal.', ['Sepal.Length']],
+      ['with(mask_box[["df"]][1, ], Sepal.', ['Sepal.Length', 'Sepal.Width']],
+      ['mask_box$df[mask_column] |> subset(Sepal.', ['Sepal.Width']],
+      ['with(mask_box$df[, 2, drop = FALSE], Sepal.', ['Sepal.Width']],
+      ['with(mask_box$tbl[1], unique_co', ['unique_column']],
+      ['mask_box$tbl[2][1]$unique_co', ['unique_column']],
+      ['mask_box$df[1]$Sepal.', ['Sepal.Length']],
+      ['DT[1] |> _[["unique_co', ['unique_column']],
+      ['mask_box$tbl[amount > 1] |> _[["unique_co', ['unique_column']],
+      ['mask_box$df[1] |> _[["Sepal.', ['Sepal.Length']],
+    ]) {
+      const entries = await complete(input, picker, { expectedInsert: expected[0] });
+      assert.deepEqual(entries.map(x => x.insert).sort(), expected, input);
+    }
+    if (!picker) {
+      assert.deepEqual(await complete('with(mask_box[["df"]][1], Sepal.Wi'), []);
+      assert.deepEqual(await complete('with(mask_box$tbl[, 1, drop = FALSE], unique_co'), []);
+    }
+    for (const input of ['wide$widecol99', 'wide[["widecol99']) {
+      const entries = await complete(input, picker, { expectedInsert: 'widecol999' });
+      assert.equal(entries.length, 11, input);
+      assert.ok(entries.some(x => x.insert === 'widecol999'), input);
+    }
+  }
+  await submit('`[` <- `[[` <- function(...) { review_hits <<- review_hits+1L; stop("masked") }');
+  for (const input of ['with(df, unique_co', 'subset(df, unique_co', 'with(DT[amount > 1], unique_co',
+    'DT[1:2] |> subset(unique_co', 'DT[1][, sum(unique_co']) {
+    assert.deepEqual((await complete(input)).map(x => x.insert), ['unique_column'], input);
+  }
+  await submit('rm(`[`, `[[`, wide, DT, df, mask_box, mask_column); stopifnot(review_hits == 0L)');
+  await submit('big_frame <- data.table::data.table(unique_big = 1); list2env(setNames(as.list(1:1001), paste0("review_var_", 1:1001)), .GlobalEnv)');
+  const limited = await inspect('.GlobalEnv', 'workspace');
+  assert.equal(limited.workspace.globalenv, undefined);
+  assert.deepEqual(limited.workspace.search, attachedPackages.map(pkg => 'package:' + pkg));
+  lang.updateSessionData(limited.workspace);
+  assert.deepEqual((await complete('with(big_frame, unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('with(big_frame[unique_big > 1], unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('big_frame[1:2] |> subset(unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('big_frame[, sum(unique_b')).map(x => x.insert), ['unique_big']);
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search()']);
+  assert.deepEqual((await complete('live$search("abc")$')).map(x => x.insert), ['result']);
+  await submit('rm(big_frame, list=paste0("review_var_", 1:1001))');
+  // Stay below the binding cap but exhaust the byte or time budget during
+  // enumeration. Attached packages must survive either limit.
+  await submit('large_fn <- function(x) x; formals(large_fn) <- list(x=strrep("x", 3800)); ' +
+    'list2env(setNames(rep(list(large_fn), 300), paste0("review_fn_", 1:300)), .GlobalEnv)');
+  const large = await inspect('.GlobalEnv', 'workspace');
+  assert.deepEqual(large.workspace, { search: limited.workspace.search });
+  await submit('rm(large_fn, list=paste0("review_fn_", 1:300))');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  const evidence = await inspect('live', 'dollar-class');
+  const { packagePath, ...identityFields } = evidence.dollarClass;
+  assert.deepEqual(identityFields, { packageName: 'rconsolebindingtest', version: '1.0', classes });
+  // Windows may give Node an 8.3 temp path while R reports the long path.
+  assert.equal(fs.realpathSync.native(packagePath), fs.realpathSync.native(path.join(library, 'rconsolebindingtest')));
+  assert.deepEqual(evidence.names.sort(), ['internal', 'size']);
+  await expectPackageMember('live$', 'search()');
+  for (const picker of [false, true]) {
+    const entries = await complete('live$', picker, { expectedInsert: 'search()' });
+    assert.ok(entries.some(item => item.insert === 'size'));
+    assert.match(entries.find(item => item.insert === 'search()').label, /symbol-method/);
+    assert.deepEqual((await complete('live$sea', picker)).map(x => x.insert), ['search()']);
+    assert.ok((await complete('live$search(ignore', picker)).some(x => x.insert === 'ignore_case = '));
+    assert.deepEqual((await complete('live$search("abc")$', picker)).map(x => x.insert), ['result']);
+  }
+  await submit('box <- list(item=live); holder <- list(box=box); key <- "item"; ' +
+    'methods::setClass("CatalogHolder", slots=c(item="ANY")); wrapped <- methods::new("CatalogHolder", item=live); ' +
+    'wide_catalog <- structure(c(as.list(setNames(1:1000,paste0("n",1:1000))),list(search=42)), class=class(live))');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  const partial = await inspect('wide_catalog', 'dollar-class');
+  assert.equal(partial.names.length, 1000);
+  assert.equal(partial.dollarClass, undefined, 'partial storage cannot establish absence of search');
+  for (const path of ['box$item', 'box[["item"]]', 'holder$box[[1]]', 'box[[key]]', 'wrapped@item']) {
+    assert.deepEqual((await inspect(path, 'dollar-class')).dollarClass, evidence.dollarClass);
+    for (const picker of [false, true]) {
+      assert.deepEqual((await complete(path + '$sea', picker)).map(x => x.insert), ['search()'], path);
+      assert.ok((await complete(path + '$search(ign', picker)).some(x => x.insert === 'ignore_case = '), path);
+      assert.deepEqual((await complete(path + '$search("abc")$', picker)).map(x => x.insert), ['result'], path);
+      assert.ok((await complete(path + '$limit(2)$search(pat', picker)).some(x => x.insert === 'pattern = '), path);
+    }
+  }
+  for (const path of ['(live)', '(box$item)', '(box)$item', '(box)[[key]]', '((holder)$box)[[1]]']) {
+    assert.deepEqual((await complete(path + '$sea')).map(x => x.insert), ['search()'], path);
+    assert.ok((await complete(path + '$search(ign')).some(x => x.insert === 'ignore_case = '), path);
+    assert.ok((await complete(path + '$limit(2)$search(pat')).some(x => x.insert === 'pattern = '), path);
+  }
+  // The native selector reads global key. A draft binding changes the
+  // selected value, including when the draft only declares a formal.
+  for (const prefix of ['key <- "other"\n', 'function(key) ']) {
+    for (const suffix of ['$sea', '$search(', '$limit(2)$sea', '$limit(2)$search(']) {
+      const input = prefix + 'box[[key]]' + suffix;
+      assert.deepEqual(await complete(input), [], input);
+    }
+    for (const path of ['box$item', 'box[["item"]]']) {
+      assert.deepEqual((await complete(prefix + path + '$sea')).map(x => x.insert), ['search()']);
+    }
+  }
+  assert.deepEqual(await complete('`[[` <- function(x, i) list()\nbox[[key]]$sea'), []);
+  assert.deepEqual(await complete('`(` <- function(x) list()\n(live)$sea'), []);
+  await submit('assign("(", function(x) {review_hits <<- review_hits + 1L; list()}, .GlobalEnv)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  for (const input of ['(live)$sea', '(live)$search(', '(live$limit(1))$sea', '(box$item)$limit(1)$sea',
+    '(box)$item$sea', '(box)[[key]]$search(']) {
+    assert.deepEqual(await complete(input), [], input);
+  }
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search()']);
+  await submit('rm(list="(", envir=.GlobalEnv); stopifnot(review_hits == 0L)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  assert.deepEqual(await complete('box[[unknown()]]$sea'), []);
+  assert.deepEqual(await complete('box <- unknown_factory()\nbox$item$limit(2)$sea'), []);
+  // The stored path ends at live. The inferred suffix can depend on
+  // operators and constructors that are independently masked in the session.
+  const inferred = [
+    ['live$search(1)[1]$res', 'result'],
+    ['live$search(list(inner=1))[[1]]$inn', 'inner'],
+    ['live$search(list(run=function(secret) NULL))[[1]]$run(sec', 'secret = '],
+    ['live$search(data.frame(real=1))$result$re', 'real'],
+  ];
+  for (const [input, expected] of inferred) {
+    assert.ok((await complete(input)).some(entry => entry.insert === expected), input);
+  }
+  // Native 0.3.22 cannot infer every namespace-qualified constructor.
+  // A masked bare function must leave the qualified provider result intact.
+  const qualifiedInput = 'live$search(base::data.frame(real=1))$result$re';
+  const qualifiedResult = await complete(qualifiedInput);
+  await submit('`[` <- `[[` <- data.frame <- function(...) {review_hits <<- review_hits + 1L; list(otherfield=3L)}');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  for (const [input, unexpected] of inferred) {
+    assert.ok(!(await complete(input)).some(entry => entry.insert === unexpected), input);
+  }
+  for (const picker of [false, true]) {
+    assert.deepEqual((await complete('live$limit(data.frame(x=1))$sea', picker)).map(x => x.insert), ['search()']);
+    assert.deepEqual((await complete('live$search(list(real=1))$result$re', picker)).map(x => x.insert), ['real']);
+  }
+  assert.deepEqual(await complete(qualifiedInput), qualifiedResult);
+  await submit('rm(`[`, `[[`, data.frame); stopifnot(review_hits == 0L)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  // Method inference can use the class of an ordinary stored field without
+  // evaluating the accessor, predicate, active fields or lazy bindings.
+  await submit('assign("internal", rconsolebindingtest:::make_result(), envir=live); ' +
+    'delayedAssign("later", {review_hits <<- review_hits + 1L; live}, assign.env=live)');
+  assert.deepEqual((await inspect('live', 'dollar-class')).dollarClass.fieldClasses,
+    [{ name: 'internal', classes: ['result_table'] }]);
+  for (const picker of [false, true]) {
+    for (const expr of ['live$filter_rows(1 > 0)', 'live$filter_rows(api$scan("x") > 2)',
+      'live$filter_rows(live$size > 0)', 'live$filter_rows(settings$limit > 0)']) {
+      assert.deepEqual((await complete(expr + '$sea', picker)).map(x => x.insert), ['search()'], expr);
+      assert.ok((await complete(expr + '$search(pat', picker)).some(x => x.insert === 'pattern = '), expr);
+    }
+    assert.deepEqual((await complete('print(1); live$sea', picker, { expectedInsert: 'search()' }))
+      .map(x => x.insert), ['search()']);
+  }
+  await submit('stopifnot(review_hits == 0L); rm(list="later", envir=live); assign("internal", 1, envir=live)');
+  assert.deepEqual(await complete('live$filter_rows(TRUE)$sea'), []);
+  // An inherited package accessor can coexist with bound R6 methods.
+  // Method labels and formals use stored closure metadata.
+  await submit('Parent <- R6::R6Class("item_catalog", public=list(parent_method=function(x={ review_hits <<- review_hits + 1L; 1 }) NULL)); ' +
+    'Child <- R6::R6Class("Child", inherit=Parent, public=list(read_record=function(key) NULL), ' +
+    'active=list(count=function() { review_hits <<- review_hits + 1L; 1 })); reader <- Child$new()');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  const reader = await inspect('reader', 'dollar-class');
+  assert.equal(reader.dollarClass.dispatchIndex, 1);
+  assert.equal(reader.kinds[reader.names.indexOf('count')], 0);
+  assert.equal((await inspect('reader$read_record', 'arguments')).status, 'suppressed');
+  for (const picker of [false, true]) {
+    const methods = (await complete('reader$', picker)).map(x => x.insert);
+    assert.ok(methods.includes('read_record()') && methods.includes('parent_method()'));
+    assert.ok(methods.includes('count'));
+    assert.deepEqual((await complete('reader$read_record(', picker)).map(x => x.insert), ['key = ']);
+    assert.deepEqual((await complete('reader$parent_method(', picker)).map(x => x.insert), ['x = ']);
+  }
+  staticMode = false;
+  assert.deepEqual((await complete('reader$read_rec')).map(x => x.insert), ['read_record']);
+  assert.deepEqual(await complete('reader$read_record('), []);
+  staticMode = true;
+  await submit('stopifnot(review_hits == 0L); rm(reader, Parent, Child)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+  for (const picker of [false, true]) {
+    assert.ok((await complete('live$limit(2)$search(patt', picker)).some(x => x.insert === 'pattern = '));
+  }
+  assert.deepEqual((await complete('live <- list(search=function(draft)NULL)\nlive$search(')).map(x => x.insert),
+    ['draft = ']);
+  assert.deepEqual(await complete('live <- unknown_factory()\nlive$limit(2)$'), []);
+  staticMode = false;
+  assert.deepEqual(await complete('live$sea'), []);
+  staticMode = true;
+  await submit('assign("search", 42, envir=live)');
+  assert.deepEqual((await complete('live$sea')).map(x => x.insert), ['search']);
+  assert.deepEqual(await complete('live$search('), []);
+  assert.deepEqual(await complete('live$search("abc")$'), []);
+  assert.deepEqual((await complete('box$item$sea')).map(x => x.insert), ['search']);
+  assert.deepEqual(await complete('box$item$search('), []);
+  assert.deepEqual((await complete('live$limit(2)$sea')).map(x => x.insert), ['search()']);
+  assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
+  assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
+  await submit('rm(list="search",envir=live); invisible(live$search)');
+  assert.deepEqual((await inspect('live', 'dollar-class')).dollarClass, evidence.dollarClass,
+    'a forced package registration still supplies the same accessor');
+  await submit('registerS3method("$","item_catalog",function(x,name) { review_hits <<- review_hits+1L; 42 },envir=asNamespace("base"))');
+  assert.equal((await inspect('live', 'dollar-class')).dollarClass, undefined);
+  assert.deepEqual(await complete('live$sea'), []);
+  assert.deepEqual(await complete('live$search('), []);
+  await submit('rm(live)');
+  lang.refreshWorkspace();
+  await lang.workspaceRequest;
+
   // Once the export is materialized, native traversal stops at the custom
   // accessor. Its verified package identity still permits static completion.
   await submit('invisible(catalog); `$.review_catalog` <- function(x, name) { review_hits <<- review_hits+1L; unclass(x)[[name]] }');
@@ -1432,7 +2034,9 @@ test("static routing preserves search-path identity, opaque callables and stored
   }
   await submit('api <- list(scan=function(actual) NULL)');
   assert.deepEqual((await complete('api$scan(')).map(x => x.insert), ['actual = ']);
-  assert.deepEqual(await complete('api[[identity("scan")]]('), [], 'computed callable selectors cannot borrow package formals');
+  // A position accepting an expression can also suggest live global symbols.
+  assert.deepEqual((await complete('api[[identity("scan")]](')).filter(x => x.insert.endsWith(' = ')), [],
+    'computed callable selectors cannot borrow package formals');
   assert.deepEqual(await complete('api[identity(1)]$scan('), [], 'computed method receivers retain their live root');
   assert.deepEqual((await complete('api <- list(scan=function(draft) NULL)\napi[identity(1)]$scan(')).map(x => x.insert), ['draft = ']);
   await submit('rm(api); detach("package:rconsolebindingtest")');

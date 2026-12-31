@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { getCallOpenings, tokenizeForHighlighting } from "../syntax/parser";
 import { runtimeCompletionText } from "../completion/sources/runtimeDocument";
 import { backtickRName } from "../completion/context/rText";
+import { magrittrReceiver } from "../completion/static/sourceReceiver";
 import type { NativeSourceBinding } from "../completion/static/nativeStaticProvider";
 
 const VIRTUAL_DOCUMENT_SCHEME = "r-console";
@@ -53,18 +54,24 @@ export class VirtualRDocument {
     const visible = new VirtualRDocument(this.id, content);
     const selections = this.getSelections(content);
     const openings = selections.length ? getCallOpenings(content) : undefined;
-    const insertions = selections.filter((selection) => openings?.has(selection.start + selection.name.length));
+    const position = visible.offsetAt(cursor ?? visible.positionAt(content.length));
+    const dot = magrittrReceiver(content, position, staticAnalysis);
+    const edits = selections.filter(selection => openings?.has(selection.start + selection.name.length))
+      .map(selection => ({ start: selection.start, text: `${selection.packageName}::`, replaced: 0 }));
+    if (dot) {
+      edits.push(dot);
+      edits.sort((a, b) => a.start - b.start);
+    }
     const parts: string[] = [];
     let previous = 0;
-    for (const selection of insertions) {
-      parts.push(content.slice(previous, selection.start), `${selection.packageName}::`);
-      previous = selection.start;
+    for (const edit of edits) {
+      parts.push(content.slice(previous, edit.start), edit.text);
+      previous = edit.start + edit.replaced;
     }
     parts.push(content.slice(previous));
     const text = parts.join("");
-    const position = visible.offsetAt(cursor ?? visible.positionAt(content.length));
-    const projectedOffset = position + insertions.reduce((sum, selection) =>
-      sum + (selection.start <= position ? selection.packageName.length + 2 : 0), 0);
+    const projectOffset = (offset: number) => edits.reduce((sum, edit) =>
+      sum + (edit.start + edit.replaced <= offset ? edit.text.length - edit.replaced : 0), offset);
     // Project a guarded closure or verified export ahead of the draft so
     // lexical redefinitions win. Mapping stays local to this request.
     // Unbound formals keep conflicting package names opaque even when the
@@ -73,7 +80,7 @@ export class VirtualRDocument {
     const scope = masked.length ? `function(${masked.map(backtickRName).join(", ")}) {\n` : "";
     const prelude = staticAnalysis ? scope +
       (sourceBinding?.body ? `${backtickRName(sourceBinding.name)} <- ${sourceBinding.body}\n` : "") : "";
-    const completionText = staticAnalysis ? prelude + text : runtimeCompletionText(text, projectedOffset);
+    const completionText = staticAnalysis ? prelude + text : runtimeCompletionText(text, projectOffset(position));
     if (!this.projectedDocument || this.projectedDocument.getText() !== completionText) {
       const version = (this.projectedDocument?.version ?? 0) + 1;
       this.projectedDocument = new VirtualRDocument(this.id, completionText);
@@ -81,19 +88,17 @@ export class VirtualRDocument {
     }
     const document = this.projectedDocument;
     return {
+      unresolvedPlaceholder: dot === null,
       document: document as unknown as vscode.TextDocument,
       toServerPosition(position: vscode.Position): vscode.Position {
-        const offset = visible.offsetAt(position);
-        const added = insertions.reduce((sum, selection) =>
-          sum + (selection.start <= offset ? selection.packageName.length + 2 : 0), 0
-        );
-        return document.positionAt(prelude.length + offset + added);
+        return document.positionAt(prelude.length + projectOffset(visible.offsetAt(position)));
       },
       toConsolePosition(position: vscode.Position): vscode.Position {
         let offset = Math.max(0, document.offsetAt(position) - prelude.length);
-        for (const selection of insertions) {
-          if (offset < selection.start) break;
-          offset = Math.max(selection.start, offset - selection.packageName.length - 2);
+        for (const edit of edits) {
+          if (offset < edit.start) break;
+          if (offset < edit.start + edit.text.length) return visible.positionAt(edit.start);
+          offset -= edit.text.length - edit.replaced;
         }
         return visible.positionAt(offset);
       },

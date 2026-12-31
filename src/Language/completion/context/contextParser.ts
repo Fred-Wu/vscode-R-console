@@ -1,6 +1,6 @@
 import { TokenType, tokenize, continuesExpressionLine, isMemberAccessor, isNameAccessor, isAccessorNamePrefix, isCompleteIdentifier, type Token } from "../../syntax/lexer";
-import { getDataCompletionObject } from "./dataScope";
-import { decodeRArgumentName, parseRuntimeMemberQuery } from "./runtimeMembers";
+import { getDataCompletionScope, getDataScopes, isMagrittrDot } from "./dataScope";
+import { decodeRArgumentName } from "./runtimeMembers";
 
 // Retain only the latest completion input. Adjacent tokens can merge after an
 // edit (notably r + a quote + a raw-string delimiter, or an exponent's sign).
@@ -82,8 +82,15 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
   const bracket = lazy(() => code.includes("[") ? getBracketCompletionContext(code, cursor, all()) : undefined);
   const pipe = lazy(() => before.includes("|>") || before.includes("%>%") ? getPipeCompletionContext(before, prefix()) : undefined);
   const call = lazy(() => before.includes("(") ? getEnclosingCall(code, cursor, all()) : undefined);
-  const dataObject = lazy(() => /[([|%]/.test(before) ? getDataCompletionObject(before, prefix(), getQualifiedCompletionContext) : undefined);
+  const scopes = lazy(() => /[([|%]/.test(before) ? getDataScopes(before, prefix(), getQualifiedCompletionContext) : undefined);
+  const dataScope = lazy(() => {
+    const active = scopes();
+    return active && getDataCompletionScope(active, member() ?? bracket());
+  });
   return {
+    pipeReceiver(baseObject: string, basePosition: number) {
+      return scopes()?.resolvePlaceholder({ baseObject, basePosition, objectName: baseObject });
+    },
     get tokens() { return all(); },
     get prefixTokens() { return prefix(); },
     get identifierEnd() { return identifierEnd(); },
@@ -93,7 +100,7 @@ export function getCompletionSyntax(code: string, cursor = code.length) {
     get bracket() { return bracket(); },
     get pipe() { return pipe(); },
     get call() { return call(); },
-    get dataObject() { return dataObject(); },
+    get dataScope() { return dataScope(); },
   };
 }
 
@@ -104,6 +111,7 @@ export type CallCompletionContext = {
   name: string;
   operator?: "$" | "@" | "::" | ":::";
   packageLoader?: boolean;
+  quotedNameStart?: number;
   // R source tags; "" is positional, "..." is unknown forwarded dots, null is the cursor. Undefined
   // means the cursor is in a value, comment, or another non-name position.
   argumentTags?: (string | null)[];
@@ -114,6 +122,8 @@ export type CallCompletionContext = {
 
 type BracketCompletionContext = {
   objectName: string;
+  baseObject: string;
+  basePosition: number;
   operator: "[" | "[[";
   prefix: string;
   replaceStart: number;
@@ -124,11 +134,6 @@ type BracketCompletionContext = {
   argumentName?: string;
   argumentTags?: (string | null)[];
 };
-
-/** The bracket and member paths share a single non-evaluating selector grammar. */
-function hasOnlyLiteralSubscripts(code: string): boolean {
-  return parseRuntimeMemberQuery(code) !== undefined;
-}
 
 export function isCompletionInLiteral(code: string, cursor = code.length, tokens?: Token[]): boolean {
   if (!/["'`#]/.test(code)) return false;
@@ -206,7 +211,9 @@ export function getBracketCompletionContext(code: string, cursor = code.length, 
     { type: TokenType.Operator, value: "$", position: opening.position },
     { type: TokenType.EOF, value: "", position: opening.position + 1 },
   ]);
-  if (!object || !hasOnlyLiteralSubscripts(object.objectName)) return undefined;
+  // Member and bracket completion check the same receiver after resolving
+  // the active data scope. Parsing a slot alone never permits inspection.
+  if (!object) return undefined;
   let slotStart = frame.index + 1;
   let slotOffset = opening.position + opening.value.length;
   let dimension = 0;
@@ -247,7 +254,8 @@ export function getBracketCompletionContext(code: string, cursor = code.length, 
     }
   }
   if (!selected || (isCompletionInLiteral(code, cursor, sourceTokens) && !selected.quote)) return undefined;
-  return { objectName: object.objectName, operator: opening.value as "[" | "[[", ...selected,
+  return { objectName: object.objectName, baseObject: object.baseObject, basePosition: object.basePosition,
+    operator: opening.value as "[" | "[[", ...selected,
     dimension, dimensions, argumentName, argumentTags };
 }
 
@@ -273,6 +281,7 @@ export function isCallableName(code: string): boolean {
 export type QualifiedCompletionContext = {
   objectName: string;
   baseObject: string;
+  basePosition: number;
   operator: "$" | "@" | "::" | ":::";
   prefix: string;
   replaceStart: number;
@@ -389,6 +398,7 @@ export function getQualifiedCompletionContext(code: string, sourceTokens?: Token
     // continuation. Normalize them so the runtime can parse the object alone.
     objectName: objectParts.reverse().join(""),
     baseObject: first.value,
+    basePosition: first.position,
     operator: accessor.value as QualifiedCompletionContext["operator"],
     prefix,
     replaceStart,
@@ -557,7 +567,7 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
       // In magrittr, nested uses such as f(g(.)) still insert a first argument.
       const value = tokens[valueStart];
       hasPipePlaceholder ||= piped && valueStart + 1 === end && value?.type === TokenType.Identifier &&
-        (pipe === "|>" ? value.value === "_" : value.value === "." || value.value === "`.`");
+        (pipe === "|>" ? value.value === "_" : isMagrittrDot(value.value));
       const forwardedDots = argumentStart + 1 === end && first.value === "...";
       argumentTags.push(named ? first.value : forwardedDots ? "..." : "");
       // Keep argument-name completion available, but mark unknown forwarding
@@ -590,6 +600,7 @@ export function getEnclosingCall(code: string, cursor = code.length, sourceToken
     name: parts.reverse().join(""),
     operator,
     ...(packageLoader ? { packageLoader } : {}),
+    ...(!operator && tokens[start].value.startsWith("`") ? { quotedNameStart: tokens[start].position } : {}),
     argumentTags: namePosition && !inComment ? argumentTags : undefined,
     ...(argumentValue && !inComment ? { argumentValue: { ...argumentValue,
       ...(!hasDots ? { argumentTags } : {}) } } : {}),
