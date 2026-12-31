@@ -1518,6 +1518,13 @@ bind_receiver <- function(fn, self) {
   await client.syncSessionState(lang.sessionState);
   for (staticMode of [false, true]) for (const picker of [false, true]) {
     const columns = ['Petal.Length', 'Petal.Width', 'Sepal.Length', 'Sepal.Width', 'Species'];
+    if (staticMode) {
+      for (const input of ['data.frame(alpha_item = 1) |> _$alpha_i',
+        'draft_rows <- data.frame(alpha_item = 1, beta_item = 2); draft_rows[1, ] |> _$alpha_i']) {
+        const entries = await complete(input, picker, { expectedInsert: 'alpha_item' });
+        assert.deepEqual(entries.map(x => x.insert), ['alpha_item'], input);
+      }
+    }
     for (const input of ['df$', 'df[1]$', 'df[1:100]$', 'df[Sepal.Width > 3]$', 'df[computed_index()]$']) {
       const entries = await complete(input, picker, { expectedInsert: 'Species' });
       assert.deepEqual(entries.map(x => x.insert).sort(), columns, input);

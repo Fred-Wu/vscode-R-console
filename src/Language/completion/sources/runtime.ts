@@ -44,6 +44,8 @@ export function getSessionCompletions(
   });
 }
 
+// For member lookup, undefined permits source inference. A null result
+// means live indexing rules or a safety check ruled out the selection.
 async function selectedData(
   context: CompletionContext,
   data: RuntimeWorkspace | undefined,
@@ -78,15 +80,15 @@ async function selectedData(
     const target = rowSelection && context.operator === "$" ? "row-dollar" :
       rowSelection && context.bracketOperator === "[[" ? "row-double-bracket" : "[";
     const bracket = await Promise.resolve(inspect?.(object, target)).catch(() => undefined);
-    if (rowSelection && bracket?.status === "suppressed") return null;
+    if (bracket?.status === "suppressed") return null;
     if (bracket?.status !== "available") return;
-    if (bracket.bracketKind === "data.table") return explicit ? undefined : { object, names: bracket.names };
-    if (rowSelection) return;
+    if (bracket.bracketKind === "data.table") return explicit ? null : { object, names: bracket.names };
+    if (rowSelection || context.subscriptScope) return;
     // Erasing a row dimension for extraction requires verified frame
     // indexing. A custom [ method can change every column name.
     if (context.objectName && bracket.bracketKind !== "data.frame") return null;
     if (drop && bracket.bracketKind === "data.frame" &&
-        (drop === "projected" || !bracket.multipleColumns)) return;
+        (drop === "projected" || !bracket.multipleColumns)) return null;
     if (path === object) return { object, names: bracket.names };
   }
   if (path) return { object: path };
@@ -102,16 +104,16 @@ export async function resolveColumnReceiver(
   const selected = await selectedData(context, data, inspect);
   if (selected === null) return { ...context, suppressAutomatic: true };
   const original = context.columnSlice?.rowSelection;
-  if (original) {
-    if (!selected?.names) {
-      // Preserve source inference for an unsubmitted or non-table receiver.
-      return { ...context, objectName: original, dataObjectName: undefined, columnSlice: undefined,
-        staticFallback: staticEnabled, suppressAutomatic: !staticEnabled };
-    }
+  if (original && selected?.names) {
     return { ...context, columnSlice: undefined,
       selectedColumns: { status: "available", names: selected.names, bracketKind: "data.table" } };
   }
-  if (!selected) return { ...context, suppressAutomatic: true };
+  if (!selected || original) {
+    // Let the language server see the full selection when live lookup
+    // cannot supply it. Never substitute the parent object's columns.
+    return { ...context, objectName: original, dataObjectName: undefined, columnSlice: undefined,
+      staticFallback: staticEnabled, suppressAutomatic: !staticEnabled };
+  }
   return { ...context, dataObjectName: selected.object, objectName: selected.object, columnSlice: undefined };
 }
 
@@ -128,6 +130,8 @@ export async function getDataColumnCompletions(
   if (!names) {
     const result = await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
     if (result?.status !== "available") return [];
+    // Ordinary index expressions resolve bare names in the caller.
+    if (context.subscriptScope && result.bracketKind !== "data.table") return [];
     names = result.names;
   }
 

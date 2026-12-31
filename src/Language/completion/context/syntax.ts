@@ -77,19 +77,22 @@ export function getCompletionContext(
         snapshotCursor,
       };
     }
-    if (dataScope === null) return outsideLine();
+    // R can parse a native pipe extraction even when its input is a call.
+    // Keep the member edit without treating the placeholder as a live name.
+    if (dataScope === null && member.baseObject !== "_") return outsideLine();
     return {
       kind: "member",
-      ...(member.hasSubscript && !dataScope && !parseRuntimeMemberQuery(member.objectName) ?
+      ...(member.hasSubscript && dataScope === undefined && !parseRuntimeMemberQuery(member.objectName) ?
         { rejectionReason: "executable-receiver" as const } : {}),
       autoTrigger: true,
       prefix,
       replaceStart,
       ...replacement,
       triggerCharacter: prefix.length === 0 ? operator : undefined,
-      objectName: dataScope?.dataObjectName ?? member.objectName,
+      ...(dataScope === null ? { suppressAutomatic: true } :
+        { objectName: dataScope?.dataObjectName ?? member.objectName }),
       operator,
-      ...(dataScope && member.baseObject === "_" ? { nativePipeExtraction: true } : {}),
+      ...(dataScope !== undefined && member.baseObject === "_" ? { nativePipeExtraction: true } : {}),
       ...dataScope,
       snapshotInput,
       snapshotCursor,
@@ -229,6 +232,9 @@ export function getStaticFallbackContext(
   const before = fullTextBeforeCursor ?? inputBuffer.slice(0, cursorPosition);
   syntax ??= getCompletionSyntax(before + textAfterCursor, before.length);
   runtime ??= getCompletionContext(inputBuffer, cursorPosition, fullTextBeforeCursor, textAfterCursor, syntax);
+  if (runtime?.nativePipeExtraction && runtime.suppressAutomatic) {
+    return { ...runtime, suppressAutomatic: false, staticFallback: true };
+  }
   if (runtime?.columnSlice?.rowSelection) {
     return { ...runtime, objectName: runtime.columnSlice.rowSelection,
       dataObjectName: undefined, columnSlice: undefined, staticFallback: true };

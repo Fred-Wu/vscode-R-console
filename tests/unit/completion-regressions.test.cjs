@@ -142,6 +142,10 @@ test("pipe placeholders use the stored receiver's indexing semantics before insp
     ['df %>% { (.$al│) }', [['df', '$']]],
     ['df %>% { DT %>% (.$al│) }', [['df', '$']]],
     ['df %>% lapply(function(.) .$al│)', []],
+    ['df %>% purrr::map(~ .$al│)', []],
+    ['df %>% f(.f = ~ .[["al│"]])', []],
+    ['df %>% f(~ DT %>% .$al│)', [['DT', '$']]],
+    ['df %>% f(~ .$x, .$al│)', [['df', '$']]],
     ['df %>% lapply(\\(`.`) { .[["al│"]] })', []],
     ['df %>% lapply(function(.) . |> _$al│)', []],
     ['df %>% lapply(function(x, . = NULL) .$al│)', []],
@@ -268,6 +272,18 @@ test("row filters expose only names verified on the stored table", async () => {
     const entries = await completion.collectCompletionEntries(contextAt('DT[1:100]$│'),
       undefined, undefined, stale, [], [], undefined, async () => result);
     assert.deepEqual(entries, []);
+  }
+});
+
+test("bare columns in compound indices require live data.table indexing", async () => {
+  for (const marked of ['box$data[which(alp│ > 1), ]', 'box$data[1:2, ][, sum(alp│)]']) {
+    for (const bracketKind of [undefined, 'data.frame', 'data.table']) {
+      const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+        { globalenv: { box: { type: 'list' }, alpha_global: { type: 'double' } } }, [], [], undefined,
+        async () => ({ status: 'available', bracketKind, multipleColumns: true, names: ['alpha_item', 'beta_item'] }));
+      assert.equal(entries.some(item => item.insertText === 'alpha_item'), bracketKind === 'data.table', marked);
+      assert.ok(entries.some(item => item.insertText === 'alpha_global'), marked);
+    }
   }
 });
 

@@ -138,6 +138,9 @@ export function getDataScopes(code: string, sourceTokens: Token[],
     lineBreak = false;
     const index = tokens.length;
     tokens.push(token);
+    // A one-sided formula argument can bind its own dot, like function(.).
+    if (token.value === "~" && (index === frame.index + 1 || previous?.type === TokenType.Comma ||
+        previous?.value === "=")) frame.dotBody = index + 1;
     if (token.type === TokenType.Operator && (token.value === "|>" || token.value === "%>%")) {
       frame.pipe ??= { indices: [], computed: !!frame.computed };
       frame.pipe.indices.push(index);

@@ -324,6 +324,26 @@ test("empty live members stay authoritative even when workspace metadata is miss
   }
 });
 
+test("native pipe extraction falls back to the original input only when live lookup cannot provide the object", async () => {
+  for (const [text, inspected, expected] of [
+    ["data.frame(alpha = 1) |> _$al", undefined, []],
+    ["d <- data.frame(alpha = 1, beta = 2); d[1, ] |> _$al", { status: "missing" }, [["d", "["]]],
+    ["dataset[1, ] |> _$al", { status: "package", packageName: "sample" }, [["dataset", "["]]],
+  ]) {
+    for (const staticAnalysis of [false, true]) {
+      const h = harness({ staticAnalysis, inspected });
+      assert.deepEqual(labels(await h.complete(text)), staticAnalysis ? ["alpha"] : [], text);
+      assert.deepEqual(h.native, expected, text);
+      assert.deepEqual(h.requests.map(request => request.text), staticAnalysis ? [text] : [], text);
+    }
+  }
+  const live = harness({ inspected: (_, op) => ({ status: "available", names: ["old", "beta"],
+    ...(op === "[" ? { bracketKind: "data.frame", multipleColumns: true } : {}) }) });
+  assert.deepEqual(labels(await live.complete("d <- data.frame(alpha = 1, beta = 2); d[1, ] |> _$al")), []);
+  assert.deepEqual(live.native, [["d", "["], ["d", "$"]]);
+  assert.deepEqual(live.requests, []);
+});
+
 test("rejected calls route directly to static LSP without executing or probing the receiver", async () => {
   const h = harness();
   assert.deepEqual(labels(await h.complete("make_data()$al")), ["alpha"]);
