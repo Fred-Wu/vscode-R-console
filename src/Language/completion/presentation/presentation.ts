@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import type { CompletionContext, CompletionEntry, CompletionPickItem, CompletionQuickPickItem } from "../types";
 import { completionMatch } from "./completionMatch";
-import { getCompletionDescription, filterCompletionEntries, isArgumentCompletionEntry, isCallableCompletionKind } from "./candidates";
+import { getCompletionDescription, isArgumentCompletionEntry, isCallableCompletionKind, rankingName } from "./candidates";
 
 const DEFAULT_COMPLETION_GROUP_ORDER = [
   "Runtime Variables",
@@ -55,21 +55,7 @@ function compareCompletionLabels(a: CompletionEntry, b: CompletionEntry): number
 export function rankCompletionEntries(
   entries: CompletionEntry[], query: string, context?: CompletionContext
 ): CompletionEntry[] {
-  if (context?.kind === "member") {
-    const matched = filterCompletionEntries(entries, query);
-    if (!query) return matched;
-    const normalized = query.toLowerCase();
-    const rank = (label: string): number => {
-      const value = label.toLowerCase();
-      if (label === query) return 0;
-      if (value === normalized) return 1;
-      if (value.startsWith(normalized)) return 2;
-      return 3;
-    };
-    return matched.map((entry, index) => ({ entry, index }))
-      .sort((a, b) => rank(a.entry.label) - rank(b.entry.label) || a.index - b.index)
-      .map(({ entry }) => entry);
-  }
+  if (context?.kind === "member") return rankSymbolEntries(entries, query, true);
   const groups = new Map<string, CompletionEntry[]>();
   for (const entry of entries) {
     const group = context ? getCompletionGroup(entry, context)
@@ -81,28 +67,26 @@ export function rankCompletionEntries(
   const preserveFields = context && (context.kind === "bracket" ||
     isDataCompletionContext(context));
   return [...groups].flatMap(([group, candidates]) =>
-    group === "Arguments" || (group === "Fields" && preserveFields)
-      ? filterCompletionEntries(candidates, query)
-      : rankSymbolEntries(candidates, query)
+    rankSymbolEntries(candidates, query, group === "Arguments" || (group === "Fields" && preserveFields))
   );
 }
 
-function rankSymbolEntries(entries: CompletionEntry[], query: string): CompletionEntry[] {
+function rankSymbolEntries(entries: CompletionEntry[], query: string, preserveOrder = false): CompletionEntry[] {
   const needle = query.toLowerCase();
-  if (!needle) return [...entries].sort(compareCompletionLabels);
-  return entries
-    .map((entry, index) => ({ entry, index, match: completionMatch(entry.label, query) }))
-    .filter(({ match }) => match !== undefined)
-    .sort((a, b) => {
-      const aLabel = a.entry.label.toLowerCase();
-      const bLabel = b.entry.label.toLowerCase();
-      const aRank = aLabel === needle ? 0 : aLabel.startsWith(needle) ? 1 : 2;
-      const bRank = bLabel === needle ? 0 : bLabel.startsWith(needle) ? 1 : 2;
-      return aRank - bRank ||
-        Number(b.entry.label === query) - Number(a.entry.label === query) ||
-        a.match![0] - b.match![0] ||
-        compareCompletionLabels(a.entry, b.entry) || a.index - b.index;
-    })
+  if (!needle) return preserveOrder ? [...entries] : [...entries].sort(compareCompletionLabels);
+  const matches = [];
+  for (const entry of entries) {
+    const match = completionMatch(entry.label, query);
+    if (!match) continue;
+    const name = rankingName(entry, query);
+    const lower = name.toLowerCase();
+    const rank = name === query ? 0 : lower === needle ? 1 : lower.startsWith(needle) ? 2 : 3;
+    matches.push({ entry, rank, start: match[0] });
+  }
+  // Stable sorting keeps declaration order for equally strong contextual matches.
+  return matches
+    .sort((a, b) => a.rank - b.rank ||
+      (preserveOrder ? 0 : a.start - b.start || compareCompletionLabels(a.entry, b.entry)))
     .map(({ entry }) => entry);
 }
 
@@ -159,12 +143,9 @@ export function toCompletionQuickPickItems(
   const exactMatchGroups = getExactMatchGroups(grouped, context.prefix).filter(
     (group) => !pinnedGroups.includes(group)
   );
-  // Order member groups by their strongest candidate so that a prefix match
-  // on a function can outrank a substring match on a field. Keep the default
-  // browsing order when the query is empty.
+  // Typed members are already ranked across fields and functions.
   const groups = context.kind === "member" && context.prefix
-    ? [...new Set(rankCompletionEntries(entries, context.prefix, context)
-        .map(entry => getCompletionGroup(entry, context)))]
+    ? [...grouped.keys()]
     : exactMatchGroups.length === 0
     ? baseGroups
     : [
@@ -174,6 +155,17 @@ export function toCompletionQuickPickItems(
           !pinnedGroups.includes(group) && !exactMatchGroups.includes(group)
         ),
       ];
+
+  // Each group's strongest match is first. Keep the contextual group order
+  // for ties, but do not select a mid-name match ahead of a prefix elsewhere.
+  if (context.prefix) {
+    const prefix = context.prefix.toLowerCase();
+    const priority = (group: string) => {
+      const first = grouped.get(group)?.[0];
+      return first && rankingName(first, prefix).toLowerCase().startsWith(prefix) ? 0 : 1;
+    };
+    groups.sort((a, b) => priority(a) - priority(b));
+  }
 
   for (const group of groups) {
     const groupEntries = grouped.get(group);
@@ -208,7 +200,7 @@ function getExactMatchGroups(
 
   const exactGroups = [...grouped.entries()]
     .filter(([, entries]) =>
-      entries.some((entry) => entry.label.toLowerCase() === query)
+      entries.some((entry) => rankingName(entry, query).toLowerCase() === query)
     )
     .map(([group]) => group);
 

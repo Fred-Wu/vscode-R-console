@@ -417,7 +417,8 @@ test("typing and accepting package functions opens real argument suggestions wit
       `automatic real-provider suggestions for ${marked}`);
     if (/^(df(?:\[|\$)|dt\[|obj\$data\[|nested\[|outer\(df\[|subset\(df,|df \|> subset\()/.test(marked)) {
       assert.deepEqual(choices().filter(item => / (zebra|alpha|beta|a b)$/.test(item.label)).map(item => item.label.replace(/^\$\([^)]+\) /, "")),
-        marked === "df[[al│pha]]" ? ["alpha"] : ["zebra", "alpha", "beta", "a b"], `column order: ${marked}`);
+        marked === "df[[al│pha]]" ? ["alpha"] : marked === 'df[["a│old"]]' ? ["alpha", "a b", "zebra", "beta"] :
+          ["zebra", "alpha", "beta", "a b"], `column order: ${marked}`);
     }
     if (marked === "obj$choose(method = │)") {
       assert.deepEqual(choices().filter(item => item.detail === "value for method").map(item => item.insertText),
@@ -789,6 +790,7 @@ test("accepting a console-defined function opens its live arguments and values",
     my_function: 'function(method = c("fast", "accurate"))',
   });
   const session = runRJson(setup + 'cat(jsonlite::toJSON(list(search = search(), loaded_namespaces = loadedNamespaces(), globalenv = lapply(mget(c("f", "my_function")), function(fn) list(type = typeof(fn), str = paste(capture.output(str(fn)), collapse="\\n")))), auto_unbox = TRUE))');
+  session.globalenv.a_data = { type: "double" };
   const lang = new RTermLang({ extensionPath: "", rPath: "", env: {} });
   lang.updateSessionData(session);
   t.after(() => lang.dispose());
@@ -825,6 +827,10 @@ test("accepting a console-defined function opens its live arguments and values",
   await waitFor(() => choices().some(item => item.insertText === "normal = "), "live function arguments");
   assert.deepEqual(choices().filter(item => item.detail === "parameter").map(item => item.insertText),
     ["`a b` = ", "normal = ", "lazy = "]);
+  terminal.applyKeyAction({ type: "text", text: "a" });
+  await waitFor(() => choices().some(item => item.snapshotInput === "f(a)" && item.insertText === "a_data"),
+    "competing workspace prefix in the live argument list");
+  assert.equal(terminal.inlineCompletion.current().insertText, "`a b` = ");
   terminal.applyKeyAction({ type: "tab" });
   assert.equal(terminal.inputState.textBeforeCursor, "f(`a b` = ");
   terminal.applyKeyAction({ type: "text", text: "1, " });

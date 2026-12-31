@@ -45,11 +45,25 @@ export function isCallableCompletionKind(kind: vscode.CompletionItemKind | undef
   );
 }
 
+function completionRole(entry: CompletionEntry): CompletionEntry["role"] {
+  // Only the language server uses detail as a role hint. Live fields put
+  // the receiver name there, which can itself be "parameter".
+  if (entry.role !== undefined || entry.source !== "lsp") return entry.role;
+  if (entry.detail === "parameter") return "argument";
+  if (entry.detail?.startsWith("value for ")) return "value";
+  return undefined;
+}
+
 export function isArgumentCompletionEntry(entry: CompletionEntry): boolean {
-  if (entry.role !== undefined) return entry.role === "argument" || entry.role === "value";
-  return (
-    entry.detail === "parameter" || entry.detail?.startsWith("value for ") === true
-  );
+  const role = completionRole(entry);
+  return role === "argument" || role === "value";
+}
+
+// Rank plain searches by the formal name. Keep the original spelling for
+// display, insertion, explicit backtick searches and literal values.
+export function rankingName(entry: CompletionEntry, query: string): string {
+  return entry.label.startsWith("`") && !query.startsWith("`") && completionRole(entry) === "argument"
+    ? decodeRArgumentName(entry.label) ?? entry.label : entry.label;
 }
 
 export function isGlobalSymbolContext(context: CompletionContext): boolean {

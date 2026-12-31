@@ -115,6 +115,56 @@ test('member groups preserve the strongest match across kinds in both completion
   }
 });
 
+test('subscript prefixes stay first when other fields arrive and the search narrows', async t => {
+  const column = { label: 'Species', insertText: 'Species', source: 'session', kind: 4 };
+  const merged = [
+    ...entries(['.BaseNamespaceEnv', 'InsectSprays', 'mySpecies']).map(item => ({ ...item, kind: 4 })),
+    column,
+  ];
+  for (const prefix of ['sp', 'Sp', 'SP', 'sP']) {
+    const text = `df[, ${prefix}]`, cursor = text.length - 1;
+    const picker = await openPicker(t, text, [column], async () => merged, Promise.resolve(merged), cursor);
+    await tick();
+    assert.deepEqual(picker.labels(), ['Species', '.BaseNamespaceEnv', 'InsectSprays', 'mySpecies']);
+    const first = picker.pick.activeItems[0];
+    assert.equal(text.slice(0, first.replaceStart) + first.insertText + text.slice(first.replaceEnd ?? cursor),
+      'df[, Species]');
+    await picker.type(prefix + 'e');
+    assert.deepEqual(picker.labels(), ['Species', 'mySpecies']);
+    await picker.type('');
+    assert.equal(picker.pick.activeItems[0].insertText, 'Species');
+  }
+});
+
+test('a group with a prefix precedes a group with only internal matches', async t => {
+  for (const kind of [vscode.CompletionItemKind.Function, vscode.CompletionItemKind.Variable]) {
+    const candidates = [
+      { label: 'response', insertText: 'response', source: 'session', kind: 4 },
+      { label: 'split', insertText: 'split', source: 'lsp', kind },
+    ];
+    const picker = await openPicker(t, 'df[, sp', candidates, async () => candidates);
+    assert.deepEqual(picker.labels(), ['split', 'response']);
+  }
+});
+
+test('quoted argument prefixes keep declaration order and outrank competing symbols', async t => {
+  const parameter = label => ({ label, insertText: label + ' = ', role: 'argument', source: 'lsp', kind: 5 });
+  const quoted = parameter('`sample size`');
+  const variable = { label: 'sample_data', insertText: 'sample_data', source: 'session', kind: 5 };
+  for (const other of [[], [parameter('sample_rate')]]) {
+    const candidates = [parameter('resample'), quoted, ...other, variable];
+    const text = 'f(Sam)';
+    const picker = await openPicker(t, text, candidates, async () => candidates, undefined, 5);
+    for (const query of ['Sam', 'sample', '']) {
+      await picker.type(query);
+      const first = picker.pick.activeItems[0];
+      assert.match(first.label, /`sample size`$/);
+      assert.equal(text.slice(0, first.replaceStart) + first.insertText + text.slice(first.replaceEnd ?? 5),
+        'f(`sample size` = )');
+    }
+  }
+});
+
 test('package invalidation closes Quick Pick and discards delayed suggestions', async () => {
   let onHide, resolveEntries;
   let disposed = false;
