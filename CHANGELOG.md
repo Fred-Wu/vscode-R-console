@@ -2,11 +2,25 @@
 
 All notable changes to R Console will be documented in this file.
 
-## [0.6.4.9000] - Unreleased
+## [0.6.5] - 2027-01-01
 
 ### Added
 
-- Added an experimental option to load an external math library on Windows. Make two copies of a compatible math library DLL in a trusted local folder. Rename one copy to `Rblas.dll` and the other to `Rlapack.dll`. Set `r.console.externalMathLibraryFolder` to that folder in User settings, then run **Create R Console with an External Math Library**. Workspace settings cannot override this path. Standard launches continue to use R's installed libraries.
+- Added the experimental **Create R Console with an External Math Library** command on Windows. It loads compatible `Rblas.dll` and `Rlapack.dll` files from the trusted local folder specified by `r.console.externalMathLibraryFolder`. Workspace settings cannot override this path. Standard launches continue to use R's installed libraries.
+
+### Changed
+
+- Live completion no longer depends on `sess`. R Console now uses `sess` only to manage the connection lifecycle between the R session and [vscode-R](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r).
+- R Console reads workspace names, function arguments, object members and column names directly from the running R session, even when `r.sessionWatcher` is disabled.
+- With static analysis enabled, Quick Pick and inline completion use the live R object first. If the object does not exist in the current R session or cannot be inspected safely, R Console falls back to static analysis of unsubmitted code.
+- Updated the bundled runtime from 0.2.14 to 0.2.16.
+
+### Fixed
+
+- Fixed missing suggestions for members and method arguments when a custom `$` method prevented live inspection.
+- Fixed missing column suggestions for nested data frames in `with()` and `subset()`, including when passed through `|>`.
+- Fixed column and argument completion to prioritise names that start with what you type.
+- Fixed the inline suggestion box pushing subsequent lines of code down when editing multiline input.
 
 ## [0.6.4] - 2026-12-18
 
