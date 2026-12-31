@@ -4,6 +4,8 @@ All notable changes to R Console will be documented in this file.
 
 ## [0.6.5] - 2027-01-01
 
+Happy New Year!
+
 ### Added
 
 - Added the experimental **Create R Console with an External Math Library** command on Windows. It loads compatible `Rblas.dll` and `Rlapack.dll` files from the trusted local folder specified by `r.console.externalMathLibraryFolder`. Workspace settings cannot override this path. Standard launches continue to use R's installed libraries.
