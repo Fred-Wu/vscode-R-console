@@ -47,8 +47,7 @@ export async function pickCompletion({
       return { context: { ...context, kind: "package" as const, prefix: parsed.prefix },
         qualifier: parsed.objectName + parsed.operator };
     }
-    let prefix = value;
-    if (context.kind === "member" && !value) prefix = context.prefix;
+    let prefix = value || context.prefix;
     if (context.kind === "package" && value && !value.startsWith(context.prefix)) prefix = context.prefix + value;
     return { context: { ...context, prefix }, qualifier: "" };
   };

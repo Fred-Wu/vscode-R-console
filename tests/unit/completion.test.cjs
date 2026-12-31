@@ -1328,19 +1328,19 @@ test("symbol groups are alphabetical while arguments retain signature order and 
   ]);
 });
 
-test("argument and known-value filtering preserves declaration order", () => {
+test("argument and value prefixes come first with declaration order for ties", () => {
   for (const detail of ["parameter", "value for method"]) {
     const entries = ["zebra", "alpha", "beta"].map(label =>
       Object.freeze({ label, insertText: label, source: "lsp", detail }));
     const context = completion.getCompletionContext("fun(", 4);
     for (const query of ["", "a", "b"]) {
       assert.deepEqual(completion.rankCompletionEntries(Object.freeze(entries), query, context).map(e => e.label),
-        query === "b" ? ["zebra", "beta"] : ["zebra", "alpha", "beta"]);
+        query === "b" ? ["beta", "zebra"] : query === "a" ? ["alpha", "zebra", "beta"] : ["zebra", "alpha", "beta"]);
     }
   }
 });
 
-test("data contexts retain column order while ordinary symbols remain alphabetical", async () => {
+test("data contexts prioritize prefixes and retain column order for ties", async () => {
   const names = ["zebra", "alpha", "beta"];
   for (const input of ["df[", "df[[", "df[, ", "subset(df, ", "df |> subset("]) {
     const context = completion.getCompletionContext(input, input.length, input);
@@ -1350,7 +1350,7 @@ test("data contexts retain column order while ordinary symbols remain alphabetic
     for (const query of ["", "a", "b"]) {
       const ranked = completion.rankCompletionEntries(entries, query, context);
       assert.deepEqual(ranked.filter(e => e.kind === 4).map(e => e.label),
-        query === "b" ? ["zebra", "beta"] : names, input);
+        query === "b" ? ["beta", "zebra"] : query === "a" ? ["alpha", "zebra", "beta"] : names, input);
       const variables = ranked.filter(e => e.detail === "session").map(e => e.label);
       assert.deepEqual(variables, [...variables].sort(), input);
     }
@@ -1508,8 +1508,7 @@ test("inline refresh, cached filtering and Quick Pick preserve semantic order", 
     const request = { input, getCurrentInput: () => input, getWorkspaceData: () => undefined, applyCompletion() {} };
     const labels = items => items.filter(item => "insertText" in item).map(item => item.insertText);
     const ordered = text.startsWith("pkg:") ? ["alpha", "beta", "zebra"] : ["zebra", "alpha", "beta"];
-    const refinedOrder = ["df$", "obj@"].includes(text) ? ["beta", "zebra"]
-      : ordered.filter(label => label.includes("b"));
+    const refinedOrder = ["beta", "zebra"];
     let published;
     await lang.handleAutocomplete({ ...request, onInlineEntries: items => { published = items; } });
     assert.deepEqual(labels(published), ordered, `inline: ${text}`);

@@ -954,9 +954,11 @@ including submitted code or object names.
 `r.console.completionUI` selects `quickPick` (the default) or `inline`. Both use
 the same candidates, matching, groups and insertion rules. Function arguments
 receive selection priority once available; explicit user selections survive
-refreshes. Matching is case-insensitive and requires the typed
-characters to appear consecutively. Symbol suggestions rank exact matches
-first, then prefixes, then matches within the name.
+refreshes. Matching is case-insensitive and requires the full typed sequence
+to appear consecutively. Within each group, exact matches come first, followed
+by prefixes and then matches within the name. Columns, members and arguments
+retain their original order among equally strong matches. Groups with a prefix
+match appear before groups with only matches within names.
 
 Quick Pick supports asynchronous initial results and search refinement. Typing
 `stats::lm` in an open picker searches the `stats` namespace for `lm` and keeps

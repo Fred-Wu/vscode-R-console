@@ -417,7 +417,8 @@ test("typing and accepting package functions opens real argument suggestions wit
       `automatic real-provider suggestions for ${marked}`);
     if (/^(df(?:\[|\$)|dt\[|obj\$data\[|nested\[|outer\(df\[|subset\(df,|df \|> subset\()/.test(marked)) {
       assert.deepEqual(choices().filter(item => / (zebra|alpha|beta|a b)$/.test(item.label)).map(item => item.label.replace(/^\$\([^)]+\) /, "")),
-        marked === "df[[al│pha]]" ? ["alpha"] : ["zebra", "alpha", "beta", "a b"], `column order: ${marked}`);
+        marked === "df[[al│pha]]" ? ["alpha"] : marked === 'df[["a│old"]]' ? ["alpha", "a b", "zebra", "beta"] :
+          ["zebra", "alpha", "beta", "a b"], `column order: ${marked}`);
     }
     if (marked === "obj$choose(method = │)") {
       assert.deepEqual(choices().filter(item => item.detail === "value for method").map(item => item.insertText),
