@@ -147,6 +147,24 @@ test('a group with a prefix precedes a group with only internal matches', async 
   }
 });
 
+test('quoted argument prefixes keep declaration order and outrank competing symbols', async t => {
+  const parameter = label => ({ label, insertText: label + ' = ', role: 'argument', source: 'lsp', kind: 5 });
+  const quoted = parameter('`sample size`');
+  const variable = { label: 'sample_data', insertText: 'sample_data', source: 'session', kind: 5 };
+  for (const other of [[], [parameter('sample_rate')]]) {
+    const candidates = [parameter('resample'), quoted, ...other, variable];
+    const text = 'f(Sam)';
+    const picker = await openPicker(t, text, candidates, async () => candidates, undefined, 5);
+    for (const query of ['Sam', 'sample', '']) {
+      await picker.type(query);
+      const first = picker.pick.activeItems[0];
+      assert.match(first.label, /`sample size`$/);
+      assert.equal(text.slice(0, first.replaceStart) + first.insertText + text.slice(first.replaceEnd ?? 5),
+        'f(`sample size` = )');
+    }
+  }
+});
+
 test('package invalidation closes Quick Pick and discards delayed suggestions', async () => {
   let onHide, resolveEntries;
   let disposed = false;

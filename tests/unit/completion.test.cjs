@@ -1340,6 +1340,29 @@ test("argument and value prefixes come first with declaration order for ties", (
   }
 });
 
+test("backtick quoting affects the spelling of a formal but is literal in a value", () => {
+  const entries = ["if_else", "`IF`", "`if`"].map(label => ({
+    label, insertText: label + " = ", source: "lsp", detail: "parameter",
+  }));
+  const rank = (items, query = "if") => completion.rankCompletionEntries(items, query).map(item => item.label);
+  assert.deepEqual(rank(entries), ["`if`", "`IF`", "if_else"]);
+  assert.deepEqual(rank(entries, "`if`"), ["`if`", "`IF`"]);
+  assert.deepEqual(rank(entries.map(entry => ({ ...entry, role: "value", detail: "value for method" }))),
+    ["if_else", "`IF`", "`if`"]);
+});
+
+test("live field names keep literal backticks when the receiver is named parameter", async () => {
+  const text = "parameter$sa";
+  const context = completion.getCompletionContext(text, text.length);
+  const entries = await completion.collectCompletionEntries(context, undefined, undefined, undefined,
+    [], [], undefined, async () => ({ status: "available", names: ["`sample`", "sample_data"] }));
+  const ranked = completion.rankCompletionEntries(entries, context.prefix, context);
+  assert.deepEqual(ranked.map(entry => entry.label), ["sample_data", "`sample`"]);
+  const items = completion.toCompletionQuickPickItems(ranked, context);
+  assert.equal(items[0].label, "Fields");
+  assert.equal(items[1].insertText, "sample_data");
+});
+
 test("data contexts prioritize prefixes and retain column order for ties", async () => {
   const names = ["zebra", "alpha", "beta"];
   for (const input of ["df[", "df[[", "df[, ", "subset(df, ", "df |> subset("]) {
@@ -1492,7 +1515,7 @@ test("inline refresh, cached filtering and Quick Pick preserve semantic order", 
       onDidAccept() {}, onDidHide: listener => { hide = listener; },
       show() {}, hide() { hide?.(); }, dispose() {} };
     const entries = ["zebra", "alpha", "beta"].map(label => ({ label, insertText: label,
-      source: "session", kind: 4,
+      source: text.startsWith("fun(") ? "lsp" : "session", kind: 4,
       detail: text === "fun(" ? "parameter" : text === "fun(method = " ? "value for method" : "df" }));
     const { RTermLang } = loadSource("src/Terminal/rTerminal/lang.ts", {
       vscode: { Position, window: { createQuickPick: () => pick } },

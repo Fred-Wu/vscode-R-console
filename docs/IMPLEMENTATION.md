@@ -956,9 +956,11 @@ the same candidates, matching, groups and insertion rules. Function arguments
 receive selection priority once available; explicit user selections survive
 refreshes. Matching is case-insensitive and requires the full typed sequence
 to appear consecutively. Within each group, exact matches come first, followed
-by prefixes and then matches within the name. Columns, members and arguments
-retain their original order among equally strong matches. Groups with a prefix
-match appear before groups with only matches within names.
+by prefixes and then matches within the name. A plain query ranks backticked
+argument names by their decoded names while preserving the original spelling
+for display and insertion. Columns, members and arguments retain their original
+order among equally strong matches. Groups with a prefix match appear before
+groups with only matches within names.
 
 Quick Pick supports asynchronous initial results and search refinement. Typing
 `stats::lm` in an open picker searches the `stats` namespace for `lm` and keeps
