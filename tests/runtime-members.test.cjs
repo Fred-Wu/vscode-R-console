@@ -1396,8 +1396,9 @@ bind_receiver <- function(fn, self) {
 
   await submit('iris <- data.frame(actual=1); computed_index <- function() { review_hits <<- review_hits+1L; 1L }');
   for (const text of ['iris[1,,drop=FALSE]$', 'iris[computed_index(),,drop=FALSE]$']) {
-    assert.deepEqual(await complete(text), [], text);
-    assert.deepEqual((await complete('iris <- data.frame(draft=1)\n' + text)).map(x => x.insert), ['draft']);
+    assert.deepEqual((await complete(text)).map(x => x.insert), ['actual'], text);
+    assert.deepEqual((await complete('iris <- data.frame(draft=1)\n' + text)).map(x => x.insert), ['actual'],
+      'the live frame wins when the selection preserves its columns');
   }
   await submit('stopifnot(review_hits == 0L); rm(iris, computed_index)');
 
@@ -1508,6 +1509,7 @@ bind_receiver <- function(fn, self) {
   assert.equal(Object.hasOwn(lang.runtimeWorkspace.globalenv, 'local_fn'), false);
   assert.equal(fs.existsSync(path.join(cwd, 'accessor-called')), false);
   assert.equal(fs.existsSync(path.join(cwd, 'active-called')), false);
+  await submit('sales <- data.frame(sale_price = 1:3, region = letters[1:3]); ix <- 1:2');
   await submit('df <- data.table::as.data.table(iris); computed_index <- function() { review_hits <<- review_hits + 1L; 1:100 }');
   await submit('library(magrittr); pipe_box <- list(run = function(actual_arg, option) actual_arg, nested = list(run = function(inner) inner)); ' +
     '. <- list(apply_box = function(x) names(x), run = function(unrelated_arg) NULL); ' +
@@ -1522,6 +1524,9 @@ bind_receiver <- function(fn, self) {
   await client.syncSessionState(lang.sessionState);
   for (staticMode of [false, true]) for (const picker of [false, true]) {
     const columns = ['Petal.Length', 'Petal.Width', 'Sepal.Length', 'Sepal.Width', 'Species'];
+    for (const input of ['sales[ix, ]$sa', 'sales |> _[ix, ]$sa', 'sales[computed_index(), ]$sa']) {
+      assert.deepEqual((await complete(input, picker)).map(x => x.insert), ['sale_price'], input);
+    }
     if (staticMode) {
       for (const input of ['data.frame(alpha_item = 1) |> _$alpha_i',
         'draft_rows <- data.frame(alpha_item = 1, beta_item = 2); draft_rows[1, ] |> _$alpha_i']) {
@@ -1613,6 +1618,7 @@ bind_receiver <- function(fn, self) {
       assert.ok((await complete('live %>% { .$search(ign', picker)).some(x => x.insert === 'ignore_case = '));
       assert.deepEqual((await complete('live %>% { .$search("x")$', picker)).map(x => x.insert), ['result']);
     }
+    assert.deepEqual((await complete('one[1, , drop = FALSE]$al', picker)).map(x => x.insert), ['alpha']);
     assert.deepEqual((await complete('one[1, , drop = FALSE] |> _$al', picker)).map(x => x.insert), ['alpha']);
     for (const input of ['duplicates[1, ] |> _$onlyth', 'duplicates[1, ] %>% .$onlyth', 'with(duplicates[1, ], onlyth']) {
       assert.deepEqual((await complete(input, picker)).map(x => x.insert), ['onlythis'], input);
@@ -1631,6 +1637,7 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual(await complete('pipe_box %>% tail(1) %>% { .$run('), []);
       assert.deepEqual(await complete('row_table[j = .(nested)] |> _$co'), []);
       assert.ok(!(await complete('with(row_table[j = .(nested)], cod')).some(x => x.insert === 'code'));
+      assert.deepEqual(await complete('one[1, ]$al'), []);
       assert.deepEqual(await complete('one[1, ] |> _$al'), []);
       assert.deepEqual(await complete('row_frame[1][1, ] |> _$co'), []);
       assert.deepEqual(await complete('guarded_table[1]$'), []);
@@ -1646,7 +1653,7 @@ bind_receiver <- function(fn, self) {
       assert.deepEqual((await complete('row_table |> _[[2]][[1]]$')).map(x => x.insert), ['first']);
     }
   }
-  const filteredMembers = ['df[1:2]$Sepal.Wi', 'df[1:2] |> _$Sepal.Wi', 'df[1:2] %>% .$Sepal.Wi'];
+  const filteredMembers = ['df[1:2]$Sepal.Wi', 'df[1:2] |> _$Sepal.Wi', 'df[1:2] %>% .$Sepal.Wi', 'sales[ix, ]$sa'];
   const filteredKeys = ['df[1:2][["Sepal.Wi', 'df[1:2] |> _[["Sepal.Wi', 'df[1:2] %>% { .[["Sepal.Wi'];
   for (const [operator, inputs] of [['$', filteredMembers], ['[[', filteredKeys],
     ['[', [...filteredMembers, ...filteredKeys, 'df[1:2, , drop = FALSE] |> _$Sepal.Wi',
@@ -1657,11 +1664,12 @@ bind_receiver <- function(fn, self) {
     }
     await submit(`rm(list="${operator}", envir=.GlobalEnv)`);
     for (const input of inputs) {
-      assert.deepEqual((await complete(input, false, { expectedInsert: 'Sepal.Width' })).map(x => x.insert), ['Sepal.Width']);
+      const expectedInsert = input.startsWith('sales') ? 'sale_price' : 'Sepal.Width';
+      assert.deepEqual((await complete(input, false, { expectedInsert })).map(x => x.insert), [expectedInsert]);
     }
   }
   await submit('stopifnot(review_hits == 0L, identical(as.data.frame(df), iris)); detach("package:magrittr"); ' +
-    'rm(guarded_table, `[.review_table`, row_table, row_frame, row_number, one, duplicates, pipe_box, computed_index, indices, selected, tables, .); cat("ROW_INSPECTION_VERIFIED\\n")');
+    'rm(sales, ix, guarded_table, `[.review_table`, row_table, row_frame, row_number, one, duplicates, pipe_box, computed_index, indices, selected, tables, .); cat("ROW_INSPECTION_VERIFIED\\n")');
   assert.match(output, /ROW_INSPECTION_VERIFIED/);
   await submit('DT <- data.table::data.table(amount = 1:2, unique_column = 1:2); df <- as.data.frame(DT); wide <- as.data.frame(setNames(as.list(1:1001), paste0("widecol", 1:1001)))');
   await submit('mask_box <- list(df = datasets::iris, tbl = DT); mask_column <- "Sepal.Width"');

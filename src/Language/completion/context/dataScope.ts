@@ -269,15 +269,12 @@ export function getDataCompletionScope(scopes: NonNullable<ReturnType<typeof get
     if (objectName.endsWith("]") && ["$", "[", "[["].includes(receiver.operator)) {
       if (parseRuntimeMemberQuery(objectName)) return input ? { dataObjectName: objectName } : undefined;
       const scope = dataReceiver({ objectName, hasSubscript: true });
-      if (scope && input && receiver.objectName === receiver.baseObject) {
-        // A projected frame can keep a stored column path even though
-        // the row dimension was removed. Verify [ before using that path.
-        if (scope.columnSlice?.path) return scope;
-        if (!scope.columnSlice) return { ...scope, columnSlice: { path: scope.dataObjectName, explicit: false } };
-      }
-      if (scope && !scope.columnSlice?.explicit) {
-        return { dataObjectName: scope.dataObjectName,
-          columnSlice: { explicit: false, rowSelection: objectName } };
+      if (scope) {
+        const columnSlice = scope.columnSlice ?? { path: scope.dataObjectName, explicit: false };
+        if (input && receiver.objectName === receiver.baseObject && columnSlice.path) return { ...scope, columnSlice };
+        // Retain the column path and drop rules so direct extraction can
+        // distinguish a row filter from a change to the selected columns.
+        if (!columnSlice.explicit) return { ...scope, columnSlice: { ...columnSlice, rowSelection: objectName } };
       }
     }
     if (!input) return;

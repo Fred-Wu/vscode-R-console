@@ -50,7 +50,7 @@ async function selectedData(
   context: CompletionContext,
   data: RuntimeWorkspace | undefined,
   inspect: RuntimeMemberCompletionRequester | undefined
-): Promise<{ object: string; names?: string[] } | null | undefined> {
+): Promise<{ object: string; columns?: CompletionContext["selectedColumns"] } | null | undefined> {
   const object = context.dataObjectName;
   if (!object) return;
   const receiver = parseRuntimeMemberQuery(object);
@@ -69,7 +69,7 @@ async function selectedData(
         classes[0] === "data.table" && classes[1] === "data.frame") {
       if (explicit) return;
       const columns = await Promise.resolve(inspect?.(object, "columns")).catch(() => undefined);
-      if (columns?.status === "available" && columns.bracketKind === "data.table") return { object, names: columns.names };
+      if (columns?.status === "available" && columns.bracketKind === "data.table") return { object, columns };
       return;
     }
   } else {
@@ -82,14 +82,16 @@ async function selectedData(
     const bracket = await Promise.resolve(inspect?.(object, target)).catch(() => undefined);
     if (bracket?.status === "suppressed") return null;
     if (bracket?.status !== "available") return;
-    if (bracket.bracketKind === "data.table") return explicit ? null : { object, names: bracket.names };
-    if (rowSelection || context.subscriptScope) return;
+    if (bracket.bracketKind === "data.table") return explicit ? null : { object, columns: bracket };
+    if (context.subscriptScope) return;
+    // Only a row-only selection preserves the inspected frame's names.
+    if (rowSelection && (path !== object || bracket.bracketKind !== "data.frame")) return;
     // Erasing a row dimension for extraction requires verified frame
     // indexing. A custom [ method can change every column name.
     if (context.objectName && bracket.bracketKind !== "data.frame") return null;
     if (drop && bracket.bracketKind === "data.frame" &&
         (drop === "projected" || !bracket.multipleColumns)) return null;
-    if (path === object) return { object, names: bracket.names };
+    if (path === object) return { object, columns: bracket };
   }
   if (path) return { object: path };
 }
@@ -104,9 +106,10 @@ export async function resolveColumnReceiver(
   const selected = await selectedData(context, data, inspect);
   if (selected === null) return { ...context, suppressAutomatic: true };
   const original = context.columnSlice?.rowSelection;
-  if (original && selected?.names) {
+  if (original && selected?.columns) {
+    const { names, bracketKind } = selected.columns;
     return { ...context, columnSlice: undefined,
-      selectedColumns: { status: "available", names: selected.names, bracketKind: "data.table" } };
+      selectedColumns: { status: "available", names, bracketKind } };
   }
   if (!selected || original) {
     // Let the language server see the full selection when live lookup
@@ -126,7 +129,7 @@ export async function getDataColumnCompletions(
   const selected = await selectedData(context, data, inspect);
   if (!selected) return [];
   const { object } = selected;
-  let names = selected.names;
+  let names = selected.columns?.names;
   if (!names) {
     const result = await Promise.resolve(inspect(object, "columns")).catch(() => undefined);
     if (result?.status !== "available") return [];

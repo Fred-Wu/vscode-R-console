@@ -240,6 +240,32 @@ test("both pipes require a complete stored input before borrowing a receiver", (
   }
 });
 
+test("data frame row selections retain verified columns without evaluating the index", async () => {
+  for (const [marked, target, expected, multipleColumns = true] of [
+    ['sales[ix, ]$sa│', 'row-dollar', ['sale_price']],
+    ['sales[1:2, ]$sa│', 'row-dollar', ['sale_price']],
+    ['sales |> _[ix, ]$sa│', 'row-dollar', ['sale_price']],
+    ['sales[keep(), ][["sa│"]]', 'row-double-bracket', ['sale_price']],
+    ['sales[ix, ][, sa│]', '[', ['"sale_price"']],
+    ['sales[ix, ][sa│, ]', '[', []],
+    ['sales[ix, ]$sa│', 'row-dollar', [], false],
+    ['sales[ix, , drop = FALSE]$sa│', 'row-dollar', ['sale_price'], false],
+    ['sales[2:3]$sa│', 'row-dollar', []],
+    ['sales[2][ix, ]$sa│', 'row-dollar', []],
+    ['sales[ix, ][2]$sa│', 'row-dollar', []],
+  ]) {
+    const requests = [];
+    const entries = await completion.collectCompletionEntries(contextAt(marked), undefined, undefined,
+      undefined, [], [], undefined, async (object, operator) => {
+        requests.push([object, operator]);
+        return { status: 'available', bracketKind: 'data.frame', multipleColumns,
+          names: multipleColumns ? ['sale_price', 'region', 'units'] : ['sale_price'] };
+      });
+    assert.deepEqual(requests, [['sales', target]], marked);
+    assert.deepEqual(entries.map(item => item.insertText), expected, marked);
+  }
+});
+
 test("row filters expose only names verified on the stored table", async () => {
   const columns = ['alpha', 'beta'];
   for (const [marked, base, expected = columns] of [
